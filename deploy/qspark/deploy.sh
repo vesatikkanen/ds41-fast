@@ -162,7 +162,7 @@ phase_deps() {
   # shellcheck disable=SC1091
   source "$HOME/.venv-ds41/bin/activate"
   python3 -m pip install -q --upgrade pip
-  python3 -m pip install -q huggingface_hub numpy torch safetensors tokenizers
+  python3 -m pip install -q huggingface_hub numpy torch safetensors "tokenizers<1"
   log "deps: done"
 }
 
@@ -264,18 +264,20 @@ phase_weights() {
 # The Engram hash metadata is the only weights step that needs numpy/torch/safetensors/tokenizers
 # (golden_teacher_1214.py). The pack and aux-table steps are pure stdlib. If the system python3
 # lacks them, create a private venv under ~/.venv-ds41 and install them there.
+# tokenizers is pinned below 1.0: the 1.0 release reworked the Python bindings and dropped
+# Tokenizer.get_vocab_size(), which golden_teacher_1214.py calls.
 phase_engram_hash() {
   step "engram-hash: export engram_hash_meta_1214.bin"
   local py=python3
   if [[ -x "$HOME/.venv-ds41/bin/python3" ]]; then
     py="$HOME/.venv-ds41/bin/python3"
   fi
-  if ! "$py" -c 'import numpy, torch, safetensors, tokenizers' >/dev/null 2>&1; then
-    log "engram-hash: $py lacks numpy/torch/safetensors/tokenizers; creating $HOME/.venv-ds41"
+  if ! "$py" -c 'import numpy, torch, safetensors, tokenizers; assert hasattr(tokenizers.Tokenizer, "get_vocab_size")' >/dev/null 2>&1; then
+    log "engram-hash: $py lacks numpy/torch/safetensors/tokenizers<1; creating $HOME/.venv-ds41"
     python3 -m venv "$HOME/.venv-ds41" || die "python3 -m venv failed (install python3-venv)"
     "$HOME/.venv-ds41/bin/python3" -m pip install -q --upgrade pip
-    "$HOME/.venv-ds41/bin/python3" -m pip install -q numpy torch safetensors tokenizers \
-      || die "pip install numpy torch safetensors tokenizers failed"
+    "$HOME/.venv-ds41/bin/python3" -m pip install -q numpy torch safetensors "tokenizers<1" \
+      || die "pip install numpy torch safetensors 'tokenizers<1' failed"
     py="$HOME/.venv-ds41/bin/python3"
   fi
   (cd "$REPO_DIR" && "$py" -B pack/export_engram_hash_1214.py --tokenizer "$PACK_DIR/tokenizer.json" --out-dir "$PACK_DIR")
