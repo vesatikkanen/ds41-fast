@@ -26,10 +26,21 @@ control handshake; the 200G ring carries the `sparknet` Direct-MR transport.
 | `nodes-ring4.json` | `dgx-spark-networking` ring4 topology map (`DS41_SPARKNET_MAP`) |
 | `ssh-local.sh` | `DS41_SSH` wrapper: rank 0's own commands run locally, ranks 1-3 over SSH |
 
+## Branches
+
+The fork keeps `main` identical to upstream `knapcio/ds41-fast` and carries the ring changes on
+`qspark-ring` (one commit on top of upstream `main`). To pull upstream updates without conflicts:
+
+```bash
+git fetch upstream
+git checkout qspark-ring
+git merge upstream/main        # or: git rebase upstream/main
+```
+
 ## Quick start (on rank 0, `qspark01`)
 
 ```bash
-git clone https://github.com/vesatikkanen/ds41-fast.git ~/ds41-fast
+git clone --branch qspark-ring https://github.com/vesatikkanen/ds41-fast.git ~/ds41-fast
 cd ~/ds41-fast
 ./deploy/qspark/deploy.sh all
 ```

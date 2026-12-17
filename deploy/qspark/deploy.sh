@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # deploy.sh - deploy ds41-fast on the qspark01-04 switchless 4x DGX Spark ring.
 #
-# Run this on rank 0 (qspark01, 192.168.2.101) from a clone of the fork:
+# Run this on rank 0 (qspark01, 192.168.2.101) from a clone of the fork's qspark-ring branch:
 #
-#   git clone https://github.com/vesatikkanen/ds41-fast.git ~/ds41-fast
+#   git clone --branch qspark-ring https://github.com/vesatikkanen/ds41-fast.git ~/ds41-fast
 #   cd ~/ds41-fast
 #   ./deploy/qspark/deploy.sh all          # preflight -> deps -> build -> weights -> distribute -> config -> start
+#
+# The fork keeps `main` identical to upstream (knapcio/ds41-fast) and carries the ring changes on
+# `qspark-ring`, so `git fetch upstream && git merge upstream/main` on qspark-ring stays conflict-free.
 #
 # Phases (each is idempotent and can be run alone):
 #   preflight    check tools, SSH to ranks 1-3, ring addresses, disk space
