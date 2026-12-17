@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "nodes": [
+    {
+      "name": "qspark01",
+      "rank": 0,
+      "roce_peer_hcas": {
+        "1": ["rocep1s0f0", "roceP2p1s0f0"],
+        "3": ["rocep1s0f1", "roceP2p1s0f1"]
+      },
+      "roce_subnets": {
+        "rocep1s0f0": "10.112.80.0/24",
+        "roceP2p1s0f0": "10.112.81.0/24",
+        "rocep1s0f1": "10.141.80.0/24",
+        "roceP2p1s0f1": "10.141.81.0/24"
+      }
+    },
+    {
+      "name": "qspark02",
+      "rank": 1,
+      "roce_peer_hcas": {
+        "2": ["rocep1s0f0", "roceP2p1s0f0"],
+        "0": ["rocep1s0f1", "roceP2p1s0f1"]
+      },
+      "roce_subnets": {
+        "rocep1s0f0": "10.123.80.0/24",
+        "roceP2p1s0f0": "10.123.81.0/24",
+        "rocep1s0f1": "10.112.80.0/24",
+        "roceP2p1s0f1": "10.112.81.0/24"
+      }
+    },
+    {
+      "name": "qspark03",
+      "rank": 2,
+      "roce_peer_hcas": {
+        "3": ["rocep1s0f0", "roceP2p1s0f0"],
+        "1": ["rocep1s0f1", "roceP2p1s0f1"]
+      },
+      "roce_subnets": {
+        "rocep1s0f0": "10.134.80.0/24",
+        "roceP2p1s0f0": "10.134.81.0/24",
+        "rocep1s0f1": "10.123.80.0/24",
+        "roceP2p1s0f1": "10.123.81.0/24"
+      }
+    },
+    {
+      "name": "qspark04",
+      "rank": 3,
+      "roce_peer_hcas": {
+        "0": ["rocep1s0f0", "roceP2p1s0f0"],
+        "2": ["rocep1s0f1", "roceP2p1s0f1"]
+      },
+      "roce_subnets": {
+        "rocep1s0f0": "10.141.80.0/24",
+        "roceP2p1s0f0": "10.141.81.0/24",
+        "rocep1s0f1": "10.134.80.0/24",
+        "roceP2p1s0f1": "10.134.81.0/24"
+      }
+    }
+  ]
+}

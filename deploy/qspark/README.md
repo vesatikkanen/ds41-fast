@@ -1,0 +1,77 @@
+# qspark ring deployment (switchless 4x DGX Spark)
+
+This directory holds the deployment files for the **qspark01-04** switchless ring. They are
+additive: the upstream `scripts/cluster_4x_start.sh` / `cluster_4x_stop.sh` launcher is used
+unchanged, and the stock switched transport remains the default unless `DS41_SPARKNET_MAP` is set.
+
+## Ring
+
+| Rank | Host | Management IP | Ring links (domain 0 / domain 1) |
+| ---: | :--- | :--- | :--- |
+| 0 | `qspark01` | `192.168.2.101` | `f0` -> `10.112.80.1/24`, `10.112.81.1/24` | `f1` <- `10.141.80.2/24`, `10.141.81.2/24` |
+| 1 | `qspark02` | `192.168.2.102` | `f0` -> `10.123.80.1/24`, `10.123.81.1/24` | `f1` <- `10.112.80.2/24`, `10.112.81.2/24` |
+| 2 | `qspark03` | `192.168.2.103` | `f0` -> `10.134.80.1/24`, `10.134.81.1/24` | `f1` <- `10.123.80.2/24`, `10.123.81.2/24` |
+| 3 | `qspark04` | `192.168.2.104` | `f0` -> `10.141.80.1/24`, `10.141.81.1/24` | `f1` <- `10.134.80.2/24`, `10.134.81.2/24` |
+
+Devices: `rocep1s0f0` / `roceP2p1s0f0` face the next rank, `rocep1s0f1` / `roceP2p1s0f1` face the
+previous rank, GID index 3. The management LAN (`192.168.2.0/24`) carries SSH and the engine's TCP
+control handshake; the 200G ring carries the `sparknet` Direct-MR transport.
+
+## Files
+
+| File | Purpose |
+| :--- | :--- |
+| `deploy.sh` | Phased deploy: `preflight`, `deps`, `net`, `build`, `weights`, `distribute`, `config`, `start`, `stop`, `status`, `logs`, `all` |
+| `cluster.conf.example` | `cluster.conf` template for the launcher; `deploy.sh config` renders it to `~/ds41-deploy/cluster.conf` |
+| `nodes-ring4.json` | `dgx-spark-networking` ring4 topology map (`DS41_SPARKNET_MAP`) |
+| `ssh-local.sh` | `DS41_SSH` wrapper: rank 0's own commands run locally, ranks 1-3 over SSH |
+
+## Quick start (on rank 0, `qspark01`)
+
+```bash
+git clone https://github.com/vesatikkanen/ds41-fast.git ~/ds41-fast
+cd ~/ds41-fast
+./deploy/qspark/deploy.sh all
+```
+
+`all` runs `preflight -> deps -> build -> weights -> distribute -> config -> start`. Each phase can be
+run alone and is safe to repeat. Useful environment overrides:
+
+| Variable | Default | Meaning |
+| :--- | :--- | :--- |
+| `INSTALL_DEPS` | `0` | `1`: `apt-get` / `rustup` / `pip` install missing build dependencies (needs sudo) |
+| `NET_APPLY` | `0` | `1`: `sudo ip addr add` the ring addresses on each node (otherwise `net` only prints them) |
+| `JOBS` | `4` | Build parallelism |
+| `SPARKNET_REF` | `v0.8.0` | `dgx-spark-networking` tag to build against |
+| `VISION` | `0` | `1`: pass `--vision` to the launcher |
+| `HF_REVISION` | current main | Pin the Hugging Face snapshot |
+| `SKIP_WEIGHTS` | `0` | `1`: reuse an existing pack in `~/models/ds41-pack-tp4` |
+
+## Manual equivalent
+
+```bash
+# 1. Build with the switchless transport
+git clone --branch v0.8.0 https://github.com/christopherowen/dgx-spark-networking.git ~/dgx-spark-networking
+make -B -j4 lib-cuda SPARKNET_DIR=$HOME/dgx-spark-networking
+cargo build --locked --release --manifest-path front/Cargo.toml
+install -m 755 front/target/release/ds41-serve ~/ds41-run/
+install -m 644 build/libds41_fast.so ~/ds41-run/
+install -m 644 deploy/qspark/nodes-ring4.json ~/ds41-run/
+
+# 2. Render the config and launch
+./deploy/qspark/deploy.sh config
+scripts/cluster_4x_start.sh --config ~/ds41-deploy/cluster.conf
+curl -fsS http://127.0.0.1:8199/health_generate
+```
+
+## Notes
+
+- `DS41_SPARKNET_MAP` must be the same path on all four nodes; `deploy.sh config` installs
+  `nodes-ring4.json` to `~/ds41-run/nodes-ring4.json` on every node.
+- The launcher's preflight compares `ds41-serve`, `libds41_fast.so`, `pack_manifest.json` and
+  `tokenizer.json` by SHA-256 across all four ranks, so `distribute` copies the same runtime files
+  to every node.
+- `DS41_HEALTH_TIMEOUT=600` in the rendered config gives the first load (81 GiB pack per rank) time
+  to finish.
+- The ring addresses are the ones already configured on the qspark ring; `deploy.sh net` reports
+  what each node is missing and `NET_APPLY=1` applies it.
