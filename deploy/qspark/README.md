@@ -54,7 +54,7 @@ run alone and is safe to repeat. Useful environment overrides:
 | `NET_APPLY` | `0` | `1`: `sudo ip addr add` the ring addresses on each node (otherwise `net` only prints them) |
 | `JOBS` | `4` | Build parallelism |
 | `SPARKNET_REF` | `v0.8.0` | `dgx-spark-networking` tag to build against |
-| `VISION` | `0` | `1`: pass `--vision` to the launcher |
+| `VISION` | `1` | `1`: pass `--vision` to the launcher (also set as `DS41_VISION=1` in the rendered config); `0`: text only |
 | `HF_REVISION` | current main | Pin the Hugging Face snapshot |
 | `SKIP_WEIGHTS` | `0` | `1`: reuse an existing pack in `~/models/ds41-pack-tp4` |
 
@@ -77,6 +77,13 @@ curl -fsS http://127.0.0.1:8199/health_generate
 
 ## Notes
 
+- The rendered `cluster.conf` enables the three opt-ins this ring wants:
+  - **Switchless ring**: `DS41_SPARKNET_MAP=~/ds41-run/nodes-ring4.json` in `DS41_ENV` (built with
+    `SPARKNET_DIR`, so the library carries the sparknet transport).
+  - **Native Vision**: `DS41_VISION=1` (the launcher passes `--vision` to all four ranks; zero-copy
+    from `rank0.ds41`, 211.30 MiB encoder workspace, 0 B extra weight RAM).
+  - **Multi-turn prefix caching**: `DS41_PREFIX_PARK=1` in `DS41_ENV` (KV reuse across turns; keep
+    `DS41_BATCH_INVARIANT_EXACT=1`). Remove it or set `0` before measuring cold prefill.
 - `DS41_SPARKNET_MAP` must be the same path on all four nodes; `deploy.sh config` installs
   `nodes-ring4.json` to `~/ds41-run/nodes-ring4.json` on every node.
 - The launcher's preflight compares `ds41-serve`, `libds41_fast.so`, `pack_manifest.json` and

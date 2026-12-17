@@ -25,7 +25,7 @@
 #   INSTALL_DEPS=0         1: apt-get / rustup / pip install missing build dependencies
 #   NET_APPLY=0            1: sudo ip addr add the ring addresses on each node
 #   SPARKNET_REF=v0.8.0    dgx-spark-networking tag to build against
-#   VISION=0               1: pass --vision to cluster_4x_start.sh
+#   VISION=1               1: pass --vision to cluster_4x_start.sh (default 1; 0 = text only)
 #   HF_REVISION=           pin the Hugging Face snapshot (default: current main)
 #   SKIP_WEIGHTS=0         1: skip the weights phase in `all` (reuse an existing pack)
 #
@@ -50,7 +50,7 @@ INSTALL_DEPS="${INSTALL_DEPS:-0}"
 NET_APPLY="${NET_APPLY:-0}"
 SPARKNET_REF="${SPARKNET_REF:-v0.8.0}"
 SPARKNET_URL="${SPARKNET_URL:-https://github.com/christopherowen/dgx-spark-networking.git}"
-VISION="${VISION:-0}"
+VISION="${VISION:-1}"
 HF_REVISION="${HF_REVISION:-}"
 SKIP_WEIGHTS="${SKIP_WEIGHTS:-0}"
 
@@ -303,7 +303,11 @@ phase_config() {
 phase_start() {
   [[ -f "$CONF" ]] || die "missing $CONF (run: deploy.sh config)"
   local args=(--config "$CONF")
-  [[ "$VISION" == 1 ]] && args+=(--vision)
+  # DS41_VISION=1 in the rendered config already enables --vision; VISION=1 is the fallback for
+  # configs rendered before that setting existed.
+  if [[ "$VISION" == 1 ]] && ! grep -q '^DS41_VISION=1' "$CONF"; then
+    args+=(--vision)
+  fi
   step "start: scripts/cluster_4x_start.sh ${args[*]}"
   (cd "$REPO_DIR" && scripts/cluster_4x_start.sh "${args[@]}")
 }

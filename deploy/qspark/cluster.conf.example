@@ -18,9 +18,14 @@ DS41_MIN_FREE_MIB=3072
 DS41_PREBOOT_COMPACT=1
 DS41_HEALTH_TIMEOUT=600
 
+# Native Vision (PNG/JPEG input): the launcher passes --vision to all four ranks.
+# Zero-copy from rank0.ds41; 211.30 MiB encoder workspace, 0 B extra weight RAM.
+DS41_VISION=1
+
 # Rank 0 runs its own commands locally and reaches ranks 1-3 over SSH (see ssh-local.sh).
 DS41_SSH="bash @REPO_DIR@/deploy/qspark/ssh-local.sh"
 
 # Switchless ring4 transport (dgx-spark-networking). DS41_SPARKNET_MAP must be the same path on
 # all four nodes; deploy/qspark/deploy.sh installs nodes-ring4.json there. Keep the array on one line.
-DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=8192 DS41_DRIVER_BURST_CAP_US=12000 DS41_SPARKNET_MAP=@HOME@/ds41-run/nodes-ring4.json SPARKNET_ROCE_PROXY_CPU=fast SPARKNET_ROCE_QP_TIMEOUT=10)
+# DS41_PREFIX_PARK=1 turns on multi-turn prefix caching (KV reuse across turns; keep BINV=1).
+DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=8192 DS41_DRIVER_BURST_CAP_US=12000 DS41_PREFIX_PARK=1 DS41_SPARKNET_MAP=@HOME@/ds41-run/nodes-ring4.json SPARKNET_ROCE_PROXY_CPU=fast SPARKNET_ROCE_QP_TIMEOUT=10)
