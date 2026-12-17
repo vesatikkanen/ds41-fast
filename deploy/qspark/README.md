@@ -21,7 +21,7 @@ control handshake; the 200G ring carries the `sparknet` Direct-MR transport.
 
 | File | Purpose |
 | :--- | :--- |
-| `deploy.sh` | Phased deploy: `preflight`, `deps`, `net`, `build`, `weights`, `distribute`, `config`, `start`, `stop`, `status`, `logs`, `all` |
+| `deploy.sh` | Phased deploy: `preflight`, `deps`, `net`, `build`, `weights`, `engram-hash`, `verify`, `distribute`, `config`, `start`, `stop`, `status`, `logs`, `all` |
 | `cluster.conf.example` | `cluster.conf` template for the launcher; `deploy.sh config` renders it to `~/ds41-deploy/cluster.conf` |
 | `nodes-ring4.json` | `dgx-spark-networking` ring4 topology map (`DS41_SPARKNET_MAP`) |
 | `ssh-local.sh` | `DS41_SSH` wrapper: rank 0's own commands run locally, ranks 1-3 over SSH |
@@ -45,8 +45,12 @@ cd ~/ds41-fast
 ./deploy/qspark/deploy.sh all
 ```
 
-`all` runs `preflight -> deps -> build -> weights -> distribute -> config -> start`. Each phase can be
-run alone and is safe to repeat. Useful environment overrides:
+`all` runs `preflight -> deps -> build -> weights -> verify -> distribute -> config -> start`. Each
+phase can be run alone and is safe to repeat. If `weights` already finished (the pack is on disk) but
+the Engram hash export failed for lack of Python packages, run
+`./deploy/qspark/deploy.sh engram-hash` (it creates `~/.venv-ds41` with
+numpy/torch/safetensors/tokenizers if the system python lacks them), then
+`verify distribute config start`. Useful environment overrides:
 
 | Variable | Default | Meaning |
 | :--- | :--- | :--- |

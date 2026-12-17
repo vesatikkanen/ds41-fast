@@ -16,6 +16,8 @@
 #   net          print (or apply with NET_APPLY=1) the ring IP addresses per node
 #   build        clone dgx-spark-networking, build libds41_fast.so with SPARKNET_DIR, build ds41-serve
 #   weights      download DeepSeek-V4.1-Flash-1214 and pack all four ranks + Engram/aux tables
+#   engram-hash  export engram_hash_meta_1214.bin (creates ~/.venv-ds41 with numpy/torch if needed)
+#   verify       check rank 0's pack files are all present
 #   distribute   rsync runtime + per-rank files to ranks 1-3 and verify sha256
 #   config       render cluster.conf and install nodes-ring4.json on all four nodes
 #   start|stop|status|logs
@@ -212,7 +214,9 @@ phase_build() {
   install -m 755 "$REPO_DIR/front/target/release/ds41-serve" "$RUN_DIR/ds41-serve"
   install -m 644 "$REPO_DIR/build/libds41_fast.so" "$RUN_DIR/libds41_fast.so"
   install -m 644 "$SCRIPT_DIR/nodes-ring4.json" "$RUN_DIR/nodes-ring4.json"
-  if nm -D "$RUN_DIR/libds41_fast.so" 2>/dev/null | grep -q 'roce_mesh_create'; then
+  # Plain grep (not -q): with pipefail, grep -q closing the pipe early makes nm die of SIGPIPE
+  # and the check would report a false negative.
+  if nm -D "$RUN_DIR/libds41_fast.so" 2>/dev/null | grep 'roce_mesh_create' >/dev/null; then
     log "build: sparknet symbols present in libds41_fast.so"
   else
     log "build: WARNING - roce_mesh_create not found in libds41_fast.so; the library may have been built without SPARKNET_DIR"
@@ -251,10 +255,32 @@ phase_weights() {
 
   step "weights: tokenizer and Engram hash metadata"
   cp "$MODEL_DIR/tokenizer.json" "$PACK_DIR/tokenizer.json"
-  (cd "$REPO_DIR" && python3 -B pack/export_engram_hash_1214.py --tokenizer "$PACK_DIR/tokenizer.json" --out-dir "$PACK_DIR")
+  phase_engram_hash
 
   du -sh "$MODEL_DIR" "$PACK_DIR" >&2 || true
   log "weights: done"
+}
+
+# The Engram hash metadata is the only weights step that needs numpy/torch/safetensors/tokenizers
+# (golden_teacher_1214.py). The pack and aux-table steps are pure stdlib. If the system python3
+# lacks them, create a private venv under ~/.venv-ds41 and install them there.
+phase_engram_hash() {
+  step "engram-hash: export engram_hash_meta_1214.bin"
+  local py=python3
+  if [[ -x "$HOME/.venv-ds41/bin/python3" ]]; then
+    py="$HOME/.venv-ds41/bin/python3"
+  fi
+  if ! "$py" -c 'import numpy, torch, safetensors, tokenizers' >/dev/null 2>&1; then
+    log "engram-hash: $py lacks numpy/torch/safetensors/tokenizers; creating $HOME/.venv-ds41"
+    python3 -m venv "$HOME/.venv-ds41" || die "python3 -m venv failed (install python3-venv)"
+    "$HOME/.venv-ds41/bin/python3" -m pip install -q --upgrade pip
+    "$HOME/.venv-ds41/bin/python3" -m pip install -q numpy torch safetensors tokenizers \
+      || die "pip install numpy torch safetensors tokenizers failed"
+    py="$HOME/.venv-ds41/bin/python3"
+  fi
+  (cd "$REPO_DIR" && "$py" -B pack/export_engram_hash_1214.py --tokenizer "$PACK_DIR/tokenizer.json" --out-dir "$PACK_DIR")
+  [[ -s "$PACK_DIR/engram_hash_meta_1214.bin" ]] || die "engram_hash_meta_1214.bin was not produced"
+  log "engram-hash: done"
 }
 
 phase_distribute() {
@@ -274,6 +300,25 @@ phase_distribute() {
     log "$(rank_label "$r"): runtime + rank$r files verified"
   done
   log "distribute: done"
+}
+
+# Rank 0 keeps the full pack; the launcher's preflight checks the same manifest/tokenizer hashes on
+# all four ranks, so rank 0's copies are verified here too.
+phase_verify_rank0() {
+  step "verify: rank 0 pack files"
+  local files=(pack_manifest.json tokenizer.json engram_manifest.json cert_int8_manifest.json
+               engram_hash_meta_1214.bin rank0.ds41 engram_L1_rank0.bin engram_L14_rank0.bin
+               ds41_cert_int8_head_rank0.bin)
+  local f missing=0
+  for f in "${files[@]}"; do
+    if [[ ! -s "$PACK_DIR/$f" ]]; then
+      log "verify: MISSING or empty $PACK_DIR/$f"
+      missing=1
+    fi
+  done
+  [[ "$missing" == 0 ]] || die "rank 0 pack is incomplete; run: deploy.sh weights"
+  (cd "$PACK_DIR" && sha256sum "${files[@]}") > "$STATE_DIR/rank0.sha256"
+  log "verify: rank 0 pack files present ($(du -sh "$PACK_DIR" | cut -f1) in $PACK_DIR)"
 }
 
 phase_config() {
@@ -359,7 +404,9 @@ for phase in "$@"; do
     net)        phase_net ;;
     build)      phase_build ;;
     weights)    phase_weights ;;
+    engram-hash) phase_engram_hash ;;
     distribute) phase_distribute ;;
+    verify)     phase_verify_rank0 ;;
     config)     phase_config ;;
     start)      phase_start ;;
     stop)       phase_stop ;;
@@ -370,6 +417,7 @@ for phase in "$@"; do
       phase_deps
       phase_build
       [[ "$SKIP_WEIGHTS" == 1 ]] || phase_weights
+      phase_verify_rank0
       phase_distribute
       phase_config
       phase_start
