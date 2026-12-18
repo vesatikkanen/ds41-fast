@@ -29,12 +29,28 @@ control handshake; the 200G ring carries the `sparknet` Direct-MR transport.
 ## Branches
 
 The fork keeps `main` identical to upstream `knapcio/ds41-fast` and carries the ring changes on
-`qspark-ring` (one commit on top of upstream `main`). To pull upstream updates without conflicts:
+`qspark-ring`. Upstream releases are merged into `qspark-ring` (never rebased) so the ring clone
+can fast-forward. `qspark-ring` currently includes upstream **v0.7.8** (`1b24858`).
+
+On the ring (clone of the fork, `origin` only) the simplest update is:
 
 ```bash
+cd ~/ds41-fast
+git pull                       # fast-forwards qspark-ring to the fork's merged state
+```
+
+To merge a newer upstream release yourself, add the upstream remote once:
+
+```bash
+git remote add upstream https://github.com/knapcio/ds41-fast.git   # once
 git fetch upstream
-git checkout qspark-ring
-git merge upstream/main        # or: git rebase upstream/main
+git merge upstream/main        # merges cleanly; deploy/ is untouched by upstream
+```
+
+After either, rebuild and redeploy the runtime (no repacking needed):
+
+```bash
+./deploy/qspark/deploy.sh stop build distribute config start
 ```
 
 ## Quick start (on rank 0, `qspark01`)
