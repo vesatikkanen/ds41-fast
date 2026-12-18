@@ -9,7 +9,8 @@ extern "C" {
 #endif
 
 // Fail-closed ABI contract between Rust frontend (ds41-serve) and libds41_fast.{so,dylib}
-#define DS41_ABI_VERSION 2u
+// v3: ds41_metrics_t gained prefill_tokens_total and cached_tokens_total.
+#define DS41_ABI_VERSION 3u
 
 // Capability bits negotiated at startup
 #define DS41_CAP_LOSSLESS_0ULP     (1ULL << 0)
@@ -159,6 +160,10 @@ typedef struct ds41_metrics_t {
     uint32_t kv_used_tokens;
     uint64_t emitted_tokens_total;
     uint64_t spec_slot_steps_total;
+    // Prompt tokens actually run through prefill (cold chunks + prefix-resume replay).
+    uint64_t prefill_tokens_total;
+    // Prompt tokens served from a parked prefix without recomputation (exact hits + resume keep).
+    uint64_t cached_tokens_total;
 } ds41_metrics_t;
 
 // Engine lifecycle

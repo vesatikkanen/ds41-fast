@@ -1,3 +1,4 @@
+#include "ds41_fast.h"
 #include "ds41_glp.hpp"
 #include "ds41_sharded_embed.hpp"
 #include "ds41_spec.hpp"
@@ -720,7 +721,7 @@ static void test_glp_weightless_v3_mhc_and_isolation() {
     REQUIRE(ds41::load_glp_gguf(p_v3, gv3_a0, &err, true, 0.0f));
     std::array<ds41::StartupAgreement, 4> ranks{};
     for (int r = 0; r < 4; ++r) {
-        ranks[r].abi_version = 2u;
+        ranks[r].abi_version = DS41_ABI_VERSION;
         ranks[r].world_size = 4u;
         ranks[r].max_slots = 16u;
         ranks[r].kv_pool_tokens = 524288u;
@@ -761,7 +762,7 @@ static bool glp_fused_cluster_agrees(const ds41::GlpFile& glp, const GlpFusedRan
         set_glp_fused_env(env[r].fused, env[r].ffn, env[r].ag);
         const ds41::GlpFusedSwitches sw =
             ds41::glp::effective_glp_fused_switches(glp, ds41::glp::glp_fused_switches_from_env());
-        ranks[r].abi_version = 2u;
+        ranks[r].abi_version = DS41_ABI_VERSION;
         ranks[r].world_size = 4u;
         ranks[r].max_slots = 16u;
         ranks[r].kv_pool_tokens = 524288u;

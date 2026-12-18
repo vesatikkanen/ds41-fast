@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Observability (sparkDash)
+
+- **ABI v3: prefill and prefix-cache token counters.** `ds41_metrics_t` gained `prefill_tokens_total` (prompt tokens that actually ran through prefill: cold chunks and prefix-resume replay) and `cached_tokens_total` (prompt tokens served from the parked prefix cache without recompute). `DS41_ABI_VERSION` is now `3`; `ds41-serve` and `libds41_fast.so` must be rebuilt and deployed together, as with any ABI bump.
+- **New Prometheus series on `GET /metrics`:** `ds41_prefill_tokens_total` and `ds41_cached_tokens_total` (counters), plus `ds41_slots_total` (slot capacity) and `ds41_kv_pool_tokens` (KV pool capacity in tokens) gauges. `ds41_emitted_tokens_total` is the output-token counter; `ds41_active_slots`, `ds41_queue_depth` and `ds41_kv_used_tokens` describe the live scheduler and KV state.
+- **`GET /v1/models` now reports `"owned_by": "ds41"`**, so clients such as sparkDash can identify the engine from the model card alone.
+
 ## v0.7.8 — 2026-12-18
 
 Faster single-stream decode: the deferred mHC projection runs on its own CUDA stream.

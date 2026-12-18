@@ -1,8 +1,8 @@
-//! Zero-dependency POSIX `dlopen` FFI bridge to `libds41_fast.{so,dylib}` (`ds41_fast.h` ABI v2).
+//! Zero-dependency POSIX `dlopen` FFI bridge to `libds41_fast.{so,dylib}` (`ds41_fast.h` ABI v3).
 
 use std::ffi::{c_char, c_void, CString};
 
-pub const DS41_ABI_VERSION: u32 = 2;
+pub const DS41_ABI_VERSION: u32 = 3;
 pub const DS41_CAP_VISION_PACK_1214: u64 = 1u64 << 7;
 pub const DS41_CAP_WEIGHTLESS_GLP: u64 = 1u64 << 8;
 pub const DS41_GLP_ALPHA_MAX: f32 = 8.0;
@@ -158,6 +158,8 @@ pub struct Ds41Metrics {
     pub kv_used_tokens: u32,
     pub emitted_tokens_total: u64,
     pub spec_slot_steps_total: u64,
+    pub prefill_tokens_total: u64,
+    pub cached_tokens_total: u64,
 }
 
 extern "C" {

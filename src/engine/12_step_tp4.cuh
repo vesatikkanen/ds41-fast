@@ -462,6 +462,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     engine->tp4_runtime.prefix_resume_dispatch_thresholds());
             }
             r.prefill_done += chunk;
+            engine->metrics.prefill_tokens_total += static_cast<uint64_t>(chunk);
             r.next_pos = r.prefill_done;
             // Release per-request vision embedding slab immediately once prefill passes last image token!
             if (r.has_vision && !r.vis_positions.empty() &&
@@ -669,6 +670,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
             }
             r.prefill_done += pm.chunk;
+            engine->metrics.prefill_tokens_total += static_cast<uint64_t>(pm.chunk);
             r.next_pos = r.prefill_done;
             if (pm.is_cold) {
                 engine->metrics.prefix_cache_misses++;

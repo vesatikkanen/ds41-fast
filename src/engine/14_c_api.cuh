@@ -1457,6 +1457,7 @@ static ds41_status_t ds41_engine_submit_internal(
                 adopted_parked = true; // a failed submit must reset the child on all ranks
                 resumed_parked = true;
                 engine->metrics.prefix_cache_hits++;
+                engine->metrics.cached_tokens_total += static_cast<uint64_t>(resume_plan.replay_start);
                 engine->prefix_resume_hits++;
                 engine->prefix_resume_saved_tokens += static_cast<uint64_t>(resume_plan.replay_start);
                 (void)resume_unsafe;
@@ -1492,6 +1493,7 @@ static ds41_status_t ds41_engine_submit_internal(
                 slot_id = park_match.slot_id;
                 adopted_parked = true;
                 engine->metrics.prefix_cache_hits++;
+                engine->metrics.cached_tokens_total += static_cast<uint64_t>(park_match.hit_len);
                 if (engine->prefix_resume_level > 0) {
                     // Lets validation tell a checkpoint hit from a cold prefill (resume enabled only).
                     std::fprintf(stderr, "[ds41_engine] prefix_park_hit req=%llu slot=%d ckpt=%d hit=%d exact=%d\n",

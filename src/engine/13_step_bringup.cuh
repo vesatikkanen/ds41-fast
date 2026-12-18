@@ -31,6 +31,7 @@ ds41_status_t step_locked_bringup(ds41_engine_t* engine, std::vector<ds41_step_t
             int32_t tok = r.prompt[r.prefill_done++];
             r.kv.append_token(tok, static_cast<uint64_t>(tok) * 2654435761ULL);
         }
+        engine->metrics.prefill_tokens_total += static_cast<uint64_t>(sl.chunk_tokens);
         engine->metrics.prefix_cache_misses++;
     }
 
