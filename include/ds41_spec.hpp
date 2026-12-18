@@ -21,6 +21,13 @@ inline bool explicit_opt_in(const char* name) noexcept {
     return value && std::strcmp(value, "1") == 0;
 }
 
+// Default-on switch: unset or empty -> on, "0" -> off, "1" -> on, anything else -> off.
+inline bool default_on_unless_zero(const char* name) noexcept {
+    const char* value = std::getenv(name);
+    if (!value || !*value) return true;
+    return std::strcmp(value, "1") == 0;
+}
+
 // P1-07: NaN/Inf-safe probability clamp to [0, 1] (note: std::min(1.0f, NaN) == 1.0f in C++!).
 inline float safe_clamp01(float v) noexcept {
     return std::isfinite(v) ? std::max(0.0f, std::min(1.0f, v)) : 0.0f;
@@ -2997,6 +3004,33 @@ public:
             }
         }
         return best;
+    }
+
+    // DS41_PREFIX_RESUME: token LCP of `prompt` against EVERY parked slot of the
+    // current namespace (not only checkpoint lengths). Sorted by slot_id.
+    struct LcpCandidate {
+        int32_t  slot_id   = -1;
+        int32_t  lcp       = 0;
+        int32_t  kv_tokens = 0;
+        uint64_t lru_tick  = 0;
+    };
+    std::vector<LcpCandidate> lcp_candidates(const int32_t* prompt, size_t prompt_len, int32_t min_lcp) const {
+        std::vector<LcpCandidate> out;
+        if (!prompt || prompt_len == 0u) return out;
+        for (const auto& kv : parked_) {
+            const ParkedSlot& ps = kv.second;
+            if (ps.namespace_id != cache_namespace_id_) continue;
+            const size_t n = std::min(prompt_len, ps.tokens.size());
+            size_t i = 0;
+            while (i < n && ps.tokens[i] == prompt[i]) ++i;
+            const int32_t lcp = static_cast<int32_t>(
+                std::min<size_t>(i, static_cast<size_t>(std::numeric_limits<int32_t>::max())));
+            if (lcp < min_lcp) continue;
+            out.push_back({ps.slot_id, lcp, ps.kv_tokens, ps.lru_tick});
+        }
+        std::sort(out.begin(), out.end(),
+                  [](const LcpCandidate& a, const LcpCandidate& b) { return a.slot_id < b.slot_id; });
+        return out;
     }
 
     // Adopt a matched parked slot (removes it from the parked pool).

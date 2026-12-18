@@ -36,6 +36,7 @@
 #include "ds41_glp.hpp"
 #include "ds41_vision_inject.hpp"
 #include "ds41_kv_layout.hpp"
+#include "ds41_prefix_resume.hpp"
 #include "ds41_dspark_diet.hpp"
 #include "ds41_prefill_w2_cdfp16_plan.hpp"
 #include "ds41_dspark_svd_head.cuh"
@@ -645,6 +646,30 @@ public:
     uint64_t slot_reset_epoch(int slot_id) const noexcept;
     bool has_any_spec_snapshot() const noexcept { return active_spec_snapshots_ > 0; }
 
+    // DS41_PREFIX_RESUME (include/ds41_prefix_resume.hpp).
+    // share_prefix_pages: give the EMPTY slot `dst` read-only references to the first
+    // `len / ratio` compressed entries (whole pages, len % 128 == 0) of every source of `src`.
+    // Shared physical pages are reference counted: a page returns to the free list only when
+    // its last holder releases it (reset/truncate of either slot), so the donor stays intact.
+    bool share_prefix_pages(int dst_slot, int src_slot, int len);
+    // Per-slot write redirect: while armed for `slot_id`, run_kv_source_write sets that slot's
+    // page-table entries for [replay_start, keep_len) to the -1 sentinel around each write. Every
+    // writer variant already skips entries whose physical page is < 0, so the stores are
+    // suppressed (no shared sink page, no write races); the resident (shared) entries stay
+    // readable and are never written. disarm_completed_resume_redirects() runs right after a
+    // forward commits seq_len (eager and graph paths alike).
+    bool arm_resume_redirect(int slot_id, int replay_start, int keep_len);
+    bool apply_resume_redirect(int slot_id, int src_idx, bool suppress, cudaStream_t stream);
+    void disarm_resume_redirect(int slot_id) noexcept;
+    void disarm_completed_resume_redirects() noexcept;
+    int  resume_redirects_armed() const noexcept { return rr_armed_; }
+    bool resume_redirect_armed(int slot_id) const noexcept {
+        return slot_id >= 0 && static_cast<size_t>(slot_id) < rr_.size() && rr_[static_cast<size_t>(slot_id)].armed;
+    }
+    int  resume_redirect_start(int slot_id) const noexcept { return rr_[static_cast<size_t>(slot_id)].start; }
+    int  resume_redirect_keep(int slot_id) const noexcept { return rr_[static_cast<size_t>(slot_id)].keep; }
+    int  shared_page_refs(int page) const noexcept { return page_shares_.refs(page); }
+
     int max_slots() const noexcept { return max_slots_; }
     int num_layers() const noexcept { return num_layers_; }
     int kv_pool_tokens() const noexcept { return kv_pool_tokens_; }
@@ -713,6 +738,21 @@ private:
     std::vector<int> slot_snap_base_pos_;
     std::vector<int> slot_snap_k_;
     std::vector<uint8_t> slot_h2d_pending_;
+
+    // DS41_PREFIX_RESUME state (outside allocated_bytes_ accounting).
+    struct ResumeRedirect {
+        bool armed = false;
+        int start = 0;
+        int keep = 0;
+        std::array<int, kNumKvSources> pi0{};
+        std::array<int, kNumKvSources> pi1{};
+        int32_t* d_ids = nullptr;   // [kNumKvSources][2][cap_per_src]: orig ids, -1 sentinels
+        int cap_per_src = 0;
+    };
+    std::vector<ResumeRedirect> rr_;
+    int rr_armed_ = 0;
+    ds41::prefix_resume::PageShareCounts page_shares_; // extra holders per page (lazy, empty until first share)
+    void release_page_(int32_t page);
 
     // Pass 15G / Pass 16N: Active F <= 4 fork COW state (strictly released by finish_fork_slots / reset_slot / destroy)
     struct ForkSlotEntry {
@@ -1893,6 +1933,20 @@ public:
         const SlotStateCheckpoint& snap,
         std::string* err_out = nullptr
     );
+    // DS41_PREFIX_RESUME: keep compressed KV [0, keep_len), zero the SWA rings and
+    // 2:1 carries, set seq_len = replay_start and arm the [replay_start, keep_len)
+    // write redirect for the first replay chunk (see include/ds41_prefix_resume.hpp).
+    bool arm_prefix_resume(
+        int slot_id,
+        int replay_start,
+        int keep_len,
+        std::string* err_out = nullptr
+    );
+    // One host collective: every rank contributes local_ok. Returns false only if the transport
+    // failed; *all_ok tells whether every rank reported success.
+    bool vote_all_ranks(bool local_ok, bool* all_ok);
+    // Chunk-size dispatch thresholds used by the level-2 planner (rank-consistent).
+    ds41::prefix_resume::DispatchThresholds prefix_resume_dispatch_thresholds() const noexcept;
     bool sample_from_slot_last_hidden(
         int slot_id,
         int32_t position,
@@ -2070,7 +2124,10 @@ private:
         bool sp_cyclic4 = false,
         int c4_trim_off = 0,
         bool last_moe_only = false, uint64_t* moe_stamps = nullptr, bool short_prompt_lpt = false,
-        bool glp_pre_applied = false
+        bool glp_pre_applied = false,
+        bool glp_attn_x_ready = false,
+        const LayerWeights* glp_fuse_next_lw = nullptr,
+        bool* glp_fused_next_out = nullptr
     );
     bool run_kv_source_write(
         int layer_id,
@@ -2081,6 +2138,16 @@ private:
         std::string* err_out,
         bool sp_active = false,
         cudaStream_t comm_s = nullptr
+    );
+    bool run_kv_source_write_impl(
+        int layer_id,
+        const int32_t* h_slot_ids,
+        const int32_t* h_positions,
+        int M,
+        const __nv_bfloat16* d_x_in,
+        std::string* err_out,
+        bool sp_active,
+        cudaStream_t comm_s
     );
     uint64_t cluster_min_host_mem_available_mib() noexcept;
     void cluster_min_free_and_pp_scratch(uint64_t& out_min_free_mib, int32_t& out_min_pp_mb) noexcept;
@@ -2242,6 +2309,12 @@ private:
     cudaEvent_t             ev_shared_done_ = nullptr;
     cudaEvent_t             ev_l2pf_trigger_ = nullptr;
     cudaEvent_t             ev_aux_idle_ = nullptr;
+    // DS41_MHC_SIDE_STREAM: dedicated stream for the deferred mHC projection
+    // (not s_aux_, which carries the L2PF kernels). Created only when enabled.
+    cudaStream_t            s_mhc_ = nullptr;
+    cudaEvent_t             ev_mhc_fork_ = nullptr;
+    cudaEvent_t             ev_mhc_join_attn_ = nullptr;
+    cudaEvent_t             ev_mhc_join_ffn_ = nullptr;
     bool                    aux_stream_used_ = false;
     bool                    initialized_ = false;
     uint32_t                comm_seq_ = 1;
@@ -2272,6 +2345,13 @@ private:
     uint32_t*      d_mhc_arrive_ctr_ = nullptr; // 128 B Pass 17B: cache-line-aligned self-resetting arrive counter
     bool           mhc_onthefly_fp32_ = true; // Pass 17B: DS41_MHC_ONTHEFLY_FP32 (default 1)
     bool           mhc_behind_ar_     = true; // Pass 17B: DS41_MHC_BEHIND_AR (default 1)
+    // DS41_MHC_SIDE_STREAM (default 1). `mhc_core_fork_task_` is the attention
+    // task waiting for its fork at the attention core (modes 1, 2); it only ever
+    // points at a task on the stack of the running `forward_single_layer_impl`.
+    ds41::mhc_behind_ar::MhcSideStreamMode mhc_side_mode_ = ds41::mhc_behind_ar::MhcSideStreamMode::kOff;
+    ds41::mhc_behind_ar::DeferredMhcTask<cudaStream_t>* mhc_core_fork_task_ = nullptr;
+    bool           mhc_side_decode_scope_ = false; // inside run_decode_graph_segment's layer loop
+    bool           mhc_side_prefill_      = false; // DS41_MHC_SIDE_STREAM_PREFILL=1 (diagnostic)
     double*        d_mhc_sq_part_ = nullptr; // [16 * 8] Pass 9C: 4-CTA per-token sum_sq partials
     float*         d_mhc_inv_rms_ = nullptr; // [16] Pass 9C: 4-CTA broadcast inv_rms
     uint32_t*      d_mhc_barrier_ = nullptr; // [32] Pass 9C: [0..15]=arrive_ctr, [16..31]=epoch
@@ -2549,6 +2629,7 @@ private:
     int glp_steered_count_ = 0;
     std::array<uint8_t, kNumLayers> glp_layer_mask_{};
     float* d_glp_dirs_ = nullptr; // [kNumLayers, kHiddenSize] FP32 unit directions when active
+    double* d_glp_rsqrt_part_ = nullptr; // DS41_GLP_FUSED only: [kMhcSplitScratchMaxM, 8] FP64 partials inside d_glp_dirs_
     size_t glp_device_bytes_ = 0u;
 
     // Official 128-token DSpark SWA KV cache (`window_kv_cache[m][slot, 128, 512]` BF16) + seeding scratch

@@ -47,9 +47,13 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     bool sp_cyclic4,
     int c4_trim_off,
     bool last_moe_only, uint64_t* moe_stamps, bool short_prompt_lpt,
-    bool glp_pre_applied
+    bool glp_pre_applied,
+    bool glp_attn_x_ready,
+    const LayerWeights* glp_fuse_next_lw,
+    bool* glp_fused_next_out
 ) {
     if (next_attn_carry_out) next_attn_carry_out->reset();
+    if (glp_fused_next_out) *glp_fused_next_out = false;
     // Structural guarantee: never fuse past an active post-layer GLP hook!
     if (glp_post_layer_active(layer_id)) {
         next_lw_for_fusion = nullptr;
@@ -345,6 +349,49 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     };
     ds41::mhc_behind_ar::DeferredMhcTask<cudaStream_t> attn_mhc_task{};
     ds41::mhc_behind_ar::DeferredMhcTask<cudaStream_t> ffn_mhc_task{};
+    // DS41_MHC_SIDE_STREAM: issue the deferred projection on `s_mhc_` instead of
+    // inside the AR window; the window callback / `ensure_ran` become an event
+    // join. Same kernel, inputs and buffers. `at_core` defers the fork to the
+    // attention-core hook in `run_attention_sublayer` (inputs stay final: the
+    // q path does not write d_h4, rsqrt or the mHC outputs/scratch).
+    namespace mbar = ds41::mhc_behind_ar;
+    auto arm_mhc_task = [&](mbar::DeferredMhcTask<cudaStream_t>& task, cudaEvent_t ev_join, bool side, bool at_core,
+                            std::function<void(cudaStream_t)> fn) {
+        if (!side || !(mhc_side_decode_scope_ || mhc_side_prefill_) ||
+            s_mhc_ == nullptr || ev_mhc_fork_ == nullptr || ev_join == nullptr) {
+            task.arm(std::move(fn));
+            return;
+        }
+        mbar::SideStreamOps<cudaStream_t> ops{};
+        ops.side = s_mhc_;
+        ops.fork = [this](cudaStream_t main_s, cudaStream_t side_s) {
+            cudaEventRecord(ev_mhc_fork_, main_s);
+            cudaStreamWaitEvent(side_s, ev_mhc_fork_, 0);
+        };
+        ops.record_join = [ev_join](cudaStream_t side_s) { cudaEventRecord(ev_join, side_s); };
+        ops.wait_join = [ev_join](cudaStream_t consumer) { cudaStreamWaitEvent(consumer, ev_join, 0); };
+        if (at_core) {
+            task.arm_side(std::move(fn), ops);
+            mhc_core_fork_task_ = &task;
+        } else {
+            task.arm_forked(std::move(fn), stream_, ops);
+        }
+    };
+    const bool side_attn = mbar::side_stream_attn(mhc_side_mode_);
+    const bool side_attn_core = mbar::side_stream_attn_at_core(mhc_side_mode_);
+    const bool side_ffn = mbar::side_stream_ffn(mhc_side_mode_);
+    // Every return joins a pending fork, so stream capture never ends unjoined,
+    // and drops the core-fork pointer before the task leaves scope.
+    struct MhcForkJoinGuard {
+        Ds41Tp4Runtime* rt;
+        mbar::DeferredMhcTask<cudaStream_t>& attn;
+        mbar::DeferredMhcTask<cudaStream_t>& ffn;
+        ~MhcForkJoinGuard() {
+            rt->mhc_core_fork_task_ = nullptr;
+            attn.join_if_forked(rt->stream_);
+            ffn.join_if_forked(rt->stream_);
+        }
+    } mhc_fork_join_guard{this, attn_mhc_task, ffn_mhc_task};
 
     const int x_q_grid = (M_mhc * (H >> 5) + 15) / 16;
     const int x_q_grid_q = (M_mhc_q * (H >> 5) + 15) / 16;
@@ -388,7 +435,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
             attn_sinkhorn_full_m = true;
         } else if (!attn_carry.attn_mhc_coeff_ready) {
             if (defer_attn_mhc) {
-                attn_mhc_task.arm([&](cudaStream_t s) {
+                arm_mhc_task(attn_mhc_task, ev_mhc_join_attn_, side_attn, side_attn_core, [&](cudaStream_t s) {
                     mark_mhc(s, p38a::AttnMhcStart);
                     (void)launch_mhc_proj_smallm_split(
                         d_h4, lw.hc_attn_fn, d_hc_attn_hilo_[layer_id], d_mhc_rsqrt_, M, s,
@@ -475,13 +522,24 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         // Pass 17B: Cold entry (L0, L1 after Engram, L14 after Engram, standalone): compute ONLY
         // Attention input (`x_norm`, `act_fp8`, `act_scale`) now and defer `rsqrt + mhc_proj(d_h4)`
         // strictly behind Attention's RoCE AllReduce (after Engram mutation!).
-        rt_mhc_pre_mix_rmsnorm_kernel<<<M, 256, 0, stream_>>>(
-            d_h4, d_pre_mix, lw.attn_norm.data, lw.attn_norm.dtype, d_x_norm_, M, H, kRmsNormEps,
-            d_act_fp8_, d_act_scale_);
+        // DS41_GLP_FUSED: Layer L-1 already wrote this exact pre-mix/RMSNorm/MXFP8 output.
+        if (!glp_attn_x_ready) {
+            rt_mhc_pre_mix_rmsnorm_kernel<<<M, 256, 0, stream_>>>(
+                d_h4, d_pre_mix, lw.attn_norm.data, lw.attn_norm.dtype, d_x_norm_, M, H, kRmsNormEps,
+                d_act_fp8_, d_act_scale_);
+        }
         attn_x_fp8_ready = true;
-        attn_mhc_task.arm([&](cudaStream_t s) {
+        arm_mhc_task(attn_mhc_task, ev_mhc_join_attn_, side_attn, side_attn_core, [&](cudaStream_t s) {
             mark_mhc(s, p38a::AttnMhcStart);
-            rt_mhc_rsqrt_kernel<<<M, 256, 0, s>>>(d_h4, d_mhc_rsqrt_, M, H4, kRmsNormEps);
+            if (d_glp_rsqrt_part_ != nullptr && glp_prev_layer >= 0 && glp_hc_fold_layer_active(glp_prev_layer) &&
+                M <= ds41::mhc_behind_ar::kMhcSplitScratchMaxM && H4 == kHcMult * kHiddenSize) {
+                // DS41_GLP_FUSED: same FP64 chains and tree as rt_mhc_rsqrt_kernel, one warp per CTA.
+                rt_glp_rsqrt_part_kernel<<<dim3(8, M), 32, 0, s>>>(d_h4, d_glp_rsqrt_part_, M);
+                rt_glp_rsqrt_final_kernel<<<(M + 127) / 128, 128, 0, s>>>(
+                    d_glp_rsqrt_part_, d_mhc_rsqrt_, M, kRmsNormEps);
+            } else {
+                rt_mhc_rsqrt_kernel<<<M, 256, 0, s>>>(d_h4, d_mhc_rsqrt_, M, H4, kRmsNormEps);
+            }
             (void)launch_mhc_proj_smallm_split(
                 d_h4, lw.hc_attn_fn, d_hc_attn_hilo_[layer_id], d_mhc_rsqrt_, M, s,
                 &lw.hc_attn_scale, &lw.hc_attn_base, d_pre_mix_b_, d_hc_post_, d_hc_comb_);
@@ -508,9 +566,12 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         }
 
         const bool fuse_q = (lw.attn_norm.dtype == ds41::pack::DTYPE_BF16) && ((H & 31) == 0);
-        rt_mhc_pre_mix_rmsnorm_kernel<<<M_mhc, 256, 0, stream_>>>(
-            h4_a_sp, pm_a_sp, lw.attn_norm.data, lw.attn_norm.dtype, x_sp, M_mhc, H, kRmsNormEps,
-            fuse_q ? fp8_sp : nullptr, fuse_q ? sc_sp : nullptr);
+        // DS41_GLP_FUSED: Layer L-1 already wrote this exact pre-mix/RMSNorm/MXFP8 output.
+        if (!(glp_attn_x_ready && fuse_q)) {
+            rt_mhc_pre_mix_rmsnorm_kernel<<<M_mhc, 256, 0, stream_>>>(
+                h4_a_sp, pm_a_sp, lw.attn_norm.data, lw.attn_norm.dtype, x_sp, M_mhc, H, kRmsNormEps,
+                fuse_q ? fp8_sp : nullptr, fuse_q ? sc_sp : nullptr);
+        }
         attn_x_fp8_ready = fuse_q;
     }
     stamp_decode(p36a::offset(layer_id, p36a::AttnQkv));
@@ -855,7 +916,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
             }
         }
         if (defer_ffn_mhc) {
-            ffn_mhc_task.arm([&, rsqrt_h4b](cudaStream_t s) {
+            arm_mhc_task(ffn_mhc_task, ev_mhc_join_ffn_, side_ffn, /*at_core=*/false, [&, rsqrt_h4b](cudaStream_t s) {
                 mark_mhc(s, p38a::MoeMhcStart);
                 (void)launch_mhc_proj_smallm_split(
                     d_h4_b_, lw.hc_ffn_fn, d_hc_ffn_hilo_[layer_id], rsqrt_h4b, M, s,
@@ -1261,9 +1322,27 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                 }
             }
         } else {
-            rt_mhc_post_update_kernel<false><<<dim3((H / 8 + 255) / 256, moe_rows), 256, 0, stream_>>>(
-                d_h4_b_ + moe_first * H4, d_sub_out_, d_hc_post_ + moe_first * kHcMult,
-                d_hc_comb_ + moe_first * 16, d_h4_q + moe_first * H4, moe_rows, H);
+            // DS41_GLP_FUSED: post-update + GLP fold of this layer's direction + Layer L+1
+            // Attention pre-mix/RMSNorm/MXFP8 in one launch, same arithmetic and order.
+            const bool glp_fuse_here =
+                (glp_fuse_next_lw != nullptr) && (glp_fused_next_out != nullptr) &&
+                glp_hc_fold_layer_active(layer_id) && !glp_post_layer_active(layer_id) &&
+                !force_prefill_kernels && (M_q == M) && (moe_first == 0) && (M >= 1) && (M <= 128) &&
+                (H == kHiddenSize) && (glp_alpha_ != 0.0f) &&
+                (glp_fuse_next_lw->attn_norm.dtype == ds41::pack::DTYPE_BF16) &&
+                (glp_fuse_next_lw->attn_norm.data != nullptr);
+            if (glp_fuse_here) {
+                rt_glp_ffn_post_fold_premix_kernel<<<M, 256, 0, stream_>>>(
+                    d_h4_b_, d_sub_out_, d_hc_post_, d_hc_comb_, d_h4,
+                    glp_layer_dir(layer_id), glp_alpha_, d_pre_mix,
+                    static_cast<const __nv_bfloat16*>(glp_fuse_next_lw->attn_norm.data),
+                    d_x_norm_, d_act_fp8_, d_act_scale_, M, kRmsNormEps);
+                *glp_fused_next_out = true;
+            } else {
+                rt_mhc_post_update_kernel<false><<<dim3((H / 8 + 255) / 256, moe_rows), 256, 0, stream_>>>(
+                    d_h4_b_ + moe_first * H4, d_sub_out_, d_hc_post_ + moe_first * kHcMult,
+                    d_hc_comb_ + moe_first * 16, d_h4_q + moe_first * H4, moe_rows, H);
+            }
         }
     }
 

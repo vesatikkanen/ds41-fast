@@ -9,6 +9,11 @@ inline bool env_flag_default_on(const char* name) {
     return std::atoi(v) != 0;
 }
 
+// Bit-exact GLP fusions (default ON): the same immutable snapshot the startup
+// agreement folds into the cross-rank digest.
+inline bool env_glp_fused_ffn() { return ds41::glp::glp_fused_switches_snapshot().ffn; }
+inline bool env_glp_fused_ag()  { return ds41::glp::glp_fused_switches_snapshot().ag; }
+
 inline bool env_tc_decode_gemv() { return env_flag_default_on("DS41_TC_DECODE_GEMV"); }
 inline bool env_decode_fused()   { return env_flag_default_on("DS41_DECODE_FUSED"); }
 inline bool env_longctx_opt()    { return env_flag_default_on("DS41_LONGCTX_OPT"); }

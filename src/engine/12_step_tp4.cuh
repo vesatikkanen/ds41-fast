@@ -15,7 +15,7 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
     int32_t prompt_ckpt_len = it->second.prompt_ckpt_len;
 
     bool parked_ok = false;
-    if (!it->second.has_vision && engine->prefix_park_enabled && !was_cancelled && slot >= 0 &&
+    if (!it->second.has_vision && !it->second.resume_no_park && engine->prefix_park_enabled && !was_cancelled && slot >= 0 &&
         static_cast<size_t>(slot) < engine->slot_history.size()) {
         const int32_t cur_seq = engine->tp4_runtime.kv_pool().slot_seq_len(slot);
         // Pass 16J/17H.2: If request finished right after prefill (e.g. max_tokens=1),
@@ -268,7 +268,14 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         if (!grp.is_batched) {
             const auto& sl = pf_plan[grp.start_idx];
             auto& r = engine->reqs.at(sl.request_id);
-            const int chunk = std::min(sl.chunk_tokens, engine->max_prefill_chunk);
+            int chunk_sel = std::min(sl.chunk_tokens, engine->max_prefill_chunk);
+            if (r.resume_first_chunk > 0) {
+                // DS41_PREFIX_RESUME: the first replay chunk stops on the cold chunk boundary so all
+                // later chunks are identical to a cold prefill's (see plan_cone).
+                chunk_sel = std::min(chunk_sel, r.resume_first_chunk);
+                r.resume_first_chunk = 0;
+            }
+            const int chunk = chunk_sel;
             if (chunk <= 0) continue;
             const bool is_cold_first_chunk = (r.prefill_done == 0);
 
@@ -447,6 +454,12 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     const int32_t tok = token_ids[static_cast<size_t>(i)];
                     r.kv.append_token(tok, static_cast<uint64_t>(tok) * 2654435761ULL);
                 }
+            }
+            if (engine->prefix_resume_level > 0 && !r.has_vision && r.slot_id >= 0 &&
+                static_cast<size_t>(r.slot_id) < engine->slot_resume_prov.size()) {
+                engine->slot_resume_prov[static_cast<size_t>(r.slot_id)].observe_prefill_chunk(
+                    r.prefill_done, chunk, static_cast<int32_t>(prompt_total_len), engine->max_prefill_chunk,
+                    engine->tp4_runtime.prefix_resume_dispatch_thresholds());
             }
             r.prefill_done += chunk;
             r.next_pos = r.prefill_done;

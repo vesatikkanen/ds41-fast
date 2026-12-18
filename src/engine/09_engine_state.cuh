@@ -85,7 +85,9 @@ struct ds41_engine_t {
     int32_t batch_smdp_last_b = 0;                              // Pass 15P: last concurrency B seen by batch_smdp_ctrl
     // Note (Pass 19A): `beta_sam_cal`, `proposal_scale_ctrl` (Rank 0), and BINV=1 `local_tage_ras`
     // now live exclusively inside per-request `ActiveReq::spec_state` (`ds41::RequestSpecState`).
-    bool prefix_park_enabled = ds41::explicit_opt_in("DS41_PREFIX_PARK");
+    // Default on: reuses KV across requests of the same cache namespace. Cross-request state
+    // is meant for single-tenant deployments; set DS41_PREFIX_PARK=0 for multi-tenant serving.
+    bool prefix_park_enabled = ds41::default_on_unless_zero("DS41_PREFIX_PARK");
     bool end_early_enabled = true;   // Pass 6A: DS41_END_EARLY (default 1) — immediate DONE flush & slot release!
     // Pass 19E: Opt-in live W=128 <think> trace collector (`DS41_TRACE_DUMP_PATH`, strictly OFF by default!)
     bool trace_dump_enabled = false;
@@ -94,6 +96,15 @@ struct ds41_engine_t {
     bool batch_prefill_enabled = true; // Pass 10C: DS41_BATCH_PREFILL (default 1) — pack multi-request short prefill!
     uint64_t end_early_releases = 0;
     ds41::ParkedSlotPrefixManager parked_mgr{ds41::ParkedSlotPrefixManager::kDefaultMinPrefixTokens};
+    // DS41_PREFIX_RESUME (0 off by default, 1 strict, 2 cone): cone resume from parked slots.
+    // Requires DS41_PREFIX_PARK=1. Decisions on rank 0; provenance is rank-0 bookkeeping only.
+    int32_t prefix_resume_level = 0;
+    std::vector<ds41::prefix_resume::Provenance> slot_resume_prov;
+    uint64_t prefix_resume_hits = 0;
+    uint64_t prefix_resume_saved_tokens = 0;
+    // TEST ONLY (negative control): move the replay start later by this many rows (multiple of
+    // 128) so the replay is deliberately too short; outputs are then EXPECTED to diverge.
+    int32_t prefix_resume_unsafe_shift = 0;
     ds41::GlpFile glp_file{};
     uint16_t glp_steered_layers = 0u;
     uint64_t cache_namespace_id = ds41::glp::kStockCacheNamespaceId;

@@ -753,6 +753,12 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             d_stage_stamps_ + p38a::offset(layer_id, p38a::QPath), q_path);
     } else stamp_decode(p36a::offset(layer_id, p36a::AttnKvIdxFlash));
     if (op_prof_) prof_end(op_prof_->attn_qkv_ms);
+    // DS41_MHC_SIDE_STREAM=1/2: the q path is done; fork this layer's deferred
+    // attention mHC projection so it overlaps the (DRAM-light) attention core.
+    if (mhc_core_fork_task_ != nullptr) {
+        (void)mhc_core_fork_task_->fork_now(stream_);
+        mhc_core_fork_task_ = nullptr;
+    }
 
     // 3. CSA2 Compressed KV + Sparse Indexer (L >= 2)
     if (ratio > 0 && src_idx >= 0) {
@@ -1855,6 +1861,9 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
 
     // 6. Grouped LoRA output projection: wo_a (3D-batched Blackwell MXFP8 MMA!) -> wo_b (MMA!) -> TP4 AllReduce / A2A
     const bool require_fp32 = glp_hc_fold_layer_active(layer_id);
+    // DS41_GLP_FUSED: the GLP `o_proj` kernel rounds every input element to BF16 before use, and
+    // the FP32 and BF16-AG AllReduce paths share one canonical FP32 sum, so BF16-AG is exact here.
+    const bool glp_ar_fp32 = require_fp32 && !env_glp_fused_ag();
     bool sp_wo_a2a_done = false;
     bool wh_wob_armed = false;
     bool wh_wob_armed_high_m = false;
@@ -2031,7 +2040,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                            (d_wormhole_wave_sync_ != nullptr) && (M_q >= 1 && M_q <= 32)) {
                     uint32_t dmr_op = 0u, dmr_flags = 0u;
                     if (comm_.direct_mr_select_op(
-                            static_cast<size_t>(M_q) * kHiddenSize, /*bf16_ag_exact=*/!require_fp32, dmr_op, dmr_flags)) {
+                            static_cast<size_t>(M_q) * kHiddenSize, /*bf16_ag_exact=*/!glp_ar_fp32, dmr_op, dmr_flags)) {
                         direct_mr_wob_armed = true;
                         direct_mr_wob_use_rsag =
                             (dmr_op == static_cast<uint32_t>(ds41::comm::GpuDirectRingOp::RS_F32_AG_BF16_2ROUND));
@@ -2233,10 +2242,12 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         return true;
     }
     if (skip_allreduce) return true;
-    // Consumer (`rt_mhc_post_update*`) immediately rounds `d_attn_out` via `__floats2bfloat162_rn` -> 0-ULP BF16-AG exact
-    // (unless GLP `hc_fold_pre_engram` companion o_proj hook consumes `d_attn_out` before post-update -> require_fp32!).
+    // Consumer (`rt_mhc_post_update*`) immediately rounds `d_attn_out` via `__floats2bfloat162_rn` -> 0-ULP BF16-AG exact.
+    // GLP `hc_fold_pre_engram` layers: the companion o_proj kernel reads `d_attn_out` first, but it also rounds every
+    // element to BF16 before any use, so BF16-AG stays exact. FP32 is forced there only while DS41_GLP_FUSED_AG is off
+    // (`glp_ar_fp32`); the effective switch is part of the startup agreement digest.
     ds41::mhc_behind_ar::ArOverlapArmGuard<cudaStream_t> ar_guard(
         &comm_.set_next_ar_overlap_fn, ar_overlap_fn ? *ar_overlap_fn : nullptr);
-    return run_allreduce_f32(d_attn_out, static_cast<size_t>(M_q) * kHiddenSize, err_out, /*bf16_ag_exact=*/!require_fp32);
+    return run_allreduce_f32(d_attn_out, static_cast<size_t>(M_q) * kHiddenSize, err_out, /*bf16_ag_exact=*/!glp_ar_fp32);
 }
 

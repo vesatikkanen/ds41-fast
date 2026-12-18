@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <utility>
 #include <vector>
@@ -79,7 +80,51 @@ struct GlpFile {
     bool is_noop() const noexcept {
         return !enabled || effective_alpha == 0.0f;
     }
+
+    // True when the `hc_fold_pre_engram` fold and companion o_proj hook run (the only GLP
+    // mode that DS41_GLP_FUSED changes).
+    bool hc_fold_active() const noexcept {
+        return enabled && effective_alpha != 0.0f && hook_point == GlpHookPoint::HcFoldPreEngram && !layers.empty();
+    }
 };
+
+// Bit-exact GLP fusions (default ON; DS41_GLP_FUSED=0 turns them off). They act only on
+// hc_fold_pre_engram vectors with a nonzero alpha;
+// DS41_GLP_FUSED_FFN=0 or DS41_GLP_FUSED_AG=0 switches one part off again.
+// Shared by the runtime and the startup agreement so both read the same values.
+struct GlpFusedSwitches {
+    bool ffn = false; // fused FFN->next boundary kernel + multi-CTA deferred rsqrt
+    bool ag  = false; // BF16-AG attention AllReduce on hc_fold_pre_engram layers
+};
+
+inline bool glp_fused_env_on(const char* name, bool unset_value) noexcept {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return unset_value;
+    return std::atoi(v) != 0;
+}
+
+inline GlpFusedSwitches glp_fused_switches_from_env() noexcept {
+    GlpFusedSwitches s{};
+    if (!glp_fused_env_on("DS41_GLP_FUSED", true)) return s;
+    s.ffn = glp_fused_env_on("DS41_GLP_FUSED_FFN", true);
+    s.ag  = glp_fused_env_on("DS41_GLP_FUSED_AG", true);
+    return s;
+}
+
+// Immutable process-wide snapshot, read once from the environment on first use. The runtime
+// (kernel selection, AllReduce op) and the startup agreement digest both read THIS snapshot,
+// so they always agree, even if the environment changes or an engine is re-created later.
+// (Inline function: one static instance per shared library, i.e. one per libds41_fast.so.)
+inline const GlpFusedSwitches& glp_fused_switches_snapshot() noexcept {
+    static const GlpFusedSwitches snap = glp_fused_switches_from_env();
+    return snap;
+}
+
+// Switches that actually change execution: both parts act only on hc_fold_pre_engram layers.
+inline GlpFusedSwitches effective_glp_fused_switches(const GlpFile& glp, GlpFusedSwitches env) noexcept {
+    if (!glp.hc_fold_active()) return GlpFusedSwitches{};
+    return env;
+}
 
 struct SyntheticGlpSpec {
     uint32_t gguf_version = kGgufVersion;
@@ -159,6 +204,7 @@ void apply_glp_mhc4_mean_bf16_cpu(uint16_t* h4, const float* dir, int active_tok
 
 namespace ds41 {
 using glp::GlpFile;
+using glp::GlpFusedSwitches;
 using glp::GlpHookPoint;
 using glp::GlpLayerDirection;
 using glp::SyntheticGlpSpec;

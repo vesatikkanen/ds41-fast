@@ -46,7 +46,9 @@ All proven lossless TP4 settings are now the built-in C++/CUDA defaults. Set any
 | `DS41_CDFP16_RS` | `0` | Certified CDFP-16 ReduceScatter codec (opt-in `1`; raw FP32 RS is faster on 200G switch). |
 | `DS41_W2_DIRECT_MR_CDFP16` | `0` | Piggyback CDFP-16 W2 Direct-MR codec (opt-in `1`). |
 | `DS41_SPEC_MEM` | `0` | Persistent NVMe speculative memory (opt-in `1`). |
-| `DS41_PREFIX_PARK` | `0` | Prefix KV parking across requests (opt-in `1`). |
+| `DS41_PREFIX_PARK` | `1` | Prefix KV parking across requests. Set `0` for cold-prefill benchmarks and multi-tenant serving. |
+| `DS41_GLP_FUSED` | `1` | Set `0` to disable. Acts only with a `--glp` vector whose hook point is `hc_fold_pre_engram` and alpha ≠ 0; otherwise no effect. Bit-exact fused GLP fold at the FFN→next-layer boundary, multi-CTA deferred rsqrt, and BF16-AG attention AllReduce on steered layers. BF16-AG is exact there only because the GLP `o_proj` kernel rounds every input element to BF16 before use; without this flag steered layers keep the FP32 AllReduce. `DS41_GLP_FUSED_FFN=0` / `DS41_GLP_FUSED_AG=0` turn one part off. The effective switches are part of the startup agreement, so all four ranks must use the same values. |
+| `DS41_PREFIX_RESUME` | `2` | Set `0` to disable. With `DS41_PREFIX_PARK=1` (default): a prompt that shares a long prefix with a parked sequence but diverges before its checkpoints resumes from the parked compressed KV in a new slot and recomputes everything from a replay start before the divergence. `1` replays whole cold-prefill chunks (the replay runs the same chunks as a cold prefill). `2` (experimental) starts later: at least about 5.1K rows before the prompt end, and more when the divergence is earlier or the first chunk must be lengthened to keep the same kernel dispatch class as a cold prefill. The donor stays parked, an exact checkpoint hit always wins, and any request without an eligible plan (or whose admission vote fails on any rank) takes the `0` path. Set it identically on all ranks (checked at startup). |
 
 ### Decode Kernel & Pipeline Defaults
 
@@ -57,12 +59,14 @@ All proven lossless TP4 settings are now the built-in C++/CUDA defaults. Set any
 | `DS41_INLINE_W2_SCALES` | `1` | Inline UE8M0 W2 scale descriptors in decode LPT MoE. Set `0` for legacy offset table. |
 | `DS41_C1_W1W3` | `1` | C1 small-M MoE W1/W3 specialization (`M <= 8`). Set `0` to disable. |
 | `DS41_C1_W2` | `1` | C1 small-M MoE W2 specialization (`M <= 8`). Set `0` to disable. |
-| `DS41_C1_GPU_PIPELINE` | `1` | C1 GPU-resident draft/verify pipeline. Set `0` for host-orchestrated path. |
+| `DS41_C1_GPU_PIPELINE` | `0` | C1 GPU-resident draft/verify pipeline (opt-in `1`). Off by default: a queued draft blocks the K5→K7 draft promotion, and on the measured TP4 configuration the host-orchestrated path was faster with identical output. |
+| `DS41_MHC_SIDE_STREAM` | `1` | Runs the deferred mHC projection (`DS41_MHC_BEHIND_AR=1`, default) on its own CUDA stream during decode, joined by event before the AllReduce epilogue. Same kernel, inputs and buffers, so output is bit-identical. `0` = off (projection runs inside the AllReduce window as before), `1` = attention projection forked after the q path and FFN projection at FFN entry, `2` = attention projection only (FFN stays in the MoE AllReduce window), `3` = attention projection forked at layer entry and FFN projection at FFN entry. Unset or empty means `1`; any other value turns it off, with a warning in the init log (which always prints the effective mode). If the stream or its events cannot be created, init logs a warning and falls back to `0`. Prefill keeps the single-stream order (`DS41_MHC_SIDE_STREAM_PREFILL=1` also enables it there, diagnostic only). No collective changes, so it is not part of the startup agreement and ranks may differ. While it is on, the P38A profiler's `mhc_inclusive`/`deferred` under-report (the projection starts before the AllReduce window); profile with `0` to measure the projection. |
+| `DS41_MHC_SIDE_STREAM_PRIO` | `high` | Side-stream priority: `low` = least priority, anything else = greatest. Decode CUDA graphs are instantiated without `cudaGraphInstantiateFlagUseNodePriority`, so this applies to eager (non-graph) decode only and has no effect on graph replay. |
 | `DS41_ROUTER_SHARED_LDG256` | `1` | Fused router + shared expert LDG.256 kernel (`M <= 8`). Set `0` to disable. |
 | `DS41_LONGCTX_CERT_PRUNE` | `1` | Certified `0-ULP` long-context CSA2 candidate pruning. Set `0` to disable. |
 | `DS41_ENGRAM_PRIO_L1` | `2` | L1→L14 Engram NVMe pipeline serialization (`0` = parallel, `1` = submit-pipelined, `2` = strict serialize). |
 | `DS41_ENGRAM_DRAFT_PREFETCH_FORKS` | `1` | Prefetch Engram L1 rows for chosen fork branches during draft rollout. Set `0` to disable. |
-| `DS41_C1_P43D` | `1` | Queued C1 L1 Engram publication path. Set `0` to disable. |
+| `DS41_C1_P43D` | `1` | Queued C1 L1 Engram publication path. Set `0` to disable. Takes effect only with a queued draft from `DS41_C1_GPU_PIPELINE=1`. |
 
 ### Speculative Tree, Verification & Multi-User Budgeting Defaults
 
@@ -95,7 +99,7 @@ All proven lossless TP4 settings are now the built-in C++/CUDA defaults. Set any
 | `DS41_CED_P42D_FUSE_SHARED` | `1` | Fused shared-expert reduction in tiled Direct-MR CED W2. Set `0` to disable. |
 | `DS41_CED_W2_P24B_MIN_M` | `320` | Minimum CED token count for Direct-MR tiled W2 (`320..INT_MAX`). |
 | `DS41_PP_M1_P24B` | `1` | Direct-MR tiled W2 on Mode-1 ping-pong prefill (`M <= 4608`). Set `0` to disable. |
-| `DS41_PP_W1W3_P43A` | `1` | Persistent M-tiled W1/W3 prefill schedule (`M in {4096, 8192, 16384}`). Set `0` to disable. |
+| `DS41_PP_W1W3_P43A` | `1` | Mix single-tile and multi-tile experts in W1/W3 prefill waves for `4096 <= M <= 16384` by default. Mixing at `3584 <= M < 4096` requires `DS41_PREFILL_MOE_TMA_W1W3=1` and `DS41_W1W3_P24D=1`. These overrides lower the TMA and P24D thresholds to `129` for all eligible prefills. Set `DS41_PP_W1W3_P43A=0` to disable mixing. |
 | `DS41_PP_FUSE_P43B` | `1` | Fused ping-pong prefill epilogue path. Set `0` to disable. |
 | `DS41_W2_P24A_WEIGHT_REUSE` | `1` | Sibling L2 weight reuse in prefill W2. Set `0` to disable. |
 

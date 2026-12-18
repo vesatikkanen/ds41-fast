@@ -1,5 +1,111 @@
 # Changelog
 
+## v0.7.8 — 2026-12-18
+
+Faster single-stream decode: the deferred mHC projection runs on its own CUDA stream.
+
+**Upgrading from v0.6.0 / v0.7.x:** no repacking. Rebuild and deploy `ds41-serve` and `libds41_fast.so` together on all four nodes. See [running.md](docs/running.md#upgrading-from-v060-or-v07x).
+
+### Single-Stream Decode
+
+- **mHC side stream (`DS41_MHC_SIDE_STREAM`, default `1`):** the deferred mHC projection (Pass 17B, `DS41_MHC_BEHIND_AR=1`) is issued on a dedicated CUDA stream instead of inside the attention and MoE AllReduce windows, and those windows now only wait on an event. In mode `1` the attention projection is forked after the q path, so it overlaps the attention core, and the FFN projection is forked at FFN entry. Same kernel, inputs and buffers, and no collective is added, removed or reordered, so output is bit-identical. The side stream is used only in decode; prefill keeps the single-stream order because an earlier A/B showed slower TTFT on short prompts with it on.
+- Set `DS41_MHC_SIDE_STREAM=0` to restore the previous behaviour. `2` forks only the attention projection; `3` forks the attention projection at layer entry and the FFN projection at FFN entry. Unset or empty means `1`; any other value turns it off and logs a warning. Init logs the effective mode on every rank, and falls back to `0` with a warning if the stream or its events cannot be created. It is not part of the startup agreement because ranks may differ without changing results.
+- `DS41_MHC_SIDE_STREAM_PRIO=low` creates the side stream at the least priority (default: greatest). Decode CUDA graphs are instantiated without node priorities, so the priority applies to eager (non-graph) decode only.
+- While the side stream is on, the P38A profiler's `mhc_inclusive`/`deferred` under-report; profile with `DS41_MHC_SIDE_STREAM=0` to measure the projection.
+
+On 4 nodes, an A/B/B/A run against v0.7.7 with the production configuration (BINV, GLP loaded):
+
+| Workload | v0.7.7 | v0.7.8 | Change |
+| :--- | ---: | ---: | ---: |
+| Python, T=0, 2,048 tokens | 143.1&nbsp;tok/s | 144.5&nbsp;tok/s | +1.0% |
+| Korean prose, T=0.7, 2,048 tokens | 74.2&nbsp;tok/s | 75.3&nbsp;tok/s | +1.5% |
+| Proof, T=1 with thinking, 3,072 tokens | 86.9&nbsp;tok/s | 88.0&nbsp;tok/s | +1.3% |
+| 4 concurrent streams | 158.2&nbsp;tok/s | 158.1&nbsp;tok/s | 0.0% |
+| 8 concurrent streams | 210.2&nbsp;tok/s | 211.7&nbsp;tok/s | +0.7% |
+
+Output hashes were identical in every run: all single-stream cases, 144/144 concurrent streams, and 26/26 prefill outputs. Cold-prefill time to first token at 120–12,000 tokens is unchanged.
+
+### Tests
+
+- `test_mhc_side_stream_host` (also under ASan) models the fork/join dependencies on every AllReduce path, and `test_default_flags_parity_host` checks the new default. `make test-mhc-side-stream-gpu` checks 0 bit differences against the serial order in captured graphs on GB10, including a PDL epilogue with the wait fused in, launched directly after the join (`build/test_mhc_side_stream_gpu 32 0 prefill` runs the prefill-shaped eager and graph cases).
+
+## v0.7.7 — 2026-12-17
+
+Faster cold prefill for prompt lengths that are not a power of two, and a GPU test fix.
+
+**Upgrading from v0.6.0 / v0.7.x:** no repacking. Rebuild and deploy `ds41-serve` and `libds41_fast.so` together on all four nodes. See [running.md](docs/running.md#upgrading-from-v060-or-v07x).
+
+### Prefill
+
+- **Mixed W1/W3 waves for any length from 4096 to 16384 rows (PR&nbsp;#3):** chat templates turn a 4096-token prompt into, for example, 4117 rows, which used to bypass the mixed-wave schedule. Mixed waves now apply to every eligible length in that range. Only the work queue changes; each output element is summed in the same order. On 4 nodes, output hashes were identical on all 38 test outputs (7 lengths × 5 runs plus 3 long generations), and cold-prefill time to first token was about 1–1.5% lower at 4.5K–12K tokens (8,210 tokens: 783&nbsp;ms → 773&nbsp;ms). Set `DS41_PP_W1W3_P43A=0` to disable mixing.
+
+### Tests
+
+- **P41F GPU test (PR&nbsp;#16):** prepares the W2 descriptor table before CUDA graph capture, as runtime initialization does, and keeps its descriptor checks active under `NDEBUG`.
+
+## v0.7.6 — 2026-12-17
+
+Turns on the bit-exact speedups that v0.7.5 shipped as opt-in.
+
+**Upgrading from v0.6.0 / v0.7.x:** no repacking. Rebuild and deploy `ds41-serve` and `libds41_fast.so` together on all four nodes. See [running.md](docs/running.md#upgrading-from-v060-or-v07x).
+
+### New Defaults
+
+| Variable | Old default | New default | Effect |
+| :--- | :---: | :---: | :--- |
+| `DS41_PREFIX_PARK` | `0` | `1` | Multi-turn prefix caching, `0-ULP` against cold prefill |
+| `DS41_PREFIX_RESUME` | `0` | `2` | Prefix resume after an early divergence (needs prefix caching) |
+| `DS41_GLP_FUSED` | `0` | `1` | Fused GLP decode path; no effect without a GLP vector |
+
+All three leave output identical; see the v0.7.5 notes for the validation. Set a variable to `0` to restore the previous behaviour. Set `DS41_PREFIX_PARK=0` to measure cold prefill and for multi-tenant serving, since cached state is shared across requests.
+
+## v0.7.5 — 2026-12-17
+
+Faster single-stream decode by default, an opt-in prefix resume that serves edited long prompts without a full prefill, and a faster bit-exact GLP decode path.
+
+**Upgrading from v0.6.0 / v0.7.x:** no repacking. Rebuild and deploy `ds41-serve` and `libds41_fast.so` together on all four nodes. See [running.md](docs/running.md#upgrading-from-v060-or-v07x).
+
+### Single-Stream Decode
+
+- **C1 GPU draft/verify pipeline off by default (PR&nbsp;#19):** with the pipeline on, a queued K5 draft blocked the K5→K7 draft promotion after a fully accepted step. The host-orchestrated path is now the default. `DS41_C1_GPU_PIPELINE=1` restores the previous behaviour.
+
+| Workload (C=1, 4 nodes, switched) | v0.7.4 | v0.7.5 | Change |
+| :--- | ---: | ---: | ---: |
+| Python, `T=0`, 2048 tokens | 141.0&nbsp;tok/s | 147.1&nbsp;tok/s | +4.3% |
+| Prose, `T=0.7`, 2048 tokens | 76.0&nbsp;tok/s | 76.5&nbsp;tok/s | +0.6% |
+| Proof with thinking, `T=1`, 3072 tokens | 92.3&nbsp;tok/s | 93.3&nbsp;tok/s | +1.1% |
+
+Output hashes are identical in both arms. Steps with more than one request never used the pipeline.
+
+### Prefix Resume (Opt-In)
+
+`DS41_PREFIX_RESUME` (with `DS41_PREFIX_PARK=1`) serves a prompt that shares a long prefix with a parked sequence but diverges before its checkpoints, such as an edited tail of a long document or a new question after a shared document. It reuses the parked compressed KV and recomputes only the rows whose sliding-window and compressed-encoder state depend on the divergence.
+
+- `1` replays the same prefill chunks a cold prefill would run.
+- `2` replays the minimum window, at least about 5.1K rows (experimental).
+- The new request shares the donor's KV pages through reference counts, so the donor stays parked and later exact hits are unaffected.
+- All ranks vote before a resume is admitted; any failure, or any request without an eligible plan, takes the normal prefill path. The level and protocol version are part of the startup agreement.
+
+| Case (`DS41_PREFIX_RESUME=2`) | Cold TTFT | Resumed TTFT |
+| :--- | ---: | ---: |
+| 128K document, last 200 tokens edited | 9.41&nbsp;s | **0.65&nbsp;s** |
+| 128K document, edit at 64.5K | 6.28&nbsp;s | **2.03&nbsp;s** |
+| 40K document, new question | 3.01&nbsp;s | **0.61&nbsp;s** |
+| 17K document, new question | 1.70&nbsp;s | **0.90&nbsp;s** |
+
+Outputs matched cold prefill on all 18 validation cases (`T=0` and seeded `T=1`, reasoning and content), on 30 randomized cases (3K–110K tokens), and on 14 questions over one shared document. A deliberately short replay differed, which shows the check is sensitive.
+
+### Weightless GLP
+
+- **Fused GLP decode path (opt-in, `DS41_GLP_FUSED=1`):** fuses the FFN post-update, the GLP fold and the next layer's pre-mix into one kernel with the same operation order, runs the deferred mHC rsqrt on several CTAs with the same FP64 reduction order, and keeps the BF16 attention all-gather on steered layers. Acts only on `hc_fold_pre_engram` vectors with a nonzero alpha. Output hashes are identical to the unfused path; single-stream decode with a 30-layer vector is about 1–2% faster. The switches are part of the startup agreement, and the launcher now accepts `DS41_GLP_FUSED*` in `DS41_ENV`.
+
+### Known Limits
+
+- `DS41_PREFIX_RESUME=2` is experimental: its bit identity across chunk shapes is established by the validation runs above, not by proof. `DS41_PREFIX_RESUME=1` replays the same chunks as a cold prefill.
+- The failed-admission rollback path of prefix resume is covered by host tests; no admission vote failed in the cluster runs.
+- The BF16 all-gather of `DS41_GLP_FUSED` is covered by host tests and end-to-end output hashes; there is no GPU buffer-level comparison yet.
+
+
 ## v0.7.4 — 2026-12-17
 
 Adds an opt-in switchless four-Spark ring, fixes two numerical parity bugs and several CUDA and RoCE races, and lowers small-batch GLP decode overhead.

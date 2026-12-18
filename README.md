@@ -4,7 +4,7 @@
 
 There is no framework underneath: a custom C++/CUDA engine for GB10 (`sm_121a`), raw ConnectX-7 200G RoCE RDMA, lossless speculative decoding (`BINV=1`), and a small Rust server speaking both OpenAI and Anthropic APIs.
 
-**Current version · v0.7.4** (2026-12-17) ·
+**Current version · v0.7.8** (2026-12-18) ·
 [Run it](#-from-hugging-face-to-the-first-request) · [Operations](docs/running.md) · [Tuning](docs/tuning.md) · [Architecture](docs/architecture.md) · [Design notes](docs/design-notes.md) · [Quality](docs/quality.md) · [Vision](docs/vision.md) · [GLP](docs/glp.md) · [Switchless guide](docs/switchless-ring.md) · [Changelog](CHANGELOG.md)
 
 ## ✨ What you get
@@ -16,11 +16,21 @@ There is no framework underneath: a custom C++/CUDA engine for GB10 (`sm_121a`),
 - **Context:** **1M tokens** per request, with a shared 20,971,520-token KV pool, 64 slots and an 8&nbsp;GiB/rank Engram cache
 - **APIs:** OpenAI `/v1/chat/completions` and Anthropic `/v1/messages` (including Claude Code), with live SSE streaming of thinking, prose and tool-call arguments
 
-**Opt-in features**, all off by default. None needs repacking from v0.6.0:
+**On by default** (since v0.7.6 unless noted), all bit-exact. Set the variable to `0` to turn one off:
+
+| Feature | Variable | What it does |
+| :--- | :--- | :--- |
+| [Prefix caching](docs/running.md#multi-turn-prefix-caching) | `DS41_PREFIX_PARK` | Cuts TTFT for 64K&nbsp;+&nbsp;301 new tokens from 4,344&nbsp;ms to 270&nbsp;ms |
+| [Prefix resume](#prefix-resume) | `DS41_PREFIX_RESUME` (level `2`) | Edited or re-asked long prompts reuse the cached prefix: a 128K tail edit takes 0.65&nbsp;s instead of 9.4&nbsp;s |
+| [Fused GLP path](docs/glp.md) | `DS41_GLP_FUSED` | 1–2% faster decode while a GLP vector is loaded; no effect without one |
+| [Decode mHC side stream](docs/tuning.md#decode-kernel--pipeline-defaults) | `DS41_MHC_SIDE_STREAM` | Overlaps the deferred mHC projection with attention during decode (since v0.7.8) |
+
+Set `DS41_PREFIX_PARK=0` for cold-prefill benchmarks and for multi-tenant serving, since cached state is shared across requests.
+
+**Opt-in features**, off by default. None needs repacking from v0.6.0:
 
 | Feature | Enable with | What it does |
 | :--- | :--- | :--- |
-| [Prefix caching](docs/running.md#multi-turn-prefix-caching) | `DS41_PREFIX_PARK=1` | Cuts TTFT for 64K&nbsp;+&nbsp;301 new tokens from 4,344&nbsp;ms to 270&nbsp;ms, bit-exact |
 | [Native Vision](docs/vision.md) | `--vision` | PNG and JPEG input |
 | [GLP steering](docs/glp.md) | `--glp FILE` | Activation steering from a GGUF vector file |
 | [Switchless ring](docs/switchless-ring.md) | Build with `SPARKNET_DIR=...` | Runs four Sparks without a switch through `dgx-spark-networking` |
@@ -65,7 +75,20 @@ All 90 requests gave a valid decode measurement (`0` failed, `0` buffered tool-c
 | 20K + 301 new tokens | 1,628&nbsp;ms | **257&nbsp;ms** | **6.3×** |
 | 64K + 301 new tokens | 4,344&nbsp;ms | **270&nbsp;ms** | **16.1×** |
 
-Output is `0-ULP` bit-exact against the cold runs. The example configuration leaves caching off so cold-prefill benchmarks stay uncached. [Enable it](docs/running.md#multi-turn-prefix-caching) for interactive multi-turn sessions.
+Output is `0-ULP` bit-exact against the cold runs. Caching is on by default since v0.7.6; set `DS41_PREFIX_PARK=0` to [measure cold prefill](docs/running.md#multi-turn-prefix-caching).
+
+### Prefix resume
+
+On by default since v0.7.6 (`DS41_PREFIX_RESUME=2` with prefix caching). A prompt that diverges from a cached one before its checkpoints, such as an edited tail of a long document or a new question after a shared document, recomputes only the rows whose state depends on the change.
+
+| Case | Cold TTFT | Resumed TTFT |
+| :--- | ---: | ---: |
+| 128K document, last 200 tokens edited | 9.41&nbsp;s | **0.65&nbsp;s** |
+| 128K document, edit at 64.5K | 6.28&nbsp;s | **2.03&nbsp;s** |
+| 40K document, new question | 3.01&nbsp;s | **0.61&nbsp;s** |
+| 17K document, new question | 1.70&nbsp;s | **0.90&nbsp;s** |
+
+Outputs match cold prefill on all validation cases at `T=0` and seeded `T=1`. `DS41_PREFIX_RESUME=1` is the conservative variant: it replays whole prefill chunks, so it is slower (about 2.6&nbsp;s for the 128K tail edit).
 
 ### Quality and qualification
 

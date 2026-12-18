@@ -201,6 +201,22 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
             if (!engine->use_tp4_runtime || !engine->tp4_runtime.is_initialized()) {
                 return DS41_ERR_INTERNAL;
             }
+            if ((static_cast<uint32_t>(spec_k_cmd) & ds41::prefix_resume::kAdoptFlagResume) != 0u) {
+                // DS41_PREFIX_RESUME: child slot = reset_slot_id, positions = {replay_start, keep_len, donor}.
+                // Always takes part in the all-rank vote (a malformed command votes "no"); a failed
+                // vote rolls the child back locally and is not an error.
+                const bool well_formed = positions.size() >= 3u;
+                bool committed = false;
+                if (!prefix_resume_apply_and_vote_locked(
+                        engine, reset_slot_id,
+                        well_formed ? positions[2] : -1,
+                        well_formed ? positions[0] : 0,
+                        well_formed ? positions[1] : 0,
+                        &committed)) {
+                    return DS41_ERR_INTERNAL;
+                }
+                return DS41_OK;
+            }
             const int32_t ckpt_id = spec_k_cmd;
             const int32_t new_len = positions.empty() ? 0 : positions[0];
             if (reset_slot_id < 0 || static_cast<size_t>(reset_slot_id) >= engine->slot_checkpoints.size() ||

@@ -578,6 +578,58 @@ bool Ds41Tp4Runtime::init(
     // (-235.93 MB RAM saved per Spark, -78.64 MB/step DRAM read saved, 0-ULP bit-identical!).
     mhc_onthefly_fp32_ = ds41::mhc_behind_ar::env_mhc_onthefly_fp32();
     mhc_behind_ar_     = ds41::mhc_behind_ar::env_mhc_behind_ar();
+    // DS41_MHC_SIDE_STREAM (default 1; 0 = off): the deferred projection runs on
+    // its own stream, joined by event before the AR epilogue. Nothing is created
+    // when off or when DS41_MHC_BEHIND_AR=0.
+    mhc_side_mode_       = ds41::mhc_behind_ar::MhcSideStreamMode::kOff;
+    mhc_core_fork_task_  = nullptr;
+    mhc_side_decode_scope_ = false;
+    mhc_side_prefill_      = false;
+    {
+        namespace mbar = ds41::mhc_behind_ar;
+        const char* side_env = std::getenv("DS41_MHC_SIDE_STREAM");
+        if (!mbar::mhc_side_stream_value_recognised(side_env)) {
+            std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: DS41_MHC_SIDE_STREAM='%s' not recognised "
+                         "(expected 0, 1, 2 or 3; unset = 1); side stream off\n", weights_->rank(), side_env);
+        }
+        const auto mode = mbar::parse_mhc_side_stream(side_env);
+        const char* off_reason = mode == mbar::MhcSideStreamMode::kOff ? "off"
+                               : (!mhc_behind_ar_ ? "off: DS41_MHC_BEHIND_AR=0" : nullptr);
+        if (off_reason == nullptr) {
+            int least_prio = 0, greatest_prio = 0;
+            (void)cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio);
+            const bool low = mbar::parse_mhc_side_stream_low_prio(std::getenv("DS41_MHC_SIDE_STREAM_PRIO"));
+            // A setup failure only loses the overlap: fall back to mode 0 (same
+            // results, no collective depends on it) instead of failing init.
+            const char* what = "cudaStreamCreateWithPriority s_mhc";
+            cudaError_t e = cudaStreamCreateWithPriority(&s_mhc_, cudaStreamNonBlocking,
+                                                         low ? least_prio : greatest_prio);
+            if (e == cudaSuccess) { what = "ev_mhc_fork";      e = cudaEventCreateWithFlags(&ev_mhc_fork_, cudaEventDisableTiming); }
+            if (e == cudaSuccess) { what = "ev_mhc_join_attn"; e = cudaEventCreateWithFlags(&ev_mhc_join_attn_, cudaEventDisableTiming); }
+            if (e == cudaSuccess) { what = "ev_mhc_join_ffn";  e = cudaEventCreateWithFlags(&ev_mhc_join_ffn_, cudaEventDisableTiming); }
+            if (e != cudaSuccess) {
+                (void)cudaGetLastError();
+                if (ev_mhc_fork_)      { cudaEventDestroy(ev_mhc_fork_);      ev_mhc_fork_ = nullptr; }
+                if (ev_mhc_join_attn_) { cudaEventDestroy(ev_mhc_join_attn_); ev_mhc_join_attn_ = nullptr; }
+                if (ev_mhc_join_ffn_)  { cudaEventDestroy(ev_mhc_join_ffn_);  ev_mhc_join_ffn_ = nullptr; }
+                if (s_mhc_)            { cudaStreamDestroy(s_mhc_);           s_mhc_ = nullptr; }
+                std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: DS41_MHC_SIDE_STREAM setup failed (%s: %s); "
+                             "falling back to 0\n", weights_->rank(), what, cudaGetErrorString(e));
+                off_reason = "off: setup failed";
+            } else {
+                mhc_side_mode_ = mode;
+                mhc_side_prefill_ = mbar::parse_mhc_side_stream_prefill(std::getenv("DS41_MHC_SIDE_STREAM_PREFILL"));
+                // Decode graphs are instantiated without cudaGraphInstantiateFlagUseNodePriority,
+                // so the stream priority applies to eager (non-graph) decode only.
+                std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SIDE_STREAM=%d (deferred mHC on a side stream, %s; "
+                             "%s priority, eager decode only)\n",
+                             weights_->rank(), static_cast<int>(mode),
+                             mhc_side_prefill_ ? "decode+prefill" : "decode only", low ? "low" : "high");
+            }
+        }
+        if (off_reason != nullptr)
+            std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SIDE_STREAM=0 (%s)\n", weights_->rank(), off_reason);
+    }
     if (!mhc_onthefly_fp32_ && (H & 63) == 0) {
         const size_t hilo_bytes = static_cast<size_t>(24) * 4 * H * 3 * sizeof(__nv_bfloat16);
         for (int L = cfg_.start_layer; L < cfg_.end_layer && L < kNumLayers; ++L) {
@@ -1896,6 +1948,9 @@ void Ds41Tp4Runtime::destroy() {
     if (ev_aux_idle_)         { cudaEventDestroy(ev_aux_idle_);         ev_aux_idle_ = nullptr; }
     if (ev_dspark_mhc_start_) { cudaEventDestroy(ev_dspark_mhc_start_); ev_dspark_mhc_start_ = nullptr; }
     if (ev_dspark_mhc_done_)  { cudaEventDestroy(ev_dspark_mhc_done_);  ev_dspark_mhc_done_ = nullptr; }
+    if (ev_mhc_fork_)         { cudaEventDestroy(ev_mhc_fork_);         ev_mhc_fork_ = nullptr; }
+    if (ev_mhc_join_attn_)    { cudaEventDestroy(ev_mhc_join_attn_);    ev_mhc_join_attn_ = nullptr; }
+    if (ev_mhc_join_ffn_)     { cudaEventDestroy(ev_mhc_join_ffn_);     ev_mhc_join_ffn_ = nullptr; }
     if (z2b_bridge_) {
         z2b_bridge_->destroy();
         delete z2b_bridge_;
@@ -1920,6 +1975,9 @@ void Ds41Tp4Runtime::destroy() {
     destroy_ev(ev_hfd_upd_done_);
     destroy_pb_cert_head();
     clear_glp();
+    if (s_mhc_)  { (void)cudaStreamSynchronize(s_mhc_); cudaStreamDestroy(s_mhc_); s_mhc_ = nullptr; }
+    mhc_side_mode_ = ds41::mhc_behind_ar::MhcSideStreamMode::kOff;
+    mhc_core_fork_task_ = nullptr;
     if (s_aux_)  { cudaStreamDestroy(s_aux_);  s_aux_ = nullptr; }
     if (stream_) { cudaStreamDestroy(stream_); stream_ = nullptr; }
     initialized_ = false;
@@ -1929,6 +1987,7 @@ void Ds41Tp4Runtime::clear_glp() noexcept {
     if (d_glp_dirs_) {
         (void)cudaFree(d_glp_dirs_);
         d_glp_dirs_ = nullptr;
+        d_glp_rsqrt_part_ = nullptr;
     }
     glp_enabled_ = false;
     glp_alpha_ = 0.0f;
@@ -1980,7 +2039,11 @@ bool Ds41Tp4Runtime::set_glp(const ds41::GlpFile& glp, std::string* err_out) {
     }
 
     const size_t total_floats = static_cast<size_t>(kNumLayers) * static_cast<size_t>(kHiddenSize);
-    const size_t total_bytes = total_floats * sizeof(float);
+    const size_t dir_bytes = total_floats * sizeof(float);
+    // DS41_GLP_FUSED: 8 KiB of FP64 rsqrt partials appended to the same allocation (flag off: 0 B).
+    const size_t rsqrt_part_bytes = env_glp_fused_ffn()
+        ? static_cast<size_t>(ds41::mhc_behind_ar::kMhcSplitScratchMaxM) * 8u * sizeof(double) : 0u;
+    const size_t total_bytes = dir_bytes + rsqrt_part_bytes;
     std::vector<float> host_table(total_floats, 0.0f);
     for (const auto& entry : glp.layers) {
         std::memcpy(
@@ -1994,13 +2057,15 @@ bool Ds41Tp4Runtime::set_glp(const ds41::GlpFile& glp, std::string* err_out) {
         clear_glp();
         return false;
     }
-    if (!check_cuda(cudaMemcpy(d_buf, host_table.data(), total_bytes, cudaMemcpyHostToDevice),
+    if (!check_cuda(cudaMemcpy(d_buf, host_table.data(), dir_bytes, cudaMemcpyHostToDevice),
                     "cudaMemcpy d_glp_dirs_", err_out)) {
         (void)cudaFree(d_buf);
         clear_glp();
         return false;
     }
     d_glp_dirs_ = d_buf;
+    d_glp_rsqrt_part_ = (rsqrt_part_bytes > 0u)
+        ? reinterpret_cast<double*>(reinterpret_cast<uint8_t*>(d_buf) + dir_bytes) : nullptr;
     glp_device_bytes_ = total_bytes;
     return true;
 }

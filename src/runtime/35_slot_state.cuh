@@ -234,6 +234,122 @@ bool Ds41Tp4Runtime::restore_slot_state(
     return check_cuda(cudaStreamSynchronize(stream_), "sync restore_slot_state", err_out);
 }
 
+// DS41_PREFIX_RESUME (include/ds41_prefix_resume.hpp): turn a slot that holds exactly
+// keep_len positions of shared donor pages (Ds41KvPool::share_prefix_pages) into the start
+// state of a cone replay. Afterwards the slot holds exactly:
+//   - compressed KV + index entries [0, keep_len) of all 4 sources (donor pages, read-only),
+//   - zeroed SWA rings for all layers and empty 2:1 carries (as after a reset),
+//   - seq_len = replay_start, no DSpark window, no spec snapshot, no fork,
+//   - an armed redirect that keeps writes for [replay_start, keep_len) off the
+//     donor pages until the first replay chunk has completed.
+// Every rank executes this with identical arguments (rank 0 decides, CMD_ADOPT_PARKED).
+bool Ds41Tp4Runtime::arm_prefix_resume(
+    int slot_id,
+    int replay_start,
+    int keep_len,
+    std::string* err_out
+) {
+    if (!initialized_ || slot_id < 0 || slot_id >= cfg_.max_slots) {
+        if (err_out) *err_out = "Invalid runtime/slot_id in arm_prefix_resume";
+        return false;
+    }
+    if (replay_start < 128 || keep_len <= replay_start || (replay_start % 128) != 0 || (keep_len % 128) != 0 ||
+        keep_len != kv_pool_.slot_seq_len(slot_id)) {
+        if (err_out) *err_out = "Invalid replay window in arm_prefix_resume";
+        return false;
+    }
+    if (kv_pool_.has_active_fork()) {
+        if (err_out) *err_out = "arm_prefix_resume with an active fork";
+        return false;
+    }
+    if (has_pending_dspark_seed()) {
+        if (!flush_pending_dspark_seed(err_out)) return false;
+    }
+    if (auto* ps = h_c1_) ps->discard();
+
+    // 1. Drop compressed pages past keep_len (comp_len = keep_len / ratio per source).
+    if (!kv_pool_.truncate_slot(slot_id, keep_len, stream_, /*device_committed=*/true)) {
+        if (err_out) *err_out = "truncate_slot failed in arm_prefix_resume";
+        return false;
+    }
+    for (int src = 0; src < kNumKvSources; ++src) {
+        if (kv_pool_.slot_comp_len(slot_id, src) != keep_len / kKvCompressRatios[src]) {
+            if (err_out) *err_out = "comp_len mismatch in arm_prefix_resume";
+            return false;
+        }
+    }
+    kv_pool_.set_slot_seq_len(slot_id, replay_start);
+
+    // 2. Zero all 40 SWA rings and the 2:1 carries of this slot (carry_pos = -1).
+    const size_t ring_elems = static_cast<size_t>(kv_pool_.num_layers()) * kSwaWindow * kHeadDim;
+    const size_t carry_elems = static_cast<size_t>(3 * kHeadDim);
+    if (!check_cuda(cudaMemsetAsync(kv_pool_.d_win_ring() + static_cast<size_t>(slot_id) * ring_elems, 0,
+                                    ring_elems * sizeof(uint16_t), stream_), "resume zero ring", err_out) ||
+        !check_cuda(cudaMemsetAsync(kv_pool_.d_carry_ckv() + static_cast<size_t>(slot_id) * carry_elems, 0,
+                                    carry_elems * sizeof(float), stream_), "resume zero carry_ckv", err_out) ||
+        !check_cuda(cudaMemsetAsync(kv_pool_.d_carry_cscore() + static_cast<size_t>(slot_id) * carry_elems, 0,
+                                    carry_elems * sizeof(float), stream_), "resume zero carry_cscore", err_out) ||
+        !check_cuda(cudaMemsetAsync(kv_pool_.d_carry_pos() + static_cast<size_t>(slot_id) * 3u, 0xFF,
+                                    3u * sizeof(int32_t), stream_), "resume reset carry_pos", err_out)) {
+        return false;
+    }
+    reset_dspark_window_slot(slot_id);
+
+    // 3. Arm the write redirect (synchronizes the stream before uploading page ids).
+    if (!kv_pool_.arm_resume_redirect(slot_id, replay_start, keep_len)) {
+        if (err_out) *err_out = "arm_resume_redirect failed";
+        return false;
+    }
+    return check_cuda(cudaStreamSynchronize(stream_), "sync arm_prefix_resume", err_out);
+}
+
+bool Ds41Tp4Runtime::vote_all_ranks(bool local_ok, bool* all_ok) {
+    if (all_ok) *all_ok = false;
+    const int W = weights_ ? weights_->world_size() : 1;
+    if (W <= 1) {
+        if (all_ok) *all_ok = local_ok;
+        return true;
+    }
+    if (comm_.allgather_host_small) {
+        const uint64_t mine = local_ok ? 1ULL : 2ULL; // 0 never sent: a zeroed slot means "no vote"
+        uint64_t all[kWorldSize] = {0ULL, 0ULL, 0ULL, 0ULL};
+        const uint32_t seq = comm_seq_++;
+        if (!comm_.allgather_host_small(&mine, all, sizeof(uint64_t), seq)) return false;
+        bool ok = true;
+        for (int r = 0; r < W && r < kWorldSize; ++r) ok = ok && (all[r] == 1ULL);
+        if (all_ok) *all_ok = ok;
+        return true;
+    }
+    if (comm_.allreduce_argmax) {
+        DistributedArgmaxCandidate cand{};
+        cand.score = local_ok ? 0.0 : 1.0; // max over ranks: any failure wins
+        cand.token_id = 0;
+        const uint32_t seq = comm_seq_++;
+        if (!comm_.allreduce_argmax(&cand, 1, seq)) return false;
+        if (all_ok) *all_ok = (cand.score < 0.5);
+        return true;
+    }
+    return false;
+}
+
+ds41::prefix_resume::DispatchThresholds Ds41Tp4Runtime::prefix_resume_dispatch_thresholds() const noexcept {
+    ds41::prefix_resume::DispatchThresholds th{};
+    const char* sp_env = std::getenv("DS41_SP_PREFILL");
+    const bool sp_env_on = !sp_env || sp_env[0] == '\0' || std::atoi(sp_env) != 0;
+    const bool sp_avail = sp_env_on && comm_.sp_prefill_enabled && weights_ && (weights_->world_size() == 4) &&
+                          static_cast<bool>(comm_.reducescatter_f32_to_bf16) &&
+                          static_cast<bool>(comm_.allgather_bytes);
+    // Mirrors forward_tokens: under BINV the SP threshold is at least 1025.
+    th.sp_min_m = sp_avail
+        ? ((env_batch_invariant_exact() > 0) ? std::max(1025, env_sp_min_m()) : env_sp_min_m())
+        : std::numeric_limits<int32_t>::max();
+    th.pp_min_m = ds41::pingpong::kAutoPingPongMinTokens;
+    if (const char* e = std::getenv("DS41_PREFILL_PINGPONG_MIN_M"); e && e[0] != '\0') {
+        th.pp_min_m = std::max(64, std::atoi(e));
+    }
+    return th;
+}
+
 bool Ds41Tp4Runtime::sample_from_slot_last_hidden(
     int slot_id,
     int32_t position,

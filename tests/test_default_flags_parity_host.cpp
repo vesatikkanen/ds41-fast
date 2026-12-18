@@ -1,6 +1,7 @@
-// Verifies exact effective-flag parity between the header-exposed C++
-// production defaults (when DS41_* env vars are unset) and the legacy 48-flag
-// scripts/cluster.conf.example release recipe, plus strict override handling.
+// Verifies the header-exposed C++ production defaults (when DS41_* env vars
+// are unset) against the release recipe, plus strict override handling. The
+// recipe matches the legacy 48-flag profile except DS41_C1_GPU_PIPELINE, which
+// is now opt-in.
 // (Runtime-TU-only flags such as DS41_BATCH_INVARIANT_EXACT, DS41_CDFP16_RS,
 // DS41_PP_FUSE_P43B, DS41_LONGCTX_CERT_PRUNE, DS41_PB_CERT_BV,
 // DS41_PREFILL_CHUNK, and DS41_PROFILE_* are compiled in src/runtime/ and
@@ -18,6 +19,7 @@
 #include "ds41_engram_hot_cache.hpp"
 #include "ds41_gumbel_top8_switch.hpp"
 #include "ds41_kv_layout.hpp"
+#include "ds41_mhc_behind_ar.hpp"
 #include "ds41_moe_tetris.hpp"
 #include "ds41_prefill_pingpong.hpp"
 #include "ds41_prefill_w1w3_tiled.cuh"
@@ -79,6 +81,9 @@ int main() {
         "DS41_C1_W1W3",
         "DS41_C1_W2",
         "DS41_ROUTER_SHARED_LDG256",
+        "DS41_MHC_BEHIND_AR",
+        "DS41_MHC_SIDE_STREAM",
+        "DS41_MHC_SIDE_STREAM_PREFILL",
     };
     for (const char* k : cleared) unsetenv(k);
 
@@ -86,12 +91,12 @@ int main() {
     assert(ds41::kv_layout::kv_packed_only_from_env() == true);
     assert(ds41::prefill_p16l::env_w2_direct_mr_cdfp16() == false);
     assert(ds41::explicit_opt_in("DS41_SPEC_MEM") == false);
-    assert(ds41::explicit_opt_in("DS41_PREFIX_PARK") == false);
+    assert(ds41::default_on_unless_zero("DS41_PREFIX_PARK") == true);
     assert(ds41::GlobalScoredPrefixBudget::c64_k0_min_slots() == 48);
     assert(ds41::decode_fused::dense_load_mode() == ds41::decode_fused::DenseLoad::Wide);
     assert(ds41::p37d::env_dspark_head_packed5() == true);
     assert(ds41::decode_moe_lpt::inline_w2_enabled() == true);
-    assert(ds41::c1_pipe::enabled() == true);
+    assert(ds41::c1_pipe::enabled() == false);
     assert(ds41::c1::default_on(std::getenv("DS41_C1_ROUTING_TREE")) == true);
     assert(ds41::gumbel_top8::env_c1_tree_max_forks(true) == 4);
     assert(ds41::routing::env_hurdle({}).emit_q24 ==
@@ -122,6 +127,9 @@ int main() {
     const auto c1_opts = ds41::c1::options();
     assert(c1_opts.w1w3 == true && c1_opts.w2 == true);
     assert(ds41::p20bd::router_ldg256_enabled() == true);
+    assert(ds41::mhc_behind_ar::env_mhc_behind_ar() == true);
+    assert(ds41::mhc_behind_ar::env_mhc_side_stream() == ds41::mhc_behind_ar::MhcSideStreamMode::kCoreAndFfn);
+    assert(ds41::mhc_behind_ar::parse_mhc_side_stream_prefill(std::getenv("DS41_MHC_SIDE_STREAM_PREFILL")) == false);
 
     // 2. Verify explicit env overrides disable or adjust promoted defaults cleanly.
     setenv("DS41_C64_K0_MIN_SLOTS", "32", 1);
@@ -132,8 +140,8 @@ int main() {
     assert(ds41::p37d::env_dspark_head_packed5() == false);
     setenv("DS41_INLINE_W2_SCALES", "0", 1);
     assert(ds41::decode_moe_lpt::inline_w2_enabled() == false);
-    setenv("DS41_C1_GPU_PIPELINE", "0", 1);
-    assert(ds41::c1_pipe::enabled() == false);
+    setenv("DS41_C1_GPU_PIPELINE", "1", 1);
+    assert(ds41::c1_pipe::enabled() == true);
     setenv("DS41_C1_TREE_MAX_FORKS", "2", 1);
     assert(ds41::gumbel_top8::env_c1_tree_max_forks(true) == 2);
     setenv("DS41_CED_P42D_FUSE_SHARED", "0", 1);
@@ -147,6 +155,14 @@ int main() {
     setenv("DS41_PREFILL_HYBRID_16K_W1W3", "0", 1);
     assert(ds41::pingpong::PingPongConfig::from_env().hybrid_16k_w1w3 == false);
     assert(ds41::c1::default_on("0") == false);
+    setenv("DS41_MHC_SIDE_STREAM", "", 1);
+    assert(ds41::mhc_behind_ar::env_mhc_side_stream() == ds41::mhc_behind_ar::MhcSideStreamMode::kCoreAndFfn);
+    setenv("DS41_MHC_SIDE_STREAM", "0", 1);
+    assert(ds41::mhc_behind_ar::env_mhc_side_stream() == ds41::mhc_behind_ar::MhcSideStreamMode::kOff);
+    setenv("DS41_MHC_SIDE_STREAM", "2", 1);
+    assert(ds41::mhc_behind_ar::env_mhc_side_stream() == ds41::mhc_behind_ar::MhcSideStreamMode::kCoreOnly);
+    setenv("DS41_MHC_SIDE_STREAM", "on", 1);
+    assert(ds41::mhc_behind_ar::env_mhc_side_stream() == ds41::mhc_behind_ar::MhcSideStreamMode::kOff);
     assert(ds41::engram_dpf::draft_forks_enabled("0") == false);
     // Strict boolean parsing for DS41_PP_W1W3_P43A: unset/empty/"1" -> true, malformed -> false.
     assert(ds41::prefill_w1w3_p24d::parse_w1w3_p43a(nullptr) == true);
@@ -157,6 +173,6 @@ int main() {
     assert(ds41::prefill_w1w3_p24d::parse_w1w3_p43a("-1") == false);
     assert(ds41::prefill_w1w3_p24d::parse_w1w3_p43a("1junk") == false);
 
-    std::printf("PASS: test_default_flags_parity_host (header-exposed built-in defaults == legacy release profile + overrides verified)\n");
+    std::printf("PASS: test_default_flags_parity_host (header-exposed built-in defaults and overrides verified)\n");
     return 0;
 }
