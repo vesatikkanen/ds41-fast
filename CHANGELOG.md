@@ -4,10 +4,69 @@
 
 ### Observability (sparkDash)
 
-- **ABI v4: prefill and prefix-cache token counters.** `ds41_metrics_t` gained `prefill_tokens_total` (prompt tokens that actually ran through prefill: cold chunks and prefix-resume replay) and `cached_tokens_total` (prompt tokens served from the parked prefix cache without recompute). Upstream v0.8.0–v0.10.1 already use `DS41_ABI_VERSION 3` for their own layout, so the fork's larger struct is **`4`**; `ds41-serve` and `libds41_fast.so` must be rebuilt and deployed together, as with any ABI bump.
+- **ABI v4: prefill and prefix-cache token counters.** `ds41_metrics_t` gained `prefill_tokens_total` (prompt tokens that actually ran through prefill: cold chunks and prefix-resume replay) and `cached_tokens_total` (prompt tokens served from the parked prefix cache without recompute). Upstream v0.8.0–v0.11.1 already use `DS41_ABI_VERSION 3` for their own layout, so the fork's larger struct is **`4`**; `ds41-serve` and `libds41_fast.so` must be rebuilt and deployed together, as with any ABI bump.
 - **New Prometheus series on `GET /metrics`:** `ds41_prefill_tokens_total` and `ds41_cached_tokens_total` (counters), plus `ds41_slots_total` (slot capacity) and `ds41_kv_pool_tokens` (KV pool capacity in tokens) gauges. `ds41_emitted_tokens_total` is the output-token counter; `ds41_active_slots`, `ds41_queue_depth` and `ds41_kv_used_tokens` describe the live scheduler and KV state. Upstream's `ds41_prefix_*`, `ds41_numerical_faults_total` and frontend latency series are kept alongside.
 - **`GET /v1/models` now reports `"owned_by": "ds41"`**, so clients such as sparkDash can identify the engine from the model card alone.
-- **Merged upstream v0.10.1** (v0.7.9 → v0.10.1): see the upstream sections below. The fork's `deploy/qspark/` is unchanged.
+- **Merged upstream v0.11.1** (v0.10.1 → v0.11.1): see the upstream sections below. The fork's `deploy/qspark/` is unchanged.
+
+## v0.11.1 — 2026-12-21
+
+Faster long-context prefill (16K asymmetric split aligned to exact 128-row attention tiles), dramatically faster staggered multi-user latency without sacrificing large-prompt slicing, faster `C=1` adaptive speculation ramp-up (`5 → 7` instant promotion + profit-gated `K=8`), and targeted edge-case fixes.
+
+**Upgrading from v0.11.0:** no repacking and no protocol or ABI bump (startup protocol revision stays 18, ABI version stays 3). Update `ds41-serve` and `libds41_fast.so` together on all four nodes (mixed `v0.11.0` and `v0.11.1` ranks fail closed at startup because `DS41_C1_ADAPT_MAX_K` default changed `7 → 8`). Every default is listed in [tuning.md](docs/tuning.md#shipped-defaults).
+
+### Performance & Defaults
+
+- **Tile-aligned 16K prefill split (`9216 / 7168`, was `9344 / 7040`):** aligns both halves to exact 128-row per-rank tiles (`18 + 14 = 32` tiles instead of `19 + 14 = 33`), eliminating a wasted partial tile on every 16K chunk. Measured on 4× DGX Spark (CUDA 13.5.79, `RigMark` cold prefill): **`+207..+303 tok/s`** across all long contexts — **`16,521 tok/s`** (32K, `1.98 s`), **`17,130 tok/s`** (64K, `3.83 s`), **`17,312 tok/s`** (128K, `7.57 s`), **`16,974 tok/s`** (256K, `15.44 s`).
+- **Single-chunk prefill slice grace (`DS41_PREFILL_SLICE_GRACE_MS` `600 → 1500` ms):** lets single-chunk prompts up to 16,384 tokens (`~1.0–1.3 s`) finish undisturbed without mid-encoder park/unpark overhead, while multi-chunk prompts (`>= 32K`) continue to slice smoothly via `DS41_PREFILL_SLICE_ADAPTIVE=1`. Measured on staggered C4 (`4 × 15.5K` prompts + 400 decode tokens): median wall time **`15.97 s → 13.92 s`** (`-2.05 s`), stream-4 TTFT **`3.85 s → 1.48 s`**.
+- **Faster `C=1` adaptive depth ramp-up (`DS41_C1_ADAPT_MAX_K` `7 → 8`, instant `5 → 7`, cooldown `8 → 2`):** promotes `K=5 → 7` immediately on a full `5/5` accept (matching `DS41_DRAFT_DYN` responsiveness on code/prose), enables profit-gated linear `K=8` (`M=9` `TreeCostV2` pricing + 5% promotion gate) by default, and shortens low-accept cooldown from `8` to `2` steps. Strictly `BINV=1` deterministic and `TVD=0`.
+
+### Fixes
+
+- **`DS41_PREFIX_CLASS_MIN_M=0`:** values `<= 0` are now treated as unset (`0`) as documented, instead of clamping to `1025`.
+- **Anthropic/OpenAI history `reasoning_content: null`:** explicit `null` in `reasoning_content` now falls back cleanly to the `reasoning` field instead of dropping reasoning from conversation history.
+
+## v0.11.0 — 2026-12-21
+
+Single-stream speculative decoding gains lossless request-local adaptive draft depth (`K=5..7`) and allocation-free indexed Prompt Lookup Decoding (`PLD`), the target LM head PDL chain and batched speculative KV snapshot ship enabled by default, all v0.10.1 fast-stack launcher defaults are promoted into C++ and Rust, and new opt-in host CPU/power tuning knobs and `/metrics` histograms are added.
+
+**Upgrading from v0.10.x:** no repacking and no protocol or ABI bump (startup protocol revision stays 18, ABI version stays 3). Rebuild or download and deploy `ds41-serve` and `libds41_fast.so` together on all four nodes (ring users: rebuild with `SPARKNET_DIR`). Because `DS41_C1_ADAPT_DEPTH=1`, `DS41_C1_PLD=1`, and `DS41_LMHEAD_PDL=1` are folded into the startup agreement digest when enabled, mixed v0.10.x and v0.11.0 ranks fail closed at startup. Note: `scripts/cluster_4x_start.sh` now defaults `DS41_SPEC_K=5` when omitted from `DS41_ENV` (pass `DS41_SPEC_K=0` explicitly for target-only decode), and warns if `cluster.conf` points to a slower CUDA 13.0 build, older binary filenames, or legacy overrides that disable v0.11.0 fast defaults. Every default is listed in [tuning.md](docs/tuning.md#shipped-defaults).
+
+### Measured
+
+Four nodes, no GLP vector, Vision on (default), `DS41_PREFIX_PARK=0`, CUDA 13.5.79 build with runtime `libcublasLt` 13.11.0.59, and zero manual performance overrides (pure built-in v0.11.0 defaults; boot `MemAvailable` `24.1–24.9 GiB/node`):
+
+- **Warmed A/B qualification (`BINV=1`, `26/26` exact SHA-256 parity across `T=0` and `T=1.0`, `Solo == C=16` `4/4` exact parity, `0` `compute-sanitizer` errors):** v0.11.0 default-ON promotions (`DS41_C1_ADAPT_DEPTH=1`, `DS41_C1_PLD=1`, `DS41_C1_PLD_STOCHASTIC=1`, `DS41_LMHEAD_PDL=1`, `DS41_KV_BATCH_SNAPSHOT=1`) vs v0.10.1 defaults: **Code `T=0` `+13.1%` (`133.3 → 150.8 tok/s`)**, **JSON `T=0` `+19.9%` (`147.7 → 177.1 tok/s`)**, **Prose `T=0` `+7.4%` (`93.4 → 100.4 tok/s`)**, **Stochastic `T=1.0` `+1.8%` (`85.7 → 87.2 tok/s`)**.
+- **`speedbench` quick (`T=1.0`, thinking on):** `100.8 tok/s` geomean (`102.7 tok/s` median), median TTFT `118.2 ms`. `90/90` valid, `2/2` sentinels identical (`0.34%` drift).
+- **`sparkDash` concurrent decode:** `157.2 tok/s` at 4 streams, `209.3` at 8, `283.4` at 16, **`407.2 tok/s`** at 32 (TTFT `419 ms`), **`502.4 tok/s`** at 64.
+- **`sparkDash` cold prefill, synthetic prompts:** `12,699 tok/s` at 4K, `15,529` at 8K, `16,176` at 16K, `17,249` at 32K, **`17,626 tok/s`** at 64K (`3.82 s` TTFT), `17,588` at 128K, **`17,234 tok/s`** at 256K (`15.31 s` TTFT).
+- **Abort storm:** 20 raw-TCP requests of 24K tokens aborted mid-flight, followed at once by 16 concurrent requests. `20/20` aborted, drained in `0.10 s`; `16/16` completed at `333.4 tok/s`, `0` leaked slots, `0` errors.
+- **RealMark quick (`T=0`, thinking off, 21K ctx, prefix caching on):** **`1,806.3 · 98.5% (Grade A)`** (`3/3` tasks in `36.29 s`, `96.2 tok/s` decode, `0%` thinking leak).
+- **Vision:** PNG check `PASS` (zero-copy default ON).
+
+### Defaults
+
+- **C=1 adaptive draft depth (`DS41_C1_ADAPT_DEPTH=1`, `DS41_C1_ADAPT_MAX_K=7`):** request-local two-stage controller (`K=5..7` default; pass `DS41_C1_ADAPT_MAX_K=8` explicitly for linear `K=8` with `M=9` `TreeCostV2` pricing and a 5% untested promotion gate) driven by right-censored Kaplan-Meier survival and frozen cost tables. Strictly bypassed whenever `live_request_count != 1`; `TVD=0` and `BINV=1` deterministic. Set `DS41_C1_ADAPT_DEPTH=0` to disable.
+- **Indexed Prompt Lookup Decoding (`DS41_C1_PLD=1`, `DS41_C1_PLD_STOCHASTIC=1`):** allocation-free per-request 4-gram suffix ring index (`~640 KiB`, `W=65536`, committed history only) that replaces the legacy allocating copy drafter across requests and bypasses DSpark neural drafting on profitable `C=1` matches (`DS41_C1_PLD_MIN_MATCH=6`, `DS41_C1_PLD_MIN_TOKENS=3`), including lossless Shared-Gumbel `T > 0` (`top_p == 1.0 && top_k == 0`). Set `DS41_C1_PLD=0` / `DS41_C1_PLD_STOCHASTIC=0` to disable (note `DS41_C1_PLD=0` is the off switch for the indexed `C=1` PLD path; `DS41_COPY_DRAFT=0` disables legacy/`C >= 2` copy drafts).
+- **Target LM head PDL (`DS41_LMHEAD_PDL=1`):** Blackwell `sm_121a` PDL chain for the target LM head (`M <= 16`, `0-ULP` bit-exact). Set `=0` to disable.
+- **Batched speculative KV snapshot (`DS41_KV_BATCH_SNAPSHOT=1`):** collapses multi-slot speculative KV snapshots into a single batched kernel (`0-ULP` bit-exact), snapshotted immutably at runtime init and logged at startup. `DS41_DSPARK_PROLOGUE_COMMIT_FIX` (A1) and `DS41_MULTISLOT_SYNC_OPT` remain opt-in (`0`).
+- **v0.10.1 fast-stack launcher defaults promoted into C++ and Rust:** `DS41_KV_VMM=1`, `DS41_CONC_UNIFY=1`, `DS41_PREFILL_SLICE_ADAPTIVE=1` (and derived `DS41_PREFILL_SLICE=1` / `DS41_STREAM_PACE=1`), `DS41_C1_TREE_COST_V2=1`, `DS41_C1_DUAL_CONF_CUTOFF=1`, and `DS41_GRAPH_NODE_PRIO=0` now match out of the box without launcher env overrides.
+
+### Opt-in & Tuning
+
+- **Independent RSAG helper spin window (`DS41_RING_RSAG_HELPER_SPIN_MS`, default `50` ms, `0..5000`):** tunes the Direct-MR RSAG helper worker pool active-spin window independently of proxy `DS41_RING_IDLE_SPIN_MS`.
+- **Blocking decode completion sync (`DS41_DECODE_BLOCKING_SYNC=0`):** opt-in `1` creates targeted long decode/draft host completion events with `cudaEventBlockingSync` instead of busy-waiting.
+- **Low-CPU / switchless tuning profile:** documented in [switchless-ring.md](docs/switchless-ring.md#opt-in-low-cpu-and-power-tuning).
+- **C=1 speculation telemetry (`DS41_C1_SPEC_STATS=0`, test only):** rank-0 periodic and shutdown summary of `M`/`K` histograms, neural/PLD acceptance, and lookup timings.
+
+### Observability & Fixes
+
+- **Prometheus `/metrics`:** exports prompt token counters, completion outcome labels, TTFT histograms, and request duration histograms (`front`).
+- **Switchless `ring4` vision staging:** gates local async vision admission and pinned injection-plan staging on the negotiated effective `vision_roce_bcast` cluster capability (`is_active()`), keeping `ring4` on the stock local vision path while falling back to TCP.
+
+### Documentation
+
+The README `speedbench` quick, `sparkDash` concurrent decode, `sparkDash` prefill, and `RealMark` quick tables were re-measured on v0.11.0 with the settings under Measured (all built-in defaults, zero manual performance overrides). The `speedbench longctx`, prefix-caching, `qeval`, and needle tables remain from the earlier verified releases.
 
 ## v0.10.1 — 2026-12-21
 
