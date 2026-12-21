@@ -11,16 +11,19 @@
 #   --glp-alpha FLOAT     Optional GLP alpha override in [0.0, 8.0] (requires --glp; 0.0 is 0-ULP no-op).
 #   --max-slots N         Maximum concurrent request slots 1..64 (default: 64).
 #   --port PORT           Rank-0 loopback HTTP port strictly bound to 127.0.0.1 (default: 8199).
-#   --vision              Enable opt-in native 1214 Vision across all 4 ranks (zero-copy from rank0.ds41; default OFF).
-#   --vision-pack FILE    Optional external vision_1214.ds41 override on rank 0 (implies --vision).
+#   --vision              Enable native 1214 Vision across all 4 ranks (zero-copy from rank0.ds41; default ON).
+#   --no-vision           Disable native 1214 Vision across all 4 ranks (text-only; saves 211.3 MiB workspace).
+#   --vision-pack FILE    Optional external vision_1214.ds41 override on rank 0 (requires vision enabled).
 #   --dry-run             Validate settings and print the exact 4 remote commands without running SSH.
 #   -h, --help            Show this help text.
 #
 # Environment / --config variables (defaults are RFC 5737 documentation placeholders — override them):
 #   DS41_HOSTS            4 distinct SSH targets in rank order 0..3 (default: "spark-01 spark-02 spark-03 spark-04")
 #   DS41_PEERS            4 rank-ordered Rail-0 RoCE IPv4:port endpoints
+#                         (switchless ring: management-LAN addresses, plus DS41_SPARKNET_MAP=/abs/path/nodes.json
+#                         in DS41_ENV; see docs/switchless-ring.md)
 #                         (default: "198.51.100.11:29610,198.51.100.12:29610,198.51.100.13:29610,198.51.100.14:29610")
-#   DS41_PEERS_RAIL1      Legacy secondary list (unused by the v0.6 engine)
+#   DS41_PEERS_RAIL1      Legacy secondary list (unused by the engine)
 #                         (default: "192.0.2.1:29611,192.0.2.2:29611,192.0.2.3:29611,192.0.2.4:29611")
 #   DS41_VERBS            Two devices sharing the first GID index (default: "rocep1s0f0:3,roceP2p1s0f0:3")
 #   DS41_SERVE_BIN        Path to ds41-serve on each node       (default: ~/ds41-run/ds41-serve)
@@ -36,6 +39,8 @@
 #   DS41_PORT             Rank-0 loopback HTTP port on 127.0.0.1 (default: 8199)
 #   DS41_MIN_FREE_MIB     Preflight MemAvailable floor in MiB (>= 3072, default 3072)
 #   DS41_ENGRAM_SAFETY_FLOOR_MIB  Post-runtime Engram reserve (>= 3072, default 4096)
+#   DS41_VISION           Enable native 1214 Vision across all 4 ranks (0|1; default: 1)
+#   DS41_VISION_PACK      Optional external vision_1214.ds41 override on rank 0 (requires DS41_VISION=1)
 #   DS41_KV_PACKED_ONLY   Packed KV (default 1). Set 0 to allocate BF16 shadows too.
 #   DS41_PREBOOT_COMPACT  Pre-boot `sync && echo 1 > /proc/sys/vm/compact_memory` (0|1; default: 1, non-fatal, skips if no passwordless sudo)
 #   DS41_CUDA_LIB_DIR     CUDA shared library dir               (default: /usr/local/cuda/lib64)
@@ -46,7 +51,8 @@
 #   DS41_EXTRA_ARGS       Bash array (--config only) of extra ds41-serve flags for all 4 ranks
 #   DS41_ENV              One-line array of VAR=value overrides for all ranks (config only)
 #                         Defaults: exact batch invariance, packed KV, 8192 MiB Engram cache,
-#                         both CDFP16 paths off, persistent speculative memory off.
+#                         elastic VMM KV, unified concurrent decode, adaptive prefill slicing,
+#                         C1 fast decode profile, both CDFP16 paths off, persistent spec mem off.
 #
 # Security: rank 0 strictly binds its HTTP listener to 127.0.0.1:<DS41_PORT> (never 0.0.0.0);
 # ranks 1..3 bind no HTTP port. Never hardcode real hostnames, SSH keys, tokens, or secrets here.
@@ -83,6 +89,7 @@ CLI_PORT=""
 CLI_VISION=""
 CLI_VISION_PACK=""
 SEEN_CLI_VISION=0
+SEEN_CLI_NO_VISION=0
 SEEN_CLI_VISION_PACK=0
 
 while [[ $# -gt 0 ]]; do
@@ -116,16 +123,24 @@ while [[ $# -gt 0 ]]; do
     --port=*)      CLI_PORT="${1#*=}"; shift ;;
     --vision)
       [[ "$SEEN_CLI_VISION" == 0 ]] || die "duplicate --vision option"
+      [[ "$SEEN_CLI_NO_VISION" == 0 ]] || die "cannot combine --vision and --no-vision"
       SEEN_CLI_VISION=1; CLI_VISION=1; shift ;;
+    --no-vision)
+      [[ "$SEEN_CLI_NO_VISION" == 0 ]] || die "duplicate --no-vision option"
+      [[ "$SEEN_CLI_VISION" == 0 ]] || die "cannot combine --vision and --no-vision"
+      [[ "$SEEN_CLI_VISION_PACK" == 0 ]] || die "cannot combine --no-vision and --vision-pack"
+      SEEN_CLI_NO_VISION=1; CLI_VISION=0; shift ;;
     --vision-pack)
       [[ "$SEEN_CLI_VISION_PACK" == 0 ]] || die "duplicate --vision-pack option"
+      [[ "$SEEN_CLI_NO_VISION" == 0 ]] || die "cannot combine --no-vision and --vision-pack"
       [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || die "--vision-pack requires a non-empty file path"
-      SEEN_CLI_VISION_PACK=1; CLI_VISION=1; CLI_VISION_PACK="$2"; shift 2 ;;
+      SEEN_CLI_VISION_PACK=1; CLI_VISION_PACK="$2"; shift 2 ;;
     --vision-pack=*)
       [[ "$SEEN_CLI_VISION_PACK" == 0 ]] || die "duplicate --vision-pack option"
+      [[ "$SEEN_CLI_NO_VISION" == 0 ]] || die "cannot combine --no-vision and --vision-pack"
       val="${1#*=}"
       [[ -n "$val" && "$val" != --* ]] || die "--vision-pack requires a non-empty file path"
-      SEEN_CLI_VISION_PACK=1; CLI_VISION=1; CLI_VISION_PACK="$val"; shift ;;
+      SEEN_CLI_VISION_PACK=1; CLI_VISION_PACK="$val"; shift ;;
     --dry-run)     DRY_RUN=1; shift ;;
     -h|--help)     usage; exit 0 ;;
     *)             die "unknown option: '$1' (use --help)" ;;
@@ -208,14 +223,18 @@ DS41_MAX_MODEL_LEN="${DS41_MAX_MODEL_LEN-1048576}"
 DS41_PORT="${DS41_PORT:-8199}"
 [[ -n "$CLI_PORT" ]] && DS41_PORT="$CLI_PORT"
 
-DS41_VISION="${DS41_VISION:-0}"
+DS41_VISION="${DS41_VISION:-1}"
 DS41_VISION_PACK="${DS41_VISION_PACK:-}"
 [[ -n "$CLI_VISION" ]] && DS41_VISION="$CLI_VISION"
 [[ -n "$CLI_VISION_PACK" ]] && DS41_VISION_PACK="$CLI_VISION_PACK"
-[[ -n "$DS41_VISION_PACK" ]] && DS41_VISION=1
+if [[ "$DS41_VISION" == 0 && -n "$DS41_VISION_PACK" ]]; then
+  die "cannot combine --no-vision / DS41_VISION=0 with --vision-pack / DS41_VISION_PACK"
+fi
 
 DS41_MIN_FREE_MIB="${DS41_MIN_FREE_MIB:-3072}"
 DS41_PREBOOT_COMPACT="${DS41_PREBOOT_COMPACT:-1}"
+DS41_CUDA_LIB_DIR_EXPLICIT=0
+[[ -n "${DS41_CUDA_LIB_DIR:-}" ]] && DS41_CUDA_LIB_DIR_EXPLICIT=1
 DS41_CUDA_LIB_DIR="${DS41_CUDA_LIB_DIR:-/usr/local/cuda/lib64}"
 DS41_RUN_DIR="${DS41_RUN_DIR:-~/.cache/ds41-fast-cluster}"
 DS41_HEALTH_TIMEOUT="${DS41_HEALTH_TIMEOUT:-180}"
@@ -244,6 +263,12 @@ env_default DS41_CDFP16_RS=0
 env_default DS41_W2_DIRECT_MR_CDFP16=0
 env_default DS41_ENGRAM_CACHE_MIB=8192
 env_default DS41_SPEC_MEM=0
+env_default DS41_KV_VMM=1
+env_default DS41_CONC_UNIFY=1
+env_default DS41_PREFILL_SLICE_ADAPTIVE=1
+env_default DS41_C1_TREE_COST_V2=1
+env_default DS41_C1_DUAL_CONF_CUTOFF=1
+env_default DS41_GRAPH_NODE_PRIO=0
 env_default "DS41_KV_PACKED_ONLY=${DS41_KV_PACKED_ONLY:-1}"
 env_default "DS41_ENGRAM_SAFETY_FLOOR_MIB=${DS41_ENGRAM_SAFETY_FLOOR_MIB:-4096}"
 
@@ -323,6 +348,9 @@ validate_config() {
     || die "DS41_VISION must be 0 or 1 (got '$DS41_VISION')"
   [[ "$DS41_VISION_PACK" != *"$nl"* ]] \
     || die "DS41_VISION_PACK must be single-line"
+  if [[ -n "$DS41_VISION_PACK" && "$DS41_VISION_PACK" == --* ]]; then
+    die "DS41_VISION_PACK must be a valid file path (got '$DS41_VISION_PACK')"
+  fi
   (( DS41_HEALTH_TIMEOUT >= 1 && DS41_STOP_TIMEOUT >= 1 )) \
     || die "DS41_HEALTH_TIMEOUT and DS41_STOP_TIMEOUT must be >= 1"
   for n in DS41_SERVE_BIN DS41_LIB DS41_PACK_DIR DS41_PACK_MANIFEST DS41_TOKENIZER DS41_CUDA_LIB_DIR DS41_RUN_DIR; do
@@ -343,24 +371,30 @@ validate_config() {
     case "$p" in
       DS41_GLP_FUSED=*|DS41_GLP_FUSED_FFN=*|DS41_GLP_FUSED_AG=*) ;;
       DS41_GLP_*) die "DS41_ENV cannot override launcher setting ${p%%=*}; use --glp / --glp-alpha" ;;
-      DS41_VISION=*|DS41_VISION_PACK=*) die "DS41_ENV cannot override launcher setting ${p%%=*}; use --vision / --vision-pack" ;;
-      DS41_BIND=*|DS41_HTTP_BIND=*|DS41_PORT=*|DS41_RANK=*|DS41_WORLD_SIZE=*|DS41_MAX_SLOTS=*|DS41_KV_TOKENS=*|DS41_MAX_MODEL_LEN=*|DS41_MIN_FREE_MIB=*)
+      DS41_VISION=*|DS41_VISION_PACK=*) die "DS41_ENV cannot override launcher setting ${p%%=*}; use --vision / --no-vision / --vision-pack" ;;
+      DS41_BIND=*|DS41_HTTP_BIND=*|DS41_PORT=*|DS41_RANK=*|DS41_WORLD_SIZE=*|DS41_MAX_SLOTS=*|DS41_KV_TOKENS=*|DS41_MAX_MODEL_LEN=*|DS41_MIN_FREE_MIB=*|DS41_CUDA_LIB_DIR=*)
         die "DS41_ENV cannot override launcher setting ${p%%=*}" ;;
       DS41_ENGRAM_SAFETY_FLOOR_MIB=*)
         valid_uint "${p#*=}" && (( ${p#*=} >= HARD_MEM_FLOOR_MIB )) \
           || die "DS41_ENGRAM_SAFETY_FLOOR_MIB must be >= ${HARD_MEM_FLOOR_MIB} MiB" ;;
       DS41_ENGRAM_CACHE_MIB=*)
-        [[ "${p#*=}" == auto ]] || { valid_uint "${p#*=}" && (( ${p#*=} <= 16384 )); } \
-          || die "DS41_ENGRAM_CACHE_MIB must be auto or 0..16384" ;;
-      DS41_KV_PACKED_ONLY=*|DS41_BATCH_INVARIANT_EXACT=*|DS41_CDFP16_RS=*|DS41_W2_DIRECT_MR_CDFP16=*|DS41_SPEC_MEM=*)
+        [[ "${p#*=}" == auto ]] || { valid_uint "${p#*=}" && (( ${p#*=} <= 24576 )); } \
+          || die "DS41_ENGRAM_CACHE_MIB must be auto or 0..24576" ;;
+      DS41_KV_PACKED_ONLY=*|DS41_BATCH_INVARIANT_EXACT=*|DS41_CDFP16_RS=*|DS41_W2_DIRECT_MR_CDFP16=*|DS41_SPEC_MEM=*|DS41_WPR_NO_STALE_PROMO=*|DS41_C1_DUAL_CONF_CUTOFF=*|DS41_C1_C2T_CALIB=*|DS41_W4_PRUNE_STATS=*|DS41_PREFILL_SWA_BOUNDARY_AG=*|DS41_KV_VMM=*|DS41_CONC_UNIFY=*|DS41_PREFILL_SLICE_ADAPTIVE=*|DS41_C1_TREE_COST_V2=*|DS41_GRAPH_NODE_PRIO=*)
         [[ "${p#*=}" =~ ^[01]$ ]] || die "${p%%=*} must be 0 or 1" ;;
+      DS41_C1_DUAL_CONF_C=*|DS41_C1_DUAL_CONF_P=*)
+        [[ "${p#*=}" =~ ^[0-9]+([.][0-9]+)?$ ]] && awk -v a="${p#*=}" 'BEGIN { exit !(a >= 0.0 && a <= 1.0) }' \
+          || die "${p%%=*} must be a decimal in [0.0, 1.0] (got '${p#*=}')" ;;
+      DS41_C1_DUAL_CONF_MAX_TEMP=*)
+        [[ "${p#*=}" =~ ^[0-9]+([.][0-9]+)?$ ]] && awk -v a="${p#*=}" 'BEGIN { exit !(a >= 0.0 && a <= 10.0) }' \
+          || die "${p%%=*} must be a decimal in [0.0, 10.0] (got '${p#*=}')" ;;
     esac
   done
   for p in ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}; do
     [[ "$p" != *"$nl"* ]] || die "DS41_EXTRA_ARGS entries must not contain newlines"
     case "${p%%=*}" in
       --glp|--glp-alpha) die "DS41_EXTRA_ARGS cannot override ${p%%=*}; use launcher --glp / --glp-alpha" ;;
-      --vision|--vision-pack) die "DS41_EXTRA_ARGS cannot override ${p%%=*}; use launcher --vision / --vision-pack" ;;
+      --vision|--no-vision|--vision-pack) die "DS41_EXTRA_ARGS cannot override ${p%%=*}; use launcher --vision / --no-vision / --vision-pack" ;;
       --bind|--worker|--rank|--world-size|--max-slots|--lib|--pack|--peers|--verbs|--tokenizer)
         die "DS41_EXTRA_ARGS cannot override ${p%%=*}; managed by cluster launcher (only rank 0 binds to 127.0.0.1)" ;;
     esac
@@ -436,8 +470,10 @@ mode_summary() {
     else
       vis_str=" | vision=on(zero-copy)"
     fi
+  else
+    vis_str=" | vision=off"
   fi
-  printf 'ds41-fast v0.7 TP4 | slots=%d | kv=%d ctx=%d | %s | %s | MemAvailable>=%d MiB%s\n' \
+  printf 'ds41-fast v0.10.1 TP4 | slots=%d | kv=%d ctx=%d | %s | %s | MemAvailable>=%d MiB%s\n' \
     "$DS41_MAX_SLOTS" "$DS41_KV_TOKENS" "$DS41_MAX_MODEL_LEN" "$compact_str" "$glp_str" "$DS41_MIN_FREE_MIB" "$vis_str"
 }
 
@@ -463,6 +499,8 @@ if [[ "$DRY_RUN" == 1 ]]; then
       if [[ "$idx" == 0 && -n "$DS41_VISION_PACK" ]]; then
         vis_arg+=" --vision-pack ${DS41_VISION_PACK}"
       fi
+    else
+      vis_arg=" --no-vision"
     fi
     echo "  $(rank_label "$idx"):"
     echo "    env DS41_RANK=${idx} DS41_WORLD_SIZE=4 DS41_PEERS=${DS41_PEERS} DS41_PEERS_RAIL1=${DS41_PEERS_RAIL1} DS41_VERBS=${DS41_VERBS} DS41_PACK_DIR=${DS41_PACK_DIR} DS41_PACK_MANIFEST=${DS41_PACK_MANIFEST} DS41_TOKENIZER=${DS41_TOKENIZER} DS41_MAX_SLOTS=${DS41_MAX_SLOTS} DS41_KV_TOKENS=${DS41_KV_TOKENS} DS41_MAX_MODEL_LEN=${DS41_MAX_MODEL_LEN} DS41_MIN_FREE_MIB=${DS41_MIN_FREE_MIB} ${ENV_WORDS[*]+"${ENV_WORDS[*]}"} \\"
@@ -676,6 +714,13 @@ LIB="$(expand "$LIB_IN")"
 PACK_DIR="$(expand "$PACK_DIR_IN")"
 MANIFEST="$(expand "$MANIFEST_IN")"
 TOKENIZER="$(expand "$TOKENIZER_IN")"
+if [ -n "$CUDA_LIB" ]; then
+  CUDA_LIB_PATH="$(expand "$CUDA_LIB")"
+  CUDA_LIB_PIN=1
+else
+  CUDA_LIB_PATH="/usr/local/cuda/lib64"
+  CUDA_LIB_PIN=0
+fi
 EXTRA_GLP=()
 if [ -n "$GLP_IN" ]; then
   GLP_FILE="$(expand "$GLP_IN")"
@@ -691,6 +736,8 @@ if [ "$VIS_ON" = "1" ]; then
     VIS_PACK_FILE="$(expand "$VIS_PACK_IN")"
     EXTRA_VIS+=(--vision-pack "$VIS_PACK_FILE")
   fi
+else
+  EXTRA_VIS=(--no-vision)
 fi
 LIB_DIR="$(dirname "$LIB")"
 make_run_dir
@@ -703,7 +750,7 @@ for f in "$PID_FILE" "$WD_FILE"; do
   esac
 done
 RUN_ENV=(
-  "LD_LIBRARY_PATH=${LIB_DIR}:${CUDA_LIB}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+  "LD_LIBRARY_PATH=${LIB_DIR}:${CUDA_LIB_PATH}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
   "DS41_RANK=${RANK}"
   "DS41_WORLD_SIZE=4"
   "DS41_PEERS=${PEERS}"
@@ -718,13 +765,16 @@ RUN_ENV=(
   "DS41_MIN_FREE_MIB=${FLOOR_MIB}"
   "DS41_LAUNCH_GEN_ID=${GEN_ID}"
 )
+if [ "$CUDA_LIB_PIN" = "1" ]; then
+  RUN_ENV+=("DS41_CUDA_LIB_DIR=${CUDA_LIB_PATH}")
+fi
 EXTRA_TOK=()
 if [ "$RANK" = "0" ]; then
   EXTRA_TOK=(--tokenizer "$TOKENIZER")
 fi
 RUN_ENV+=(${ENV_WORDS[@]+"${ENV_WORDS[@]}"})
 [ -s "$LOG" ] && mv -f "$LOG" "${LOG}.prev"
-setsid env "${RUN_ENV[@]}" "$BIN" --lib "$LIB" --rank "$RANK" --world-size 4 --pack "$PACK_DIR/rank$RANK.ds41" --max-slots "$MAX_SLOTS" --peers "$PEERS" --verbs "$VERBS" ${EXTRA_TOK[@]+"${EXTRA_TOK[@]}"} ${EXTRA_VIS[@]+"${EXTRA_VIS[@]}"} ${EXTRA_GLP[@]+"${EXTRA_GLP[@]}"} "$@" >"$LOG" 2>&1 </dev/null 9>&- &
+setsid env -u DS41_CUDA_LIB_DIR -u DS41_VISION_PACK "${RUN_ENV[@]}" "$BIN" --lib "$LIB" --rank "$RANK" --world-size 4 --pack "$PACK_DIR/rank$RANK.ds41" --max-slots "$MAX_SLOTS" --peers "$PEERS" --verbs "$VERBS" ${EXTRA_TOK[@]+"${EXTRA_TOK[@]}"} ${EXTRA_VIS[@]+"${EXTRA_VIS[@]}"} ${EXTRA_GLP[@]+"${EXTRA_GLP[@]}"} "$@" >"$LOG" 2>&1 </dev/null 9>&- &
 PID=$!
 START="$(proc_start "$PID")" || fail "rank $RANK exited immediately: $(tail -n 5 "$LOG" | tr "\n" "|")"
 end=$((SECONDS + 10)); ok=0
@@ -787,8 +837,12 @@ launch_rank() {
     args+=(--worker)
   fi
   args+=(${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"})
+  local cuda_lib_arg=""
+  if [[ "$DS41_CUDA_LIB_DIR_EXPLICIT" == 1 ]]; then
+    cuda_lib_arg="$DS41_CUDA_LIB_DIR"
+  fi
   remote "${HOSTS[$idx]}" "$LAUNCH_SCRIPT" "$DS41_RUN_DIR" "$idx" "$LAUNCH_GEN_ID" "$DS41_SERVE_BIN" "$DS41_LIB" \
-    "$DS41_PACK_DIR" "$DS41_PACK_MANIFEST" "$DS41_TOKENIZER" "$DS41_CUDA_LIB_DIR" \
+    "$DS41_PACK_DIR" "$DS41_PACK_MANIFEST" "$DS41_TOKENIZER" "$cuda_lib_arg" \
     "$DS41_MIN_FREE_MIB" "$DS41_MAX_SLOTS" "$DS41_KV_TOKENS" "$DS41_MAX_MODEL_LEN" \
     "$DS41_PEERS" "$DS41_PEERS_RAIL1" "$DS41_VERBS" \
     "$DS41_GLP_FILE" "$DS41_GLP_ALPHA" "$DS41_VISION" "$DS41_VISION_PACK" \

@@ -19,12 +19,14 @@
 #include "ds41_decode_moe_opt.cuh"
 #include "ds41_decode_moe_lpt.cuh"
 #include "ds41_c1_decode.hpp"
+#include "ds41_conc_unify.hpp"
 #include "ds41_prefill_cdfp16_gate.hpp"
 #include "ds41_decode_stage_telemetry.hpp"
 #include "ds41_decode_ar_overlap.hpp"
 #include "ds41_dspark_body_opt.cuh"
 #include "ds41_dspark_int8_head.cuh"
 #include "ds41_cert_head_tc_cuda.cuh"
+#include "ds41_numeric_guard.hpp"
 #include "ds41_glp.hpp"
 #include "kernels/ds41_glp.cu"
 #include "ds41_hfd_fastweights_cuda.cuh"
@@ -54,6 +56,7 @@
 #include "ds41_prefill_w2_cdfp16_cuda.cuh"
 #include "ds41_prefill_wob_canon4.cuh"
 #include "ds41_prefill_superbatch.cuh"
+#include "ds41_scratch_arena.hpp"
 #include "ds41_sharded_reads.cuh"
 #include "ds41_spec_fork_exact.hpp"
 #include "ds41_wormhole_roce.cuh"
@@ -64,6 +67,9 @@
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#if defined(__linux__)
+#include <cuda.h>
+#endif
 #include <cublasLt.h>
 #include <math_constants.h>
 #if defined(__linux__)
@@ -115,7 +121,9 @@ namespace {
 #include "runtime/25_attention.cuh"
 #include "runtime/26_moe.cuh"
 #include "runtime/27_layer_forward.cuh"
+#include "runtime/27b_prefill_slice.cuh"
 #include "runtime/28_prefill_pingpong.cuh"
+#include "runtime/28b_prefill_paired_32k.cuh"
 #include "runtime/29_decode_forward.cuh"
 #include "runtime/30_dspark_window.cuh"
 #include "runtime/31_dspark_body.cuh"
@@ -124,5 +132,6 @@ namespace {
 #include "runtime/34_eagle3.cuh"
 #include "runtime/35_slot_state.cuh"
 #include "runtime/36_debug.cuh"
+#include "runtime/37_early_work.cuh"
 #undef DS41_TP4_RUNTIME_TU
 } // namespace ds41::runtime

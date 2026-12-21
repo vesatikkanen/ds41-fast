@@ -30,7 +30,13 @@ control handshake; the 200G ring carries the `sparknet` Direct-MR transport.
 
 The fork keeps `main` identical to upstream `knapcio/ds41-fast` and carries the ring changes on
 `qspark-ring`. Upstream releases are merged into `qspark-ring` (never rebased) so the ring clone
-can fast-forward. `qspark-ring` currently includes upstream **v0.7.8** (`1b24858`).
+can fast-forward.
+
+| Branch | Contents |
+| :--- | :--- |
+| `qspark-ring-v0.7.8` | Last known-good ring state: upstream **v0.7.8** + fork metrics (ABI 3). Roll back to this if a newer merge misbehaves. |
+| `qspark-ring-v0.10.1` | Upstream **v0.10.1** merged into the fork (ABI **4**). Integration branch; validate on the ring before fast-forwarding `qspark-ring`. |
+| `qspark-ring` | Ring branch the nodes track. |
 
 On the ring (clone of the fork, `origin` only) the simplest update is:
 
@@ -39,12 +45,19 @@ cd ~/ds41-fast
 git pull                       # fast-forwards qspark-ring to the fork's merged state
 ```
 
+To roll back to the last known-good state:
+
+```bash
+git checkout qspark-ring-v0.7.8
+./deploy/qspark/deploy.sh stop build distribute config start
+```
+
 To merge a newer upstream release yourself, add the upstream remote once:
 
 ```bash
 git remote add upstream https://github.com/knapcio/ds41-fast.git   # once
 git fetch upstream
-git merge upstream/main        # merges cleanly; deploy/ is untouched by upstream
+git merge upstream/main        # deploy/ is untouched by upstream; resolve conflicts in the shared files
 ```
 
 After either, rebuild and redeploy the runtime (no repacking needed):
@@ -113,3 +126,29 @@ curl -fsS http://127.0.0.1:8199/health_generate
   to finish.
 - The ring addresses are the ones already configured on the qspark ring; `deploy.sh net` reports
   what each node is missing and `NET_APPLY=1` applies it.
+
+## Upstream v0.10.1 notes for the ring
+
+The v0.10.1 launcher turns on more by default than the v0.7.8 one did. The rendered
+`cluster.conf` still wins for anything it sets explicitly (`DS41_ENV` entries are kept as written),
+and the launcher fills in the rest:
+
+- **New launcher defaults** (`env_default` in `scripts/cluster_4x_start.sh`): `DS41_KV_VMM=1`,
+  `DS41_CONC_UNIFY=1`, `DS41_PREFILL_SLICE_ADAPTIVE=1`, `DS41_C1_TREE_COST_V2=1`,
+  `DS41_C1_DUAL_CONF_CUTOFF=1`, `DS41_GRAPH_NODE_PRIO=0`. The engine itself also ships the v0.10
+  fast decode/prefill paths on by default (`DS41_C1_MOE_PDL_REDASYNC`, `DS41_DSPARK_MOE_M3_PDL`,
+  `DS41_PF_SCRATCH`, `DS41_PREFILL_SWA_BOUNDARY_AG`, `DS41_W2_DECOUPLED_TX=2`,
+  `DS41_PREFILL_PAIRED_32K_W1W3`, `DS41_PREFILL_28B_UNBLOCKED_C1`).
+- **Ring caveat:** upstream states these were checked for `ring4` by code review but not yet
+  benchmarked on a physical ring. If the ring misbehaves, turn them off one at a time in
+  `DS41_ENV` (e.g. `DS41_KV_VMM=0`, `DS41_CONC_UNIFY=0`, `DS41_PREFILL_SLICE_ADAPTIVE=0`,
+  `DS41_PREFILL_PAIRED_32K_W1W3=0`, `DS41_PREFILL_SWA_BOUNDARY_AG=0`, `DS41_W2_DECOUPLED_TX=0`).
+- **Vision** is now on by default in both `ds41-serve` and the launcher; `DS41_VISION=1` in the
+  rendered config is still accepted. `--no-vision` / `DS41_VISION=0` turns it off.
+- **ABI is 4** in this fork (upstream v0.10.1 uses 3 for its own layout). `ds41-serve` and
+  `libds41_fast.so` must come from the same build; a mismatch is refused at startup.
+- **Startup protocol revision is 18.** All four ranks must run the new build; mixed v0.7.8 and
+  v0.10.1 ranks refuse to start. No repacking is needed.
+- **`/metrics`** keeps the fork's `ds41_prefill_tokens_total`, `ds41_cached_tokens_total`,
+  `ds41_slots_total`, `ds41_kv_pool_tokens` and `"owned_by":"ds41"`, and adds upstream's
+  `ds41_prefix_*`, `ds41_numerical_faults_total` and frontend latency histograms.

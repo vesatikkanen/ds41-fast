@@ -1,10 +1,21 @@
-//! Zero-dependency POSIX `dlopen` FFI bridge to `libds41_fast.{so,dylib}` (`ds41_fast.h` ABI v3).
+//! Zero-dependency POSIX `dlopen` FFI bridge to `libds41_fast.{so,dylib}` (`ds41_fast.h` ABI v4).
 
-use std::ffi::{c_char, c_void, CString};
+use std::ffi::{c_char, c_int, c_void, CString};
 
-pub const DS41_ABI_VERSION: u32 = 3;
+// 4: upstream v0.8.0-v0.10.1 use 3 for their layout; the fork's ds41_metrics_t adds two counters.
+pub const DS41_ABI_VERSION: u32 = 4;
+
+/// `library`: its ABI version, if it got far enough to report one.
+pub fn abi_mismatch(library: Option<u32>) -> String {
+    let library = library.map_or("another ABI version".to_string(), |v| format!("ABI {v}"));
+    format!(
+        "this ds41-serve needs a libds41_fast.so with ABI {DS41_ABI_VERSION}, but the library has {library}: \
+         deploy both from the same release"
+    )
+}
 pub const DS41_CAP_VISION_PACK_1214: u64 = 1u64 << 7;
 pub const DS41_CAP_WEIGHTLESS_GLP: u64 = 1u64 << 8;
+pub const DS41_CAP_GRAMMAR_MASK: u64 = 1u64 << 9;
 pub const DS41_GLP_ALPHA_MAX: f32 = 8.0;
 #[allow(dead_code)]
 pub const DS41_GLP_HOOK_NONE: u8 = 0;
@@ -13,11 +24,24 @@ pub const DS41_GLP_HOOK_POST_LAYER_RESIDUAL: u8 = 1;
 #[allow(dead_code)]
 pub const DS41_GLP_HOOK_HC_FOLD_PRE_ENGRAM: u8 = 2;
 pub const DS41_OK: i32 = 0;
+pub const DS41_ERR_ABI_MISMATCH: i32 = -2;
 pub const DS41_ERR_INVALID_ARG: i32 = -1;
 pub const DS41_ERR_ADMISSION: i32 = -3;
 pub const DS41_ERR_NOT_FOUND: i32 = -4;
 pub const DS41_ERR_OOM_FLOOR: i32 = -5;
 pub const DS41_ERR_INTERNAL: i32 = -6;
+/// `ds41_engine_submit_images`: an image outside the reused prefix has no pixel data.
+pub const DS41_ERR_IMAGE_DATA: i32 = -7;
+/// `ds41_engine_prompt_logprobs`: rank-agreed numerical fault (engine remains healthy).
+pub const DS41_ERR_NUMERICAL_FAULT: i32 = -8;
+/// `ds41_engine_prompt_logprobs_cancellable`: caller cancelled cooperatively.
+pub const DS41_ERR_CANCELLED: i32 = -9;
+
+pub const DS41_IMAGE_SKIPPED: u32 = 1;
+pub const DS41_IMAGE_CACHED: u32 = 2;
+pub const DS41_IMAGE_ENCODED: u32 = 3;
+pub const DS41_IMAGE_NEEDED: u32 = 4;
+pub const DS41_IMAGE_FLAG_VERIFY: u32 = 1;
 
 #[repr(C)]
 pub struct Ds41InitCfg {
@@ -122,6 +146,34 @@ pub struct Ds41ReqParams {
     pub thinking_mode: u8,
 }
 
+/// Result of `LoadedEngine::prompt_logprobs`: per-token prompt logprobs plus optional greedy next token.
+pub struct PromptLogprobsOutput {
+    pub logprobs: Vec<f32>,
+    pub next_token: Option<(i32, f32)>,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
+pub struct Ds41SubmitOpts {
+    pub cache_salt_hash: u64,
+    pub ignore_eos: u8,
+    pub reserved: [u8; 7],
+}
+
+impl Ds41SubmitOpts {
+    pub fn is_default(&self) -> bool {
+        self.cache_salt_hash == 0 && self.ignore_eos == 0 && self.reserved == [0u8; 7]
+    }
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<Ds41SubmitOpts>() == 16);
+    assert!(std::mem::align_of::<Ds41SubmitOpts>() == 8);
+    assert!(std::mem::offset_of!(Ds41SubmitOpts, cache_salt_hash) == 0);
+    assert!(std::mem::offset_of!(Ds41SubmitOpts, ignore_eos) == 8);
+    assert!(std::mem::offset_of!(Ds41SubmitOpts, reserved) == 9);
+};
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct Ds41ImageInput {
@@ -133,6 +185,25 @@ pub struct Ds41ImageInput {
     pub span_start: u32,
     pub span_len: u32,
 }
+
+/// `ds41_image_ref_t` (optional symbol `ds41_engine_submit_images`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct Ds41ImageRef {
+    pub patches_f32: *const f32,
+    pub features_bf16: *const u16,
+    pub features_out: *mut u16,
+    pub source_id: [u8; 32],
+    pub n_vit_h: u32,
+    pub n_vit_w: u32,
+    pub n_llm_h: u32,
+    pub n_llm_w: u32,
+    pub span_start: u32,
+    pub span_len: u32,
+    pub flags: u32,
+    pub result: u32,
+}
+const _: () = assert!(std::mem::size_of::<Ds41ImageRef>() == 88);
 
 #[repr(C)]
 #[derive(Copy, Clone, Default, Debug)]
@@ -162,6 +233,8 @@ pub struct Ds41Metrics {
     pub cached_tokens_total: u64,
 }
 
+const _: () = assert!(std::mem::size_of::<Ds41Metrics>() == 88);
+
 extern "C" {
     fn dlopen(filename: *const c_char, flag: i32) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
@@ -169,11 +242,44 @@ extern "C" {
 }
 
 const RTLD_NOW: i32 = 2;
+#[cfg(target_os = "linux")]
+const RTLD_LOAD_FLAGS: i32 = RTLD_NOW | 0x01000; // RTLD_NOW | RTLD_NODELETE
+#[cfg(target_os = "macos")]
+const RTLD_LOAD_FLAGS: i32 = RTLD_NOW | 0x80; // RTLD_NOW | RTLD_NODELETE
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const RTLD_LOAD_FLAGS: i32 = RTLD_NOW;
 
 type FnCreate = unsafe extern "C" fn(*const Ds41InitCfg, *mut *mut c_void) -> i32;
 type FnDestroy = unsafe extern "C" fn(*mut c_void);
 type FnInfo = unsafe extern "C" fn(*const c_void, *mut Ds41EngineInfo) -> i32;
 type FnSubmit = unsafe extern "C" fn(*mut c_void, *const Ds41ReqParams, *const i32, usize) -> i32;
+type FnSubmitEx = unsafe extern "C" fn(
+    *mut c_void,
+    *const Ds41ReqParams,
+    *const i32,
+    usize,
+    *const Ds41SubmitOpts,
+    *mut u32,
+) -> i32;
+type FnPromptLogprobs = unsafe extern "C" fn(
+    *mut c_void,
+    *const i32,
+    usize,
+    *mut f32,
+    *mut i32,
+    *mut f32,
+) -> i32;
+type FnCancelCheck = unsafe extern "C" fn(*mut c_void) -> c_int;
+type FnPromptLogprobsCancellable = unsafe extern "C" fn(
+    *mut c_void,
+    *const i32,
+    usize,
+    *mut f32,
+    *mut i32,
+    *mut f32,
+    Option<FnCancelCheck>,
+    *mut c_void,
+) -> i32;
 type FnSubmitVl = unsafe extern "C" fn(
     *mut c_void,
     *const Ds41ReqParams,
@@ -182,11 +288,125 @@ type FnSubmitVl = unsafe extern "C" fn(
     *const Ds41ImageInput,
     usize,
 ) -> i32;
+type FnSubmitImages = unsafe extern "C" fn(
+    *mut c_void,
+    *const Ds41ReqParams,
+    *const i32,
+    usize,
+    *mut Ds41ImageRef,
+    usize,
+) -> i32;
 type FnCancel = unsafe extern "C" fn(*mut c_void, u64) -> i32;
 type FnAbortAll = unsafe extern "C" fn(*mut c_void) -> i32;
 type FnStep = unsafe extern "C" fn(*mut c_void, *mut Ds41StepToken, usize, *mut usize) -> i32;
+type EarlyTokensFn = unsafe extern "C" fn(*mut c_void, *const Ds41StepToken, usize);
+type FnStepEarly =
+    unsafe extern "C" fn(*mut c_void, *mut Ds41StepToken, usize, *mut usize, EarlyTokensFn, *mut c_void) -> i32;
 type FnHealth = unsafe extern "C" fn(*mut c_void, u32) -> i32;
 type FnMetrics = unsafe extern "C" fn(*const c_void, *mut Ds41Metrics) -> i32;
+type FnPrefixInfo = unsafe extern "C" fn(*const c_void, u64, *mut Ds41PrefixInfo) -> i32;
+type FnSetStreamSlack = unsafe extern "C" fn(*mut c_void, i64) -> i32;
+type FnPrefixStats = unsafe extern "C" fn(*const c_void, *mut Ds41PrefixStats) -> i32;
+type FnIdleTick = unsafe extern "C" fn(*mut c_void, *mut u32) -> i32;
+type FnBuildVerifyMasks = unsafe extern "C" fn(
+    *mut c_void,
+    *const i32,
+    usize,
+    u32,
+    *mut u32,
+    *mut u8,
+) -> i32;
+type FnAdvanceCommitted = unsafe extern "C" fn(*mut c_void, *const i32, usize) -> i32;
+type FnDestroyGrammar = unsafe extern "C" fn(*mut c_void);
+type FnSetRequestGrammar =
+    unsafe extern "C" fn(*mut c_void, u64, *const Ds41GrammarHooks) -> i32;
+
+/// `ds41_grammar_hooks_t` (optional symbol `ds41_engine_set_request_grammar`).
+/// Raw C descriptor; do not copy/clone because `user_ctx` has single-owner lifetime semantics.
+#[repr(C)]
+pub struct Ds41GrammarHooks {
+    pub user_ctx: *mut c_void,
+    pub build_verify_masks: Option<FnBuildVerifyMasks>,
+    pub advance_committed: Option<FnAdvanceCommitted>,
+    pub destroy: Option<FnDestroyGrammar>,
+}
+const _: () = assert!(std::mem::size_of::<Ds41GrammarHooks>() == 32);
+
+/// Non-copyable RAII owner for a `Ds41GrammarHooks` allocation.
+/// Ownership transfers into the C engine only when `LoadedEngine::set_request_grammar` returns `DS41_OK`;
+/// otherwise `Drop` invokes `destroy(user_ctx)` exactly once.
+pub struct OwnedGrammarHooks(Ds41GrammarHooks);
+
+// Safety: `OwnedGrammarHooks` is created from a `Send` boxed session with single-owner transfer semantics.
+unsafe impl Send for OwnedGrammarHooks {}
+
+impl OwnedGrammarHooks {
+    /// Wrap raw C grammar callbacks + owned context pointer into a single-owner RAII handle.
+    ///
+    /// # Safety
+    /// - `hooks.user_ctx` must be exclusively owned by this handle (or null if `hooks.destroy` is null).
+    /// - When `hooks.user_ctx` is non-null, `hooks.destroy` must be `Some(...)` and safe to call once.
+    /// - `hooks.build_verify_masks` and `hooks.advance_committed` must never unwind across the C ABI.
+    pub unsafe fn from_raw(hooks: Ds41GrammarHooks) -> Self {
+        Self(hooks)
+    }
+}
+
+impl Drop for OwnedGrammarHooks {
+    fn drop(&mut self) {
+        if !self.0.user_ctx.is_null() {
+            if let Some(destroy) = self.0.destroy {
+                unsafe { destroy(self.0.user_ctx) };
+            }
+            self.0.user_ctx = std::ptr::null_mut();
+        }
+    }
+}
+
+// `ds41_prefix_info_t::kind` values (documented here; the frontend only reads reused_tokens).
+#[allow(dead_code)]
+pub const DS41_PREFIX_KIND_MISS: u32 = 0;
+#[allow(dead_code)]
+pub const DS41_PREFIX_KIND_CKPT: u32 = 1;
+#[allow(dead_code)]
+pub const DS41_PREFIX_KIND_EXACT: u32 = 2;
+#[allow(dead_code)]
+pub const DS41_PREFIX_KIND_RESUME: u32 = 3;
+
+/// `ds41_prefix_info_t`: prefix-cache outcome of one admitted request (optional symbol).
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
+pub struct Ds41PrefixInfo {
+    pub kind: u32,
+    pub reused_tokens: u32,
+    pub prompt_tokens: u32,
+    pub reserved: u32,
+}
+
+/// `ds41_prefix_stats_t`: engine-wide prefix-cache counters (optional symbol).
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
+pub struct Ds41PrefixStats {
+    pub exact_hits: u64,
+    pub ckpt_hits: u64,
+    pub resume_hits: u64,
+    pub misses: u64,
+    pub reused_tokens_total: u64,
+    pub prefilled_tokens_total: u64,
+    pub cancel_parks: u64,
+    pub cancel_parks_resume_only: u64,
+    pub shared_adoptions: u64,
+    pub gate_redirects: u64,
+    pub gate_not_prompt_end: u64,
+    pub gate_provenance: u64,
+    pub gate_small_continuation: u64,
+    pub gate_cold_final_chunk: u64,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<Ds41PrefixInfo>() == 16);
+    assert!(std::mem::size_of::<Ds41PrefixStats>() == 112);
+};
 
 #[derive(Clone, Debug)]
 pub struct EngineLoadConfig {
@@ -239,13 +459,26 @@ pub struct LoadedEngine {
     fn_destroy: FnDestroy,
     fn_info: FnInfo,
     fn_submit: FnSubmit,
+    // Optional (resolved with dlsym, absent in older libraries).
+    fn_submit_ex: Option<FnSubmitEx>,
+    fn_prompt_logprobs: Option<FnPromptLogprobs>,
+    fn_prompt_logprobs_cancellable: Option<FnPromptLogprobsCancellable>,
     fn_submit_vl: FnSubmitVl,
     fn_cancel: FnCancel,
     fn_abort_all: FnAbortAll,
     fn_step: FnStep,
+    // Optional (resolved with dlsym, absent in older libraries).
+    fn_step_early: Option<FnStepEarly>,
     #[allow(dead_code)]
     fn_health: FnHealth,
     fn_metrics: FnMetrics,
+    // Optional (resolved with dlsym, absent in older libraries).
+    fn_prefix_info: Option<FnPrefixInfo>,
+    fn_prefix_stats: Option<FnPrefixStats>,
+    fn_submit_images: Option<FnSubmitImages>,
+    fn_idle_tick: Option<FnIdleTick>,
+    fn_set_stream_slack: Option<FnSetStreamSlack>,
+    fn_set_request_grammar: Option<FnSetRequestGrammar>,
     // Keep CString buffers alive across the entire lifetime of `eng` since C/CUDA engines copy Ds41InitCfg by value.
     _pack_path: Option<CString>,
     _peers: Option<CString>,
@@ -309,7 +542,7 @@ impl LoadedEngine {
             None => None,
         };
 
-        let lib = unsafe { dlopen(cpath.as_ptr(), RTLD_NOW) };
+        let lib = unsafe { dlopen(cpath.as_ptr(), RTLD_LOAD_FLAGS) };
         if lib.is_null() {
             return Err(format!("dlopen failed for {lib_path}"));
         }
@@ -337,12 +570,35 @@ impl LoadedEngine {
             let fn_destroy: FnDestroy = std::mem::transmute(sym("ds41_engine_destroy")?);
             let fn_info: FnInfo = std::mem::transmute(sym("ds41_engine_info")?);
             let fn_submit: FnSubmit = std::mem::transmute(sym("ds41_engine_submit")?);
+            let fn_submit_ex: Option<FnSubmitEx> =
+                sym("ds41_engine_submit_ex").ok().map(|p| std::mem::transmute::<*mut c_void, FnSubmitEx>(p));
+            let fn_prompt_logprobs: Option<FnPromptLogprobs> =
+                sym("ds41_engine_prompt_logprobs").ok().map(|p| std::mem::transmute::<*mut c_void, FnPromptLogprobs>(p));
+            let fn_prompt_logprobs_cancellable: Option<FnPromptLogprobsCancellable> =
+                sym("ds41_engine_prompt_logprobs_cancellable")
+                    .ok()
+                    .map(|p| std::mem::transmute::<*mut c_void, FnPromptLogprobsCancellable>(p));
             let fn_submit_vl: FnSubmitVl = std::mem::transmute(sym("ds41_engine_submit_vl")?);
             let fn_cancel: FnCancel = std::mem::transmute(sym("ds41_engine_cancel")?);
             let fn_abort_all: FnAbortAll = std::mem::transmute(sym("ds41_engine_abort_all")?);
             let fn_step: FnStep = std::mem::transmute(sym("ds41_engine_step")?);
+            let fn_step_early: Option<FnStepEarly> =
+                sym("ds41_engine_step_early").ok().map(|p| std::mem::transmute::<*mut c_void, FnStepEarly>(p));
             let fn_health: FnHealth = std::mem::transmute(sym("ds41_engine_health_generate")?);
             let fn_metrics: FnMetrics = std::mem::transmute(sym("ds41_engine_metrics")?);
+            let fn_prefix_info: Option<FnPrefixInfo> =
+                sym("ds41_engine_prefix_info").ok().map(|p| std::mem::transmute::<*mut c_void, FnPrefixInfo>(p));
+            let fn_prefix_stats: Option<FnPrefixStats> =
+                sym("ds41_engine_prefix_stats").ok().map(|p| std::mem::transmute::<*mut c_void, FnPrefixStats>(p));
+            let fn_submit_images: Option<FnSubmitImages> =
+                sym("ds41_engine_submit_images").ok().map(|p| std::mem::transmute::<*mut c_void, FnSubmitImages>(p));
+            let fn_idle_tick: Option<FnIdleTick> =
+                sym("ds41_engine_idle_tick").ok().map(|p| std::mem::transmute::<*mut c_void, FnIdleTick>(p));
+
+            let fn_set_stream_slack: Option<FnSetStreamSlack> =
+                sym("ds41_engine_set_stream_slack").ok().map(|p| std::mem::transmute::<*mut c_void, FnSetStreamSlack>(p));
+            let fn_set_request_grammar: Option<FnSetRequestGrammar> =
+                sym("ds41_engine_set_request_grammar").ok().map(|p| std::mem::transmute::<*mut c_void, FnSetRequestGrammar>(p));
 
             let cfg = Ds41InitCfg {
                 abi_version: DS41_ABI_VERSION,
@@ -368,6 +624,9 @@ impl LoadedEngine {
             };
             let mut eng: *mut c_void = std::ptr::null_mut();
             let rc = fn_create(&cfg, &mut eng);
+            if rc == DS41_ERR_ABI_MISMATCH {
+                return Err(abi_mismatch(None));
+            }
             if rc != DS41_OK || eng.is_null() {
                 return Err(format!("ds41_engine_create failed: rc={rc}"));
             }
@@ -376,7 +635,7 @@ impl LoadedEngine {
             let irc = fn_info(eng, &mut info);
             if irc != DS41_OK || info.abi_version != DS41_ABI_VERSION {
                 fn_destroy(eng);
-                return Err("ABI version mismatch".to_string());
+                return Err(abi_mismatch(Some(info.abi_version)));
             }
             if c_glp.is_some() {
                 if (info.capabilities & DS41_CAP_WEIGHTLESS_GLP) == 0
@@ -409,12 +668,22 @@ impl LoadedEngine {
                 fn_destroy,
                 fn_info,
                 fn_submit,
+                fn_submit_ex,
+                fn_prompt_logprobs,
+                fn_prompt_logprobs_cancellable,
                 fn_submit_vl,
                 fn_cancel,
                 fn_abort_all,
                 fn_step,
+                fn_step_early,
                 fn_health,
                 fn_metrics,
+                fn_prefix_info,
+                fn_prefix_stats,
+                fn_submit_images,
+                fn_idle_tick,
+                fn_set_stream_slack,
+                fn_set_request_grammar,
                 _pack_path: c_pack,
                 _peers: c_peers,
                 _verbs: c_verbs,
@@ -434,6 +703,113 @@ impl LoadedEngine {
 
     pub fn submit(&self, params: &Ds41ReqParams, prompt: &[i32]) -> i32 {
         unsafe { (self.fn_submit)(self.eng, params, prompt.as_ptr(), prompt.len()) }
+    }
+
+    /// Extended text submission with per-request `cache_salt` and `ignore_eos`.
+    /// Fails closed with `DS41_ERR_NOT_FOUND` if non-default options are requested
+    /// on a library that does not export `ds41_engine_submit_ex`.
+    pub fn submit_ex(
+        &self,
+        params: &Ds41ReqParams,
+        prompt: &[i32],
+        opts: &Ds41SubmitOpts,
+    ) -> Result<u32, i32> {
+        if let Some(f) = self.fn_submit_ex {
+            let mut cached: u32 = 0;
+            let rc = unsafe {
+                f(
+                    self.eng,
+                    params,
+                    prompt.as_ptr(),
+                    prompt.len(),
+                    opts,
+                    &mut cached,
+                )
+            };
+            if rc == DS41_OK {
+                Ok(cached)
+            } else {
+                Err(rc)
+            }
+        } else if opts.is_default() {
+            let rc = self.submit(params, prompt);
+            if rc == DS41_OK { Ok(0) } else { Err(rc) }
+        } else {
+            Err(DS41_ERR_NOT_FOUND)
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn prompt_logprobs(
+        &self,
+        prompt: &[i32],
+        want_next: bool,
+    ) -> Result<PromptLogprobsOutput, i32> {
+        let never = std::sync::atomic::AtomicBool::new(false);
+        self.prompt_logprobs_cancellable(prompt, want_next, &never)
+    }
+
+    pub fn prompt_logprobs_cancellable(
+        &self,
+        prompt: &[i32],
+        want_next: bool,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<PromptLogprobsOutput, i32> {
+        unsafe extern "C" fn check_cancel_atomic(user: *mut c_void) -> c_int {
+            if user.is_null() {
+                return 0;
+            }
+            let flag = unsafe { &*(user as *const std::sync::atomic::AtomicBool) };
+            c_int::from(flag.load(std::sync::atomic::Ordering::Acquire))
+        }
+        if self.fn_prompt_logprobs_cancellable.is_none() && self.fn_prompt_logprobs.is_none() {
+            return Err(DS41_ERR_NOT_FOUND);
+        }
+        if prompt.is_empty() {
+            return Err(DS41_ERR_INVALID_ARG);
+        }
+        let mut lps = vec![f32::NAN; prompt.len()];
+        let mut next_tok: i32 = 0;
+        let mut next_lp: f32 = f32::NAN;
+        let (tok_ptr, lp_ptr) = if want_next {
+            (&mut next_tok as *mut i32, &mut next_lp as *mut f32)
+        } else {
+            (std::ptr::null_mut(), std::ptr::null_mut())
+        };
+        let rc = if let Some(fc) = self.fn_prompt_logprobs_cancellable {
+            unsafe {
+                fc(
+                    self.eng,
+                    prompt.as_ptr(),
+                    prompt.len(),
+                    lps.as_mut_ptr(),
+                    tok_ptr,
+                    lp_ptr,
+                    Some(check_cancel_atomic),
+                    (cancelled as *const std::sync::atomic::AtomicBool).cast_mut().cast::<c_void>(),
+                )
+            }
+        } else {
+            let f = self.fn_prompt_logprobs.unwrap();
+            unsafe {
+                f(
+                    self.eng,
+                    prompt.as_ptr(),
+                    prompt.len(),
+                    lps.as_mut_ptr(),
+                    tok_ptr,
+                    lp_ptr,
+                )
+            }
+        };
+        if rc == DS41_OK {
+            Ok(PromptLogprobsOutput {
+                logprobs: lps,
+                next_token: want_next.then_some((next_tok, next_lp)),
+            })
+        } else {
+            Err(rc)
+        }
     }
 
     pub fn submit_vl(
@@ -457,6 +833,16 @@ impl LoadedEngine {
         }
     }
 
+    pub fn supports_image_refs(&self) -> bool {
+        self.fn_submit_images.is_some()
+    }
+
+    /// `ds41_engine_submit_images`; writes each `result`. Only with `supports_image_refs()`.
+    pub fn submit_images(&self, params: &Ds41ReqParams, prompt: &[i32], images: &mut [Ds41ImageRef]) -> i32 {
+        let Some(f) = self.fn_submit_images else { return DS41_ERR_INVALID_ARG };
+        unsafe { f(self.eng, params, prompt.as_ptr(), prompt.len(), images.as_mut_ptr(), images.len()) }
+    }
+
     pub fn cancel(&self, req_id: u64) -> i32 {
         unsafe { (self.fn_cancel)(self.eng, req_id) }
     }
@@ -471,9 +857,115 @@ impl LoadedEngine {
         if rc == DS41_OK { Ok(count) } else { Err(rc) }
     }
 
+    /// `step()`, but tokens that are ready while the step still has other work to do are passed to
+    /// `on_early` right away instead of being returned. `on_early` must not block or call the engine.
+    /// Falls back to `step()` with a library that lacks the symbol.
+    pub fn step_early<F: FnMut(&[Ds41StepToken])>(
+        &self,
+        out: &mut [Ds41StepToken],
+        on_early: &mut F,
+    ) -> Result<usize, i32> {
+        struct EarlyCtx<'a, F> {
+            f: &'a mut F,
+            panic_payload: Option<Box<dyn std::any::Any + Send>>,
+        }
+        unsafe extern "C" fn trampoline<F: FnMut(&[Ds41StepToken])>(
+            user: *mut c_void,
+            tokens: *const Ds41StepToken,
+            count: usize,
+        ) {
+            if user.is_null() || tokens.is_null() || count == 0 {
+                return;
+            }
+            let ctx = unsafe { &mut *(user as *mut EarlyCtx<'_, F>) };
+            if ctx.panic_payload.is_some() {
+                return;
+            }
+            let slice = unsafe { std::slice::from_raw_parts(tokens, count) };
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (ctx.f)(slice);
+            })) {
+                ctx.panic_payload = Some(payload);
+            }
+        }
+        let Some(f) = self.fn_step_early else {
+            return self.step(out);
+        };
+        let mut count: usize = 0;
+        let mut ctx = EarlyCtx { f: on_early, panic_payload: None };
+        let user = (&mut ctx as *mut EarlyCtx<'_, F>) as *mut c_void;
+        let rc = unsafe { f(self.eng, out.as_mut_ptr(), out.len(), &mut count, trampoline::<F>, user) };
+        if let Some(payload) = ctx.panic_payload {
+            std::panic::resume_unwind(payload);
+        }
+        if rc == DS41_OK { Ok(count) } else { Err(rc) }
+    }
+
     #[allow(dead_code)]
     pub fn health_generate(&self, timeout_ms: u32) -> i32 {
         unsafe { (self.fn_health)(self.eng, timeout_ms) }
+    }
+
+    /// Prefix-cache outcome of an active request; `None` if the library does not report it
+    /// or the request is no longer active.
+    pub fn prefix_info(&self, req_id: u64) -> Option<Ds41PrefixInfo> {
+        let f = self.fn_prefix_info?;
+        let mut info = Ds41PrefixInfo::default();
+        let rc = unsafe { f(self.eng, req_id, &mut info) };
+        (rc == DS41_OK).then_some(info)
+    }
+
+    pub fn prefix_stats(&self) -> Option<Ds41PrefixStats> {
+        let f = self.fn_prefix_stats?;
+        let mut st = Ds41PrefixStats::default();
+        let rc = unsafe { f(self.eng, &mut st) };
+        (rc == DS41_OK).then_some(st)
+    }
+
+    /// Background work of an idle rank 0 (DS41_NVME_KV / DS41_KV_VMM). Returns the delay until
+    /// the next call (`Ok(None)` = never/disabled) or `Err(rc)` on an engine/mesh fault.
+    pub fn idle_tick(&self) -> Result<Option<std::time::Duration>, i32> {
+        let Some(f) = self.fn_idle_tick else {
+            return Ok(None);
+        };
+        let mut ms = 0u32;
+        let rc = unsafe { f(self.eng, &mut ms) };
+        if rc != DS41_OK {
+            eprintln!("ds41-serve: engine idle tick failed (rc={rc}); background work stopped");
+            return Err(rc);
+        }
+        Ok((ms > 0).then(|| std::time::Duration::from_millis(u64::from(ms))))
+    }
+
+    /// Time until the first client stream runs out of committed tokens; applies to the next `step`.
+    pub fn set_stream_slack(&self, slack_us: i64) {
+        if let Some(f) = self.fn_set_stream_slack {
+            unsafe { f(self.eng, slack_us) };
+        }
+    }
+
+    pub fn supports_grammar_mask(&self) -> bool {
+        self.fn_set_request_grammar.is_some()
+            && (self.info().capabilities & DS41_CAP_GRAMMAR_MASK) != 0
+    }
+
+    /// Attach or clear per-request constrained grammar callbacks.
+    /// Ownership of `hooks` transfers to the engine only when this returns `DS41_OK`; on any
+    /// error `hooks` is dropped automatically and releases its context exactly once.
+    pub fn set_request_grammar(&self, req_id: u64, hooks: Option<OwnedGrammarHooks>) -> i32 {
+        let Some(f) = self.fn_set_request_grammar else {
+            return DS41_ERR_INVALID_ARG;
+        };
+        match hooks {
+            Some(owned) => {
+                let rc = unsafe { f(self.eng, req_id, &owned.0 as *const Ds41GrammarHooks) };
+                if rc == DS41_OK {
+                    std::mem::forget(owned);
+                }
+                rc
+            }
+            None => unsafe { f(self.eng, req_id, std::ptr::null()) },
+        }
     }
 
     pub fn metrics(&self) -> Ds41Metrics {

@@ -30,11 +30,67 @@ enum StepCmdOp : uint32_t {
     CMD_TRACE_GATHER_TOP32 = 16, // Pass 23A: Opt-in global 4-rank Top-32 + exact LSE gather for DS41TRC2 (OFF by default)
     CMD_DSPARK_FORK_CONT   = 17, // Pass 28A: Zero-extra-layer Markov-head Y-Tree fork continuation (B == 1, L_cont in 1..2)
     CMD_VISION_CHUNK       = 18, // v0.7 Native Vision: rank-0 -> workers VL chunk BF16 embeddings over TCP ctrl
+    CMD_NVME_KV            = 19, // DS41_NVME_KV: spill a parked slot to / restore it from the local NVMe file
+    CMD_PREFILL_RESUME     = 20, // DS41_PREFILL_SLICE: count = chunk generation, flags = remaining cut mask
+    CMD_KV_VMM_SYNC              = 21, // DS41_KV_VMM: lockstep slab map (with cross-rank vote) or cold-slab unmap
+    CMD_SAMPLE_FROM_HIDDEN_BATCH = 22, // A8 (DS41_SYNC_BATCH_PREFIX_SAMPLE=1): batched exact-prefix hit sampling
+    CMD_PROMPT_LOGPROBS          = 23, // Exact chunked distributed FP64 prompt logprobs from last forward hidden states
+    CMD_GRAMMAR_MASK             = 24, // Constrained JSON-schema per-row vocab bitmasks staged for next forward/sample
 };
 
+constexpr uint32_t kKvVmmOpGrow          = 1u;
+constexpr uint32_t kKvVmmOpShrink        = 2u;
+constexpr uint32_t kKvVmmOpProbe         = 3u;
+// Distinct named CMD_EVICT_PARKED flags (single source of truth in ds41::ctrl):
+constexpr uint32_t kEvictFlagVmmAck       = ds41::ctrl::kEvictFlagVmmAck;
+constexpr uint32_t kEvictFlagVerifiedVote = ds41::ctrl::kEvictFlagVerifiedVote;
+constexpr uint32_t kEvictFlagValidMask    = ds41::ctrl::kEvictFlagValidMask;
+static_assert((kEvictFlagVmmAck & kEvictFlagVerifiedVote) == 0u);
+struct WireKvVmmCmd {
+    uint32_t op;         // kKvVmmOpGrow, kKvVmmOpShrink, or kKvVmmOpProbe
+    uint32_t n_slabs;    // number of int32_t slab IDs following on the wire
+    uint32_t tx_id;      // monotonic transaction ID assigned by Rank 0
+    uint32_t flags;      // reserved (0)
+    uint64_t floor_mib;  // MemAvailable hard floor (MiB) enforced on every rank
+};
+static_assert(sizeof(WireKvVmmCmd) == 24u && std::is_trivially_copyable<WireKvVmmCmd>::value);
+
+// Payload of CMD_NVME_KV. Spill: no collective follows. Restore: every rank votes. Retain: followed
+// by n_supersede WireNvmeKvLive items, the records rank 0 keeps; every other record is dropped and
+// erased (expiry, and records that only some ranks still hold).
+constexpr uint32_t kNvmeKvSpill = 1u;
+constexpr uint32_t kNvmeKvRestore = 2u;
+constexpr uint32_t kNvmeKvRetain = 3u;
+constexpr uint32_t kNvmeKvMaxSupersede = 4u;
+struct WireNvmeKvCmd {
+    uint32_t kind;
+    int32_t  slot;
+    uint64_t uid;
+    uint64_t token_digest;
+    int64_t  now_unix; // rank 0 clock: creation or last-use time
+    int32_t  len;
+    int32_t  ckpt_len;
+    int32_t  strict_end;
+    int32_t  strict_chunk;
+    int32_t  strict_frozen;
+    int32_t  relaxed_end;
+    uint32_t n_supersede;
+    uint32_t reserved;
+    uint64_t supersede[kNvmeKvMaxSupersede];
+};
+static_assert(sizeof(WireNvmeKvCmd) == 96u && std::is_trivially_copyable<WireNvmeKvCmd>::value);
+using WireNvmeKvLive = ds41::nvme_kv::Store::Live;
+static_assert(sizeof(WireNvmeKvLive) == 16u && std::is_trivially_copyable<WireNvmeKvLive>::value);
+
+// Pass 12J: Lockstep CmdForward flag for batched multi-request prefill DSpark SWA-128 seeding.
+constexpr uint32_t kFwdFlagSeedPrefillDsparkWin = 32u;
+// Pass 15L: Lockstep CmdForward flag for batched prefill tail-row-only LM head gather.
+constexpr uint32_t kFwdFlagLmHeadSliceTails     = 64u;
 // Pass 15M: Lockstep CmdForward flag fusing snapshot_spec metadata into CmdForward
 // (eliminates 1 serial control broadcast + starts Ranks 1..3 Engram L1 prefetch before snapshot!).
 constexpr uint32_t kFwdFlagInlineSnapshotSpec = 128u;
+// Pass 15P: Lockstep CmdForward flag disabling PB-Cert-BV Stage 1 on SAM/Fork/Token steps.
+constexpr uint32_t kFwdFlagDisablePbCert        = 256u;
 // Pass 16J: Lockstep CmdForward flag fusing WireForkCmd prepare_fork inline into CmdForward!
 constexpr uint32_t kFwdFlagInlinePrepareFork  = 512u;
 // Pass 18B: Lockstep CmdForward flag piggybacking next-chunk Engram lookahead tokens (32K-128K)!
@@ -45,6 +101,16 @@ constexpr uint32_t kFwdFlagInlineTruncate        = 2048u;
 // v0.7 Native Vision: bit 20 (bits 12..19 are ds41::c1_pipe::kCommandMask) marks a vision-bearing
 // CMD_FORWARD sent strictly over TCP FIFO behind CMD_VISION_CHUNK with matching uint32_t sequence ID.
 constexpr uint32_t kFwdFlagHasVisionChunk        = 1u << 20;
+// DS41_PREFIX_XMODAL: run this forward as a vision chunk although it carries no image row
+// (Ds41Tp4Runtime::set_next_vision_class). Never set together with kFwdFlagHasVisionChunk.
+constexpr uint32_t kFwdFlagVisionClass           = 1u << 21;
+// DS41_PREFILL_SLICE: a WirePrefillSlice trailer ends the frame. Absent on every unsliced forward.
+constexpr uint32_t kFwdFlagPrefillSlice          = 1u << 22;
+// DS41_PREFILL_PAIRED_32K_W1W3: a WirePaired32k trailer ends the frame (two 16K-class chunks paired).
+constexpr uint32_t kFwdFlagPaired32k             = 1u << 23;
+static_assert((kFwdFlagHasVisionChunk & (kFwdFlagVisionClass | kFwdFlagPrefillSlice | kFwdFlagPaired32k)) == 0u &&
+              (kFwdFlagVisionClass & (kFwdFlagPrefillSlice | kFwdFlagPaired32k)) == 0u &&
+              (kFwdFlagPrefillSlice & kFwdFlagPaired32k) == 0u);
 constexpr uint32_t kDraftFlagSlotDepth = 0x40000000u;
 constexpr uint32_t kDraftFlagInlineTruncate      = 0x20000000u;
 
@@ -56,6 +122,25 @@ struct WireEngramLookaheadHdr {
     uint32_t next_pp_ab = 0u;
     uint32_t reserved   = 0u;
 };
+
+struct WirePrefillSlice {
+    uint32_t generation = 0u; // never 0 on the wire
+    uint32_t cuts = 0u;       // bit L: suspend before encoder layer L
+    bool valid() const noexcept { return generation != 0u && cuts != 0u && ds41::prefill_slice::valid_mask(cuts); }
+};
+static_assert(sizeof(WirePrefillSlice) == 8);
+
+struct WirePaired32k {
+    int32_t chunk0_tokens = 0;
+    int32_t chunk1_tokens = 0;
+    bool valid(int total_m) const noexcept {
+        return chunk0_tokens == ds41::paired_32k::kFullChunkTokens &&
+               chunk1_tokens >= ds41::paired_32k::kMinSecondChunkTokens &&
+               chunk1_tokens <= ds41::paired_32k::kFullChunkTokens &&
+               (chunk0_tokens + chunk1_tokens == total_m);
+    }
+};
+static_assert(sizeof(WirePaired32k) == 8 && std::is_trivially_copyable<WirePaired32k>::value);
 
 using ds41::ctrl::kMaxWireForkBranches;
 using ds41::ctrl::WireForkCmd;
@@ -114,13 +199,19 @@ enum class WorkerPollStatus {
     CmdAdoptParked,
     CmdEvictParked,
     CmdSampleFromHidden,
+    CmdSampleFromHiddenBatch,
     CmdBlockVerify,
     CmdEvalDsparkProbs,
     CmdVisionChunk,
+    CmdPrefillResume,
     CmdTraceGatherTop32,
     CmdDsparkForkCont,
     CmdPrepareFork,
     CmdFinishFork,
+    CmdNvmeKv,
+    CmdKvVmmSync,
+    CmdPromptLogprobs,
+    CmdGrammarMask,
     CmdShutdown,
     Error,
 };

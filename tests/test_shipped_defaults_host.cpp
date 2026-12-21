@@ -1,0 +1,311 @@
+// tests/test_shipped_defaults_host.cpp: the table of shipped defaults.
+//
+// Every row of kTable says what a production server does when the variable is unset:
+//   kOn      a performance or cache feature that ships on
+//   kValue   a tuning value that ships with this number
+//   kOptIn   a feature that ships off: not qualified on TP4, or a choice with a cost
+//   kTest    a test, debug or profiling switch; must be off
+//
+// Three checks:
+//   1. The default itself. Where a parser is visible to a host build, it is called with the
+//      variable unset. Where it sits in a CUDA translation unit or in Rust, the source text that
+//      sets the default is pinned instead, so that changing it fails here.
+//   2. The table in docs/tuning.md ("Shipped defaults") lists the same rows with the same values.
+//   3. Every DS41_* variable whose name looks like a test switch is in the table, and
+//      scripts/cluster.conf.example sets none of them and switches no kOn feature off.
+//
+// Run from the repository root.
+#if defined(__APPLE__) && !defined(_XOPEN_SOURCE)
+#define _XOPEN_SOURCE 700 // ucontext, for ds41_prefill_slice.hpp
+#define _DARWIN_C_SOURCE 1
+#endif
+#include "ds41_arm64_wfet.hpp"
+#include "ds41_block_verify.hpp"
+#include "ds41_c1_routing_tree.hpp"
+#include "ds41_c1_tree_cost_v2.hpp"
+#include "ds41_conc_unify.hpp"
+#include "ds41_ctrl_fastpath.hpp"
+#include "ds41_decode_ar_overlap.hpp"
+#include "ds41_decode_fused.cuh"
+#include "ds41_dspark_moe_m3_pdl.hpp"
+#include "ds41_early_publish.hpp"
+#include "ds41_early_work.hpp"
+#include "ds41_engram_hot_cache.hpp"
+#include "ds41_engram_read_rings.hpp"
+#include "ds41_glp.hpp"
+#include "ds41_gumbel_top8_switch.hpp"
+#include "ds41_hybrid_toprace.hpp"
+#include "ds41_kv_layout.hpp"
+#include "ds41_kv_vmm.hpp"
+#include "ds41_l2pf_windows.hpp"
+#include "ds41_mhc_behind_ar.hpp"
+#include "ds41_mhc_sharded.hpp"
+#include "ds41_nvme_kv_tier.hpp"
+#include "ds41_prefill_paired_32k.hpp"
+#include "ds41_prefill_slice.hpp"
+#include "ds41_prefill_swa_boundary.hpp"
+#include "ds41_prefill_w2_cdfp16_plan.hpp"
+#include "ds41_prefill_w2_l2reuse_plan.hpp"
+#include "ds41_prefill_w2_reuse_policy.hpp"
+#include "ds41_prefix_cancel_park.hpp"
+#include "ds41_prefix_image.hpp"
+#include "ds41_prefix_resume.hpp"
+#include "ds41_predraft_compact.hpp"
+#include "ds41_profiled_budget.hpp"
+#include "ds41_router_l2_prefetch.hpp"
+#include "ds41_scratch_arena.hpp"
+#include "ds41_spec.hpp"
+#include "ds41_sync_opt.hpp"
+#include "ds41_vision_roce_bcast.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iterator>
+#include <regex>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+enum Kind { kOn, kValue, kOptIn, kTest };
+const char* const kKindName[] = {"on", "value", "opt-in", "test only"};
+
+struct Row {
+    const char* name;
+    const char* value; // as written in docs/tuning.md
+    Kind kind;
+    std::function<std::string()> read; // the real parser, or empty
+    const char* file = nullptr;        // else: `text` must occur in `file`
+    const char* text = nullptr;
+};
+
+std::string b(bool v) { return v ? "1" : "0"; }
+std::string n(long long v) { return std::to_string(v); }
+
+std::vector<Row> table() {
+    using Budget = ds41::GlobalScoredPrefixBudget;
+    const char* const flags = "src/runtime/02_env_flags.cuh";
+    const char* const state = "src/engine/09_engine_state.cuh";
+    const char* const api = "src/engine/14_c_api.cuh";
+    const char* const step = "src/engine/10_step_common.cuh";
+    const char* const mesh = "src/engine/06_cluster_mesh.cuh";
+    return {
+        // Prefix cache
+        {"DS41_PREFIX_PARK", "1", kOn, {}, state, "prefix_park_enabled = ds41::default_on_unless_zero(\"DS41_PREFIX_PARK\")"},
+        {"DS41_PREFIX_RESUME", "2", kOn, [] { return n(ds41::prefix_resume::level_from_env()); }},
+        {"DS41_PREFIX_SHARE", "1", kOn, [] { return b(ds41::prefix_resume::share_enabled_from_env()); }},
+        {"DS41_PREFIX_CANCEL_PARK", "1", kOn, [] { return b(ds41::prefix_cancel_park::enabled_from_env()); }},
+        {"DS41_PREFIX_XMODAL", "1", kOn, [] { return b(ds41::prefix_image::enabled_from_env()); }},
+        {"DS41_VISION_CACHE_MIB", "256", kOn, {}, "front/src/vision_cache.rs", "env_mib(\"DS41_VISION_CACHE_MIB\", 256)"},
+        // Serving
+        {"DS41_EARLY_PUBLISH", "1", kOn, [] { return b(ds41::early_publish::parse_env(std::getenv("DS41_EARLY_PUBLISH"))); }},
+        {"DS41_END_EARLY", "1", kOn, [] { return b(ds41::parse_end_early_env()); }},
+        {"DS41_BATCH_PREFILL", "1", kOn, {}, state, "bool batch_prefill_enabled = true;"},
+        {"DS41_CTRL_COALESCE_TRUNC", "1", kOn, [] { return b(ds41::ctrl::ctrl_coalesce_trunc_enabled_from_env()); }},
+        {"DS41_RESPONSES_STORE_MAX", "512", kValue, {}, "front/src/response_store.rs", "env_u32(\"DS41_RESPONSES_STORE_MAX\", 512)"},
+        // Decode
+        {"DS41_BATCH_INVARIANT_EXACT", "1", kOn, {}, flags, "if (!v || !*v) return 1; // Pass 12H: default ON"},
+        {"DS41_MHC_BEHIND_AR", "1", kOn, [] { return b(ds41::mhc_behind_ar::env_mhc_behind_ar()); }},
+        {"DS41_MHC_SIDE_STREAM", "1", kOn, [] { return n(static_cast<int>(ds41::mhc_behind_ar::env_mhc_side_stream())); }},
+        {"DS41_KV_WRITE_SIDE_STREAM", "1", kOn, {}, flags, "return env_flag_default_on(\"DS41_KV_WRITE_SIDE_STREAM\")"},
+        {"DS41_GRAPH_NODE_PRIO", "1", kOn, [] { return b(ds41::mhc_behind_ar::env_graph_node_prio()); }},
+        {"DS41_MHC_SHARDED", "1", kOn, [] { return b(ds41::mhc_sharded::env_mhc_sharded()); }},
+        {"DS41_L2PF_WINDOWS", "31", kOn, [] { return n(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS"))); }},
+        {"DS41_EARLY_WORK", "15", kOn, [] { return std::to_string(ds41::early_work::mask()); }},
+        {"DS41_ATTN_WINDOW_L2PF", "1", kOn, [] { return b(ds41::p20bd::env_attn_window_l2pf()); }},
+        {"DS41_ROUTER_SORT4", "1", kOn, [] { return b(ds41::decode_fused::router_sort4_enabled()); }},
+        {"DS41_ENGRAM_GATE_FAST", "1", kOn, {}, flags, "return env_flag_default_on(\"DS41_ENGRAM_GATE_FAST\")"},
+        {"DS41_ENGRAM_LOOKAHEAD", "1", kOn, [] { return b(ds41::engram::engram_lookahead_enabled_from_env()); }},
+        {"DS41_ENGRAM_READ_RINGS", "4", kOn, [] { return n(ds41::engram::read_rings_from_env()); }},
+        {"DS41_KV_PACKED_ONLY", "1", kOn, [] { return b(ds41::kv_layout::kv_packed_only_from_env()); }},
+        {"DS41_LONGCTX_CERT_PRUNE", "1", kOn, {}, flags, "parse_env_tristate(\"DS41_LONGCTX_CERT_PRUNE\") != 0"},
+        // Speculation
+        {"DS41_SPEC_VERIFY_MODE", "gumbel", kValue, [] {
+            return std::string(ds41::bverify::parse_spec_verify_policy_env() == ds41::bverify::SpecVerifyPolicy::Gumbel ? "gumbel" : "other"); }},
+        {"DS41_GSAMPLE_TOP8", "1", kOn, [] { return b(ds41::gumbel_top8::parse_top8_switch_config_env().enabled); }},
+        {"DS41_BAYES_TOP16", "1", kOn, [] { return b(ds41::gumbel_top8::parse_top8_switch_config_env().bayes_top16); }},
+        {"DS41_CLAIRVOYANT_B18", "1", kOn, [] { return b(ds41::gumbel_top8::env_clairvoyant_b18_enabled()); }},
+        {"DS41_C1_TREE_MAX_FORKS", "1", kValue, [] { return n(ds41::gumbel_top8::env_c1_tree_max_forks(true)); }},
+        {"DS41_WPR_NO_STALE_PROMO", "1", kOn, [] { return b(ds41::p23b::env_wpr_no_stale_promo()); }},
+        {"DS41_B18_LEAD_CUTOFF", "0", kValue, [] {
+            // Two parsers read it: the verify budget and the pre-draft compaction. They must agree.
+            const int a = Budget::parse_env_straggler_config().lead_cutoff;
+            return a == ds41::predraft_p27d::StragglerLeadParams::from_env().lead_cutoff ? n(a) : std::string("split"); }},
+        {"DS41_B18_STRAGGLER_FLOOR", "1", kValue, [] {
+            return Budget::parse_env_straggler_config().floor == 1.0f ? std::string("1") : std::string("other"); }},
+        // Prefill and GLP
+        {"DS41_PREFILL_CHUNK", "16384", kValue, {}, api, "int env_chunk = 16384;"},
+        {"DS41_PP_FUSE_P43B", "1", kOn, {}, flags, "env_flag_with_alias(\"DS41_PP_FUSE_P43B\", nullptr, true)"},
+        {"DS41_W2_ONE_FENCE", "1", kOn, [] { return b(ds41::prefill_p24a::env_w2_one_fence()); }},
+        {"DS41_PREFILL_MHC_PIPE", "1", kOn, {}, "include/ds41_prefill_mhc_direct_ag.cuh", "parse_p21b_flag(std::getenv(\"DS41_PREFILL_MHC_PIPE\"), true)"},
+        {"DS41_PP_P39E_ROUTER", "1", kOn, {}, "src/runtime/28_prefill_pingpong.cuh", "env_flag_with_alias(\"DS41_PP_P39E_ROUTER\", nullptr, true)"},
+        {"DS41_ENGRAM_GATE_PREFILL", "1", kOn, {}, "src/runtime/09_engram_csa2_kv.cuh", "std::getenv(\"DS41_ENGRAM_GATE_PREFILL\")"},
+        {"DS41_RING_WIDE_COPY", "2", kOn, {}, "include/ds41_gpu_direct_ring.hpp", "std::getenv(\"DS41_RING_WIDE_COPY\")"},
+        {"DS41_PREFILL_CQSP64_ALL_CHUNKS", "1", kOn, [] { return b(ds41::prefill_cqsp64::env_cqsp64_all_chunks()); }},
+        {"DS41_GLP_FUSED", "1", kOn, [] { const auto s = ds41::glp::glp_fused_switches_from_env(); return b(s.ffn && s.ag); }},
+
+        // Off until qualified, or a choice with a cost
+        {"DS41_PP_GLP", "1", kOn, [] { return b(ds41::glp::glp_pingpong_switch_snapshot()); }},
+        {"DS41_NVME_KV", "0", kOptIn, [] { return b(ds41::nvme_kv::TierConfig::from_env().enabled); }},
+        {"DS41_KV_VMM", "0", kOptIn, [] { return b(ds41::kv_vmm::Config::from_env().enabled); }},
+        {"DS41_PREFILL_SLICE", "0", kOptIn, [] { return b(ds41::prefill_slice::Config::from_env().enabled); }},
+        {"DS41_PREFILL_SLICE_ADAPTIVE", "0", kOptIn, [] { return b(ds41::prefill_slice::Config::from_env().adaptive); }},
+        {"DS41_STREAM_PACE", "0", kOptIn, {}, "front/src/pace.rs", "let enabled = Self::resolve_enabled_os(|k| std::env::var_os(k));"},
+        {"DS41_PROFILED_BUDGET", "0", kOptIn, [] { return b(ds41::profiled_budget::Config::from_env().enabled); }},
+        {"DS41_CONC_UNIFY", "0", kOptIn, [] { return b(ds41::conc_unify::env_conc_unify()); }},
+        {"DS41_SPEC_MEM", "0", kOptIn, [] { return b(ds41::explicit_opt_in("DS41_SPEC_MEM")); }},
+        {"DS41_PB_CERT_BV", "0", kOptIn, {}, flags, "env_flag_with_alias(\"DS41_PB_CERT_BV\", nullptr, false)"},
+        {"DS41_HYBRID_TOPRACE", "0", kOptIn, [] { return b(ds41::gumbel_top8::parse_top8_switch_config_env().hybrid_toprace); }},
+        {"DS41_CDFP16_RS", "0", kOptIn, {}, mesh, "cdfp16_rs_enabled_ = false; // Opt-in"},
+        {"DS41_W2_DIRECT_MR_CDFP16", "0", kOptIn, [] { return b(ds41::prefill_p16l::env_w2_direct_mr_cdfp16()); }},
+        {"DS41_W2_DECOUPLED_TX", "2", kOn, [] { return n(ds41::prefill_p24a::env_w2_decoupled_tx_mode()); }},
+        {"DS41_VISION_ROCE_BCAST", "0", kOptIn, [] { return b(ds41::vision_roce::env_vision_roce_bcast()); }},
+        {"DS41_SYNC_OVERLAP_AUTOSEED", "0", kOptIn, [] { return b(ds41::sync_opt::env_sync_overlap_autoseed()); }},
+        {"DS41_SYNC_ASYNC_CKPT", "0", kOptIn, [] { return b(ds41::sync_opt::env_sync_async_ckpt()); }},
+        {"DS41_SYNC_BATCH_PREFIX_SAMPLE", "0", kOptIn, [] { return b(ds41::sync_opt::env_sync_batch_prefix_sample()); }},
+        {"DS41_JSON_SCHEMA", "0", kOptIn, {}, "front/src/json_schema.rs", "std::env::var(\"DS41_JSON_SCHEMA\").ok().as_deref() == Some(\"1\")"},
+        {"DS41_MHC_SIDE_STREAM_PREFILL", "0", kOptIn, [] {
+            return b(ds41::mhc_behind_ar::parse_mhc_side_stream_prefill(std::getenv("DS41_MHC_SIDE_STREAM_PREFILL"))); }},
+        {"DS41_C1_TREE_COST_V2", "0", kOptIn, [] { return b(ds41::c1::TreeCostV2Config::from_env().enabled); }},
+        {"DS41_C1_DUAL_CONF_CUTOFF", "0", kOptIn, [] { return b(ds41::routing::DualConfCutoffConfig::from_env().enabled); }},
+        {"DS41_C1_DUAL_CONF_MAX_TEMP", "0.70", kValue, [] {
+            return std::fabs(ds41::routing::DualConfCutoffConfig::from_env().max_temp - 0.70) < 1e-9 ? std::string("0.70") : std::string("other"); }},
+        {"DS41_C1_C2T_CALIB", "0", kOptIn, [] { return b(ds41::routing::C2TCalibratorConfig::from_env().enabled); }},
+        {"DS41_C1_C2T_MAX_TEMP", "0.70", kValue, [] {
+            return std::fabs(ds41::routing::C2TCalibratorConfig::from_env().max_temp - 0.70) < 1e-9 ? std::string("0.70") : std::string("other"); }},
+        {"DS41_PREFILL_SWA_BOUNDARY_AG", "1", kOn, [] {
+            return b(ds41::prefill_swa_boundary::env_enabled()); }},
+        {"DS41_PP_M1_P24B", "0", kOptIn, {}, "include/ds41_ced_w2_tiled.cuh", "return p42d_switch(\"DS41_PP_M1_P24B\", false);"},
+        {"DS41_C1_MOE_PDL_REDASYNC", "1", kOn, {}, "include/ds41_decode_moe_lpt.cuh", "inline constexpr bool kDefaultC1MoePdlRedasync = true;"},
+        {"DS41_DSPARK_MOE_M3_PDL", "1", kOn, [] { return b(ds41::dspark_moe_m3::env_dspark_moe_m3_pdl()); }},
+        {"DS41_PREFILL_PAIRED_32K_W1W3", "1", kOn, [] { return b(ds41::paired_32k::env_paired_32k_enabled()); }},
+        {"DS41_PREFILL_28B_UNBLOCKED_C1", "1", kOn, [] { return b(ds41::paired_32k::env_paired_32k_unblocked_c1()); }},
+        {"DS41_PF_SCRATCH", "1", kOn, [] { return b(ds41::scratch_arena::env_pf_scratch()); }},
+        {"DS41_HOST_WFET", "0", kOptIn, [] { return b(ds41::arm64_wfet::parse_enable_str(std::getenv("DS41_HOST_WFET"))); }},
+
+        // Test, debug and profiling switches
+        {"DS41_TEST_FAULT_SEED", "0", kTest, {}, "src/engine/12_step_tp4.cuh", "inject = inject_env != nullptr && inject_env[0] != '\\0'"},
+        {"DS41_PREFIX_RESUME_UNSAFE_SHIFT", "0", kTest, {}, api, "#if defined(DS41_PREFIX_RESUME_VALIDATION)"},
+        {"DS41_PREFIX_CLASS_MIN_M", "0", kTest, [] { return n(ds41::prefix_resume::class_min_override_from_env()); }},
+        {"DS41_PREFIX_DIGEST", "0", kTest, {}, step, "const char* e = std::getenv(\"DS41_PREFIX_DIGEST\");\n        return e && std::atoi(e) != 0;"},
+        {"DS41_PREFILL_DIGEST", "0", kTest, {}, state, "env_int(\"DS41_PREFILL_DIGEST\", 0, 0, 1) != 0"},
+        {"DS41_PREFILL_SLICE_TEST", "0", kTest, {}, "src/runtime/22_init_lifecycle.cuh", "env_int(\"DS41_PREFILL_SLICE_TEST\", 0, 0, 3)"},
+        {"DS41_PREFILL_SLICE_FORCE", "0", kTest, [] { return n(ds41::prefill_slice::Config::from_env().force_mask); }},
+        {"DS41_PREFILL_SLICE_LOG", "0", kTest, [] { return b(ds41::prefill_slice::Config::from_env().log); }},
+        {"DS41_PROFILED_BUDGET_SWEEP", "0", kTest, [] { return b(ds41::profiled_budget::Config::from_env().sweep); }},
+        {"DS41_NVME_KV_VERIFY", "0", kTest, [] { return b(ds41::nvme_kv::TierConfig::from_env().verify_device); }},
+        {"DS41_VISION_CACHE_VERIFY", "0", kTest, {}, "front/src/vision_cache.rs", "env_mib(\"DS41_VISION_CACHE_VERIFY\", 0) != 0"},
+        {"DS41_ALLOW_NO_ENGRAM", "0", kTest, [] { return b(ds41::explicit_opt_in("DS41_ALLOW_NO_ENGRAM")); }},
+        {"DS41_ALLOW_SYNTHETIC_VISION_PACK", "0", kTest, {}, api, "std::getenv(\"DS41_ALLOW_SYNTHETIC_VISION_PACK\")"},
+        {"DS41_PROFILE_STEP", "0", kTest, {}, "front/src/main.rs", "env_u32(\"DS41_PROFILE_STEP\", 0) != 0"},
+        {"DS41_PROFILE_OPS", "0", kTest, {}, api, "const char* ops_env = std::getenv(\"DS41_PROFILE_OPS\")"},
+        {"DS41_PROFILE_SKEW", "0", kTest, {}, mesh, "if (const char* ep = std::getenv(\"DS41_PROFILE_SKEW\"))"},
+        {"DS41_PROFILE_EXPERTS", "0", kTest, {}, "src/runtime/22_init_lifecycle.cuh", "std::getenv(\"DS41_PROFILE_EXPERTS\")"},
+        {"DS41_PP_PROFILE", "0", kTest, {}, "include/ds41_pp_profile.cuh", "if (!v || v[0] == '\\0') return 0;"},
+        {"DS41_DECODE_STAGE_PROF", "0", kTest, {}, "src/runtime/22_init_lifecycle.cuh", "p36a::profile_enabled(std::getenv(\"DS41_DECODE_STAGE_PROF\")"},
+        {"DS41_P38A_PROF", "0", kTest, [] { return b(ds41::p38a::detail()); }},
+        {"DS41_PREFILL_ROW_SPLIT_FORCE", "0", kTest, {}, "include/ds41_prefill_superbatch.cuh", "if (e[0] != '\\0' && std::atoi(e) != 0) cfg.policy = RowSplitPolicy::kForceMinK;"},
+        {"DS41_FORCE_HOST_SLAB", "0", kTest, {}, "src/pack_vmm_loader.cpp", "!(force_host_env && std::strcmp(force_host_env, \"1\") == 0)"},
+        {"DS41_TRACE_DUMP_PATH", "0", kTest, {}, "include/ds41_res16_adapter.hpp", "std::getenv(\"DS41_TRACE_DUMP_PATH\")"},
+        {"DS41_W4_PRUNE_STATS", "0", kTest, [] { return b(ds41::routing::env_w4_prune_stats_enabled()); }},
+    };
+}
+
+int g_fail = 0;
+void fail(const std::string& what) { std::printf("FAIL: %s\n", what.c_str()); ++g_fail; }
+
+std::string slurp(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) { fail("cannot read " + path + " (run from the repository root)"); return {}; }
+    return {std::istreambuf_iterator<char>(f), {}};
+}
+
+void check_defaults(const std::vector<Row>& rows) {
+    for (const auto& r : rows) ::unsetenv(r.name);
+    std::set<std::string> seen;
+    for (const auto& r : rows) {
+        if (!seen.insert(r.name).second) fail(std::string("duplicate row ") + r.name);
+        if (r.kind == kTest && std::string(r.value) != "0") fail(std::string(r.name) + " is test only but not off");
+        if (r.kind == kOptIn && std::string(r.value) != "0") fail(std::string(r.name) + " is opt-in but not off");
+        if (r.kind == kOn && std::string(r.value) == "0") fail(std::string(r.name) + " must ship on");
+        if (r.read) {
+            const std::string got = r.read();
+            if (got != r.value) fail(std::string(r.name) + ": built-in default is " + got + ", the table says " + r.value);
+        } else if (slurp(r.file).find(r.text) == std::string::npos) {
+            fail(std::string(r.name) + ": " + r.file + " no longer contains: " + r.text);
+        }
+    }
+}
+
+// Rows `| `NAME` | `value` | kind | ...` between the two markers of docs/tuning.md.
+void check_docs(const std::vector<Row>& rows) {
+    const std::string doc = slurp("docs/tuning.md");
+    const size_t a = doc.find("<!-- shipped-defaults:begin -->"), z = doc.find("<!-- shipped-defaults:end -->");
+    if (a == std::string::npos || z == std::string::npos || z < a) return fail("docs/tuning.md has no shipped-defaults table");
+    std::istringstream in(doc.substr(a, z - a));
+    const std::regex row(R"(^\| `(DS41_[A-Z0-9_]+)` \| `([^`]+)` \| ([a-z-]+(?: only)?) \|.*)");
+    std::set<std::string> docs, code;
+    std::string line;
+    std::smatch m;
+    while (std::getline(in, line)) {
+        if (std::regex_match(line, m, row)) docs.insert(m[1].str() + " = " + m[2].str() + " (" + m[3].str() + ")");
+    }
+    for (const auto& r : rows) code.insert(std::string(r.name) + " = " + r.value + " (" + kKindName[r.kind] + ")");
+    for (const auto& s : code) if (!docs.count(s)) fail("docs/tuning.md misses: " + s);
+    for (const auto& s : docs) if (!code.count(s)) fail("only in docs/tuning.md: " + s);
+}
+
+void check_unlisted_test_switches(const std::vector<Row>& rows) {
+    // Names that match the pattern but configure a production feature or are read by tests only.
+    const std::set<std::string> not_switches = {
+        "DS41_SPEC_VERIFY_MODE", "DS41_PROFILED_BUDGET", "DS41_PROFILED_BUDGET_MAX_C",
+        "DS41_PROFILED_BUDGET_MAX_M", "DS41_PROFILED_BUDGET_TABLE", "DS41_C1_PIPE_ALLOW_DYNK",
+        "DS41_BENCH_TOKENIZER"};
+    std::set<std::string> listed;
+    for (const auto& r : rows) listed.insert(r.name);
+    const std::regex var("\"(DS41_[A-Z0-9_]+)\"");
+    const std::regex suspicious("(^|_)(TEST|DEBUG|UNSAFE|FAULT|DIGEST|SWEEP|VERIFY|SYNTHETIC|ALLOW|PROF|PROFILE|PROFILED|TRACE|DUMP|INJECT|BENCH|LOG|FORCE)(_|$)");
+    namespace fs = std::filesystem;
+    for (const char* dir : {"include", "src", "front/src"}) {
+        for (const auto& e : fs::recursive_directory_iterator(dir)) {
+            if (!e.is_regular_file()) continue;
+            const std::string text = slurp(e.path().string());
+            for (std::sregex_iterator it(text.begin(), text.end(), var), end; it != end; ++it) {
+                const std::string name = (*it)[1].str();
+                if (std::regex_search(name, suspicious) && !listed.count(name) && !not_switches.count(name)) {
+                    fail(name + " (" + e.path().string() + ") looks like a test switch: add it to the table");
+                    listed.insert(name);
+                }
+            }
+        }
+    }
+}
+
+void check_recipe(const std::vector<Row>& rows) {
+    const std::string conf = slurp("scripts/cluster.conf.example");
+    for (const auto& r : rows) {
+        const size_t at = conf.find(std::string(r.name) + "=");
+        if (at == std::string::npos) continue;
+        const std::string v = conf.substr(at + std::string(r.name).size() + 1u, 1u);
+        if (r.kind == kTest) fail(std::string("cluster.conf.example sets ") + r.name);
+        if (r.kind == kOn && v == "0") fail(std::string("cluster.conf.example switches off ") + r.name);
+    }
+}
+
+} // namespace
+
+int main() {
+    const auto rows = table();
+    check_defaults(rows);
+    check_docs(rows);
+    check_unlisted_test_switches(rows);
+    check_recipe(rows);
+    if (g_fail) return 1;
+    std::printf("PASS: test_shipped_defaults_host (%zu defaults)\n", rows.size());
+    return 0;
+}

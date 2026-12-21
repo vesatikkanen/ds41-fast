@@ -81,12 +81,35 @@ inline constexpr int32_t kBinvSmallMaxM = 1024;
 //   - M >= sp_min_m: sequence-parallel prefill (DS41_SP_MIN_M; under BINV at least 1025).
 //   - M >= pp_min_m: dual-microbatch ping-pong eligible (DS41_PREFILL_PINGPONG_MIN_M, 3584).
 // Level 2 only pairs chunks of the SAME class (see plan_cone / Provenance).
+//   - M >= kernel_min_m: the W1/W3 MoE GEMM, the MoE AllGather layout and the fused FFN norm are
+//     the ones a full chunk runs (they switch at 4,096 rows). The bound was introduced after
+//     a four-node mismatch at 4,077 rows; its cause was the Engram dedup bug (test_engram_sp_dedup_host), not a kernel. It
+//     stays until TP4 runs with a lower DS41_PREFIX_CLASS_MIN_M show that it is not needed.
+//     tests/test_prefill_thresholds_host.cpp records all thresholds.
+inline constexpr int32_t kKernelClassMinRows = 4096;
+// DS41_PREFIX_CLASS_MIN_M (debug, default unset) replaces the minimum to reproduce a mismatch on
+// purpose: a lower value gives up exactness. 0 = not set. Part of the startup agreement.
+inline int32_t class_min_override_from_env() noexcept {
+    const char* e = std::getenv("DS41_PREFIX_CLASS_MIN_M");
+    return (e && e[0] != '\0') ? std::max(1025, std::atoi(e)) : 0;
+}
 struct DispatchThresholds {
     int32_t sp_min_m = 1025;
     int32_t pp_min_m = 3584;
+    int32_t kernel_min_m = kKernelClassMinRows;
 };
 inline constexpr uint32_t dispatch_class(int64_t m, const DispatchThresholds& th) noexcept {
-    return (m > 1024 ? 1u : 0u) | (m >= th.sp_min_m ? 2u : 0u) | (m >= th.pp_min_m ? 4u : 0u);
+    return (m > 1024 ? 1u : 0u) | (m >= th.sp_min_m ? 2u : 0u) | (m >= th.pp_min_m ? 4u : 0u) |
+           (m >= th.kernel_min_m ? 8u : 0u);
+}
+
+// Smallest chunk in the class of a full chunk of `chunk` rows (for the startup log).
+inline constexpr int32_t class_min_rows(int32_t chunk, const DispatchThresholds& th) noexcept {
+    int32_t lo = kBinvSmallMaxM + 1;
+    for (const int32_t t : {th.sp_min_m, th.pp_min_m, th.kernel_min_m}) {
+        if (t <= chunk && t > lo) lo = t;
+    }
+    return lo;
 }
 
 static_assert(kEncoderCone == 2540, "encoder cone");
@@ -308,10 +331,19 @@ inline Plan plan_best(int32_t level, const Inputs& in) noexcept {
 
 // Startup-agreement capability: folded into the startup protocol revision whenever resume is
 // enabled, so a peer without (or with a different) resume protocol fails closed at boot.
-inline constexpr uint64_t kResumeProtoVersion = 3;
-inline constexpr uint64_t startup_proto_tag(int32_t level) noexcept {
-    return level <= 0 ? 0ULL
-                      : (0x5052534D00000000ULL | (kResumeProtoVersion << 8) | (static_cast<uint64_t>(level & 0xFF) << 24));
+// Version 4: CMD_ADOPT_PARKED also carries kAdoptFlagShare (DS41_PREFIX_SHARE) and truncation
+// copies a shared tail page before appending into it.
+// Version 5: a plain (consuming) CMD_ADOPT_PARKED also runs the all-rank vote, so the tag is
+// folded in whenever prefix parking is on (`park`).
+// Version 6: CMD_FORWARD bit 21 (kFwdFlagVisionClass, DS41_PREFIX_XMODAL).
+// Version 7: all-rank CMD_ADOPT_PARKED admission runs a pre-flush boundary vote before run_resume_admission.
+inline constexpr uint64_t kResumeProtoVersion = 7;
+inline constexpr uint64_t startup_proto_tag(int32_t level, bool share = false, bool park = false) noexcept {
+    return (level <= 0 && !share && !park)
+               ? 0ULL
+               : (0x5052534D00000000ULL | (kResumeProtoVersion << 8) |
+                  (static_cast<uint64_t>(level < 0 ? 0 : (level & 0xFF)) << 24) | (share ? 0x00100000ULL : 0ULL) |
+                  (park ? 0x00200000ULL : 0ULL));
 }
 
 // All-rank admission protocol for a resume (CMD_ADOPT_PARKED + kAdoptFlagResume): every rank
@@ -358,6 +390,39 @@ ResumeAdmission run_resume_admission(Apply&& apply, Vote&& vote, Reset&& reset) 
 // hdr.count = the NEW (child) slot, payload int32 {replay_start, keep_len, donor_slot}.
 // The donor stays parked and unchanged; the child references its pages [0, keep_len).
 inline constexpr uint32_t kAdoptFlagResume = 0x00010000u;
+// DS41_PREFIX_SHARE: non-consuming checkpoint adoption. hdr.flags = kAdoptFlagShare | ckpt_id,
+// hdr.count = the NEW (child) slot, payload int32 {hit_len, hit_len, donor_slot}. The child gets
+// the donor's whole pages below hit (shared), a private copy of the partial tail page and the
+// donor's checkpoint snapshot; the donor stays parked and unchanged.
+inline constexpr uint32_t kAdoptFlagShare = 0x00020000u;
+inline constexpr uint32_t kAdoptFlagMask = kAdoptFlagResume | kAdoptFlagShare;
+inline constexpr bool adopt_has_payload(uint32_t flags) noexcept { return (flags & kAdoptFlagMask) != 0u; }
+
+// DS41_PREFIX_SHARE (default 1; "0" = consuming adoption as before).
+inline bool share_enabled_from_env() noexcept {
+    const char* e = std::getenv("DS41_PREFIX_SHARE");
+    if (!e || !*e) return true;
+    return std::strcmp(e, "0") != 0;
+}
+
+// A checkpoint can be shared only from a copied (host) snapshot of exactly the hit length:
+// a resident (zero-copy) snapshot lives in the donor's own slot buffers.
+inline constexpr bool share_snapshot_eligible(bool valid, bool resident, int32_t snap_len, int32_t hit_len) noexcept {
+    return valid && !resident && hit_len > 0 && snap_len == hit_len;
+}
+
+// Admission: serve a checkpoint match by a share (DS41_PREFIX_SHARE) when no resume plan is
+// chosen; recomputed whenever the resume plan is abandoned and the checkpoint match restored.
+inline constexpr bool share_plan_wanted(bool resume_found, bool park_found, bool has_vision, bool enabled,
+                                        bool snapshot_ok, bool history_ok) noexcept {
+    return !resume_found && park_found && !has_vision && enabled && snapshot_ok && history_ok;
+}
+
+// Tokens a child holds through whole pages shared with its donor (counted once in the parked
+// budget while both are parked): all sources page-aligned below `len`.
+inline constexpr int32_t shared_prefix_tokens(int32_t len) noexcept {
+    return len <= 0 ? 0 : (len / (2 * 64)) * (2 * 64);
+}
 
 // Extra holders per physical KV page (Ds41KvPool). A page normally has exactly one holder
 // (the slot whose page table lists it). share() adds holders; release() returns true only
@@ -386,6 +451,19 @@ private:
     std::vector<uint16_t> extra_;
 };
 
+// A consuming adoption truncates the slot to `entries` compressed entries of a source and then
+// appends from there. It is safe only if no page from index floor(entries / 64) on (the page the
+// next append writes into, and every page the truncation releases) has another holder: those
+// pages are then freed or written by this slot alone, and the admission budget's credit for
+// them is real.
+inline bool pages_shared_from(const std::vector<int32_t>& table, int32_t entries, const PageShareCounts& sc) noexcept {
+    if (!sc.active() || entries < 0) return false;
+    for (size_t i = static_cast<size_t>(entries / 64); i < table.size(); ++i) {
+        if (table[i] >= 0 && sc.refs(table[i]) > 0) return true;
+    }
+    return false;
+}
+
 // Pages a child shares with its donor for keep length `len` (64 entries per page).
 inline constexpr int32_t shared_pages_for(int32_t len) noexcept {
     int32_t pages = 0;
@@ -405,6 +483,110 @@ inline constexpr int64_t prefill_cost_rows(int64_t n) noexcept {
         c += (n < w) ? n : w;
     }
     return c;
+}
+
+// ============================================================================
+// Checkpoint exactness gate.
+//
+// A checkpoint continuation prefills [hit, P) in its own chunks. Under BINV=1, a chunk of at most
+// 1,024 rows runs the small-M kernel set (no SP, no forced prefill kernels, M-dependent splits)
+// while a cold prefill computes the same rows inside a larger chunk: different bits (four nodes:
+// 20/24 small continuations diverged from DS41_PREFIX_PARK=0, every continuation > 1,024 rows
+// matched). The gate admits a checkpoint only where the level-2 resume rule holds:
+//   - exact full-prompt hit (hit == P): only a prompt-end checkpoint (ckpt 0). A finish-end ckpt 1
+//     holds decode-written rows, which a cold prefill never produces.
+//   - continuation (hit < P):
+//       * provenance: the slot's rows [0, hit) come from full-chunk-class prefill chunks
+//         (Provenance::relaxed_end >= hit), so rows in the cold chunk holding `hit` match;
+//       * the cold run's final chunk of P is in the full-chunk class (rows of the continuation
+//         and the parked rows of that chunk are computed in one class by both runs);
+//       * every continuation chunk is in the full-chunk class (>= 4,096 rows with defaults): the
+//         first chunk is sized so that no tail chunk falls below the class (returned as
+//         first_chunk; later chunks are min(rest, C) like every long prefill).
+// Anything else is redirected: the request takes a resume plan if one exists, else a cold prefill.
+// ============================================================================
+enum class CkptGate : uint8_t {
+    kAllow = 0,
+    kNotPromptEnd = 1,        // exact hit on a finish-end (decode) checkpoint
+    kProvenance = 2,          // rows below hit not all from full-class prefill chunks
+    kContinuationClass = 3,   // continuation would need a chunk outside the full-chunk class
+    kColdFinalClass = 4,      // the cold run's final chunk of P is outside the full-chunk class
+    kBadInputs = 5,
+    kImage = 6,               // an image of the prompt or the donor differs below hit (ds41_prefix_image.hpp)
+    kVisionClass = 7,         // a cold chunk below hit is a vision chunk for only one of the two prompts
+};
+
+inline const char* ckpt_gate_reason(CkptGate g) noexcept {
+    switch (g) {
+        case CkptGate::kAllow: return "allow";
+        case CkptGate::kNotPromptEnd: return "exact_hit_not_prompt_end";
+        case CkptGate::kProvenance: return "provenance_below_hit";
+        case CkptGate::kContinuationClass: return "small_continuation";
+        case CkptGate::kColdFinalClass: return "cold_final_chunk_class";
+        case CkptGate::kImage: return "image_mismatch";
+        case CkptGate::kVisionClass: return "vision_chunk_class";
+        default: return "bad_inputs";
+    }
+}
+
+struct CkptGateResult {
+    CkptGate verdict = CkptGate::kBadInputs;
+    int32_t first_chunk = 0; // rows of the first continuation chunk (0 for an exact hit)
+    bool allowed() const noexcept { return verdict == CkptGate::kAllow; }
+};
+
+// Chunk rows the engine's long-prefill lane uses after the first chunk (ds41_sched.hpp).
+inline constexpr int32_t long_lane_chunk(int32_t chunk) noexcept { return (chunk / 2) * 2; }
+
+// True if a continuation of `rows` rows starting with a `first`-row chunk keeps every chunk in
+// class `cls` (first, then min(rest, long_lane_chunk(C)) chunks).
+inline bool continuation_chunks_in_class(int32_t rows, int32_t first, int32_t chunk, uint32_t cls,
+                                         const DispatchThresholds& th) noexcept {
+    const int32_t c = long_lane_chunk(chunk);
+    if (first <= 0 || first > chunk || first > rows || c <= 0) return false;
+    if (dispatch_class(first, th) != cls) return false;
+    int32_t rest = rows - first;
+    while (rest > 0) {
+        const int32_t m = std::min(rest, c);
+        if (dispatch_class(m, th) != cls) return false;
+        rest -= m;
+    }
+    return true;
+}
+
+inline CkptGateResult checkpoint_gate(int32_t ckpt_id, int32_t hit, int32_t prompt_len, int32_t chunk,
+                                      const Provenance& prov,
+                                      const DispatchThresholds& th = DispatchThresholds{}) noexcept {
+    CkptGateResult r;
+    if (chunk <= kBinvSmallMaxM || hit <= 0 || prompt_len <= 0 || hit > prompt_len) return r;
+    if (hit == prompt_len) {
+        r.verdict = (ckpt_id == 0) ? CkptGate::kAllow : CkptGate::kNotPromptEnd;
+        return r;
+    }
+    const uint32_t cls = dispatch_class(chunk, th);
+    const int32_t cold_c = long_lane_chunk(chunk);
+    const int32_t cold_final = prompt_len - ((prompt_len - 1) / cold_c) * cold_c;
+    if (dispatch_class(cold_final, th) != cls) {
+        r.verdict = CkptGate::kColdFinalClass;
+        return r;
+    }
+    if (prov.relaxed_end < hit) {
+        r.verdict = CkptGate::kProvenance;
+        return r;
+    }
+    const int32_t rows = prompt_len - hit;
+    const int32_t c = long_lane_chunk(chunk);
+    const int32_t n = (rows + c - 1) / c;
+    const int32_t cands[2] = {rows - (n - 1) * c, (rows + n - 1) / n};
+    for (int32_t f : cands) {
+        if (continuation_chunks_in_class(rows, f, chunk, cls, th)) {
+            r.verdict = CkptGate::kAllow;
+            r.first_chunk = f;
+            return r;
+        }
+    }
+    r.verdict = CkptGate::kContinuationClass;
+    return r;
 }
 
 // Should a resume plan replace the checkpoint match (hit_len, exact)? Never against an

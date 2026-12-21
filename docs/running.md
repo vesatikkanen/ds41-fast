@@ -1,11 +1,12 @@
-# Running ds41-fast v0.7 on four DGX Sparks
+# Running ds41-fast on four DGX Sparks
 
 This guide builds the CUDA library and Rust frontend once, packs the model, and runs a single TP4 server. Only rank 0 listens for HTTP on `127.0.0.1:8199`. Ranks 1–3 run in worker mode.
 
 - **New install:** follow [From Hugging Face to the first request](#from-hugging-face-to-the-first-request).
-- **Already on v0.6.0 or v0.7.x:** follow [Upgrading from v0.6.0 or v0.7.x](#upgrading-from-v060-or-v07x).
-- **Multi-turn coding agents:** turn on [prefix caching](#multi-turn-prefix-caching).
-- **Vision or steering:** see [Opt-in features](#opt-in-features).
+- **Already on an earlier version:** follow [Upgrading from an earlier version](#upgrading-from-an-earlier-version).
+- **Want the README benchmark numbers:** use the [fast profile](#fast-profile-the-readme-numbers).
+- **Multi-turn coding agents:** [prefix caching](#multi-turn-prefix-caching) is on by default.
+- **Vision or steering:** see [Vision and opt-in features](#vision-and-opt-in-features).
 
 ## Verified NVIDIA DGX Spark stack
 
@@ -19,14 +20,20 @@ This guide builds the CUDA library and Rust frontend once, packs the model, and 
 | RDMA / RoCE | rdma-core 50.0 / ConnectX-7 200G RoCEv2 |
 | Compilers and Python | g++ 13.3.0, rustc 1.100.0, Python 3.12.3 |
 
-The default transport uses a **200G RoCE switch** for the full mesh of six rank pairs. An opt-in **switchless four-Spark ring** via `dgx-spark-networking` (`SPARKNET_DIR=...`) is supported in v0.7.4 — see the [switchless ring guide](switchless-ring.md).
+The default transport uses a **200G RoCE switch** for the full mesh of six rank pairs. An opt-in **switchless four-Spark ring** via `dgx-spark-networking` (`SPARKNET_DIR=...`) is supported since v0.7.4 — see the [switchless ring guide](switchless-ring.md).
 
-## Upgrading from v0.6.0 or v0.7.x
+<a id="upgrading-from-v060-or-v07x"></a>
 
-**No repacking is needed.** Keep your existing packs and Engram tables. Only `ds41-serve` and `libds41_fast.so` change. Deploy both together, because the frontend rejects a library with a different ABI version.
+## Upgrading from an earlier version
+
+**No repacking is needed.** Keep your existing packs and Engram tables. Only `ds41-serve` and `libds41_fast.so` change.
+
+**v0.10.0 uses startup protocol revision 18.** Upgrade all four ranks together: a cluster that mixes v0.9.0 and v0.10.0 ranks refuses to start.
+
+**Always update both files together, on all four nodes.** Nothing checks that the two match each other: an older `ds41-serve` starts with a newer library without any warning, but then lacks newer features such as the SSE keepalive and cached-token reporting. The launcher only compares each file across the four nodes.
 
 1. Stop the cluster: `scripts/cluster_4x_stop.sh --config cluster.conf`
-2. Check out v0.7.7 and run the [build step](#1-build-on-gb10) on rank 0.
+2. Check out the new release and run the [build step](#1-build-on-gb10) on rank 0 (ring users: rebuild with `SPARKNET_DIR`, see the [ring guide](switchless-ring.md#build)).
 3. Copy both files to the workers and relaunch:
 
 ```bash
@@ -36,17 +43,26 @@ done
 scripts/cluster_4x_start.sh --config cluster.conf
 ```
 
-Adding `--vision` does not change this. It binds the 266 vision tensors zero-copy from the `rank0.ds41` you already have.
+Native Vision (on by default since v0.10.1) binds the 266 vision tensors zero-copy from the `rank0.ds41` you already have; no repacking is needed. When upgrading from v0.10.0 to v0.10.1, update `scripts/cluster_4x_start.sh` and `ds41-serve` together on all four nodes (`libds41_fast.so` is unchanged).
 
 ## From Hugging Face to the first request
 
-Run the build and deployment blocks in order in one Bash session at the repository root on **rank 0**. Start with empty model and pack directories for a new revision. Use the same software stack on all four nodes. Set up noninteractive SSH from rank 0 to all four aliases, including itself. The examples use `spark-01` through `spark-04` in rank order.
+Clone the repository on **rank 0**, then run the build and deployment blocks in order in one Bash session at the repository root:
+
+```bash
+git clone https://github.com/knapcio/ds41-fast.git
+cd ds41-fast
+```
+
+Start with empty model and pack directories for a new revision. Use the same software stack on all four nodes. Set up noninteractive SSH from rank 0 to all four aliases, including itself. The examples use `spark-01` through `spark-04` in rank order.
 
 Budget about **510 GB** for 48 source shards. Allow another **600 GB** for all four packs and auxiliary tables on rank 0, plus **150 GB** on each worker for its share. These are planning allowances. Check actual disk use before distributing.
 
 ### 1. Build on GB10
 
 Install the CUDA toolkit and Rust toolchain from the table first. Install `rsync`, `curl`, `util-linux`, `rdma-core` and `ibverbs-utils` on every node. The host tests use Clang by default.
+
+This block makes the default CUDA 13.0.88 build. The README benchmark numbers also need the [CUDA 13.5.79 build](#optional-side-by-side-cuda-13579-build-ptx-9192) below and the [fast profile](#fast-profile-the-readme-numbers) in step 4.
 
 ```bash
 set -euo pipefail
@@ -56,7 +72,7 @@ sudo apt-get install -y build-essential clang libibverbs-dev python3-venv \
   rsync curl util-linux rdma-core ibverbs-utils
 python3 -m venv .venv
 source .venv/bin/activate
-python3 -m pip install huggingface_hub numpy torch safetensors tokenizers
+python3 -m pip install huggingface_hub numpy torch safetensors 'tokenizers<1'
 mkdir -p receipts "$HOME/ds41-run"
 python3 -m pip freeze > receipts/python.txt
 if [[ -e .git ]]; then git rev-parse HEAD > receipts/source-revision.txt; fi
@@ -69,6 +85,53 @@ install -m 755 front/target/release/ds41-serve "$HOME/ds41-run/"
 install -m 644 build/libds41_fast.so "$HOME/ds41-run/"
 (cd "$HOME/ds41-run" && sha256sum ds41-serve libds41_fast.so) > receipts/runtime.sha256
 ```
+
+#### Optional side-by-side CUDA 13.5.79 build (PTX 9.1/9.2)
+
+CUDA 13.0.88 (`/usr/local/cuda`) remains the supported default baseline. To enable the PTX 9.1/9.2 Blackwell quant/dequant/reduction fast paths on GB10 (`sm_121a`) while staying compatible with driver R595 (`595.91.07`), extract the `nvcc 13.5.79` toolchain side-by-side without replacing `/usr/local/cuda`.
+
+Two runtime `libcublasLt` versions are qualified: `13.1.1.3` (CUDA 13.0, `/usr/local/cuda-13.0/lib64`) and `13.11.0.59` (CUDA 13.5, from the extracted `libcublas-13-5` package below). Select one with `DS41_CUDA_LIB_DIR`. The library reads the version at startup and uses the GEMM split policy calibrated for it. The README numbers use `13.11.0.59`. Do not install `libcublas-13-5` system-wide or put the extracted 13.5 library directory onto `LD_LIBRARY_PATH`.
+
+```bash
+# Ubuntu 24.04 ARM64 builder with NVIDIA ubuntu2404/sbsa repository configured
+set -euo pipefail
+test "$(dpkg --print-architecture)" = arm64
+ROOT="$HOME/toolchains/ds41-cuda135"
+mkdir -p "$ROOT/debs" "$ROOT/root"
+(
+  cd "$ROOT/debs"
+  apt-get download \
+    cuda-nvcc-13-5=13.5.79-1 \
+    cuda-crt-13-5=13.5.79-1 \
+    libnvvm-13-5=13.5.79-1 \
+    libnvptxcompiler-13-5=13.5.79-1 \
+    cuda-cudart-13-5=13.5.76-1 \
+    cuda-cudart-dev-13-5=13.5.76-1 \
+    cuda-culibos-dev-13-5=13.5.76-1 \
+    cuda-driver-dev-13-5=13.5.76-1 \
+    cccl-13-5=13.3.5.0.6-1 \
+    cuda-cuobjdump-13-5=13.5.76-1 \
+    cuda-nvdisasm-13-5=13.5.76-1 \
+    cuda-nvtx-13-5=13.5.76-1 \
+    libcublas-13-5=13.11.0.59-1 \
+    libcublas-dev-13-5=13.11.0.59-1
+  sha256sum ./*.deb > packages.sha256
+  for pkg in ./*.deb; do dpkg-deb -x "$pkg" "$ROOT/root"; done
+)
+
+CUDA135="$ROOT/root/usr/local/cuda-13.5"
+make cuda-toolchain-check CUDA_HOME="$CUDA135" EXPECTED_NVCC="V13.5.79"
+make -B -j1 lib-cuda \
+  BUILD=build-135 \
+  CUDA_HOME="$CUDA135" \
+  NVCC_FLAGS='-std=c++17 -O3 -gencode arch=compute_121a,code=sm_121a -I. -Iinclude --ftz=false --prec-div=true --prec-sqrt=true --fmad=true -Xptxas=-v,--warn-on-spills'
+```
+
+**Switchless ring:** append `SPARKNET_DIR=/path/to/dgx-spark-networking` to that `make` line and deploy `build-135/libds41_fast.so`. A 13.5 build without it has no ring transport, and the rebuild hint in the startup error makes a CUDA 13.0 library in `build/`.
+
+**Deploy:** either install `build-135/libds41_fast.so` over `~/ds41-run/libds41_fast.so` on all four nodes, or point `DS41_LIB` in `cluster.conf` at it.
+
+The `lib-cuda` rule links `libcudart` statically (`--cudart=static`) and emits native `sm_121a` cubins with no embedded PTX so the resulting library runs directly on R595 drivers. At runtime, set `DS41_CUDA_LIB_DIR` in `cluster.conf` to the directory whose `libcublasLt.so.13` you want `dlopen` to resolve: `"$CUDA135/targets/sbsa-linux/lib"` (copied to the same path on all four nodes) for `13.11.0.59`, or `/usr/local/cuda-13.0/lib64` for `13.1.1.3`. Ensure no `libcublasLt.so.13` sits beside `libds41_fast.so`. To roll back to the CUDA 13.0 baseline, rebuild into `BUILD=build-130` with the default `CUDA_HOME=/usr/local/cuda` and redeploy `libds41_fast.so`.
 
 ### 2. Pin the checkpoint and pack all four ranks
 
@@ -122,6 +185,8 @@ done
 
 Copy the template once. Replace the documentation addresses `198.51.100.11` through `198.51.100.14` with the nodes’ RoCE addresses. Match the SSH aliases above and set `DS41_VERBS` to your device names and GID index. The engine uses the first GID index for both devices. Each rank binds its RoCE handshake listeners to its own address in `DS41_PEERS`. Rank 0 also binds the control listeners to its RoCE address.
 
+**Switchless ring:** `DS41_PEERS` takes the management-LAN addresses instead, `DS41_VERBS` stays at its default, and `DS41_SPARKNET_MAP=/abs/path/nodes.json` goes in `DS41_ENV`. See the [ring guide](switchless-ring.md#configure-and-launch).
+
 ```bash
 if [[ ! -e cluster.conf ]]; then cp scripts/cluster.conf.example cluster.conf; fi
 "${EDITOR:-vi}" cluster.conf
@@ -133,20 +198,44 @@ curl -fsS http://127.0.0.1:8199/v1/chat/completions \
   -d '{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"Say hello."}],"temperature":0,"max_tokens":64}'
 ```
 
-## Opt-in features
+#### Fast profile (the README numbers)
 
-Both features are off by default and cost nothing while off: `0 B` extra VRAM and `0` extra kernels. Turn them on at launch. They can be combined.
+The `speedbench` quick and `sparkDash` tables in the README use the [CUDA 13.5.79 build](#optional-side-by-side-cuda-13579-build-ptx-9192), runtime `libcublasLt` `13.11.0.59`, `--vision` loaded, and five opt-in settings: `DS41_KV_VMM=1`, `DS41_CONC_UNIFY=1`, `DS41_C1_TREE_COST_V2=1`, `DS41_C1_DUAL_CONF_CUTOFF=1` and `DS41_GRAPH_NODE_PRIO=0`. The fast decode and prefill flags (`DS41_C1_MOE_PDL_REDASYNC`, `DS41_DSPARK_MOE_M3_PDL`, `DS41_PF_SCRATCH`, `DS41_PREFILL_SWA_BOUNDARY_AG`, `DS41_W2_DECOUPLED_TX=2`, `DS41_PREFILL_PAIRED_32K_W1W3`, `DS41_PREFILL_28B_UNBLOCKED_C1`) are on by default since v0.10.0; set one to `0` in `DS41_ENV` to turn it off. In `cluster.conf`:
+
+```bash
+# Keep the array on one line. The last five settings are the opt-in part of the fast profile.
+DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=8192 DS41_DRIVER_BURST_CAP_US=12000 DS41_KV_VMM=1 DS41_CONC_UNIFY=1 DS41_C1_TREE_COST_V2=1 DS41_C1_DUAL_CONF_CUTOFF=1 DS41_GRAPH_NODE_PRIO=0)
+# With the CUDA 13.5.79 build, also set these two (same paths on all four nodes).
+# DS41_CUDA_LIB_DIR holds libcublasLt 13.11.0.59 or 13.1.1.3 (/usr/local/cuda-13.0/lib64).
+DS41_CUDA_LIB_DIR=/path/to/cuda-13.5/lib64
+DS41_LIB=/path/to/ds41-fast/build-135/libds41_fast.so
+# Optional: add DS41_PREFILL_SLICE_ADAPTIVE=1 so streams keep decoding during long prefills.
+# Benchmarks only: add DS41_PREFIX_PARK=0 so every prompt is cold.
+```
+
+The cluster launcher (`scripts/cluster_4x_start.sh`) enables the full fast profile automatically since v0.10.1 (override any flag with `=0` inside `DS41_ENV`):
+
+- `DS41_KV_VMM=1` maps KV memory on demand instead of at boot. With the full 1M context, about 23.5&nbsp;GiB stay free per node at boot instead of about 5.8&nbsp;GiB.
+- `DS41_CONC_UNIFY=1` tunes scheduling for 2 to 64 concurrent streams.
+- `DS41_PREFILL_SLICE_ADAPTIVE=1` lets running streams decode between the layers of a long prefill.
+- `DS41_C1_TREE_COST_V2=1`, `DS41_C1_DUAL_CONF_CUTOFF=1` and `DS41_GRAPH_NODE_PRIO=0` match the measured setup; see [tuning.md](tuning.md).
+
+The default flags also run on the CUDA 13.0 build, without the PTX 9.x kernels and without a warning, so check the build before comparing numbers. [tuning.md](tuning.md) describes each flag.
+
+## Vision and opt-in features
+
+Since **v0.10.1**, Native Vision is **on by default** (`0.00 MiB` extra weight RAM, `211.30 MiB` workspace, `0-ULP` invariance on text-only requests). Pass `--no-vision` or set `DS41_VISION=0` to disable it. GLP steering remains off by default (`0 B` extra VRAM, `0` extra kernels) and can be combined with Vision.
 
 | Feature | Launcher flag | `cluster.conf` setting | Guide |
 | :--- | :--- | :--- | :--- |
-| Native Vision | `--vision` | `DS41_VISION=1` | [vision.md](vision.md) |
+| Native Vision (default ON) | `--vision` / `--no-vision` | `DS41_VISION=1` (default) or `0` | [vision.md](vision.md) |
 | External vision pack (rarely needed) | `--vision-pack FILE` | `DS41_VISION_PACK` | [vision.md](vision.md#external-vision-pack) |
 | GLP vector file | `--glp FILE` | `DS41_GLP_FILE` | [glp.md](glp.md) |
 | GLP strength, `0.0` to `8.0` | `--glp-alpha A` | `DS41_GLP_ALPHA` | [glp.md](glp.md) |
 
 ```bash
-# Vision
-scripts/cluster_4x_start.sh --config cluster.conf --vision
+# Disable Vision (text-only)
+scripts/cluster_4x_start.sh --config cluster.conf --no-vision
 
 # Steering, starting with the alpha 0 identity control
 scripts/cluster_4x_start.sh --config cluster.conf --glp /path/to/vector.gguf --glp-alpha 0
@@ -154,7 +243,7 @@ scripts/cluster_4x_start.sh --config cluster.conf --glp /path/to/vector.gguf --g
 
 - Vision reserves a 211.30&nbsp;MiB workspace and adds 0.00&nbsp;MiB of weight RAM.
 - The GLP file must exist at the same path on all four nodes. The launcher compares its SHA-256.
-- Without `--vision`, image requests get HTTP `400`.
+- With `--no-vision` / `DS41_VISION=0`, image requests get HTTP `400`.
 - To change either feature, stop the cluster and launch again.
 
 ## Multi-turn prefix caching
@@ -174,13 +263,186 @@ Verified on four Sparks with prefix caching on and `BINV=1`:
 
 | Check | Result |
 | :--- | :--- |
-| Exactness | `0-ULP` bit-exact against `DS41_PREFIX_PARK=0` cold runs |
-| Speedup | 19.2× at 18K and 42.6× at 57.5K. With 301 new tokens, 6.3× at 20K and 16.1× at 64K ([timings](../README.md#multi-turn-prefix-caching)) |
+| Exactness | Identical output in all 242 comparisons for each of two cache settings (the defaults, and `DS41_PREFIX_SHARE=0`), with a GLP vector loaded: cancel, retry, side request, edit, resume, concurrent and random cases, and prompts at the chunk sizes of the Engram fix, under the [exactness rule](#exactness-rule). The reference is the same build with prefix caching and Engram deduplication off (`DS41_PREFIX_PARK=0`, `DS41_ENGRAM_DEDUP_P24D=0`), so every prompt is a cold prefill. Measured on a release candidate with the same prefix-cache code. Without a GLP vector: identical output in all 158 comparisons of a smaller set (no random or resume cases), against the same kind of reference. Both were measured for v0.7.9 |
+| Speedup | See the [README timings](../README.md#multi-turn-prefix-caching) and [more timings](#more-timings) |
 | `qualify` | PASS: 8/8 at T=0, 8/8 and solo=C8 at T=1.0 |
 | Needle retrieval | PASS at 118K and 460K |
 | C64 isolation | 64/64, 0 cross-leaks |
 | Free RAM per node | 5.05–6.17&nbsp;GiB |
 | RDMA counters | `packet_seq_err` `delta=0` on 16/16 |
+
+Prefix resume is the part of caching that handles a prompt which diverges from a cached one before its checkpoints, such as an edited tail of a long document or a new question after a shared document. It recomputes only the rows whose state depends on the change. `DS41_PREFIX_RESUME=1` is the conservative variant: it replays whole prefill chunks, so it is slower.
+
+### More timings
+
+Time to first token, for cases that the README table leaves out. The document case is one run, the others are the median of 3 runs. The cold runs use `DS41_PREFIX_PARK=0`.
+
+| Prompt | Cold | Cached | Speedup |
+| :--- | ---: | ---: | ---: |
+| 18K, same prompt again | 1,442&nbsp;ms | 10.2&nbsp;ms | 141.4× |
+| 20K + 282 new tokens | 1,631&nbsp;ms | 997&nbsp;ms | 1.6× |
+| 64K + 6,021 new tokens | 4,733&nbsp;ms | 651&nbsp;ms | 7.3× |
+| 17K document, new question | 1.40&nbsp;s | 0.77&nbsp;s | 1.8× |
+
+### Exactness rule
+
+A cached prefix is reused only where every recomputed row runs in the same kernel class as in a cold prefill:
+
+- **The identical prompt again** reuses the checkpoint at the end of that prompt. Nothing is recomputed.
+- **A continuation after a checkpoint** needs at least 4,096 rows in every chunk. The cold run's final chunk must be in the same class, and so must the chunks that wrote the cached rows below the hit.
+- **Anything else**, for example a short follow-up turn, goes to prefix resume (at least about 5.1K rows recomputed) or to a cold prefill. Prefix resume needs `DS41_BATCH_INVARIANT_EXACT=1` (default); with `0`, short follow-up turns are prefilled cold.
+
+Until v0.7.8, a continuation of at most 1,024 rows ran the small-batch kernels and could differ from a cold prefill.
+
+The engine logs each redirect as `prefix_gate req=... reason=...` (`exact_hit_not_prompt_end`, `provenance_below_hit`, `small_continuation`, `cold_final_chunk_class`, and with images `image_mismatch`, `vision_chunk_class`) and counts it in `ds41_prefix_gate_redirects_total{reason=...}`. For a conversation that grows in short turns this costs about 0.3–0.6 s more time to first token per turn at 30–100K context than the old checkpoint continuation.
+
+The 4,096-row minimum is a precaution. It was set after a 4,077-row continuation differed from a cold prefill on four nodes. The cause was an Engram deduplication bug that depended on the chunk size and is fixed, not one of the kernels below. The minimum stays until runs with a lower value confirm that. Kernels change at these sizes:
+
+| Chunk rows | What changes |
+| ---: | :--- |
+| 1,025 | Sequence-parallel prefill instead of the small-batch kernels (outputs differ) |
+| 4,096 | W1/W3 MoE GEMM (P24D/P43A), packed MoE AllGather, FFN norm fused into the router (P43B) |
+| 4,609 | W2 band count; end of the compact queues |
+| 7,168 | Ping-pong Mode 1 |
+| 8,192 / 8,193 | GEMM row split; ping-pong Mode 4. Above about 8,192 rows, each rank's quarter of a half batch exceeds 1,024 rows and dense GEMMs use cuBLASLt |
+| 9,729 | W2 band count |
+| 12,000 | P24D warp-specialized variant |
+| 12,288 | Asymmetric A/B split |
+| 16,384 | L2 pinning |
+
+`tests/prefill_thresholds.txt` lists every row-count comparison in the prefill sources. `test_prefill_thresholds_host` fails when one changes.
+
+### What the cache reports and where it stops
+
+- Usage: OpenAI responses report the reused prompt tokens in `usage.prompt_tokens_details.cached_tokens`; Anthropic responses move them from `input_tokens` to `cache_read_input_tokens` (`cache_creation_input_tokens` is 0). `/metrics` counts `ds41_prefix_requests_total{outcome="exact|checkpoint|resume|miss"}`, the reused and prefilled tokens, cancel parks and shared adoptions.
+- Streams send a keepalive while no token has arrived for `DS41_SSE_KEEPALIVE_SECS` (default 10, `0` = off): an Anthropic `ping` event or an SSE comment line for OpenAI clients. A long cold prefill no longer looks idle to client or proxy timeouts.
+- A cancelled request (Esc, disconnect, timeout) keeps its cached prefix (`DS41_PREFIX_CANCEL_PARK`), and a checkpoint hit no longer takes the parked conversation away from other requests (`DS41_PREFIX_SHARE`).
+- Any change at the head of the prompt is a full miss: another reasoning-effort bucket, thinking on/off, or a changed tool list (tools render into the system block). The prompt text decides the model's output, so the server does not rewrite it to improve caching.
+- Images (Native Vision, on by default): text and image requests reuse each other's prefix, up to the first image that differs. See [vision.md](vision.md#prefix-reuse-and-feature-cache).
+- The previous answer is normally prefilled again on the next turn: clients send back trimmed or re-rendered text that does not tokenize to the generated tokens, so the match ends at the previous prompt end.
+- Prefix resume (an edit before the last prompt end) reuses KV only up to the end of the last contiguous run of prefill chunks of at least 4,096 rows starting at position 0 (`resume_end=` in the `prefix_park_hit` log line). Turns smaller than that, and decode, do not extend it: KV computed in another kernel regime is not bit-identical to a cold prefill, and every later row depends on it. A long conversation that grew in small turns therefore replays most of the prompt after such an edit. Checkpoint hits (appending to the conversation) are not affected.
+
+## Prompt format
+
+Prompts are byte-identical, control tokens included, to the official DeepSeek-V4.1 encoder (`encoding/encoding.py` in the checkpoint). Some client input has no official equivalent. The server handles it as follows:
+
+| Input | What the server does |
+| :--- | :--- |
+| `developer` role | Same as `system` at that position |
+| `tool_choice: "none"` | Tools are left out. Reasoning of earlier turns is then dropped, as for any request without tools |
+| `user` message with tool results and `<system-reminder>` text only | Treated as a tool-loop continuation rather than a new user turn, so active reasoning and KV prefix continuity are preserved even when tools are omitted; blank text or any non-reminder user text still starts a new user turn |
+| `tool_choice` `required` / `any` / a named tool | One instruction line after the tool schemas; a named tool also hides the other schemas. This guides the model and is not enforced |
+| Conversation ends with an assistant message (or holds only a system message) | A new assistant turn is opened after it. To continue the message instead, set `"wo_eos": true` on it (OpenAI endpoint) |
+| OpenAI `response_format` at the top level | With `DS41_JSON_SCHEMA=0` (default): ignored on `/v1/chat/completions`, and a `text.format` other than `text` is rejected with HTTP `400` on `/v1/responses`. With `DS41_JSON_SCHEMA=1`: `json_schema` and `json_object` are enforced during decoding. The official format also takes `response_format` as a field of a system message, which is supported |
+| Anthropic `input_schema` tools | Written as an OpenAI function: `name`, `description`, `parameters`. Other tool fields are dropped |
+| Anthropic text after a `tool_use` block | All text first, then the calls |
+| Anthropic `redacted_thinking`, `is_error`, `cache_control` | Dropped |
+| Several `thinking` blocks in one message | Joined with a blank line |
+| Image in a system or assistant message | HTTP 400 |
+| Image placeholder text typed by a user | Encoded as ordinary text. The official encoder refuses it |
+| `x-anthropic-billing-header` lines | Removed, so that they do not break prefix caching |
+
+## Completions, tokenizer and request options
+
+| Endpoint or field | What it does |
+| :--- | :--- |
+| `POST /v1/completions` | OpenAI text completion of a raw `prompt` (string or token IDs), streaming and not. `n` and `best_of` must be `1` |
+| `echo: true, logprobs: 1` | Prompt scoring on `/v1/completions`: returns the log probability of every prompt token. Non-streaming, `max_tokens` `0` or `1`. A scoring request waits until running generations finish, and new requests queue behind it until it has run |
+| `POST /tokenize` | `{"prompt": "...", "add_special_tokens": false}` returns `tokens`, `count` and `max_model_len` |
+| `POST /detokenize` | `{"tokens": [...]}` returns the text as `prompt` |
+| `cache_salt` | String up to 4,096 bytes. Requests with different salts never share a cached prefix. OpenAI endpoints only |
+| `ignore_eos` | `true` keeps generating after the end-of-sequence token until `max_tokens` or a stop sequence. OpenAI endpoints only |
+
+## Numerical faults
+
+If NaN or Inf appears in a request's hidden state, logits or KV state, the engine stops that request instead of sampling from it. Other requests continue.
+
+- **OpenAI:** HTTP 500 with `error.code = "numerical_fault"`. In a stream: an `error` event and no `[DONE]`.
+- **Anthropic:** HTTP 500 or an `error` event of type `api_error` whose message starts with `numerical fault`.
+- The slot is reset on all ranks and never enters the prefix cache, so a retry starts from clean state.
+- `/metrics` counts these requests in `ds41_numerical_faults_total`. Rank 0 logs `numerical fault rank=0 req=...`.
+- Every rank logs what it saw: `numerical fault rank=R` with the slot or row and the check (`kv-latent`, `head`, `router`). Lines marked `log-only` never end a request. At startup each rank prints `fault reporting on rank=R`.
+
+KV state is checked when it is stored, not when it is read. A value that goes bad in memory afterwards (for example in the sliding window) is not reported: attention turns NaN into a large finite value, so that request gets wrong tokens. Other requests are not affected.
+
+One event can be a transient memory error. Repeated events point to a damaged pack or a failing node: stop serving, then compare the pack checksums and run hardware diagnostics.
+
+## Responses API
+
+| Endpoint | What it does |
+| :--- | :--- |
+| `POST /v1/responses` | Create a response, as JSON or as named SSE events with `"stream":true` |
+| `GET /v1/responses/{id}` | Read a stored response |
+| `DELETE /v1/responses/{id}` | Delete a stored response |
+
+```bash
+curl -fsSN http://127.0.0.1:8199/v1/responses -H 'Content-Type: application/json' -d '{
+  "input": "What is the weather in Paris?",
+  "reasoning": {"effort": "low"},
+  "tools": [{"type": "function", "name": "get_weather", "description": "Current weather",
+             "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}],
+  "stream": true
+}'
+# Send the tool result with the IDs from the response
+curl -fsS http://127.0.0.1:8199/v1/responses -H 'Content-Type: application/json' -d '{
+  "previous_response_id": "resp_...",
+  "input": [{"type": "function_call_output", "call_id": "call_...", "output": "18 C, sunny"}],
+  "tools": [{"type": "function", "name": "get_weather", "description": "Current weather",
+             "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}]
+}'
+```
+
+As in the OpenAI API, `instructions`, `tools` and `reasoning` apply to one request only. Repeat them on every turn; a change also costs the [cached prefix](#what-the-cache-reports-and-where-it-stops).
+
+### Input and output
+
+- **Input items:** messages with text and (unless `--no-vision` is set) `input_image` data URLs; `reasoning`; `function_call` and `custom_tool_call` with their `*_output` items, whose output may hold text and images. Outputs of parallel calls are put in call order. An output without a matching call is rejected.
+- **Reasoning** is the full trace, as `reasoning_text` content. The server does not write summaries. Reasoning in the history is kept in the prompt on every later turn; a client that drops `content` from the `reasoning` items it sends back loses it, while `previous_response_id` keeps it.
+- **Effort:** `none` turns thinking off; `minimal` and `low` map to 50, `medium`, `high` and `xhigh` to 75, `max` to 100. An integer from 0 to 100 also works. The default is 75.
+- **Tool calls** stream as they are generated. A call cut off by the token limit gets no `done` event, is left out of `output` and is not stored. A malformed call ends the response with `response.failed`. Run a tool only after its `response.output_item.done`.
+- **`parallel_tool_calls: false`** is enforced: generation stops after the first complete call.
+- **Usage** reports `input_tokens_details.cached_tokens` and `output_tokens_details.reasoning_tokens` (tokens up to and including `</think>`).
+- **`seed`** is accepted as an extension.
+
+### Unsupported parameters
+
+| Handling | Parameters |
+| :--- | :--- |
+| Rejected with HTTP `400` and the parameter name | `background`, `conversation`, `prompt`, `max_tool_calls`, `context_management`, `truncation: "auto"`, `text.format` other than `text`, `text.verbosity` other than `medium`, log probabilities, `service_tier` other than `auto` or `default`, hosted tools such as `web_search`, `allowed_tools`, `item_reference` and file inputs, `file_id`, and any unknown parameter |
+| No effect; listed in `ds41.ignored_parameters` | `user`, `safety_identifier`, `prompt_cache_key`, `prompt_cache_retention`, `client_metadata`, `reasoning.summary`, `include: ["reasoning.encrypted_content"]`, a tool's `strict`, image `detail` |
+| Given to the model as an instruction, not enforced; listed in `ds41.advisory_parameters` | `tool_choice` `required` or a named tool, a custom tool's grammar |
+
+The `ds41` object in every response also has the effective `reasoning_effort`. `POST /v1/responses/{id}/cancel` returns an error because there is no background mode; close the connection to cancel.
+
+### Stored history
+
+`previous_response_id` continues from any stored response, and several requests can branch from the same one. Each turn stores only its own items and shares the earlier ones, so evicting or deleting a parent does not break its descendants.
+
+An ID only finds the stored items. Every request renders and tokenizes the whole conversation under its current settings, and the engine reuses cached KV only where the token IDs match under the [exactness rule](#exactness-rule). The prompt is the same as when the client sends the whole conversation.
+
+| Variable | Default | Effect |
+| :--- | ---: | :--- |
+| `DS41_RESPONSES_STORE_MAX` | `512` | Stored responses; the least recently used goes first. `0` disables storage |
+| `DS41_RESPONSES_STORE_MIB` | `256` | Memory for stored items and responses on rank 0, shared history counted once |
+| `DS41_RESPONSES_TTL_SECS` | `3600` | Idle time before a response is dropped. `0` disables expiry |
+
+**Privacy:** the server has no authentication, and clients are not isolated from each other. Any client that can reach the port and has a response ID can read, continue or delete that conversation. IDs are 128-bit random values, so treat them as secrets and keep them out of shared logs. `store` defaults to `true`, as in the OpenAI API. Send `"store": false` to keep a single response out of the store, or set `DS41_RESPONSES_STORE_MAX=0` to turn storage off. Deleting a response leaves its items in memory while a stored descendant still uses them; delete the descendants too. The store is never written to disk and is lost on restart.
+
+### NVMe tier (optional)
+
+`DS41_NVME_KV=1` (default off, experimental) stores conversations that have been idle for a minute in one preallocated file per node. A conversation that was evicted from memory, or whose engine was restarted cleanly, is then read back instead of prefilled again.
+
+- **Privacy: token ids and KV state of conversations are written to disk, unencrypted.** The file is `rank<r>.kv`, mode 0600, in a 0700 directory. Leave the tier off if conversations must not reach the disk.
+  - **Lifetime:** a conversation is erased 7 days after its last use (`DS41_NVME_KV_TTL_HOURS`). Every restore or cache hit restarts the time. An expired conversation is never restored, also right after a start.
+  - **Size cap:** 32 GiB per node (`DS41_NVME_KV_GIB`). The least recently used conversations go first. The tier stays off if less than 64 GiB would remain free.
+  - **Erasing** overwrites the blocks with zeros in the background, at the same limited rate as storing. It also covers conversations that were evicted, replaced by a longer turn or left by a crash, within about an hour. It only happens while the engine runs: after stopping for good, or turning the tier off, use `wipe`.
+  - **Wipe now:** run `python3 scripts/nvme_kv_ctl.py wipe` on every node, with the engine running or stopped. `status` shows the number of entries, bytes, the oldest and newest last use, the TTL and what still waits to be erased, without content.
+  - An SSD may keep old cells internally after both. Use disk encryption if that matters.
+- **Exactness:** a restored conversation becomes an ordinary parked one, under the same [exactness rule](#exactness-rule). Every byte is checked against the checksum taken when it left the GPU, and all four ranks must agree; otherwise the request prefills cold.
+- **Restarts:** the file is used only by the same library, weights, GLP file and alpha, vision setting and `DS41_*` settings. Any difference empties it. A clean stop stores what is still missing; a crash loses conversations used in the last minute.
+- **Not stored:** image conversations, prompts under 8,192 tokens, and state with a [numerical fault](#numerical-faults).
+
+Settings are in [tuning.md](tuning.md).
 
 ## What to check before measuring
 
@@ -189,20 +451,21 @@ The launcher compares SHA-256 digests of the executable, library, pack manifest 
 Inspect all four logs before collecting results.
 
 ```bash
+hosts=(spark-01 spark-02 spark-03 spark-04)
 for r in 0 1 2 3; do
   ssh "${hosts[r]}" "grep -E 'attached Engram|Engram runtime ready|max_prefill_chunk|READY engine' .cache/ds41-fast-cluster/rank$r.log"
 done
 ```
 
 - Require both `attached Engram L1 ` and `attached Engram L14 ` on **each** rank. A single active table can produce a positive Engram summary. Stop on any missing attachment.
-- Check for `READY engine='ds41-fast-sm121a-v0.6-tp4'`. The v0.7.3 engine still logs this v0.6 name, so it does not mean an old build is running.
+- Check for `READY engine='ds41-fast-sm121a-v0.6-tp4'`. The current engine still logs this v0.6 name, so it does not mean an old build is running.
 - Check for `kv_tokens=20971520`, `slots=64`, `kv_packed_only=1`, `cert_int8=0ulp-on` and the intended speculative depth. Compare all four startup agreement values. The agreement record covers a subset of runtime settings.
 - Check the effective cache size and prefill chunk. Memory pressure can reduce the requested 8192 MiB cache or 16384-token prefill chunk. Record the effective settings and investigate discrepancies before using the results.
 - If startup fails, inspect the rank logs under `~/.cache/ds41-fast-cluster/` and check `MemAvailable`, pack paths, device names, GIDs and peer reachability. The launcher attempts to roll back the failed generation. Use the same config to stop any remaining ranks.
 
 ## Configuration reference
 
-Use [the example config](../scripts/cluster.conf.example) for the v0.7 release, and see [the tuning reference](tuning.md) for all built-in defaults and advanced `DS41_*` overrides. The parser accepts one assignment per line. Keep each array on a single line. Use absolute paths such as `/path/to/ds41-pack-tp4` for custom locations. The built-in paths resolve under each remote account’s home directory. Put engine options in `DS41_ENV` because exporting arbitrary variables on the launch host does not propagate them to workers.
+Use [the example config](../scripts/cluster.conf.example), and see [the tuning reference](tuning.md) for all built-in defaults and advanced `DS41_*` overrides. The parser accepts one assignment per line. Keep each array on a single line. Use absolute paths such as `/path/to/ds41-pack-tp4` for custom locations. The built-in paths resolve under each remote account’s home directory. Put engine options in `DS41_ENV` because exporting arbitrary variables on the launch host does not propagate them to workers.
 
 | Setting | Release recipe | Meaning |
 | --- | --- | --- |
@@ -220,9 +483,9 @@ Use [the example config](../scripts/cluster.conf.example) for the v0.7 release, 
 | `DS41_DSPARK_GUMBEL_1AG` | 0 | Experimental C1 Shared-Gumbel rollout. Set to 1 on all four ranks to gather 64 base logits and Markov rows per rank per depth in one collective. Active history biases, dense draft output, refiners and hybrid races use the existing path. Proposal coverage and acceptance can change. |
 | `DS41_PREFILL_CHUNK`, `DS41_PREFILL_HYBRID_16K_W1W3` | 16384, 1 | Enable the large-prompt hybrid prefill path |
 
-The four ranks process the same sequences. Count the aggregate pool once. Launching the Rust binary directly defaults to 64 slots, 2,097,152 KV tokens and port 18899. Use the launcher for this recipe. The launcher reserves the HTTP bind address and worker roles. Set Vision and GLP through the [launcher flags or settings](#opt-in-features). The launcher rejects them inside `DS41_ENV` and `DS41_EXTRA_ARGS`.
+The four ranks process the same sequences. Count the aggregate pool once. Launching the Rust binary directly defaults to 64 slots, 2,097,152 KV tokens and port 18899. Use the launcher for this recipe. The launcher reserves the HTTP bind address and worker roles. Set Vision and GLP through the [launcher flags or settings](#vision-and-opt-in-features). The launcher rejects them inside `DS41_ENV` and `DS41_EXTRA_ARGS`.
 
-Use `ibv_devinfo` to check the devices and port state. Match the GID index to the RoCEv2 interface on every node. The v0.7 engine reads the ordered `DS41_PEERS` list. The legacy `DS41_PEERS_RAIL1` list does not configure a second set of engine peers. Keep the four endpoints reachable over the fabric.
+Use `ibv_devinfo` to check the devices and port state. Match the GID index to the RoCEv2 interface on every node. The engine reads the ordered `DS41_PEERS` list. The legacy `DS41_PEERS_RAIL1` list does not configure a second set of engine peers. Keep the four endpoints reachable over the fabric.
 
 The launcher defaults to a preflight and watchdog floor of 3072 MiB available RAM. It also attempts optional memory compaction before launch. Set `DS41_PREBOOT_COMPACT=0` to skip that step.
 
@@ -231,6 +494,8 @@ The launcher defaults to a preflight and watchdog floor of 3072 MiB available RA
 Run on rank 0 with profiling disabled and no other clients. Keep the four SSH targets in the command so the suite checks RDMA counters. Use the fixed-seed harness for C1. The full suite measures C2, C4, C8, C16, C32 and C64 decode, cold prefill and long-context decode. Use `--concurrencies 32,64` to limit the concurrent decode sweep to those two levels.
 
 ```bash
+hosts=(spark-01 spark-02 spark-03 spark-04)
+mkdir -p receipts
 rdma_hosts=$(IFS=,; echo "${hosts[*]}")
 python3 tools/bench_full_suite.py --mode qualify --check-rdma-hosts "$rdma_hosts" \
   --output-json receipts/qualify.json

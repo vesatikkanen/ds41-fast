@@ -41,6 +41,7 @@
 #include "ds41_prefill_w2_reuse_policy.hpp"
 #include "ds41_prefill_compact_queues.hpp"
 #include "ds41_prefill_moe_tma.cuh"
+#include "ds41_prefill_paired_32k.hpp"
 #include "ds41_prefill_tma.cuh"
 
 #include <cstddef>
@@ -64,7 +65,7 @@ inline constexpr int kW1W3P24dMinMAuto    = 4096;
 inline constexpr int kW1W3P24dMinMForce   = 129;
 inline constexpr int kW1W3P24dWsMinMAuto  = 12000;
 inline constexpr int kP43aMinM            = 3584; // Matches the minimum ping-pong chunk size.
-inline constexpr int kP43aMaxM            = 16384;
+inline constexpr int kP43aMaxM            = 32768; // Supports paired 32K W1/W3 (<= 2432 hot tiles << 65535)
 
 struct P24dWorkItem {
     // M offsets are multiples of 96. Low two bits count additional tiles
@@ -273,6 +274,79 @@ inline bool can_use_w1w3_p24d(
     return M >= min_m;
 }
 
+#ifdef __CUDACC__
+#define DS41_W1W3_P24D_HD __host__ __device__ __forceinline__
+#else
+#define DS41_W1W3_P24D_HD inline
+#endif
+
+// Mode-1 hybrid scale row payload length in bytes: 1 bit per 32-element K block.
+DS41_W1W3_P24D_HD constexpr int mode1_payload_bytes(int k_blks) noexcept {
+    return (k_blks + 7) >> 3;
+}
+
+DS41_W1W3_P24D_HD constexpr uint32_t replicate_u8x4(uint8_t base) noexcept {
+    return static_cast<uint32_t>(base) * 0x01010101u;
+}
+
+// Expand 4 packed 1-bit deltas into 4 UE8M0 scale bytes added to replicated base.
+// Valid Mode-1 rows guarantee base + delta <= 255 (zero inter-byte carry).
+DS41_W1W3_P24D_HD constexpr uint32_t unpack_mode1_4(uint32_t base_rep, uint32_t bits4) noexcept {
+    const uint32_t delta4 = ((bits4 & 0xFu) * 0x00204081u) & 0x01010101u;
+    return base_rep + delta4;
+}
+
+// Expand 4 packed 2-bit deltas (1 byte) into 4 UE8M0 scale bytes added to replicated base.
+// Valid Mode-2 rows guarantee base + delta <= 255 (zero inter-byte carry).
+DS41_W1W3_P24D_HD constexpr uint32_t unpack_mode2_4(uint32_t base_rep, uint32_t bv8) noexcept {
+    const uint32_t bv = bv8 & 0xFFu;
+    const uint32_t d02 = (bv * 0x1001u) & 0x00030003u;
+    const uint32_t d13 = (bv * 0x00040040u) & 0x03000300u;
+    return base_rep + d02 + d13;
+}
+
+// Bounds-safe Mode-1 bitmask preload (up to 160 K-blocks = 20 payload bytes = 5 u32 words).
+// Fast path at shipped H=5120 (k_blks=160, nbytes=20) loads 5 full u32 words;
+// smaller admitted H (e.g., H=4096 -> 16 bytes, H=128 -> 1 byte) never reads past nbytes.
+template <typename LoadU8>
+DS41_W1W3_P24D_HD void preload_mode1_words(
+    const uint8_t* payload, int k_blks, uint32_t (&hw)[5], LoadU8 ld_u8
+) noexcept {
+    const int nbytes = mode1_payload_bytes(k_blks);
+    if (nbytes == 20) {
+        #pragma unroll
+        for (int j = 0; j < 5; ++j) {
+            const int off = j * 4;
+            hw[j] = static_cast<uint32_t>(ld_u8(payload + off))
+                  | (static_cast<uint32_t>(ld_u8(payload + off + 1)) << 8)
+                  | (static_cast<uint32_t>(ld_u8(payload + off + 2)) << 16)
+                  | (static_cast<uint32_t>(ld_u8(payload + off + 3)) << 24);
+        }
+        return;
+    }
+    #pragma unroll
+    for (int j = 0; j < 5; ++j) {
+        const int off = j * 4;
+        uint32_t w = 0u;
+        if (off + 3 < nbytes) {
+            w = static_cast<uint32_t>(ld_u8(payload + off))
+              | (static_cast<uint32_t>(ld_u8(payload + off + 1)) << 8)
+              | (static_cast<uint32_t>(ld_u8(payload + off + 2)) << 16)
+              | (static_cast<uint32_t>(ld_u8(payload + off + 3)) << 24);
+        } else {
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                if (off + b < nbytes) {
+                    w |= static_cast<uint32_t>(ld_u8(payload + off + b)) << (b * 8);
+                }
+            }
+        }
+        hw[j] = w;
+    }
+}
+
+#undef DS41_W1W3_P24D_HD
+
 // ============================================================================
 // 2. CUDA Device Kernels & Host Launch Wrapper (sm_121a)
 // ============================================================================
@@ -338,10 +412,11 @@ __device__ __forceinline__ void p24d_load_expand_b(
     ds41::prefill_moe_tma::p18c_expand_8fp4_to_mxf8f6f4_b(pk, b0, b1);
 }
 
-// Compact 8-register scale row decoder (supports Raw UE8M0 & Hybrid Mode-1/2/3)
+// Compact scale row decoder (supports Raw UE8M0 & Hybrid Mode-1/2/3)
 struct ScaleRowCompact {
     const uint8_t* sp_row = nullptr;
-    uint32_t meta = 0u; // bits 0..7=mode (0=raw,1=m1,2=m2,3=m3,255=oob), 8..15=base, 16=aligned16, 17=preload_m1
+    uint32_t meta = 0u;     // bits 0..7=mode (0=raw,1=m1,2=m2,3=m3,255=oob), 16=aligned16, 17=preload_m1
+    uint32_t base_rep = 0u; // hoisted replicated Mode-1/2 base byte (base * 0x01010101u)
     uint32_t hw0 = 0u, hw1 = 0u, hw2 = 0u, hw3 = 0u, hw4 = 0u;
 
     __device__ __forceinline__ static uint32_t ld_u32_ua(const uint8_t* p) {
@@ -356,36 +431,49 @@ struct ScaleRowCompact {
     ) {
         if (sc_row >= I_dim) {
             meta = 255u;
+            base_rep = 0u;
             return;
         }
         const uint32_t pm1 = (k_blks <= 160) ? (1u << 17) : 0u;
         if (o_e == nullptr) {
             sp_row = s_e + static_cast<size_t>(sc_row) * static_cast<size_t>(k_blks);
-            meta = ((reinterpret_cast<uintptr_t>(sp_row) & 15u) == 0u) ? (1u << 16) : 0u;
+            base_rep = 0u;
+            meta = (((reinterpret_cast<uintptr_t>(sp_row) & 15u) == 0u) && ((k_blks & 15) == 0))
+                ? (1u << 16) : 0u;
         } else {
             sp_row = s_e + __ldg(o_e + sc_row);
             const uint32_t md = __ldg(sp_row);
-            uint32_t b = 0u;
+            base_rep = 0u;
             if (md == 1u) {
-                b = __ldg(sp_row + 1);
+                base_rep = replicate_u8x4(__ldg(sp_row + 1));
                 if (pm1) {
-                    hw0 = ld_u32_ua(sp_row + 2);  hw1 = ld_u32_ua(sp_row + 6);
-                    hw2 = ld_u32_ua(sp_row + 10); hw3 = ld_u32_ua(sp_row + 14);
-                    hw4 = ld_u32_ua(sp_row + 18);
+                    uint32_t hw[5];
+                    preload_mode1_words(sp_row + 2, k_blks, hw, [](const uint8_t* p) { return __ldg(p); });
+                    hw0 = hw[0]; hw1 = hw[1]; hw2 = hw[2]; hw3 = hw[3]; hw4 = hw[4];
                 }
             } else if (md == 2u) {
-                b = __ldg(sp_row + 1);
+                base_rep = replicate_u8x4(__ldg(sp_row + 1));
             }
             // Hybrid raw rows include a mode byte before the scales.
             // Headerless raw tensors use the separate o_e == nullptr path.
             if (md == 0u) ++sp_row;
-            meta = md | (b << 8) | pm1;
+            meta = md | pm1;
         }
     }
 
     __device__ __forceinline__ uint32_t load(int ks) {
         const uint32_t md = meta & 0xFFu;
         if (md == 255u) return 0x7F7F7F7Fu;
+        if (md == 1u) {
+            const uint32_t bits = (meta & (1u << 17))
+                ? ((ds41::prefill_moe_tma::p18c_sel5(ks >> 3, hw0, hw1, hw2, hw3, hw4) >> ((ks & 7) * 4)) & 0xFu)
+                : ((static_cast<uint32_t>(__ldg(sp_row + 2 + (ks >> 1))) >> ((ks & 1) * 4)) & 0xFu);
+            return unpack_mode1_4(base_rep, bits);
+        }
+        if (md == 2u) {
+            const uint32_t bv = __ldg(sp_row + 2 + ks);
+            return unpack_mode2_4(base_rep, bv);
+        }
         const int kb0 = ks * 4;
         if (md == 0u) {
             if (meta & (1u << 16)) {
@@ -397,31 +485,16 @@ struct ScaleRowCompact {
                 return ds41::prefill_moe_tma::p18c_sel4(sub, hw0, hw1, hw2, hw3);
             }
             return ld_u32_ua(sp_row + kb0);
-        } else if (md == 1u) {
-            const uint32_t bits = (meta & (1u << 17))
-                ? ((ds41::prefill_moe_tma::p18c_sel5(ks >> 3, hw0, hw1, hw2, hw3, hw4) >> ((ks & 7) * 4)) & 0xFu)
-                : ((static_cast<uint32_t>(__ldg(sp_row + 2 + (ks >> 1))) >> ((ks & 1) * 4)) & 0xFu);
-            const uint32_t b = (meta >> 8) & 0xFFu;
-            return (b + (bits & 1u))
-                 | ((b + ((bits >> 1) & 1u)) << 8)
-                 | ((b + ((bits >> 2) & 1u)) << 16)
-                 | ((b + ((bits >> 3) & 1u)) << 24);
-        } else if (md == 2u) {
-            const uint32_t bv = __ldg(sp_row + 2 + ks);
-            const uint32_t b = (meta >> 8) & 0xFFu;
-            return (b + (bv & 3u))
-                 | ((b + ((bv >> 2) & 3u)) << 8)
-                 | ((b + ((bv >> 4) & 3u)) << 16)
-                 | ((b + ((bv >> 6) & 3u)) << 24);
         }
         return ld_u32_ua(sp_row + 1 + kb0);
     }
 };
 
-// Ultra-lean 3-register scale decoder for WS consumers (Mode-1 hw0..hw4 live in SMEM!)
+// Lean scale decoder for WS consumers (Mode-1 hw0..hw4 live in SMEM; base_rep hoisted!)
 struct ScaleRowSmemM1 {
     const uint8_t* sp_row = nullptr;
-    uint32_t meta = 0u; // bits 0..7=mode, 8..15=base, 17=preload_m1
+    uint32_t meta = 0u;     // bits 0..7=mode, 17=preload_m1
+    uint32_t base_rep = 0u; // hoisted replicated Mode-1/2 base byte (base * 0x01010101u)
 
     __device__ __forceinline__ static uint32_t ld_u32_ua(const uint8_t* p) {
         return static_cast<uint32_t>(__ldg(p))
@@ -435,45 +508,41 @@ struct ScaleRowSmemM1 {
     ) {
         if (sc_row >= I_dim) {
             meta = 255u;
+            base_rep = 0u;
             return;
         }
         const uint32_t pm1 = (k_blks <= 160) ? (1u << 17) : 0u;
         if (o_e == nullptr) {
             sp_row = s_e + static_cast<size_t>(sc_row) * static_cast<size_t>(k_blks);
             meta = 0u;
+            base_rep = 0u;
         } else {
             sp_row = s_e + __ldg(o_e + sc_row);
             const uint32_t md = __ldg(sp_row);
-            const uint32_t b  = (md == 1u || md == 2u) ? static_cast<uint32_t>(__ldg(sp_row + 1)) : 0u;
+            base_rep = (md == 1u || md == 2u) ? replicate_u8x4(__ldg(sp_row + 1)) : 0u;
             // Hybrid raw rows include a mode byte before the scales.
             // Headerless raw tensors use the separate o_e == nullptr path.
             if (md == 0u) ++sp_row;
-            meta = md | (b << 8) | pm1;
+            meta = md | pm1;
         }
     }
 
     __device__ __forceinline__ uint32_t load(int ks, const uint32_t* sm_hw5) const {
         const uint32_t md = meta & 0xFFu;
         if (md == 255u) return 0x7F7F7F7Fu;
-        const int kb0 = ks * 4;
-        if (md == 0u) {
-            return ld_u32_ua(sp_row + kb0);
-        } else if (md == 1u) {
+        if (md == 1u) {
             const uint32_t bits = (meta & (1u << 17))
                 ? ((sm_hw5[ks >> 3] >> ((ks & 7) * 4)) & 0xFu)
                 : ((static_cast<uint32_t>(__ldg(sp_row + 2 + (ks >> 1))) >> ((ks & 1) * 4)) & 0xFu);
-            const uint32_t b = (meta >> 8) & 0xFFu;
-            return (b + (bits & 1u))
-                 | ((b + ((bits >> 1) & 1u)) << 8)
-                 | ((b + ((bits >> 2) & 1u)) << 16)
-                 | ((b + ((bits >> 3) & 1u)) << 24);
-        } else if (md == 2u) {
+            return unpack_mode1_4(base_rep, bits);
+        }
+        if (md == 2u) {
             const uint32_t bv = __ldg(sp_row + 2 + ks);
-            const uint32_t b = (meta >> 8) & 0xFFu;
-            return (b + (bv & 3u))
-                 | ((b + ((bv >> 2) & 3u)) << 8)
-                 | ((b + ((bv >> 4) & 3u)) << 16)
-                 | ((b + ((bv >> 6) & 3u)) << 24);
+            return unpack_mode2_4(base_rep, bv);
+        }
+        const int kb0 = ks * 4;
+        if (md == 0u) {
+            return ld_u32_ua(sp_row + kb0);
         }
         return ld_u32_ua(sp_row + 1 + kb0);
     }
@@ -582,7 +651,24 @@ struct alignas(128) SmemW1W3P24dWs {
     float          sm_rw[96];
     uint32_t       sm_m1_hw1[192][5]; // 3.75 KiB: preloaded Mode-1 W1 scale bitmasks (saves 5 regs/thread!)
     uint32_t       sm_m1_hw3[192][5]; // 3.75 KiB: preloaded Mode-1 W3 scale bitmasks (saves 5 regs/thread!)
+    uint32_t       sm_ws1_ptr_lo[192]; // 0.75 KiB: pre-resolved W1 scale ptr low 32b (bank-conflict-free)
+    uint32_t       sm_ws1_ptr_hi[192]; // 0.75 KiB: pre-resolved W1 scale ptr high 32b
+    uint32_t       sm_ws3_ptr_lo[192]; // 0.75 KiB: pre-resolved W3 scale ptr low 32b
+    uint32_t       sm_ws3_ptr_hi[192]; // 0.75 KiB: pre-resolved W3 scale ptr high 32b
+    uint32_t       sm_ws1_meta[192];   // 0.75 KiB: W1 scale mode | pm1
+    uint32_t       sm_ws3_meta[192];   // 0.75 KiB: W3 scale mode | pm1
+    uint32_t       sm_ws1_base[192];   // 0.75 KiB: W1 replicated Mode-1/2 base byte
+    uint32_t       sm_ws3_base[192];   // 0.75 KiB: W3 replicated Mode-1/2 base byte
+    struct {
+        P24dWorkItem it;
+        int32_t e_start;
+        int32_t e_cnt;
+        int32_t n0;
+        int32_t n_valid;
+        int32_t e;
+    } meta; // CTA-uniform metadata: prevents prologue scalars from spilling across setmaxnreg!
 };
+static_assert(sizeof(SmemW1W3P24dWs) <= 99 * 1024, "SmemW1W3P24dWs must fit 99 KiB sm_121a SMEM");
 
 template<int Rows>
 struct alignas(128) Smem384 {
@@ -609,7 +695,7 @@ using SmemW1W3P24d384t = Smem384<96>;
 //     Warps 0..11  (384T, 2x6): Consumers @ setmaxnreg.inc(160)
 //     Warps 12..15 (128T):      Producers @ setmaxnreg.dec(32)
 // ============================================================================
-template <bool USE_GRID_CONST, bool PRIME_TMA = false>
+template <bool USE_GRID_CONST, bool PRIME_TMA = false, bool FOUR_WAY = false>
 __global__ __launch_bounds__(512, 1)
 void rt_prefill_moe_w1w3_p24d_ws_kernel(
     const __grid_constant__ CUtensorMap tmW1_all,
@@ -634,7 +720,8 @@ void rt_prefill_moe_w1w3_p24d_ws_kernel(
     const int32_t* __restrict__ d_num_work,
     const uint8_t* __restrict__ x_fp8_b,
     int ag_split_m,
-    int ag_row_stride
+    int ag_row_stride,
+    ds41::paired_32k::AgSplit4 ag4 = {}
 ) {
     constexpr int M_TILE = 96, N_TILE = 192, K_STEP = 128;
     constexpr uint32_t kTxBytes = 2u * static_cast<uint32_t>(N_TILE * (K_STEP / 2));
@@ -654,7 +741,6 @@ void rt_prefill_moe_w1w3_p24d_ws_kernel(
     const int e       = __ldg(active_experts + ei);
     const int tid     = static_cast<int>(threadIdx.x);
     const int k_blks  = H >> 5;
-    const int k_steps = H / K_STEP;
 
     if constexpr (!USE_GRID_CONST) {
         if (tid == 0) {
@@ -666,6 +752,12 @@ void rt_prefill_moe_w1w3_p24d_ws_kernel(
     extern __shared__ __align__(128) uint8_t sm_raw[];
     auto& sm = *reinterpret_cast<SmemW1W3P24dWs*>(sm_raw);
     if (tid == 0) {
+        sm.meta.it      = it;
+        sm.meta.e_start = e_start;
+        sm.meta.e_cnt   = e_cnt;
+        sm.meta.n0      = n0;
+        sm.meta.n_valid = n_valid;
+        sm.meta.e       = e;
         ds41::prefill_tma::tma_mbar_init(&sm.full_tma[0], 1u);
         ds41::prefill_tma::tma_mbar_init(&sm.full_tma[1], 1u);
         ds41::prefill_tma::tma_mbar_init(&sm.full_cp[0], 128u);
@@ -674,20 +766,29 @@ void rt_prefill_moe_w1w3_p24d_ws_kernel(
         ds41::prefill_tma::tma_mbar_init(&sm.empty_mbar[1], 384u);
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     }
-    if (tid < 384 && k_blks <= 160) {
+    if (tid < 384) {
         const bool is_s1 = (tid < N_TILE);
         const int col_loc = is_s1 ? tid : (tid - N_TILE);
         const int sc_row  = n0 + col_loc;
+        const uint8_t*  s_e = is_s1 ? w1_s_ptrs[e] : w3_s_ptrs[e];
         const uint32_t* o_e = is_s1 ? (w1_o_ptrs ? w1_o_ptrs[e] : nullptr) : (w3_o_ptrs ? w3_o_ptrs[e] : nullptr);
-        if (o_e != nullptr && sc_row < I_dim) {
-            const uint8_t* sp = (is_s1 ? w1_s_ptrs[e] : w3_s_ptrs[e]) + __ldg(o_e + sc_row);
-            if (__ldg(sp) == 1u) {
-                uint32_t* dst = is_s1 ? sm.sm_m1_hw1[col_loc] : sm.sm_m1_hw3[col_loc];
-                #pragma unroll
-                for (int j = 0; j < 5; ++j) {
-                    dst[j] = detail::ScaleRowSmemM1::ld_u32_ua(sp + 2 + j * 4);
-                }
-            }
+        detail::ScaleRowSmemM1 ws;
+        ws.init(s_e, o_e, sc_row, k_blks, I_dim);
+        const uint64_t ws_addr = reinterpret_cast<uintptr_t>(ws.sp_row);
+        if (is_s1) {
+            sm.sm_ws1_ptr_lo[col_loc] = static_cast<uint32_t>(ws_addr);
+            sm.sm_ws1_ptr_hi[col_loc] = static_cast<uint32_t>(ws_addr >> 32);
+            sm.sm_ws1_meta[col_loc]   = ws.meta;
+            sm.sm_ws1_base[col_loc]   = ws.base_rep;
+        } else {
+            sm.sm_ws3_ptr_lo[col_loc] = static_cast<uint32_t>(ws_addr);
+            sm.sm_ws3_ptr_hi[col_loc] = static_cast<uint32_t>(ws_addr >> 32);
+            sm.sm_ws3_meta[col_loc]   = ws.meta;
+            sm.sm_ws3_base[col_loc]   = ws.base_rep;
+        }
+        if (k_blks <= 160 && (ws.meta & 0xFFu) == 1u && ws.sp_row != nullptr) {
+            auto& dst = is_s1 ? sm.sm_m1_hw1[col_loc] : sm.sm_m1_hw3[col_loc];
+            preload_mode1_words(ws.sp_row + 2, k_blks, dst, [](const uint8_t* p) { return __ldg(p); });
         }
     }
     __syncthreads();
@@ -698,39 +799,50 @@ void rt_prefill_moe_w1w3_p24d_ws_kernel(
     auto drain = [&](int m_off, int m_valid, bool more) {
         asm volatile("barrier.sync 0, 512;\n" ::: "memory");
         const uint64_t ef   = detail::p24d_evict_first_pol();
-        const int pair_base = e_start + m_off;
-        const int u4_per_row = n_valid >> 4;
+        const int d_n0      = sm.meta.n0;
+        const int pair_base = sm.meta.e_start + m_off;
+        const int u4_per_row = sm.meta.n_valid >> 4;
         const int tot_u4 = m_valid * u4_per_row;
         for (int u = tid; u < tot_u4; u += 512) {
             const int mr = u / u4_per_row, c16 = u - mr * u4_per_row;
             detail::p24d_st_u4_pol(
-                reinterpret_cast<uint4*>(act_fp8 + static_cast<size_t>(pair_base + mr) * static_cast<size_t>(I_dim) + n0) + c16,
+                reinterpret_cast<uint4*>(act_fp8 + static_cast<size_t>(pair_base + mr) * static_cast<size_t>(I_dim) + d_n0) + c16,
                 reinterpret_cast<const uint4*>(sm.u.smOut + mr * N_TILE)[c16], ef);
         }
-        if (more) asm volatile("barrier.sync 0, 512;\n" ::: "memory");
+        if (more) {
+            ds41::prefill_tma::tma_fence_proxy_async_shared();
+            asm volatile("barrier.sync 0, 512;\n" ::: "memory");
+        }
     };
 
     if (tid >= 384) {
         detail::p24d_setmaxnreg_dec<32>();
+        const P24dWorkItem p_it = sm.meta.it;
+        const int p_e_start = sm.meta.e_start;
+        const int p_e_cnt   = sm.meta.e_cnt;
+        const int p_n0      = sm.meta.n0;
+        const int p_e       = sm.meta.e;
+        const int p_k_blks  = H >> 5;
+        const int p_k_steps = H / K_STEP;
         const int pt = tid - 384;
         const int n_tiles = (I_dim + N_TILE - 1) / N_TILE;
-        const uint64_t x_pol = (nt < n_tiles - 1) ? detail::p24d_evict_last_pol() : detail::p24d_evict_first_pol();
+        const uint64_t x_pol = (static_cast<int>(p_it.nt) < n_tiles - 1) ? detail::p24d_evict_last_pol() : detail::p24d_evict_first_pol();
 
         // Each stage keeps its parity across M tiles, including odd K-step counts.
         // On later tiles even the first two issues consume prior empty arrivals.
         uint32_t empty_ph = 0u;
         #pragma unroll 1
-        for (P24dMTiles tile(it, e_cnt); tile.m_off < e_cnt; tile.advance()) {
+        for (P24dMTiles tile(p_it, p_e_cnt); tile.m_off < p_e_cnt; tile.advance()) {
             const int m_off = tile.m_off;
-            const int m_valid = min(M_TILE, e_cnt - m_off);
+            const int m_valid = min(M_TILE, p_e_cnt - m_off);
             const int a_lim = m_valid * 8;
             const uint64_t w_pol = tile.evict_last()
                 ? detail::p24d_evict_last_pol() : detail::p24d_evict_first_pol();
             auto issue_weights = [&](int st, int k0) {
                 if (pt == 0) {
-                    const CUtensorMap* tm1 = USE_GRID_CONST ? &tmW1_all : (d_w1_tmaps + e);
-                    const CUtensorMap* tm3 = USE_GRID_CONST ? &tmW3_all : (d_w3_tmaps + e);
-                    const int y_base = USE_GRID_CONST ? (e * I_dim + n0) : n0;
+                    const CUtensorMap* tm1 = USE_GRID_CONST ? &tmW1_all : (d_w1_tmaps + p_e);
+                    const CUtensorMap* tm3 = USE_GRID_CONST ? &tmW3_all : (d_w3_tmaps + p_e);
+                    const int y_base = USE_GRID_CONST ? (p_e * I_dim + p_n0) : p_n0;
                     ds41::prefill_tma::tma_mbar_arrive_expect_tx(&sm.full_tma[st], kTxBytes);
                     ds41::prefill_tma::tma_load_2d_hint(&sm.u.p.smB1[st][0],      tm1, k0 >> 1, y_base,      &sm.full_tma[st], w_pol);
                     ds41::prefill_tma::tma_load_2d_hint(&sm.u.p.smB1[st][96 * 4], tm1, k0 >> 1, y_base + 96, &sm.full_tma[st], w_pol);
@@ -745,20 +857,24 @@ void rt_prefill_moe_w1w3_p24d_ws_kernel(
             const bool prime = PRIME_TMA && m_off == tile.first;
             if (prime) {
                 issue_weights(0, 0);
-                if (k_steps > 1) issue_weights(1, K_STEP);
+                if (p_k_steps > 1) issue_weights(1, K_STEP);
             }
             if (pt < M_TILE) {
-                const int32_t rid = (pt < m_valid) ? __ldg(expert_rows + e_start + m_off + pt) : -1;
-                sm.sm_rw[pt] = (pt < m_valid) ? __ldg(pair_rw + e_start + m_off + pt) : 0.0f;
+                const int32_t rid = (pt < m_valid) ? __ldg(expert_rows + p_e_start + m_off + pt) : -1;
+                sm.sm_rw[pt] = (pt < m_valid) ? __ldg(pair_rw + p_e_start + m_off + pt) : 0.0f;
                 if (rid >= 0) {
-                    if (ag_row_stride > 0) {
+                    if constexpr (FOUR_WAY) {
+                        const uint8_t* xp = ag4.resolve(rid);
+                        sm.sm_xptr[pt]   = xp;
+                        sm.sm_xscptr[pt] = xp + H;
+                    } else if (ag_row_stride > 0) {
                         const uint8_t* xp = ds41::prefill_moe_tma::split_ag_row(
                             x_fp8, x_fp8_b, rid, ag_split_m, ag_row_stride);
                         sm.sm_xptr[pt]   = xp;
                         sm.sm_xscptr[pt] = xp + H;
                     } else {
                         sm.sm_xptr[pt]   = x_fp8   + static_cast<size_t>(rid) * static_cast<size_t>(H);
-                        sm.sm_xscptr[pt] = x_scale + static_cast<size_t>(rid) * static_cast<size_t>(k_blks);
+                        sm.sm_xscptr[pt] = x_scale + static_cast<size_t>(rid) * static_cast<size_t>(p_k_blks);
                     }
                 } else {
                     sm.sm_xptr[pt]   = nullptr;
@@ -767,7 +883,7 @@ void rt_prefill_moe_w1w3_p24d_ws_kernel(
             }
             asm volatile("barrier.sync 1, 128;\n" ::: "memory");
             #pragma unroll 1
-            for (int ks = 0; ks < k_steps; ++ks) {
+            for (int ks = 0; ks < p_k_steps; ++ks) {
                 const int st = ks & 1;
                 if (ks >= 2 || m_off != tile.first) {
                     ds41::prefill_tma::tma_mbar_wait(&sm.empty_mbar[st], (empty_ph >> st) & 1u);
@@ -802,23 +918,21 @@ void rt_prefill_moe_w1w3_p24d_ws_kernel(
         }
     } else {
         detail::p24d_setmaxnreg_inc<160>();
+        const P24dWorkItem c_it = sm.meta.it;
+        const int c_e_cnt   = sm.meta.e_cnt;
+        const int c_k_steps = H / K_STEP;
+        const int warp_id = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+        const int wm = (warp_id / 6) * 48, wn = (warp_id % 6) * 32;
+        const int a_lane_r = lane & 15, a_lane_c = lane >> 4;
+        const int my_col_loc = wn + t * 8 + g;
         uint32_t full_ph = 0u;
         #pragma unroll 1
-        for (P24dMTiles tile(it, e_cnt); tile.m_off < e_cnt; tile.advance()) {
+        for (P24dMTiles tile(c_it, c_e_cnt); tile.m_off < c_e_cnt; tile.advance()) {
             const int m_off = tile.m_off;
-            const int m_valid = min(M_TILE, e_cnt - m_off);
-            const int warp_id = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
-            const int wm = (warp_id / 6) * 48, wn = (warp_id % 6) * 32;
-            const int a_lane_r = lane & 15, a_lane_c = lane >> 4;
+            const int m_valid = min(M_TILE, c_e_cnt - m_off);
             const int m_sub_act = min(3, max(0, (m_valid - wm + 15) >> 4));
-            const bool warp_active = (m_sub_act > 0) && (n0 + wn < I_dim);
+            const bool warp_active = (m_sub_act > 0) && (sm.meta.n0 + wn < I_dim);
             const bool warp_full   = (m_sub_act == 3);
-
-            const int my_col_loc = wn + t * 8 + g;
-            const int my_sc_col  = n0 + my_col_loc;
-            detail::ScaleRowSmemM1 ws1, ws3;
-            ws1.init(w1_s_ptrs[e], w1_o_ptrs ? w1_o_ptrs[e] : nullptr, my_sc_col, k_blks, I_dim);
-            ws3.init(w3_s_ptrs[e], w3_o_ptrs ? w3_o_ptrs[e] : nullptr, my_sc_col, k_blks, I_dim);
 
             float g0[3][4], g1[3][4], g2[3][4], g3[3][4];
             float u0[3][4], u1[3][4], u2[3][4], u3[3][4];
@@ -832,7 +946,7 @@ void rt_prefill_moe_w1w3_p24d_ws_kernel(
             }
 
             #pragma unroll 1
-            for (int ks = 0; ks < k_steps; ++ks) {
+            for (int ks = 0; ks < c_k_steps; ++ks) {
                 const int st = ks & 1;
                 const uint32_t ph_bit = (full_ph >> st) & 1u;
                 ds41::prefill_tma::tma_mbar_wait(&sm.full_tma[st], ph_bit);
@@ -846,6 +960,14 @@ void rt_prefill_moe_w1w3_p24d_ws_kernel(
                     const uint32_t sfa0 = sm.smSFA[st][(t & 1) ? (wm + 0  + g + 8) : (wm + 0  + g)];
                     const uint32_t sfa1 = sm.smSFA[st][(t & 1) ? (wm + 16 + g + 8) : (wm + 16 + g)];
                     const uint32_t sfa2 = sm.smSFA[st][(t & 1) ? (wm + 32 + g + 8) : (wm + 32 + g)];
+                    const auto* ws1_p = reinterpret_cast<const uint8_t*>(
+                        static_cast<uintptr_t>(sm.sm_ws1_ptr_lo[my_col_loc]) |
+                        (static_cast<uintptr_t>(sm.sm_ws1_ptr_hi[my_col_loc]) << 32));
+                    const auto* ws3_p = reinterpret_cast<const uint8_t*>(
+                        static_cast<uintptr_t>(sm.sm_ws3_ptr_lo[my_col_loc]) |
+                        (static_cast<uintptr_t>(sm.sm_ws3_ptr_hi[my_col_loc]) << 32));
+                    const detail::ScaleRowSmemM1 ws1{ws1_p, sm.sm_ws1_meta[my_col_loc], sm.sm_ws1_base[my_col_loc]};
+                    const detail::ScaleRowSmemM1 ws3{ws3_p, sm.sm_ws3_meta[my_col_loc], sm.sm_ws3_base[my_col_loc]};
                     const uint32_t s1_m = ws1.load(ks, sm.sm_m1_hw1[my_col_loc]);
                     const uint32_t s3_m = ws3.load(ks, sm.sm_m1_hw3[my_col_loc]);
                     uint32_t sfb1_pk[4], sfb3_pk[4];
@@ -901,13 +1023,14 @@ void rt_prefill_moe_w1w3_p24d_ws_kernel(
                     compute_kb(std::integral_constant<int, 2>{});
                     compute_kb(std::integral_constant<int, 3>{});
                 }
+                ds41::prefill_tma::tma_fence_proxy_async_shared();
                 detail::p24d_mbar_arrive(&sm.empty_mbar[st]);
             }
 
             asm volatile("barrier.sync 0, 512;\n" ::: "memory");
             const uint64_t ef   = detail::p24d_evict_first_pol();
-            const int pair_base = e_start + m_off;
-            const int sc_col    = (n0 + wn) >> 5;
+            const int pair_base = sm.meta.e_start + m_off;
+            const int sc_col    = (sm.meta.n0 + wn) >> 5;
             const int sc_stride = I_dim >> 5;
             auto stage_row = [&](int r, float (&v)[8], float am) {
                 am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, 1));
@@ -955,7 +1078,7 @@ void rt_prefill_moe_w1w3_p24d_ws_kernel(
 // 2D. 384T, 2x6 warps. Each warp has one, two or three 16x32 fragments.
 //     Fastest for medium batch sizes M = 4096..11999 on GB10 sm_121a.
 // ============================================================================
-template <bool USE_GRID_CONST, int M_TILE = 96>
+template <bool USE_GRID_CONST, int M_TILE = 96, bool FOUR_WAY = false>
 __global__ __launch_bounds__(384, 1)
 void rt_prefill_moe_w1w3_p24d_384t_kernel(
     const __grid_constant__ CUtensorMap tmW1_all,
@@ -980,7 +1103,8 @@ void rt_prefill_moe_w1w3_p24d_384t_kernel(
     const int32_t* __restrict__ d_num_work,
     const uint8_t* __restrict__ x_fp8_b,
     int ag_split_m,
-    int ag_row_stride
+    int ag_row_stride,
+    ds41::paired_32k::AgSplit4 ag4 = {}
 ) {
     static_assert(M_TILE == 32 || M_TILE == 64 || M_TILE == 96);
     constexpr int M_SUB = M_TILE / 32;
@@ -1027,7 +1151,11 @@ void rt_prefill_moe_w1w3_p24d_384t_kernel(
             const int32_t rid = (tid < m_valid) ? __ldg(expert_rows + e_start + m_off + tid) : -1;
             sm.sm_rw[tid] = (tid < m_valid) ? __ldg(pair_rw + e_start + m_off + tid) : 0.0f;
             if (rid >= 0) {
-                if (ag_row_stride > 0) {
+                if constexpr (FOUR_WAY) {
+                    const uint8_t* xp = ag4.resolve(rid);
+                    sm.sm_xptr[tid]   = xp;
+                    sm.sm_xscptr[tid] = xp + H;
+                } else if (ag_row_stride > 0) {
                     const uint8_t* xp = ds41::prefill_moe_tma::split_ag_row(
                         x_fp8, x_fp8_b, rid, ag_split_m, ag_row_stride);
                     sm.sm_xptr[tid]   = xp;
@@ -1090,12 +1218,16 @@ void rt_prefill_moe_w1w3_p24d_384t_kernel(
             ds41::prefill_moe_tma::p18c_cp_async_commit();
             if (tid < M_TILE) {
                 if (xsc) {
-                    const int sub = ks & 3;
-                    if (sub == 0) {
-                        const uint4 v = __ldg(reinterpret_cast<const uint4*>(xsc + kb0));
-                        xb0 = v.x; xb1 = v.y; xb2 = v.z; xb3 = v.w;
+                    if ((k_blks & 15) == 0 && (reinterpret_cast<uintptr_t>(xsc) & 15u) == 0u) {
+                        const int sub = ks & 3;
+                        if (sub == 0) {
+                            const uint4 v = __ldg(reinterpret_cast<const uint4*>(xsc + kb0));
+                            xb0 = v.x; xb1 = v.y; xb2 = v.z; xb3 = v.w;
+                        }
+                        sm.smSFA[st][tid] = ds41::prefill_moe_tma::p18c_sel4(sub, xb0, xb1, xb2, xb3);
+                    } else {
+                        sm.smSFA[st][tid] = __ldg(reinterpret_cast<const uint32_t*>(xsc + kb0));
                     }
-                    sm.smSFA[st][tid] = ds41::prefill_moe_tma::p18c_sel4(sub, xb0, xb1, xb2, xb3);
                 } else {
                     sm.smSFA[st][tid] = 0x7F7F7F7Fu;
                 }
@@ -1203,6 +1335,7 @@ void rt_prefill_moe_w1w3_p24d_384t_kernel(
                 ds41::prefill_moe_tma::p18c_cp_async_wait0();
                 ds41::prefill_tma::tma_mbar_wait(&sm.mbar[1], ph1);
                 ph1 ^= 1u;
+                ds41::prefill_tma::tma_fence_proxy_async_shared();
                 __syncthreads();
                 if (ks + 2 < k_steps) issue_stage(std::integral_constant<int, 0>{}, ks + 2);
                 compute_st(std::integral_constant<int, 1>{});
@@ -1210,6 +1343,7 @@ void rt_prefill_moe_w1w3_p24d_384t_kernel(
                     ds41::prefill_moe_tma::p18c_cp_async_wait0();
                     ds41::prefill_tma::tma_mbar_wait(&sm.mbar[0], ph0);
                     ph0 ^= 1u;
+                    ds41::prefill_tma::tma_fence_proxy_async_shared();
                     __syncthreads();
                 }
             }
@@ -1265,7 +1399,10 @@ void rt_prefill_moe_w1w3_p24d_384t_kernel(
                 reinterpret_cast<uint4*>(act_fp8 + static_cast<size_t>(pair_base + mr) * static_cast<size_t>(I_dim) + n0) + c16,
                 reinterpret_cast<const uint4*>(sm.u.smOut + mr * N_TILE)[c16], ef);
         }
-        if (tile.has_next()) __syncthreads(); // smOut aliases the next tile's staging buffers.
+        if (tile.has_next()) {
+            ds41::prefill_tma::tma_fence_proxy_async_shared();
+            __syncthreads(); // smOut aliases the next tile's staging buffers.
+        }
     }
 }
 
@@ -1281,11 +1418,21 @@ inline void init_prefill_w1w3_p24d_kernel_attributes() noexcept {
     (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_ws_kernel<true, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemWs);
     (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_384t_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem384t);
     (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_384t_kernel<true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem384t);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_ws_kernel<false, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemWs);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_ws_kernel<true,  false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemWs);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_ws_kernel<false, true,  true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemWs);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_ws_kernel<true,  true,  true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemWs);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_384t_kernel<false, 96, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem384t);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_384t_kernel<true,  96, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem384t);
     auto init_small = [](auto rows) {
         constexpr int R = decltype(rows)::value;
         (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_384t_kernel<true, R>,
             cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(Smem384<R>));
         (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_384t_kernel<false, R>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(Smem384<R>));
+        (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_384t_kernel<true, R, true>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(Smem384<R>));
+        (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_384t_kernel<false, R, true>,
             cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(Smem384<R>));
     };
     init_small(std::integral_constant<int, 32>{});
@@ -1409,6 +1556,125 @@ inline void launch_prefill_moe_w1w3_p24d(
                 x_fp8_b, ag_split_m, ag_row_stride);
         }
     }
+}
+
+inline cudaError_t launch_prefill_moe_w1w3_p24d_4way(
+    const ds41::paired_32k::AgSplit4& ag4,
+    const int32_t* expert_rows,
+    const float*   pair_rw,
+    const int32_t* expert_offs,
+    const int32_t* active_experts,
+    const int32_t* d_num_active,
+    void*          d_work_items_buf,
+    int32_t*       d_num_work,
+    int            work_cap,
+    int            M,
+    const void*    d_w1_tmaps,
+    const uint8_t* const* w1_s_ptrs,
+    const uint32_t* const* w1_o_ptrs,
+    const void*    d_w3_tmaps,
+    const uint8_t* const* w3_s_ptrs,
+    const uint32_t* const* w3_o_ptrs,
+    const uint8_t (&w1_stack_tmap_bytes)[128],
+    const uint8_t (&w3_stack_tmap_bytes)[128],
+    bool           w1w3_stack_valid,
+    uint8_t*       act_fp8,
+    uint8_t*       act_scale,
+    int            H,
+    int            I_rank,
+    cudaStream_t   stream,
+    int            ws_mode_override = -2,
+    bool           work_ready = true,
+    bool           request_sized = false,
+    bool           prime_tma = false,
+    bool           request_p43a = env_w1w3_p43a()
+) noexcept {
+    const int n_tiles = compute_n_tiles_192(I_rank);
+    const int group = env_w1w3_p24d_grp();
+    const bool reuse = env_p24d_mtile_reuse();
+    const bool sized = use_sized_queues(M, I_rank, work_cap, reuse, request_sized);
+    const bool p43a = request_p43a && use_p43a(M, H, I_rank, reuse, group, -1);
+    const int limit = reuse ? ds41::kNumRoutedExperts * n_tiles
+                            : compute_max_work_items(M, I_rank, ds41::kNumRoutedExperts, group);
+    const int max_work = !sized ? (limit < work_cap ? limit : work_cap)
+                         : p43a ? p43a_sized_blocks(M, limit)
+                                : p41h::sized_main_blocks(M, n_tiles, limit);
+    auto* witems = static_cast<P24dWorkItem*>(d_work_items_buf);
+    cudaError_t lerr = cudaSuccess;
+    if (!work_ready) {
+        rt_p24d_build_work_96_kernel<<<1, ds41::kNumRoutedExperts, 0, stream>>>(
+            expert_offs, d_num_active, n_tiles, sized ? work_cap : max_work, reuse, witems, d_num_work,
+            sized, -1, nullptr, nullptr, nullptr, group, p43a);
+        if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
+    }
+
+    const bool use_stack = w1w3_stack_valid && ((I_rank % 96) == 0);
+    CUtensorMap tm1{}, tm3{};
+    if (use_stack) {
+        std::memcpy(&tm1, w1_stack_tmap_bytes, sizeof(CUtensorMap));
+        std::memcpy(&tm3, w3_stack_tmap_bytes, sizeof(CUtensorMap));
+    }
+    const auto* tm1_dev = static_cast<const CUtensorMap*>(d_w1_tmaps);
+    const auto* tm3_dev = static_cast<const CUtensorMap*>(d_w3_tmaps);
+
+    if (sized) {
+        auto launch_tail = [&](auto rows, auto stack) -> cudaError_t {
+            constexpr int R = decltype(rows)::value;
+            const int stride = p37b::tail_stride(n_tiles);
+            const int blocks = p37b::ced_grid_blocks(M, n_tiles, R, -1, stride - 1);
+            if (!blocks) return cudaSuccess;
+            const auto* base = witems + work_cap - (R / 32) * stride;
+            rt_prefill_moe_w1w3_p24d_384t_kernel<decltype(stack)::value, R, true>
+                <<<blocks, 384, sizeof(Smem384<R>), stream>>>(
+                    tm1, tm3, ag4.ptr[0], ag4.ptr[0] + H, expert_rows, pair_rw, expert_offs, active_experts,
+                    tm1_dev, w1_s_ptrs, w1_o_ptrs, tm3_dev, w3_s_ptrs, w3_o_ptrs,
+                    act_fp8, act_scale, H, I_rank, base + 1, &base->m_off,
+                    ag4.ptr[1], ag4.off[0], ag4.stride, ag4);
+            return cudaGetLastError();
+        };
+        auto tails = [&](auto stack) -> cudaError_t {
+            cudaError_t terr = launch_tail(std::integral_constant<int, 32>{}, stack);
+            if (terr != cudaSuccess) return terr;
+            return launch_tail(std::integral_constant<int, 64>{}, stack);
+        };
+        lerr = use_stack ? tails(std::true_type{}) : tails(std::false_type{});
+        if (lerr != cudaSuccess) return lerr;
+    }
+    const int ws_mode = (ws_mode_override == -2) ? env_w1w3_p24d_ws_mode() : ws_mode_override;
+    const bool use_ws = should_use_ws_variant(M, ws_mode);
+    if (use_ws) {
+        constexpr size_t kSmem = sizeof(SmemW1W3P24dWs);
+        auto launch_ws = [&](auto stack, auto prime) {
+            rt_prefill_moe_w1w3_p24d_ws_kernel<decltype(stack)::value, decltype(prime)::value, true>
+                <<<max_work, 512, kSmem, stream>>>(
+                    tm1, tm3, ag4.ptr[0], ag4.ptr[0] + H, expert_rows, pair_rw, expert_offs, active_experts,
+                    tm1_dev, w1_s_ptrs, w1_o_ptrs, tm3_dev, w3_s_ptrs, w3_o_ptrs,
+                    act_fp8, act_scale, H, I_rank, witems, d_num_work,
+                    ag4.ptr[1], ag4.off[0], ag4.stride, ag4);
+        };
+        auto dispatch = [&](auto stack) {
+            if (prime_tma && !reuse) launch_ws(stack, std::true_type{});
+            else launch_ws(stack, std::false_type{});
+        };
+        if (use_stack) dispatch(std::true_type{});
+        else dispatch(std::false_type{});
+    } else {
+        constexpr size_t kSmem = sizeof(SmemW1W3P24d384t);
+        if (use_stack) {
+            rt_prefill_moe_w1w3_p24d_384t_kernel<true, 96, true><<<max_work, 384, kSmem, stream>>>(
+                tm1, tm3, ag4.ptr[0], ag4.ptr[0] + H, expert_rows, pair_rw, expert_offs, active_experts,
+                tm1_dev, w1_s_ptrs, w1_o_ptrs, tm3_dev, w3_s_ptrs, w3_o_ptrs,
+                act_fp8, act_scale, H, I_rank, witems, d_num_work,
+                ag4.ptr[1], ag4.off[0], ag4.stride, ag4);
+        } else {
+            rt_prefill_moe_w1w3_p24d_384t_kernel<false, 96, true><<<max_work, 384, kSmem, stream>>>(
+                tm1, tm3, ag4.ptr[0], ag4.ptr[0] + H, expert_rows, pair_rw, expert_offs, active_experts,
+                tm1_dev, w1_s_ptrs, w1_o_ptrs, tm3_dev, w3_s_ptrs, w3_o_ptrs,
+                act_fp8, act_scale, H, I_rank, witems, d_num_work,
+                ag4.ptr[1], ag4.off[0], ag4.stride, ag4);
+        }
+    }
+    return cudaGetLastError();
 }
 
 #endif // __CUDACC__

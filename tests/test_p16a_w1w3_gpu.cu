@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_p16a_w1w3_gpu.cu — Pass 16A Moonshot-3 GB10 (sm_121a)
+// tests/test_p16a_w1w3_gpu.cu — Prefill MoE W1W3 GB10 (sm_121a)
 //   0-ULP Bit-Exact Verifier & Cold-L2 Silicon Benchmark Harness
 //
 // Verifies:
@@ -24,6 +24,7 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_cuda_primitives.cuh"
 #include "ds41_pack.h"
 
 #include <cuda_bf16.h>

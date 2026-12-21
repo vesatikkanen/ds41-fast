@@ -6,6 +6,9 @@
 // Design:
 //   - 0.00 ms overhead when `DS41_PP_PROFILE` is unset or `0` (not even a
 //     single cudaEvent is allocated or recorded).
+//   - `3` adds one timeline line per layer: every span as stage@start+duration, in us from
+//     the first span, with `c:` marking comm-stream spans. Gaps between spans are the
+//     unaccounted time.
 //   - When `DS41_PP_PROFILE=1` (summary) or `2` (summary + per-layer):
 //     records non-blocking `cudaEventRecord` pairs on `stream_` and
 //     `comm_stream_` with ZERO mid-loop `cudaStreamSynchronize`, preserving
@@ -133,6 +136,7 @@ struct GateTelemetry {
     int packed_layers = 0;
     int staged_p24a_layers = 0;
     int resw2_layers = 0;
+    int w2_one_fence_bands = 0; // split W2 launches on one-fence P24A
     int  p24d_layers         = 0;
     int  p24a_layers         = 0;
     int  p24a_fused_layers   = 0;
@@ -142,6 +146,7 @@ struct GateTelemetry {
     bool wob_c4_used        = false;
     int  wob_p2_mode        = -1;
     int  cqsp64_layers      = 0;
+    int  swa_boundary_ag_calls = 0;
     int  strided_idx_calls  = 0;
     int  fallback_w2_calls  = 0;
 };
@@ -241,7 +246,7 @@ public:
             "cqsp64=%d/%d p16a_w1w3=%d dmr_en=%d dmr_used=%d (bands=%d sub=%d smres=%d disc=%d fb=%d) "
             "p24d_layers=%d p24a_layers=%d p24a_fused=%d m1_p16b=%d "
             "m1_direct=%s cap_bytes=%zu staged_p24a=%d packed=%d p24d_scan=%d p24d_ws=%d p24d_stack=%d "
-            "skip_h4b=%d dir_ag=%d phys_cache=%d wob_c4=%d(p2=%d) sidx=%d p24d_sized=%d split_scan=%d resw2_layers=%d\n",
+            "skip_h4b=%d dir_ag=%d phys_cache=%d wob_c4=%d(p2=%d) sidx=%d swa_bnd=%d p24d_sized=%d split_scan=%d resw2_layers=%d w2_one_fence_bands=%d\n",
             g.rank, g.start_layer, g.end_layer - 1, n_layers, g.M, g.Ma, g.Mb,
             g.mode_id, int(g.is_mode2), int(g.is_hybrid_16k),
             g.cqsp64_layers, n_layers, int(g.p16a_w1w3_used),
@@ -251,8 +256,9 @@ public:
             g.m1_direct, g.m1_cap, g.staged_p24a_layers, g.packed_layers, g.p24d_scan_layers,
             g.p24d_ws_layers, g.p24d_stack_layers,
             int(g.use_skip_h4b), int(g.use_direct_moe_ag), int(g.cqsp64_phys_cache),
-            int(g.wob_c4_used), g.wob_p2_mode, g.strided_idx_calls,
-            g.p24d_sized_layers, g.split_scan_layers, g.resw2_layers);
+            int(g.wob_c4_used), g.wob_p2_mode, g.strided_idx_calls, g.swa_boundary_ag_calls,
+            g.p24d_sized_layers, g.split_scan_layers, g.resw2_layers,
+            g.w2_one_fence_bands);
         std::fprintf(stderr,
             "[ds41_pp_xray] TOTAL wall=%.2f ms (%.3f ms/L, %.0f tok/s) | "
             "compute_sum=%.2f ms (%.3f ms/L) | exposed_wait=%.2f ms (%.3f ms/L) | unaccounted=%.2f ms (%.3f ms/L)\n",
@@ -294,6 +300,20 @@ public:
                         a[static_cast<size_t>(Stage::kW2Staged)] + a[static_cast<size_t>(Stage::kW2Codec)],
                     wt,
                     a[static_cast<size_t>(Stage::kCommW2Rs)]);
+            }
+        }
+        if (level_ >= 3) {
+            for (int li = 0; li < n_layers; ++li) {
+                std::fprintf(stderr, "[ds41_pp_tl] rank=%d M=%d L=%d", g.rank, g.M, g.start_layer + li);
+                for (const Span& sp : spans_) {
+                    if (sp.layer != g.start_layer + li) continue;
+                    float at = 0.0f, dur = 0.0f;
+                    if (cudaEventElapsedTime(&at, spans_[0].ev0, sp.ev0) != cudaSuccess ||
+                        cudaEventElapsedTime(&dur, sp.ev0, sp.ev1) != cudaSuccess) continue;
+                    std::fprintf(stderr, " %s%s@%.0f+%.0f", sp.stage >= Stage::kCommKvAg ? "c:" : "",
+                                 stage_name(sp.stage), at * 1000.0f, dur * 1000.0f);
+                }
+                std::fprintf(stderr, "\n");
             }
         }
         std::fflush(stderr);

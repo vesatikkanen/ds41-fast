@@ -27,6 +27,7 @@
 // ============================================================================
 
 #include "ds41_router_l2_prefetch.hpp"
+#include "ds41_l2pf_windows.hpp"
 
 #if defined(__CUDACC__)
 
@@ -52,6 +53,15 @@ __device__ __forceinline__ void p20b_prefetch_l2_evict_last(const void* ptr) {
 #endif
 }
 
+// DS41_L2PF_WINDOWS bit 4: the same hint at normal priority (the ring-wait prefetch uses this one).
+__device__ __forceinline__ void p20b_prefetch_l2_evict_normal(const void* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("prefetch.global.L2::evict_normal [%0];" :: "l"(ptr));
+#else
+    (void)ptr;
+#endif
+}
+
 template <int THREADS = 128>
 __global__ __launch_bounds__(THREADS, 4)
 void p20b_attn_window_l2pf_kernel(
@@ -60,7 +70,8 @@ void p20b_attn_window_l2pf_kernel(
     const uint8_t* __restrict__ ptr1,
     size_t bytes1,
     uint32_t pace_ns,
-    bool bulk0, bool bulk1
+    bool bulk0, bool bulk1,
+    bool evict_normal = false
 ) {
     const size_t tid        = static_cast<size_t>(blockIdx.x) * THREADS + static_cast<size_t>(threadIdx.x);
     const size_t grid_lines = static_cast<size_t>(gridDim.x)  * THREADS;
@@ -76,10 +87,16 @@ void p20b_attn_window_l2pf_kernel(
             for (size_t i = start; i < span.chunk_count(); i += grid_lines) {
                 const uint32_t bytes = span.chunk_bytes(i);
                 const auto* src = base + span.offset + i * kZ2bBulkChunkBytes;
-                uint64_t policy;
-                asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
-                asm volatile("cp.async.bulk.prefetch.L2.global.L2::cache_hint [%0], %1, %2;"
-                             :: "l"(src), "r"(bytes), "l"(policy));
+                if (!z2b_bulk_chunk_ok(reinterpret_cast<uintptr_t>(src), bytes)) continue;  // never true
+                if (evict_normal) {
+                    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;"
+                                 :: "l"(src), "r"(bytes) : "memory");
+                } else {
+                    uint64_t policy;
+                    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
+                    asm volatile("cp.async.bulk.prefetch.L2.global.L2::cache_hint [%0], %1, %2;"
+                                 :: "l"(src), "r"(bytes), "l"(policy));
+                }
             }
             return;
         }
@@ -88,7 +105,8 @@ void p20b_attn_window_l2pf_kernel(
 #endif
         const size_t n_lines = 1u + ((nbytes - 1u) >> 7);
         for (size_t line = tid; line < n_lines; line += grid_lines) {
-            p20b_prefetch_l2_evict_last(base + (line << 7));
+            if (evict_normal) p20b_prefetch_l2_evict_normal(base + (line << 7));
+            else              p20b_prefetch_l2_evict_last(base + (line << 7));
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
             if (pace_ns > 0u && line + grid_lines < n_lines) {
                 __nanosleep(pace_ns);
@@ -108,13 +126,14 @@ inline void launch_attn_window_l2pf(
     int n_ctas,
     uint32_t pace_ns,
     cudaStream_t stream,
-    bool bulk = env_z2b_bulk_l2_prefetch()
+    bool bulk = env_z2b_bulk_l2_prefetch(),
+    bool evict_normal = false
 ) noexcept {
     if (!plan.valid()) return;
     const int ctas = (n_ctas < 1) ? 1 : ((n_ctas > 8) ? 8 : n_ctas);
     p20b_attn_window_l2pf_kernel<128><<<static_cast<unsigned int>(ctas), 128, 0, stream>>>(
         plan.ptr0, plan.bytes0, plan.ptr1, plan.bytes1, pace_ns,
-        bulk && plan.woa_is_z2b, bulk && plan.wob_is_z2b);
+        bulk && plan.woa_is_z2b, bulk && plan.wob_is_z2b, evict_normal);
 }
 
 // ============================================================================
@@ -611,7 +630,6 @@ __device__ __forceinline__ void p20d_run_topk6_csr_from_surv(
                         lb = ob; lr = or_; le = oe;
                     }
                 }
-                if (le >= kCertRouterExperts) { le = k; lr = 0.0f; }
                 if (my_ce == le) avail = false;
                 if (lane == k) { my_id = le; my_r = lr; }
             }
@@ -621,13 +639,14 @@ __device__ __forceinline__ void p20d_run_topk6_csr_from_surv(
                 denom += static_cast<double>(__shfl_sync(0xFFFFFFFFu, my_r, k));
             }
             if (lane < kCertRouterTopK) {
+                const bool invalid = ds41::router_guard::repair_lanes(my_id, denom, lane, m);
                 int rank = 0;
                 #pragma unroll
                 for (int j = 0; j < kCertRouterTopK; ++j) {
                     const int32_t oid = __shfl_sync(0x3Fu, my_id, j);
                     if (oid < my_id || (oid == my_id && j < lane)) ++rank;
                 }
-                const float w = static_cast<float>(
+                const float w = invalid ? 0.0f : static_cast<float>(
                     (static_cast<double>(my_r) / denom) * static_cast<double>(kCertRouterScaleFactor));
                 const int p = m * kCertRouterTopK + rank;
                 out_ids[p]     = my_id;
@@ -724,10 +743,7 @@ __device__ __forceinline__ void p20d_run_topk6_csr_from_surv(
                     lb = ob; lr = or_; le = oe;
                 }
             }
-            if (le >= kCertRouterExperts) {
-                le = k;
-                lr = 0.0f;
-            } else if ((le & 31) == lane) {
+            if (le < kCertRouterExperts && (le & 31) == lane) {
                 used_mask |= (1u << (le >> 5));
             }
             if (lane == k) {
@@ -742,13 +758,14 @@ __device__ __forceinline__ void p20d_run_topk6_csr_from_surv(
             denom += static_cast<double>(__shfl_sync(0xFFFFFFFFu, my_r, k));
         }
         if (lane < kCertRouterTopK) {
+            const bool invalid = ds41::router_guard::repair_lanes(my_id, denom, lane, m);
             int rank = 0;
             #pragma unroll
             for (int j = 0; j < kCertRouterTopK; ++j) {
                 const int32_t oid = __shfl_sync(0x3Fu, my_id, j);
                 if (oid < my_id || (oid == my_id && j < lane)) ++rank;
             }
-            const float w = static_cast<float>(
+            const float w = invalid ? 0.0f : static_cast<float>(
                 (static_cast<double>(my_r) / denom) * static_cast<double>(kCertRouterScaleFactor));
             const int p = m * kCertRouterTopK + rank;
             out_ids[p]     = my_id;

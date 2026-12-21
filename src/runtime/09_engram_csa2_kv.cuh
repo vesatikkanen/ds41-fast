@@ -2,44 +2,75 @@
 #ifndef DS41_TP4_RUNTIME_TU
 #error "src/runtime/09_engram_csa2_kv.cuh must only be included from src/ds41_tp4_runtime.cu"
 #endif
-// ============================================================================
-// 5. Engram Conditional Memory Gate & Residual Injection (L=1 and L=14)
-//    Matches golden_teacher_1214.py:1265-1277 bit-for-bit!
-// ============================================================================
-__global__ void rt_engram_gate_add_kernel(
-    __nv_bfloat16* __restrict__ h4,             // [M, 4, H] in-place updated
-    const __nv_bfloat16* __restrict__ kv_25600, // [M_kv, 25600] = [key(4*5120), value(5120)]
-    const void* __restrict__ q_weight,
-    uint32_t q_dtype, bool q_is_4stream,
-    const void* __restrict__ k_weight,
-    uint32_t k_dtype, bool k_is_4stream,
-    int M, int H, float eps,
-    const int32_t* __restrict__ kv_row_map = nullptr, // Pass 24D: optional [M] -> row in kv_25600
-    const uint8_t* __restrict__ row_image_mask = nullptr // v0.7 VL: 1 => gate 0 (skip Engram residual)
+#include "ds41_engram_gate.cuh"
+
+// Same result bits as rt_engram_gate_add_kernel. BF16 gate weights only (the launcher checks).
+//   - hv*kv and qw*kw have at most 16 significant bits, so they are exact in FP32 inside the
+//     exponent window checked below, and hv*(qw*kw)*kv is exact in FP64 either way. Each sum
+//     therefore takes the identical single rounding per element, in the identical order:
+//     thread t adds elements t, t+256, ... and the shared tree folds 256 partials as before.
+//   - 3 FP64 operations per element instead of 10; rows move through shared memory as uint4.
+__global__ void rt_engram_gate_add_prefill_kernel(
+    __nv_bfloat16* __restrict__ h4,
+    const __nv_bfloat16* __restrict__ kv_25600,
+    const __nv_bfloat16* __restrict__ q_weight, bool q_is_4stream,
+    const __nv_bfloat16* __restrict__ k_weight, bool k_is_4stream,
+    int M, float eps,
+    const int32_t* __restrict__ kv_row_map = nullptr,
+    const uint8_t* __restrict__ row_image_mask = nullptr
 ) {
-    // Grid: (4 streams, M), Block: 256
-    const int s = static_cast<int>(blockIdx.x);
-    const int m = static_cast<int>(blockIdx.y);
+    constexpr int H = kHiddenSize, VEC = H / 8; // 640 uint4 per row
+    const int s = static_cast<int>(blockIdx.x), m = static_cast<int>(blockIdx.y);
     if (m >= M || s >= kHcMult) return;
     if (row_image_mask != nullptr && row_image_mask[m] != 0u) return;
     const int tid = static_cast<int>(threadIdx.x);
     const int kv_m = (kv_row_map != nullptr) ? __ldg(kv_row_map + m) : m;
+    const uint64_t ef = dev_evict_first_pol();
 
-    __nv_bfloat16* hs = h4 + (static_cast<size_t>(m) * kHcMult + s) * H;
-    const __nv_bfloat16* ks = kv_25600 + static_cast<size_t>(kv_m) * kEngramKvOutDim + static_cast<size_t>(s) * H;
-    const __nv_bfloat16* val = kv_25600 + static_cast<size_t>(kv_m) * kEngramKvOutDim + static_cast<size_t>(kHcMult) * H;
+    uint4* hs = reinterpret_cast<uint4*>(h4 + (static_cast<size_t>(m) * kHcMult + s) * H);
+    const __nv_bfloat16* kvr = kv_25600 + static_cast<size_t>(kv_m) * kEngramKvOutDim;
+    const uint4* ks  = reinterpret_cast<const uint4*>(kvr + static_cast<size_t>(s) * H);
+    const uint4* val = reinterpret_cast<const uint4*>(kvr + static_cast<size_t>(kHcMult) * H);
+    const uint4* qw4 = reinterpret_cast<const uint4*>(q_weight + (q_is_4stream ? static_cast<size_t>(s) * H : 0u));
+    const uint4* kw4 = reinterpret_cast<const uint4*>(k_weight + (k_is_4stream ? static_cast<size_t>(s) * H : 0u));
 
-    double h_sq = 0.0, k_sq = 0.0, dot = 0.0;
-    for (int d = tid; d < H; d += blockDim.x) {
-        double hv = static_cast<double>(__bfloat162float(hs[d]));
-        double kv = static_cast<double>(__bfloat162float(ks[d]));
-        double qw = static_cast<double>(dev_load_dense_elem(q_weight, q_dtype, (q_is_4stream ? static_cast<size_t>(s) * H : 0u) + d));
-        double kw = static_cast<double>(dev_load_dense_elem(k_weight, k_dtype, (k_is_4stream ? static_cast<size_t>(s) * H : 0u) + d));
-        h_sq += hv * hv;
-        k_sq += kv * kv;
-        dot  += hv * (qw * kw) * kv;
-    }
+    __shared__ uint4 sm_hs[VEC], sm_ks[VEC], sm_qw[VEC], sm_kw[VEC];
     __shared__ double sm_h[256], sm_k[256], sm_d[256];
+    #pragma unroll
+    for (int i = 0; i < (VEC + 255) / 256; ++i) {
+        const int v = i * 256 + tid;
+        if (v < VEC) {
+            sm_hs[v] = dev_ld_u4_pol(hs + v, ef);
+            sm_ks[v] = dev_ld_u4_pol(ks + v, ef);
+            sm_qw[v] = __ldg(qw4 + v);
+            sm_kw[v] = __ldg(kw4 + v);
+        }
+    }
+    __syncthreads();
+
+    const __nv_bfloat16* xh = reinterpret_cast<const __nv_bfloat16*>(sm_hs);
+    const __nv_bfloat16* xk = reinterpret_cast<const __nv_bfloat16*>(sm_ks);
+    const __nv_bfloat16* xq = reinterpret_cast<const __nv_bfloat16*>(sm_qw);
+    const __nv_bfloat16* xw = reinterpret_cast<const __nv_bfloat16*>(sm_kw);
+    // Zero, or 2^-62 <= |x| < 2^63: products of two stay normal and finite in FP32.
+    auto window = [](float f) {
+        const uint32_t a = __float_as_uint(f) & 0x7fffffffu;
+        return a == 0u || (a - 0x20800000u) < 0x3e800000u;
+    };
+    double h_sq = 0.0, k_sq = 0.0, dot = 0.0;
+    #pragma unroll 4
+    for (int d = tid; d < H; d += 256) {
+        const float hv = __bfloat162float(xh[d]), kv = __bfloat162float(xk[d]);
+        const float qw = __bfloat162float(xq[d]), kw = __bfloat162float(xw[d]);
+        const double hd = dev_f32_to_f64_bits(hv), kd = dev_f32_to_f64_bits(kv);
+        h_sq = fma(hd, hd, h_sq);
+        k_sq = fma(kd, kd, k_sq);
+        if (__builtin_expect(window(hv) && window(kv) && window(qw) && window(kw), 1)) {
+            dot = fma(dev_f32_to_f64_bits(hv * kv), dev_f32_to_f64_bits(qw * kw), dot);
+        } else {
+            dot = fma(hd * (dev_f32_to_f64_bits(qw) * dev_f32_to_f64_bits(kw)), kd, dot);
+        }
+    }
     sm_h[tid] = h_sq; sm_k[tid] = k_sq; sm_d[tid] = dot;
     __syncthreads();
     for (int st = 128; st > 0; st >>= 1) {
@@ -50,17 +81,59 @@ __global__ void rt_engram_gate_add_kernel(
         }
         __syncthreads();
     }
-    const double rstd = (1.0 / sqrt(sm_h[0] / static_cast<double>(H) + static_cast<double>(eps)))
-                      * (1.0 / sqrt(sm_k[0] / static_cast<double>(H) + static_cast<double>(eps)));
-    const double d_scaled = sm_d[0] * rstd / sqrt(static_cast<double>(H));
-    const float mag = sqrtf(fmaxf(fabsf(static_cast<float>(d_scaled)), 1e-6f));
-    const float signed_mag = (d_scaled < 0.0) ? -mag : mag;
-    const float gate = 1.0f / (1.0f + expf(-signed_mag));
+    __shared__ float sm_gate;
+    if (tid == 0) {
+        const double rstd = (1.0 / sqrt(sm_h[0] / static_cast<double>(H) + static_cast<double>(eps)))
+                          * (1.0 / sqrt(sm_k[0] / static_cast<double>(H) + static_cast<double>(eps)));
+        const double d_scaled = sm_d[0] * rstd / sqrt(static_cast<double>(H));
+        const float mag = sqrtf(fmaxf(fabsf(static_cast<float>(d_scaled)), 1e-6f));
+        sm_gate = 1.0f / (1.0f + expf(-((d_scaled < 0.0) ? -mag : mag)));
+    }
+    __syncthreads();
+    const float gate = sm_gate;
+    #pragma unroll
+    for (int i = 0; i < (VEC + 255) / 256; ++i) {
+        const int v = i * 256 + tid;
+        if (v >= VEC) continue;
+        const uint4 h = sm_hs[v], a = dev_ld_u4_pol(val + v, ef);
+        const uint32_t hw[4] = {h.x, h.y, h.z, h.w}, aw[4] = {a.x, a.y, a.z, a.w};
+        uint32_t o[4];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float2 hf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&hw[k]));
+            const float2 vf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&aw[k]));
+            const __nv_bfloat162 r = __floats2bfloat162_rn(hf.x + gate * vf.x, hf.y + gate * vf.y);
+            o[k] = *reinterpret_cast<const uint32_t*>(&r);
+        }
+        dev_st_u4_pol(hs + v, make_uint4(o[0], o[1], o[2], o[3]), ef);
+    }
+}
 
-    for (int d = tid; d < H; d += blockDim.x) {
-        float hv = __bfloat162float(hs[d]);
-        float vv = __bfloat162float(val[d]);
-        hs[d] = __float2bfloat16(hv + gate * vv);
+// Runs the fast kernel when its layout conditions hold (DS41_ENGRAM_GATE_PREFILL, default on).
+inline bool env_engram_gate_prefill() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("DS41_ENGRAM_GATE_PREFILL");
+        return !v || v[0] != '0';
+    }();
+    return on;
+}
+
+inline void launch_engram_gate_add(
+    __nv_bfloat16* h4, const __nv_bfloat16* kv, const void* qw, uint32_t q_dtype, bool q_is_4,
+    const void* kw, uint32_t k_dtype, bool k_is_4, int M, const int32_t* row_map,
+    const uint8_t* image_mask, cudaStream_t stream
+) {
+    const bool fast = env_engram_gate_prefill() &&
+        q_dtype == ds41::pack::DTYPE_BF16 && k_dtype == ds41::pack::DTYPE_BF16 &&
+        ((reinterpret_cast<uintptr_t>(h4) | reinterpret_cast<uintptr_t>(kv) |
+          reinterpret_cast<uintptr_t>(qw) | reinterpret_cast<uintptr_t>(kw)) & 15u) == 0u;
+    if (fast) {
+        rt_engram_gate_add_prefill_kernel<<<dim3(kHcMult, M), 256, 0, stream>>>(
+            h4, kv, static_cast<const __nv_bfloat16*>(qw), q_is_4,
+            static_cast<const __nv_bfloat16*>(kw), k_is_4, M, kRmsNormEps, row_map, image_mask);
+    } else {
+        rt_engram_gate_add_kernel<<<dim3(kHcMult, M), 256, 0, stream>>>(
+            h4, kv, qw, q_dtype, q_is_4, kw, k_dtype, k_is_4, M, kHiddenSize, kRmsNormEps, row_map, image_mask);
     }
 }
 
@@ -345,21 +418,29 @@ __global__ void rt_csa2_write_compressed_pool_kernel(
     // 3. Quant-dequant index_k (FP4 block-32 UE8M0) into 68B PackedIndexPage and optional shadow.
     if (tid < kIndexHeadDim) {
         float v = sm_ik[tid];
-        float amax = fabsf(v);
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
-        }
+        const float amax = ds41::prim::warp_amax_f32_full(v);
         const uint8_t s = dev_ue8m0_from_amax_fp4(amax);
         const float scaled = v * dev_ue8m0_to_inv_float(s);
-        const float q = dev_quant_fp4_e2m1_scalar(scaled);
         const size_t dst = (static_cast<size_t>(phys_page) * kKvPageTokens + page_off) * kIndexHeadDim + tid;
+#if DS41_HAS_PTX92_DEQUANT
+        const uint8_t nib = ds41::prim::float_to_fp4_e2m1_nibble(scaled);
+        if (idx_k_pool) {
+            const float q = ds41::prim::fp4_e2m1_nibble_to_float(nib);
+            idx_k_pool[dst] = __float2bfloat16(q * dev_ue8m0_to_float(s));
+        }
+        if (idx_k_packed_pool != nullptr) {
+            const uint8_t nib_odd = static_cast<uint8_t>(__shfl_xor_sync(0xFFFFFFFFu, static_cast<uint32_t>(nib), 1));
+            kv_layout::store_index_lane(idx_k_packed_pool[phys_page], page_off, tid, nib, nib_odd, s);
+        }
+#else
+        const float q = dev_quant_fp4_e2m1_scalar(scaled);
         if (idx_k_pool) idx_k_pool[dst] = __float2bfloat16(q * dev_ue8m0_to_float(s));
         if (idx_k_packed_pool != nullptr) {
             const uint8_t nib = ds41::longctx::lctx_encode_fp4_e2m1_nibble(scaled);
             const uint8_t nib_odd = static_cast<uint8_t>(__shfl_xor_sync(0xFFFFFFFFu, static_cast<uint32_t>(nib), 1));
             kv_layout::store_index_lane(idx_k_packed_pool[phys_page], page_off, tid, nib, nib_odd, s);
         }
+#endif
     }
 
     // 4. Quant-dequant compress_kv (FP4 block-16 FP8-E4M3) into 288B FP4 entries and optional shadow.
@@ -378,8 +459,27 @@ __global__ void rt_csa2_write_compressed_pool_kernel(
         const float clamped = fmaxf(amax, 6.0f * (1.0f / 512.0f));
         const uint8_t sc_u8 = dev_float_to_fp8_e4m3(clamped * (1.0f / 6.0f));
         const float sc = dev_fp8_e4m3_to_float(sc_u8);
-        const float q = dev_quant_fp4_e2m1_scalar(v / sc);
         const size_t dst = (static_cast<size_t>(phys_page) * kKvPageTokens + page_off) * kHeadDim + d;
+#if DS41_HAS_PTX92_DEQUANT
+        // Keep FP32 v/sc (no BF16 underflow drift!); clear nibble 8 (-0.0) -> 0 for packed format
+        // while keeping -0.0 in BF16 QDQ output, matching stock (q < 0.0f) re-encode 0-ULP!
+        const uint8_t raw_nib = ds41::prim::float_to_fp4_e2m1_nibble(v / sc);
+        if (comp_kv_pool) {
+            const float q = ds41::prim::fp4_e2m1_nibble_to_float(raw_nib);
+            comp_kv_pool[dst] = __float2bfloat16(q * sc);
+        }
+        if (fp4_entry != nullptr) {
+            const uint32_t nib = (raw_nib == 8u) ? 0u : static_cast<uint32_t>(raw_nib);
+            const uint32_t nib_odd = __shfl_xor_sync(0xFFFFFFFFu, nib, 1);
+            if ((tid & 1) == 0) {
+                fp4_entry[d >> 1] = static_cast<uint8_t>(nib | (nib_odd << 4));
+            }
+            if ((tid & 15) == 0) {
+                fp4_entry[256 + (d >> 4)] = sc_u8;
+            }
+        }
+#else
+        const float q = dev_quant_fp4_e2m1_scalar(v / sc);
         if (comp_kv_pool) comp_kv_pool[dst] = __float2bfloat16(q * sc);
 
         if (fp4_entry != nullptr) {
@@ -402,6 +502,7 @@ __global__ void rt_csa2_write_compressed_pool_kernel(
                 fp4_entry[256 + (d >> 4)] = sc_u8;
             }
         }
+#endif
     }
 }
 
@@ -413,15 +514,20 @@ struct PrefillIndexWriter {
 
     __device__ __forceinline__ void operator()(int pg, int row, int d, __nv_bfloat16 bf) const {
         const float v = __bfloat162float(bf);
-        float amax = fabsf(v);
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1)
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        const float amax = ds41::prim::warp_amax_f32_full(v);
+#if DS41_HAS_PTX92_DEQUANT
+        const uint8_t sc = ds41::prim::ue8m0_from_amax_fp4(amax);
+        const float scaled_v = v * ds41::longctx::lctx_ue8m0_to_inv_float(sc);
+        const float scaled_odd = __shfl_xor_sync(0xffffffffu, scaled_v, 1);
+        if ((d & 1) == 0) pages[pg].values[row][d >> 1] = ds41::prim::float2_to_fp4_e2m1x2(scaled_v, scaled_odd);
+        if ((d & 31) == 0) pages[pg].scales[row][d >> 5] = sc;
+#else
         const uint8_t sc = ds41::longctx::lctx_ue8m0_from_amax_fp4(amax);
         const uint32_t nib = ds41::longctx::lctx_encode_fp4_e2m1_nibble(
             v * ds41::longctx::lctx_ue8m0_to_inv_float(sc));
         const uint32_t odd = __shfl_xor_sync(0xffffffffu, nib, 1);
         kv_layout::store_index_lane(pages[pg], row, d, nib, odd, sc);
+#endif
     }
 };
 

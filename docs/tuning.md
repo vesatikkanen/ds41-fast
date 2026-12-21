@@ -13,7 +13,7 @@ These are the only settings normally configured per cluster:
 | Setting | Default in `cluster.conf.example` | Purpose |
 | :--- | :--- | :--- |
 | `DS41_HOSTS` | `(spark-01 spark-02 spark-03 spark-04)` | Four SSH aliases in rank order `0..3`. |
-| `DS41_PEERS` | `198.51.100.11..14:29610` | Four rank-ordered RoCEv2 IPv4:port endpoints (replace RFC 5737 placeholders before live launch). |
+| `DS41_PEERS` | `198.51.100.11..14:29610` | Four rank-ordered RoCEv2 IPv4:port endpoints (replace RFC 5737 placeholders before live launch). Switchless ring: management-LAN addresses, plus `DS41_SPARKNET_MAP=/abs/path/nodes.json` in `DS41_ENV`; see [switchless-ring.md](switchless-ring.md#configure-and-launch). |
 | `DS41_VERBS` | `rocep1s0f0:3,roceP2p1s0f0:3` | Two RDMA devices sharing the first GID index. |
 | `DS41_PORT` | `8199` | Rank-0 HTTP loopback port (`127.0.0.1:<port>`). |
 | `DS41_MAX_SLOTS` | `64` | Maximum concurrent request slots (`1..64`). |
@@ -28,27 +28,179 @@ These are the only settings normally configured per cluster:
 | Variable | Value in `cluster.conf.example` | Library default (when unset) | Purpose |
 | :--- | :--- | :--- | :--- |
 | `DS41_SPEC_K` | `5` | `0` (target-only) | Enables 5-token DSpark speculative decoding in TP4 serving while keeping direct C-API / unit-test callers target-only unless opted in. |
-| `DS41_ENGRAM_CACHE_MIB` | `8192` | `auto` (launcher sets `8192`) | Requested per-rank Engram hot cache size in MiB (`auto` or `0..16384`), clamped by `DS41_ENGRAM_SAFETY_FLOOR_MIB`. |
+| `DS41_ENGRAM_CACHE_MIB` | `8192` | `auto` (launcher sets `8192`) | Requested per-rank Engram hot cache size in MiB (`auto` or `0..24576`), clamped by `DS41_ENGRAM_SAFETY_FLOOR_MIB`. |
 | `DS41_DRIVER_BURST_CAP_US` | `12000` | `5000` | Frontend request-arrival burst coalescing window in microseconds (`front/src/main.rs`). |
 
 ---
 
 ## 2. Built-In Production Defaults (No Longer Needed in `cluster.conf`)
 
-All proven lossless TP4 settings are now the built-in C++/CUDA defaults. Set any variable explicitly in `DS41_ENV=(...)` to override it.
+**The shipped defaults are our production values.** Nothing here is left at a test or debug setting, and you do not need to enable anything to get the published performance. `test_default_flags_parity_host` checks the main ones when the variables are unset.
+
+Set any variable explicitly in `DS41_ENV=(...)` to override it.
+
+The defaults that matter most to users: prefix caching (`DS41_PREFIX_PARK`), prefix resume (`DS41_PREFIX_RESUME=2`), the fused GLP path (`DS41_GLP_FUSED`, 1–2% faster decode while a GLP vector is loaded), the decode mHC side stream (`DS41_MHC_SIDE_STREAM`), wait-window L2 prefetch (`DS41_L2PF_WINDOWS=31`, `DS41_ATTN_WINDOW_L2PF`), early decode work (`DS41_EARLY_WORK=15`) and equal drafting for concurrent requests (`DS41_B18_LEAD_CUTOFF=0`, `DS41_B18_STRAGGLER_FLOOR=1`). Set a variable to `0` to turn it off. The two drafting settings are the exception: `16` and `0.02` bring back a draft limit for requests that are ahead of the others. The tables below give the details.
+
+Since v0.10.0 the fast decode and prefill paths are on by default too: `DS41_C1_MOE_PDL_REDASYNC=1`, `DS41_DSPARK_MOE_M3_PDL=1`, `DS41_PF_SCRATCH=1`, `DS41_PREFILL_SWA_BOUNDARY_AG=1`, `DS41_W2_DECOUPLED_TX=2`, `DS41_PREFILL_PAIRED_32K_W1W3=1` and `DS41_PREFILL_28B_UNBLOCKED_C1=1`. Each falls back to the previous path where it cannot run, and `=0` turns it off. All are part of the startup agreement.
+
+### Shipped Defaults
+
+What a server does with none of these set (`0` also stands for unset). `on`: ships on. `opt-in`: ships off, because it is not qualified on four nodes yet or has a cost. `test only`: never set it in production; some change outputs. `test_shipped_defaults_host` checks this table against the code.
+
+<!-- shipped-defaults:begin -->
+| Variable | Default | Kind | Meaning |
+| :--- | :--- | :--- | :--- |
+| `DS41_PREFIX_PARK` | `1` | on | Keeps finished conversations in memory for reuse |
+| `DS41_PREFIX_RESUME` | `2` | on | Resumes inside a cached prefix; `2` = latest exact start |
+| `DS41_PREFIX_SHARE` | `1` | on | Requests share a cached prefix without consuming it |
+| `DS41_PREFIX_CANCEL_PARK` | `1` | on | A cancelled request stays cached |
+| `DS41_PREFIX_XMODAL` | `1` | on | Reuse across text and image turns (with `--vision`) |
+| `DS41_VISION_CACHE_MIB` | `256` | on | Image feature cache (with `--vision`) |
+| `DS41_EARLY_PUBLISH` | `1` | on | First tokens leave before the rest of the step |
+| `DS41_END_EARLY` | `1` | on | Finished streams are flushed first |
+| `DS41_BATCH_PREFILL` | `1` | on | Short prompts prefill together |
+| `DS41_CTRL_COALESCE_TRUNC` | `1` | on | Truncations travel with the next command |
+| `DS41_RESPONSES_STORE_MAX` | `512` | value | Stored Responses API objects |
+| `DS41_BATCH_INVARIANT_EXACT` | `1` | on | Batch-invariant kernels |
+| `DS41_MHC_BEHIND_AR` | `1` | on | mHC projection overlaps the network |
+| `DS41_MHC_SIDE_STREAM` | `1` | on | mHC projection on its own stream (decode) |
+| `DS41_KV_WRITE_SIDE_STREAM` | `1` | on | Compressed KV source writes on the aux stream (decode) |
+| `DS41_GRAPH_NODE_PRIO` | `1` | on | Decode/draft CUDA graphs use stream node priority (mid-priority main, high side streams) |
+| `DS41_MHC_SHARDED` | `1` | on | Rank-sharded attention mHC projection on the Direct-MR q AllGather (288 B/row/rank) |
+| `DS41_L2PF_WINDOWS` | `31` | on | L2 prefetch in all four wait windows, and after the MoE one |
+| `DS41_EARLY_WORK` | `15` | on | Engram, draft-window and prefetch work before a decode step needs it |
+| `DS41_ATTN_WINDOW_L2PF` | `1` | on | L2 prefetch during the attention core |
+| `DS41_ROUTER_SORT4` | `1` | on | Sorted router selection |
+| `DS41_ENGRAM_GATE_FAST` | `1` | on | Shorter Engram gate |
+| `DS41_ENGRAM_LOOKAHEAD` | `1` | on | Engram prefetch for the next prefill chunk |
+| `DS41_ENGRAM_READ_RINGS` | `4` | on | Readers that share the first Engram read of a prompt |
+| `DS41_KV_PACKED_ONLY` | `1` | on | Packed KV without a BF16 copy |
+| `DS41_LONGCTX_CERT_PRUNE` | `1` | on | Certified index pruning at long context |
+| `DS41_SPEC_VERIFY_MODE` | `gumbel` | value | Verification against the full-vocabulary sample |
+| `DS41_GSAMPLE_TOP8` | `1` | on | Gumbel-coupled draft proposals |
+| `DS41_BAYES_TOP16` | `1` | on | Top-16 proposal posterior |
+| `DS41_CLAIRVOYANT_B18` | `1` | on | Verify budget uses the realized noise |
+| `DS41_C1_TREE_MAX_FORKS` | `1` | value | Max simultaneous C1 dynamic renewal tree fork branches (`0..4`) |
+| `DS41_WPR_NO_STALE_PROMO` | `1` | on | Suppress WPR Case 4/5 synthetic stale-candidate insertions (keeps DSpark agreement boosts) |
+| `DS41_B18_LEAD_CUTOFF` | `0` | value | No draft cap for requests ahead of their peers |
+| `DS41_B18_STRAGGLER_FLOOR` | `1` | value | No draft priority for requests behind their peers |
+| `DS41_PREFILL_CHUNK` | `16384` | value | Prefill chunk rows |
+| `DS41_PP_FUSE_P43B` | `1` | on | FFN norm fused into the prefill router |
+| `DS41_W2_ONE_FENCE` | `1` | on | One memory barrier per W2 ticket release (16K prefill) |
+| `DS41_PREFILL_MHC_PIPE` | `1` | on | Read-ahead and FP64-light prefill mHC kernels |
+| `DS41_PP_P39E_ROUTER` | `1` | on | Four-row top-6 router blocks in the packed ping-pong encoder path |
+| `DS41_ENGRAM_GATE_PREFILL` | `1` | on | Faster Engram gate kernel in prefill |
+| `DS41_RING_WIDE_COPY` | `2` | on | Bulk byte AllGather copies (eight loads in flight, per-peer unpack) |
+| `DS41_PREFILL_CQSP64_ALL_CHUNKS` | `1` | on | All-chunks HalfRegQQ4 CQSP-64 encoder prefill |
+| `DS41_GLP_FUSED` | `1` | on | Fused GLP kernels (with a GLP vector) |
+| `DS41_PP_GLP` | `1` | on | Ping-pong prefill with a GLP vector |
+| `DS41_NVME_KV` | `0` | opt-in | Conversations on the local NVMe |
+| `DS41_KV_VMM` | `0` | opt-in | Elastic CUDA VMM backing for paged KV pools (zero-RAM VA reservation + on-demand slab map/unmap) |
+| `DS41_PREFILL_SLICE` | `0` | opt-in | Long prefill yields to decode between layers |
+| `DS41_PREFILL_SLICE_ADAPTIVE` | `0` | opt-in | Inverse chunk-width layer slicing (target step `clamp(4096/rows, 1, 7)`) |
+| `DS41_STREAM_PACE` | `0` | opt-in | Paced delivery; follows `DS41_PREFILL_SLICE` when unset |
+| `DS41_PROFILED_BUDGET` | `0` | opt-in | Verify budget from a measured cost table |
+| `DS41_CONC_UNIFY` | `0` | opt-in | Unified concurrent-decode C=2..64 profile (wide-fused CertINT8 M<=96, K0 crossover kept at 48, blk=3, profiled budget C<=64, DSpark M3 M<=16) |
+| `DS41_SPEC_MEM` | `0` | opt-in | Persistent speculative memory |
+| `DS41_PB_CERT_BV` | `0` | opt-in | Certified block verification |
+| `DS41_HYBRID_TOPRACE` | `0` | opt-in | Hybrid top-race sampling |
+| `DS41_CDFP16_RS` | `0` | opt-in | CDFP16 ReduceScatter |
+| `DS41_W2_DIRECT_MR_CDFP16` | `0` | opt-in | CDFP16 W2 Direct-MR |
+| `DS41_W2_DECOUPLED_TX` | `2` | on | Decoupled stream-side W2 Direct-MR TX (`1` early RX fence, `2` late RX fence before signal; `0` disables) |
+| `DS41_VISION_ROCE_BCAST` | `0` | opt-in | Broadcasts Vision BF16 features over registered Direct-MR RoCE instead of TCP |
+| `DS41_SYNC_OVERLAP_AUTOSEED` | `0` | opt-in | Overlaps K=0 auto DSpark window seeding behind sample return with pinned metadata |
+| `DS41_SYNC_ASYNC_CKPT` | `0` | opt-in | Overlaps deferred prompt-end checkpoint D2H on a dedicated copy stream behind Step #1 draft |
+| `DS41_SYNC_BATCH_PREFIX_SAMPLE` | `0` | opt-in | Batches exact full-prompt prefix-cache hit sampling into one control command and sync |
+| `DS41_JSON_SCHEMA` | `0` | opt-in | Enables constrained `response_format` / `text.format` (`json_schema` / `json_object`) grammar enforcement |
+| `DS41_MHC_SIDE_STREAM_PREFILL` | `0` | opt-in | mHC side stream in prefill |
+| `DS41_C1_TREE_COST_V2` | `0` | opt-in | Measured v0.8.0 C1 tree cost curve and bias-corrected closed-loop hurdle |
+| `DS41_C1_DUAL_CONF_CUTOFF` | `0` | opt-in | Dual-confidence speculative prefix cutoff in the C1 renewal tree |
+| `DS41_C1_DUAL_CONF_MAX_TEMP` | `0.70` | value | Optional upper temperature gate for `DS41_C1_DUAL_CONF_CUTOFF` (`0` = unrestricted) |
+| `DS41_C1_C2T_CALIB` | `0` | opt-in | 30-parameter C2T logistic calibrator for `T > 0` C1 renewal tree probabilities |
+| `DS41_C1_C2T_MAX_TEMP` | `0.70` | value | Optional upper temperature gate for `DS41_C1_C2T_CALIB` (`0` or `> 10` = unrestricted) |
+| `DS41_PREFILL_SWA_BOUNDARY_AG` | `1` | on | Boundary-only 128-row SWA KV AllGather in encoder CQSP-64 ping-pong prefill |
+| `DS41_PP_M1_P24B` | `0` | opt-in | Direct-MR tiled W2 on Mode-1 ping-pong prefill (`M <= 4608`) |
+| `DS41_C1_MOE_PDL_REDASYNC` | `1` | on | Mid-K2 PDL + `red.async` C1 decode MoE W1/W3 to W2 overlap on `s_w2_` |
+| `DS41_DSPARK_MOE_M3_PDL` | `1` | on | Single-stream Dual-PDL DSpark M3 MoE chain (`M <= 8`) |
+| `DS41_PREFILL_PAIRED_32K_W1W3` | `1` | on | Paired 32K W1/W3 prefill across two adjacent 16K-class chunks |
+| `DS41_PREFILL_28B_UNBLOCKED_C1` | `1` | on | Unblocked cross-chunk C0->C1 Direct-MR Mode-2 W2 pipelining in paired 32K |
+| `DS41_PF_SCRATCH` | `1` | on | Typed 4-phase prefill scratch arena aliasing |
+| `DS41_HOST_WFET` | `0` | opt-in | ARM64 `FEAT_WFxT` (`WFET`) hardware-timed waits in host polling loops |
+| `DS41_TEST_FAULT_SEED` | `0` | test only | Injects a numerical fault |
+| `DS41_PREFIX_RESUME_UNSAFE_SHIFT` | `0` | test only | Wrong replay start; validation builds only |
+| `DS41_PREFIX_CLASS_MIN_M` | `0` | test only | Lowers the exactness class |
+| `DS41_PREFIX_DIGEST` | `0` | test only | Slot state hashes |
+| `DS41_PREFILL_DIGEST` | `0` | test only | State hashes per prefill chunk |
+| `DS41_PREFILL_SLICE_TEST` | `0` | test only | Checksum or poison at every cut |
+| `DS41_PREFILL_SLICE_FORCE` | `0` | test only | Fixed cut mask |
+| `DS41_PREFILL_SLICE_LOG` | `0` | test only | One line per sliced chunk |
+| `DS41_PROFILED_BUDGET_SWEEP` | `0` | test only | Calibration run |
+| `DS41_NVME_KV_VERIFY` | `0` | test only | GPU readback after a restore |
+| `DS41_VISION_CACHE_VERIFY` | `0` | test only | Re-encodes cached images |
+| `DS41_ALLOW_NO_ENGRAM` | `0` | test only | Starts without Engram data |
+| `DS41_ALLOW_SYNTHETIC_VISION_PACK` | `0` | test only | Starts without vision weights |
+| `DS41_PROFILE_STEP` | `0` | test only | Step profile |
+| `DS41_PROFILE_OPS` | `0` | test only | Kernel profile |
+| `DS41_PROFILE_SKEW` | `0` | test only | Rank skew profile |
+| `DS41_PROFILE_EXPERTS` | `0` | test only | Expert statistics |
+| `DS41_PP_PROFILE` | `0` | test only | Ping-pong profile |
+| `DS41_DECODE_STAGE_PROF` | `0` | test only | Decode stage profile |
+| `DS41_P38A_PROF` | `0` | test only | AllReduce overlap profile |
+| `DS41_PREFILL_ROW_SPLIT_FORCE` | `0` | test only | Forces row-split GEMMs |
+| `DS41_FORCE_HOST_SLAB` | `0` | test only | Loads weights to host memory |
+| `DS41_TRACE_DUMP_PATH` | `0` | test only | Trace capture |
+| `DS41_W4_PRUNE_STATS` | `0` | test only | Rank-0 Wave-4 WPR/DualConf provenance counters and summary log |
+<!-- shipped-defaults:end -->
 
 ### Correctness, Batch Invariance & Memory Layout
 
 | Variable | Built-in Default | Override / Notes |
 | :--- | :--- | :--- |
-| `DS41_BATCH_INVARIANT_EXACT` | `1` | `0-ULP` batch-invariant execution (`BINV=1`). Set `0` only for non-BINV experiments. |
+| `DS41_BATCH_INVARIANT_EXACT` | `1` | `0-ULP` batch-invariant execution (`BINV=1`). Set `0` only for non-BINV experiments. Prefix resume needs `1`: with `0`, short follow-up turns and edited prompts are prefilled cold. |
 | `DS41_KV_PACKED_ONLY` | `1` | Native packed FP4 KV pool without duplicate BF16 shadows. Set `0` to allocate BF16 shadows. |
 | `DS41_CDFP16_RS` | `0` | Certified CDFP-16 ReduceScatter codec (opt-in `1`; raw FP32 RS is faster on 200G switch). |
 | `DS41_W2_DIRECT_MR_CDFP16` | `0` | Piggyback CDFP-16 W2 Direct-MR codec (opt-in `1`). |
+| `DS41_PREFILL_SWA_BOUNDARY_AG` | `1` | Default-on (`0` disables) 0-ULP boundary-only SWA KV AllGather for contiguous single-slot encoder CQSP-64 ping-pong microbatches (`67,584 B/rank` vs `1,081,344 B/rank` at 8,192 rows/half: **−93.75%** logical / K4 per-rank data traffic [`3,244,032 B -> 202,752 B`], **−91.67%** physical switchless `ring4` per-rank data traffic [`3,244,032 B -> 270,336 B`] due to the opposite-rank relay hop; cluster-agreed admission, fails closed to stock full SWA KV AG on small, irregular, multi-slot, forked, or non-contiguous layouts). |
+| `DS41_EARLY_PUBLISH` | `1` | Sends a first token to the client as soon as it is sampled when the same step still has other prefills or streams to run. Transport only, output is bit-identical. Set `0` to send it at the end of the step. With `DS41_PROFILE_STEP=1`, rank 0 logs the time gained (`EARLY_PUBLISH ahead_ms`). |
 | `DS41_SPEC_MEM` | `0` | Persistent NVMe speculative memory (opt-in `1`). |
-| `DS41_PREFIX_PARK` | `1` | Prefix KV parking across requests. Set `0` for cold-prefill benchmarks and multi-tenant serving. |
+| `DS41_PREFIX_PARK` | `1` | Prefix KV parking across requests. Set `0` for cold-prefill benchmarks and multi-tenant serving. A checkpoint is reused only under the exactness rule in [running.md](running.md#exactness-rule) (continuations of at least 4,096 rows per chunk, prompt-end checkpoints for identical prompts); other hits go to prefix resume or a cold prefill. |
 | `DS41_GLP_FUSED` | `1` | Set `0` to disable. Acts only with a `--glp` vector whose hook point is `hc_fold_pre_engram` and alpha ≠ 0; otherwise no effect. Bit-exact fused GLP fold at the FFN→next-layer boundary, multi-CTA deferred rsqrt, and BF16-AG attention AllReduce on steered layers. BF16-AG is exact there only because the GLP `o_proj` kernel rounds every input element to BF16 before use; without this flag steered layers keep the FP32 AllReduce. `DS41_GLP_FUSED_FFN=0` / `DS41_GLP_FUSED_AG=0` turn one part off. The effective switches are part of the startup agreement, so all four ranks must use the same values. |
+| `DS41_PP_GLP` | `1` | Ping-pong prefill with an active `hc_fold_pre_engram` vector. `0` restores single-batch prefill for steered ranges. No effect without GLP or at alpha 0. Part of the startup agreement. See [glp.md](glp.md) |
 | `DS41_PREFIX_RESUME` | `2` | Set `0` to disable. With `DS41_PREFIX_PARK=1` (default): a prompt that shares a long prefix with a parked sequence but diverges before its checkpoints resumes from the parked compressed KV in a new slot and recomputes everything from a replay start before the divergence. `1` replays whole cold-prefill chunks (the replay runs the same chunks as a cold prefill). `2` (experimental) starts later: at least about 5.1K rows before the prompt end, and more when the divergence is earlier or the first chunk must be lengthened to keep the same kernel dispatch class as a cold prefill. The donor stays parked, an exact checkpoint hit always wins, and any request without an eligible plan (or whose admission vote fails on any rank) takes the `0` path. Set it identically on all ranks (checked at startup). |
+| `DS41_PREFIX_SHARE` | `1` | Set `0` to disable. A checkpoint hit on a parked conversation runs in a new slot that shares the parked pages (whole pages shared, the partial last page and the checkpoint snapshot copied), so the parked conversation stays available for concurrent requests, side requests and retries. The new slot holds byte for byte what the old consuming adoption left in the parked slot. Resident (zero-copy) finish checkpoints, a full slot table or KV budget fall back to the consuming adoption. Set it identically on all ranks (checked at startup). |
+| `DS41_PREFIX_CLASS_MIN_M` | unset (`4096`) | Debug. Minimum chunk rows for a checkpoint continuation or a resume lead-in. **A value below 4096 gives up exactness:** a cached conversation can then produce other output than a cold prefill. Use it only to reproduce a mismatch. A larger value is safe and replays more rows. With GLP, `7168` keeps every row of a cached turn on the prefill path of a cold prefill. |
+| `DS41_PREFIX_DIGEST` | `0` | Debug. `1` prints hashes of the slot state at every prompt end on every rank (`prefix_digest` log lines), also with `DS41_PREFIX_PARK=0`. Compare two boots to tell a prefill difference from a decode difference. Adds tens of milliseconds per prompt; set it identically on all ranks. |
+| `DS41_PREFIX_XMODAL` | `1` | Set `0` to prefill image requests cold and leave nothing cached after them, as before. With `1` (and `--vision`) text and image prompts reuse each other's prefix up to the first differing image; see [vision.md](vision.md#prefix-reuse-and-feature-cache). Rank 0 only. |
+| `DS41_VISION_CACHE_MIB` | `256` | RAM on rank 0 for encoded image features (10&nbsp;KiB per image token, 1.8–10&nbsp;MiB per image). `0` = off, maximum 4096. |
+| `DS41_VISION_CACHE_RESERVE_MIB` | `DS41_MIN_FREE_MIB` + 1024 | The feature cache only uses `MemAvailable` above this. It shrinks to zero under pressure (checked on every insert and every 2&nbsp;s). |
+| `DS41_VISION_CACHE_VERIFY` | `0` | Diagnostic: `1` encodes cached images again and compares the bytes (`vision_feature_verify ... match`). |
+| `DS41_VISION_ROCE_BCAST` | `0` | Opt-in (`1`): broadcasts Vision BF16 chunk embeddings from rank 0 to workers over the registered Direct-MR RoCE ring (`BCAST_ROOT0_BYTES_1HOP`), keeping positions and monotonic `vision_chunk_seq` on the TCP control FIFO. Bit-identical to TCP (`0`). Falls back to TCP when disabled, on a switchless `ring4` (withheld automatically), when Direct-MR is unavailable at startup agreement, or when a healthy payload exceeds the chunking budget; a sticky ring fault or poisoned mesh fails closed as a coordinated fatal error (never silently retried over TCP). Part of cluster capability and startup agreement; zero effect on text-only prompts. |
+| `DS41_SYNC_OVERLAP_AUTOSEED` | `0` | Opt-in (`1`): overlaps `auto_seed_dspark_win` (`K=0`, e.g. `C=48..64`) behind `ev_auto_seed_out_` using pinned slot/position staging so sample return does not stall behind 64-row DSpark window seeding. Keeps all `K=0` SAM/copy/TAGE updates intact; `0-ULP` identical to `0`. |
+| `DS41_SYNC_ASYNC_CKPT` | `0` | Opt-in (`1`): overlaps deferred prompt-end `ckpt 0` target-state D2H on a dedicated non-blocking `s_ckpt_` stream (never `s_aux_`) behind Step #1 draft, serializing `d_dspark_win_kv_` via a `stream_` D2D snapshot before `ev_ckpt_ready_` so cache-miss repair cannot race. Joined before any target write, adopt, reset, spill, or publication; `0-ULP` identical to `0`. |
+| `DS41_SYNC_BATCH_PREFIX_SAMPLE` | `0` | Opt-in (`1`): batches exact full-prompt prefix-cache hit sampling in a step into a single `CMD_SAMPLE_FROM_HIDDEN_BATCH` with pinned output, one stream sync, per-slot fault masking, and one `allreduce_argmax`. Part of startup agreement when enabled; `0` adds no A8-specific contribution to the startup digest. |
+| `DS41_PREFIX_CANCEL_PARK` | `1` | Set `0` to reset the slot of a cancelled request (client stop, disconnect, timeout) as before. With `1` the slot keeps the checkpoints that existed before the request or its own prompt-end checkpoint; without one it parks as a resume-only donor over the prefill chunks it completed, so a retry resumes instead of prefilling cold. Decode-written state is never kept. Rank 0 only. |
+| `DS41_PREFIX_CHAIN_MAX` | `4` | Parked slots kept per conversation lineage (slots that share pages: `DS41_PREFIX_SHARE` chains, resume children). When a slot parks, the oldest members of its lineage beyond this are evicted. `0` = no limit. Eviction under KV pressure is lineage-aware: the least recently used conversation goes first. Rank 0 only. |
+| `DS41_PREFIX_CKPT_HOST_MIB` | `256` | Host memory for checkpoint snapshots per rank (about 5.4 MB each). Above it, buffers of slots without a valid snapshot are released and least recently used parked lineages are evicted. Minimum 16. Set it identically on all ranks. |
+| `DS41_NVME_KV` | `0` | Set `1` to keep idle conversations in a private file on each node's NVMe, so that evicted conversations and planned restarts do not need a cold prefill. **Writes conversations to disk unencrypted**: read [NVMe tier](running.md#nvme-tier-optional) first. Needs `DS41_PREFIX_PARK=1` and `DS41_KV_PACKED_ONLY=1`; must be set on all ranks or none. |
+| `DS41_KV_VMM` | `0` | Set `1` to back the page-indexed compressed KV and packed index pools with CUDA Virtual Memory Management: reserves contiguous VA up to `DS41_KV_TOKENS` at boot (0 physical RAM so CUDA Graphs stay valid), physically maps aligned slabs on demand in cross-rank lockstep above `DS41_MIN_FREE_MIB`, and unmaps cold empty slabs back to Linux. Measured on four nodes with the full 1M context: about 23.5&nbsp;GiB `MemAvailable` per node at boot instead of about 5.8&nbsp;GiB. Must be set identically on all ranks; the settings below are part of the startup agreement when it is on. |
+| `DS41_KV_VMM_SLAB_PAGES` | `2048` | KV pages per mapped slab (`256..8192`, rounded up to a multiple of 64; about 44.5&nbsp;MiB per slab at the default). |
+| `DS41_KV_VMM_INIT_SLABS` / `DS41_KV_VMM_MIN_SLABS` | `4` / `4` | Slabs mapped at boot, and the floor kept mapped when shrinking (`1..1024`). |
+| `DS41_KV_VMM_HEADROOM_SLABS` | `2` | Mapped slabs kept free ahead of demand (`0..64`). |
+| `DS41_KV_VMM_SHRINK_HYSTERESIS` / `DS41_KV_VMM_SHRINK_COOLDOWN_MS` | `4` / `2000` | Extra free slabs needed before unmapping (`0..128`), and the minimum time between shrinks (`0..3600000` ms). |
+| `DS41_KV_VMM_PRESSURE_MARGIN_MIB` | `1024` | A rank reports memory pressure when `MemAvailable` falls below `DS41_MIN_FREE_MIB` plus this margin (`128..65536`). |
+| `DS41_KV_VMM_ENGRAM_RESERVE_MIB` | `4096` | RAM held back from the Engram hot cache at boot for later KV growth (`0..65536`). |
+| `DS41_NVME_KV_DIR` | `~/.cache/ds41-fast-kv` | Directory (created 0700; refused if other users can access it). |
+| `DS41_NVME_KV_GIB` / `DS41_NVME_KV_MIN_FREE_GIB` | `32` / `64` | Size cap: file size per rank, reserved at start (about 36M tokens; the least recently used conversations go first), and the space that must stay free beside it. If it does not, the tier turns off on all ranks. |
+| `DS41_NVME_KV_DELAY_MS` | `60000` | How long a parked conversation must be unused before it is stored. |
+| `DS41_NVME_KV_MIN_TOKENS` / `DS41_NVME_KV_MIN_SAVE` | `8192` / `4096` | Shortest conversation stored, and the fewest prefill rows a restore must save. |
+| `DS41_NVME_KV_WRITE_MBPS` / `DS41_NVME_KV_BUSY_WRITE_MBPS` | `1000` / `64` | Write rate per rank while the engine is idle and while it works (shared with the Engram reads; `0` pauses). |
+| `DS41_NVME_KV_DEADLINE_MS` / `DS41_NVME_KV_FLUSH_MS` | `2500` / `4000` | A restore is given up after this time (at most 4000: the mesh vote times out at 5 s). Time a clean shutdown may spend storing conversations. |
+| `DS41_NVME_KV_TTL_HOURS` | `168` | Stored conversations are erased this long after their last use (7 days). Every restore or cache hit restarts the time. Fractions are allowed; `0` = no limit. Rank 0 decides. |
+| `DS41_NVME_KV_VERIFY` | `0` | Set `1` to read restored pages back from the GPU and check them again (validation). |
+
+### Test Hooks
+
+`DS41_TEST_FAULT_SEED=<n>` (unset = off) makes every request with `seed=<n>` hit a [numerical fault](running.md#numerical-faults) after 16 tokens. Use it to test client error handling, never in production.
 
 ### Decode Kernel & Pipeline Defaults
 
@@ -59,12 +211,30 @@ All proven lossless TP4 settings are now the built-in C++/CUDA defaults. Set any
 | `DS41_INLINE_W2_SCALES` | `1` | Inline UE8M0 W2 scale descriptors in decode LPT MoE. Set `0` for legacy offset table. |
 | `DS41_C1_W1W3` | `1` | C1 small-M MoE W1/W3 specialization (`M <= 8`). Set `0` to disable. |
 | `DS41_C1_W2` | `1` | C1 small-M MoE W2 specialization (`M <= 8`). Set `0` to disable. |
+| `DS41_C1_MOE_PDL_REDASYNC` | `1` | Default-on (`0`/`false`/`no`/`off` disables; `1`/`true`/`yes`/`on` requires; unrecognized disables) mid-K2 PDL + per-expert `red.async.release.gpu` overlap between C1 decode MoE W1/W3 and W2 on `s_w2_` (inherits `s_aux_` priority policy under `DS41_GRAPH_NODE_PRIO`; keeps Shared-W2 on `s_aux_`; gracefully falls back to off when defaulted on unsupported CUDA < 12.3 or occupancy < 3 CTAs/SM; folded into startup agreement). |
+| `DS41_DSPARK_MOE_M3_PDL` | `1` | Default-on (`0`/`false`/`no`/`off` disables; `1`/`true`/`yes`/`on` enables; unrecognized disables) single-stream Dual-PDL DSpark M3 MoE chain (`M <= 8` default; `M <= 16` when `DS41_DSPARK_MOE_M3_MAX_M=16` or `DS41_CONC_UNIFY=1`; `I_rank == I_shared == 576`; snapshotted at init and folded into startup agreement). |
+| `DS41_LMHEAD_PDL` | `0` | Opt-in (exactly `1`) PDL chain for the target LM head (`M <= 16`). Output is bit-identical. Part of the startup agreement when on. |
+| `DS41_MULTISLOT_SYNC_OPT` | `0` | Opt-in master switch (`1`) for the two multi-slot decode sync changes below. An explicit per-feature value overrides it. |
+| `DS41_DSPARK_PROLOGUE_COMMIT_FIX` | `0` | Opt-in (`1`): the deferred DSpark window commit of a batch is folded into the captured draft prologue instead of a separate flush. Part of the startup agreement. Follows `DS41_MULTISLOT_SYNC_OPT` when unset. |
+| `DS41_KV_BATCH_SNAPSHOT` | `0` | Opt-in (`1`): speculative KV snapshots of several slots run as one batched kernel instead of per-slot copies. Follows `DS41_MULTISLOT_SYNC_OPT` when unset. |
+| `DS41_HOST_WFET` | `0` | Opt-in (`1`) ARM64 `FEAT_WFxT` (`WFET`) hardware-timed waits in host polling loops (`DS41_HOST_WFET_MASK`, default `1` = proxy only; `DS41_HOST_WFET_NS`, default `2000`; `DS41_HOST_WFET_SPIN_NS`, default `500000`). Timing only; falls back to spin when `HWCAP2_WFXT` is absent. |
 | `DS41_C1_GPU_PIPELINE` | `0` | C1 GPU-resident draft/verify pipeline (opt-in `1`). Off by default: a queued draft blocks the K5→K7 draft promotion, and on the measured TP4 configuration the host-orchestrated path was faster with identical output. |
-| `DS41_MHC_SIDE_STREAM` | `1` | Runs the deferred mHC projection (`DS41_MHC_BEHIND_AR=1`, default) on its own CUDA stream during decode, joined by event before the AllReduce epilogue. Same kernel, inputs and buffers, so output is bit-identical. `0` = off (projection runs inside the AllReduce window as before), `1` = attention projection forked after the q path and FFN projection at FFN entry, `2` = attention projection only (FFN stays in the MoE AllReduce window), `3` = attention projection forked at layer entry and FFN projection at FFN entry. Unset or empty means `1`; any other value turns it off, with a warning in the init log (which always prints the effective mode). If the stream or its events cannot be created, init logs a warning and falls back to `0`. Prefill keeps the single-stream order (`DS41_MHC_SIDE_STREAM_PREFILL=1` also enables it there, diagnostic only). No collective changes, so it is not part of the startup agreement and ranks may differ. While it is on, the P38A profiler's `mhc_inclusive`/`deferred` under-report (the projection starts before the AllReduce window); profile with `0` to measure the projection. |
-| `DS41_MHC_SIDE_STREAM_PRIO` | `high` | Side-stream priority: `low` = least priority, anything else = greatest. Decode CUDA graphs are instantiated without `cudaGraphInstantiateFlagUseNodePriority`, so this applies to eager (non-graph) decode only and has no effect on graph replay. |
+| `DS41_MHC_SIDE_STREAM` | `1` | Runs the deferred mHC projection (`DS41_MHC_BEHIND_AR=1`, default) on its own CUDA stream during decode, joined by event before the AllReduce epilogue. Same kernel, inputs and buffers, so output is bit-identical. `0` = off (projection runs inside the AllReduce window as before), `1` = attention projection forked after the q path and FFN projection at FFN entry, `2` = attention projection only (FFN stays in the MoE AllReduce window), `3` = attention projection forked at layer entry and FFN projection at FFN entry. Unset or empty means `1`; any other value turns it off, with a warning in the init log (which always prints the effective mode). If the stream or its events cannot be created, init logs a warning and falls back to `0`. Note: when `DS41_MHC_SHARDED=1` (default), `DS41_MHC_SIDE_STREAM=0` still creates and uses the side stream for the sharded attention projection; set `DS41_MHC_SHARDED=0` as well to disable all side-stream mHC work. Prefill keeps the single-stream order (`DS41_MHC_SIDE_STREAM_PREFILL=1` also enables it there, diagnostic only). No collective changes, so it is not part of the startup agreement and ranks may differ. While it is on, the P38A profiler's `mhc_inclusive`/`deferred` under-report (the projection starts before the AllReduce window); profile with `0` to measure the projection. |
+| `DS41_MHC_SIDE_STREAM_PRIO` | `high` | Side-stream priority (`s_mhc_`): `low` = least priority, anything else = greatest. Applies to both graph replay (when `DS41_GRAPH_NODE_PRIO=1`, default) and eager decode. |
+| `DS41_KV_WRITE_SIDE_STREAM` | `1` | Forks non-SP decode compressed KV source writes (layers 2, 8, 14, 20) onto `s_aux_` ahead of `q_a`/`wkv` and joins by event before compressed-cache consumers and attention-core L2 prefetch. Same kernels, inputs and buffers, so output is bit-identical. Set `0` to keep KV writes on the main stream. |
+| `DS41_GRAPH_NODE_PRIO` | `1` | Instantiates decode and draft CUDA graphs with `cudaGraphInstantiateFlagUseNodePriority` and creates the main compute stream (`stream_`) at mid priority between least and greatest, keeping `s_mhc_` and `s_aux_` at greatest priority. Unset or empty means `1`; `0` restores default stream priority and graph instantiation without priority flags; any other value turns it off with a warning in the init log. |
+| `DS41_MHC_SHARDED` | `1` | Rank-sharded attention mHC projection during BINV=1 decode (`M <= 8`, `H = 5120`, `W = 4`): each rank runs 10 contiguous K-splits (30 CTAs, 4× less DRAM) concurrently with Direct-MR QKV (56 CTAs), sharing the 86-CTA wave barrier to append 288 B/row/rank of 3-group FP32 partials onto the q AllGather; a 1-CTA receiver runs Sinkhorn bit-identically (`0-ULP`) to the 40-split kernel. Unset or empty means `1`; `0` rolls back to the unsharded 120-CTA attention mHC projection; any other value turns it off with a warning in the init log. `DS41_MHC_SIDE_STREAM=0` still uses the sharded attention side stream while `DS41_MHC_SHARDED=1` is enabled (set `DS41_MHC_SHARDED=0` to disable sharded attention). Changes the q AllGather wire payload, so it is part of the startup agreement and all four ranks must use the same value. |
+| `DS41_L2PF_WINDOWS` | `31` | L2 prefetch in the decode wait windows that `DS41_MHC_SIDE_STREAM` emptied (since v0.7.9). Decimal bit mask: `1` = the Direct-MR q AllGather wait prefetches this layer's wq_b slice, stopping when the gather lands; `2` = the attention AllReduce wait prefetches the router gate (the INT8 screen matrix when `DS41_CERT_INT8_ROUTER=1` applies), then shared_w1 (instead of shared_w1 + shared_w3); `4` = the attention-core prefetch (`DS41_ATTN_WINDOW_L2PF`) uses `evict_normal` instead of `evict_last`; `8` = the MoE AllReduce wait prefetches the next layer's wq_a + wkv slices instead of wq_a + wq_b, but only when bit `1` will prefetch wq_b under that layer's q AllGather (otherwise the wq_b span is kept); `16` = decode with 17 to 32 rows: after the MoE AllReduce lands, a kernel on its own stream goes on prefetching the next layer's wq_a and wq_b from where the wait kernel stopped, until 60&nbsp;µs after the arrival (idea: MiaAI-Lab `fab1e46`). Hints only, so output is bit-identical. Bits 1, 2, 8 and 16 need `DS41_RING_WAIT_L2PF` (default on). `0` restores v0.7.8, `15` is v0.7.9; unset or empty means `31`; any other value is `0` with a warning. The init log always prints the effective mask, whether the wait-kernel prefetch is really armed (`DS41_RING_WAIT_L2PF` and the direct ring), and the attention-core budget. Not part of the startup agreement, since ranks may differ without changing results. |
+| `DS41_EARLY_WORK` | `15` | Decode work started before the critical path needs it. Decimal bit mask (bits `1` and `2` act on steps of at most 16 rows): `1` = layer 14's Engram projection runs on a side stream during layers 1–13 and its all-gather goes over the host links; `2` = the DSpark window entries of all verify rows are computed right behind the verify pass, while the host accepts, and the commit copies the accepted rows; `4` = while the GPU waits for layer 1's Engram rows, the head of that layer's wkv shard is prefetched into L2; `8` = layer 0's attention weights are prefetched into L2 between the draft and the verify pass. Same kernels and inputs, so output and drafts are bit-identical. Bits 1 and 2 move collectives and are part of the startup agreement: all ranks must use the same value. `0` = off; unset or empty means `15`; any other value is `0` with a warning. Init logs the effective mask. |
+| `DS41_ATTN_WINDOW_L2PF` | `1` | Prefetches the first `DS41_ATTN_L2PF_MB` of this layer's wo_a (then wo_b) into L2 on the aux stream while the attention core runs, for decode with at most `DS41_ATTN_L2PF_MAX_M` (default `12`) rows. Default on since v0.7.9; `0` = off. Hints only, bit-identical. |
+| `DS41_ATTN_L2PF_MB` / `DS41_ATTN_L2PF_CTAS` / `DS41_ATTN_L2PF_PACE_NS` | `2` / `1` / `128` | Budget of the attention-core prefetch: MiB (clamped to 20; `0` = off), CTAs (1..8) and the sleep after each 128-byte line per thread (0..256 ns; `0` = unpaced). Before v0.7.9: `9` / `2` / `0`. The prefetch runs on the aux stream, which later carries the shared expert's W2, so its nominal duration is capped at 48&nbsp;µs: paced, `ceil(MB·8192 / (CTAS·128)) · PACE_NS`; unpaced, `MB / 200 GB/s`. A larger request is trimmed to fit, and the init log warns. The default is 16.4&nbsp;µs, and the old 9 / 2 / 0 (47&nbsp;µs) fits. |
+| `DS41_RING_WAIT_L2PF` | `1` | The AllReduce (and, with `DS41_L2PF_WINDOWS` bit 1, the q AllGather) wait kernel uses its spare warps to prefetch the next weights until the collective lands. `0` = off; on a 4-node A/B against v0.7.8, turning it off made single-stream decode 2.8–6.6% slower. |
 | `DS41_ROUTER_SHARED_LDG256` | `1` | Fused router + shared expert LDG.256 kernel (`M <= 8`). Set `0` to disable. |
+| `DS41_ROUTER_SORT4` | `1` | Router top-6 selection with integer keys and sorted groups of four (decode, and prefill batches that use the decode router). Bit-identical to the original scan, so ranks may differ. `0` = original scan. |
+| `DS41_ENGRAM_GATE_FAST` | `1` | Engram gate with precomputed `q_weight * k_weight` (only when every product is exact in FP32) and a shorter FP64 reduction in the same tree order. Bit-identical. Adds 80&nbsp;KB per Engram layer. `0` = original kernel. |
 | `DS41_LONGCTX_CERT_PRUNE` | `1` | Certified `0-ULP` long-context CSA2 candidate pruning. Set `0` to disable. |
 | `DS41_ENGRAM_PRIO_L1` | `2` | L1→L14 Engram NVMe pipeline serialization (`0` = parallel, `1` = submit-pipelined, `2` = strict serialize). |
+| `DS41_ENGRAM_READ_RINGS` | `4` | io_uring readers that share one L1 Engram read of at least 4,096 rows in a first (non-lookahead) prefill chunk. `1` = single reader, at most `6`. Local I/O only, output is identical. |
 | `DS41_ENGRAM_DRAFT_PREFETCH_FORKS` | `1` | Prefetch Engram L1 rows for chosen fork branches during draft rollout. Set `0` to disable. |
 | `DS41_C1_P43D` | `1` | Queued C1 L1 Engram publication path. Set `0` to disable. Takes effect only with a queued draft from `DS41_C1_GPU_PIPELINE=1`. |
 
@@ -78,11 +248,37 @@ All proven lossless TP4 settings are now the built-in C++/CUDA defaults. Set any
 | `DS41_BAYES_TOP16` | `1` | `< 4 KB` Bayes-optimal Exact-Gumbel Top-16 scorer. Set `0` for analytical fallback. |
 | `DS41_HYBRID_TOPRACE` | `0` | Hybrid TopClean∪TopRace wire candidates (opt-in `1`). |
 | `DS41_C1_ROUTING_TREE` | `1` | Expert-routing-aware C1 tree planner. Set `0` to disable. |
-| `DS41_C1_TREE_MAX_FORKS` | `4` | Max simultaneous C1 dynamic renewal tree fork branches (`0..4`). |
+| `DS41_C1_TREE_MAX_FORKS` | `1` | Max simultaneous C1 dynamic renewal tree fork branches (`0..4`). |
 | `DS41_C1_ROUTING_HURDLE_TPS` | `90` | C1 routing tree throughput hurdle in tok/s (or `auto`). |
+| `DS41_C1_TREE_COST_V2` | `0` | Opt-in (`1`) measured v0.8.0 `T(M)` step curve, calibrated sibling/continuation costs, and bias-corrected closed-loop renewal hurdle (strictly lossless, `BINV=1` deterministic). |
+| `DS41_C1_TREE_V2_SIBLING_MS` | `1.78` | Sibling fork marginal cost in ms when `DS41_C1_TREE_COST_V2=1` (`0.50..5.00`). |
+| `DS41_C1_TREE_V2_CONT_MS` | `1.89` | Y-continuation marginal cost in ms when `DS41_C1_TREE_COST_V2=1` (`0.50..5.00`). |
+| `DS41_C1_TREE_V2_CLOSED_LOOP` | `1` | Enable per-request closed-loop renewal hurdle when `DS41_C1_TREE_COST_V2=1` (`0` uses static `DS41_C1_ROUTING_HURDLE_TPS`). |
+| `DS41_C1_TREE_V2_RENEWAL_ALPHA` | `1.00` | Renewal-rate hurdle multiplier when `DS41_C1_TREE_COST_V2=1` (`0.50..1.25`). |
+| `DS41_C1_TREE_V2_BIAS_CORRECT` | `1` | Enable causal optimism-ratio bias correction on the closed-loop hurdle (`0`/`1`). |
+| `DS41_C1_TREE_V2_BIAS_PRIOR_SPEC` | `0.50` | Neutral-bias Bayesian exposure prior in speculative tokens (`0.05..5.00`). |
+| `DS41_C1_TREE_V2_PLANT_ID` | `0` | Opt-in (`1`) online wall-clock EWMA step-time update on pure-primary steps (non-`BINV` only). |
+| `DS41_WPR_NO_STALE_PROMO` | `1` | Suppress WPR synthetic insertion of rejected-path tokens absent from DSpark's top-3 (Cases 4/5) while preserving genuine DSpark agreement boosts (Cases 1/2/3). Set `0` to re-enable synthetic promotions. Strictly `TVD=0` under Shared-Gumbel `BINV=1`. |
+| `DS41_C1_DUAL_CONF_CUTOFF` | `0` | Opt-in (`1`) dual-confidence C1 prefix cutoff: stops extending the speculative tree at the first draft depth `j >= 1` where both `C_j = prod_{i=0..j} clamp(conf_i, 0, 1) < DS41_C1_DUAL_CONF_C` and `p1[j] < DS41_C1_DUAL_CONF_P`, keeping depth `0` and limiting primary, sibling, and continuation rows to the surviving depth. Any missing, negative, or non-finite `conf` or `p1` falls back cleanly without cutting. Interaction with `DS41_C1_TREE_MIN_K`: the default floor (`1`) preserves depth `0`; explicit `MIN_K=0` still permits the economic planner to choose `K=0`; explicit floors above the cutoff are reduced to surviving availability. Strictly `TVD=0` under Shared-Gumbel `BINV=1`. |
+| `DS41_C1_DUAL_CONF_C` | `0.20` | Cumulative DSpark confidence-product threshold in `[0.0, 1.0]` for `DS41_C1_DUAL_CONF_CUTOFF=1`. |
+| `DS41_C1_DUAL_CONF_P` | `0.75` | Current-depth primary posterior threshold in `[0.0, 1.0]` for `DS41_C1_DUAL_CONF_CUTOFF=1`. |
+| `DS41_C1_DUAL_CONF_MAX_TEMP` | `0.70` | Optional request-local upper temperature gate in `[0.0, 10.0]` when `DS41_C1_DUAL_CONF_CUTOFF=1`. Default `0.70` applies DualConf only when `0 < temp <= 0.70` (leaving greedy `T=0` unchanged and bypassing `T=1.0` thinking); set `0` for unrestricted activation. Folded into TP4 startup agreement when `DS41_C1_DUAL_CONF_CUTOFF=1` and `> 0`. |
+| `DS41_C1_C2T_CALIB` | `0` | Opt-in (`1`) 30-parameter (`120 B`, sub-microsecond CPU, `0` GPU FLOPs) C2T logistic acceptance calibrator for `T > 0` C1 renewal tree planning (`p1`, `p2`, `p3`, and guarded first-continuation damping on the pre-C2T primary-depth proxy). Runs orthogonally after `DS41_C1_DUAL_CONF_CUTOFF` on raw `oco_p1`, leaves greedy `T=0` untouched, preserves `TVD=0` and `BINV=1`, and folds its config and weight digest into TP4 startup agreement when enabled. |
+| `DS41_C1_C2T_MAX_TEMP` | `0.70` | Optional request-local upper temperature gate for `DS41_C1_C2T_CALIB=1`. Default `0.70` applies C2T only when `0 < temp <= 0.70` (leaving greedy `T=0` untouched and bypassing `T=1.0`); set `0` or `> 10` to disable the temperature cap. Folded into `C2TCalibratorConfig::digest_u64()` for TP4 startup agreement when `DS41_C1_C2T_CALIB=1`. |
+| `DS41_W4_PRUNE_STATS` | `0` | Diagnostic only (`1`): records rank-0 Wave-4 WPR/DualConf provenance counters (candidate-level counts, materialized forks after cap/SAM/row/KV filtering, actual sibling hits, eligible/cut/invalid counts, and `d1..d7` histogram) and logs `[ds41_w4_stats]` periodically and on shutdown. Keep `0` in timing runs for zero hot-path overhead. |
 | `DS41_YTREE_FORK_CONT` | `1` | Multi-token Y-Tree fork continuation (`L_fork = 1..3`). Set `0` for `L_fork = 1`. |
 | `DS41_DSPARK_INGRAPH_YCONT` | `1` | In-graph Markov continuation for Y-Tree branch 0. Set `0` to disable. |
-| `DS41_C64_K0_MIN_SLOTS` | `48` | High-concurrency slot threshold where drafting switches to `K=0` (`0` disables crossover). |
+| `DS41_CONC_UNIFY` | `0` | Opt-in (`1`) unified concurrent-decode `C=2..64` bundle (`0-ULP` / `TVD=0` / `BINV=1`, folded into startup agreement). Sets defaults when unset: `DS41_CERT_INT8_MAX_M=96`, `DS41_CERT_INT8_WIDE_FUSED=1`, `DS41_C64_K0_MIN_SLOTS=48`, `DS41_DSPARK_C16_BLK=3`, `DS41_PROFILED_BUDGET=1`, `DS41_PROFILED_BUDGET_MAX_C=64`, `DS41_PROFILED_BUDGET_MAX_M=96`, `DS41_DSPARK_MOE_M3_MAX_M=16`. Every knob remains independently overridable. |
+| `DS41_CERT_INT8_MAX_M` | `64` | Maximum decode verify batch `M` eligible for certified INT8 LM-head screening (`64` default, up to `96` opt-in / under `DS41_CONC_UNIFY=1`). `0-ULP` identical to BF16 LM head. |
+| `DS41_CERT_INT8_WIDE_FUSED` | `0` | Opt-in (`1`, enabled under `DS41_CONC_UNIFY=1`) single-read wide-tile fused `CertINT8` Pass-1 (`M_TILE=48/64/96`), reading `W_int8` once from DRAM without an intermediate `yhat_f32` round-trip. |
+| `DS41_C64_K0_MIN_SLOTS` | `48` | High-concurrency slot threshold where drafting switches to `K=0` (`0` disables crossover; remains `48` under `DS41_CONC_UNIFY=1` so `C=32` keeps speculation, overridable via env). |
+| `DS41_PROFILED_BUDGET` | `0` | Set `1` for a verify budget from a frozen cost table at `2..DS41_PROFILED_BUDGET_MAX_C` concurrent requests (default `16`, `64` under `DS41_CONC_UNIFY=1`), instead of the PB-B18 / MoE-TETRIS budget (the `DS41_B18_*` and `DS41_MOE_TETRIS_*` rows below). Off until it is qualified on TP4. |
+| `DS41_PROFILED_BUDGET_MAX_C` | `16` | Largest concurrency `C` handled by `DS41_PROFILED_BUDGET` (`2..64`; defaults to `64` under `DS41_CONC_UNIFY=1`). |
+| `DS41_PROFILED_BUDGET_MAX_M` | `64` | Largest verify batch the profiled budget may choose (`2..64` when `DS41_CONC_UNIFY=0`; `2..96` under `DS41_CONC_UNIFY=1`, independent of `DS41_CERT_INT8_MAX_M`). |
+| `DS41_PROFILED_BUDGET_TABLE` | unset | Replaces cost-table rows: `C:ms,...;C:...` with `C` in `2,4,8,16` and nine values for `M = 1,8,9,16,17,24,32,48,64`. |
+| `DS41_PROFILED_BUDGET_SWEEP` | `0` | Calibration only: cycles the verify batch size and logs each step time on rank 0. |
+| `DS41_B18_LEAD_CUTOFF` | `0` | Drafting stops for a request more than this many tokens ahead of a peer with a similar `max_tokens`. `0` = no limit (default since v0.7.9; was `16`). |
+| `DS41_B18_STRAGGLER_FLOOR` | `1` | Smallest draft priority of a request ahead of its peers. `1` = equal priority (default since v0.7.9; was `0.02`). |
 | `DS41_B18_BUDGET_C4` | `20` | PB-B18 verify row budget anchor at concurrency 4. |
 | `DS41_B18_BUDGET_C8` | `24` | PB-B18 verify row budget anchor at concurrency 8. |
 | `DS41_B18_CUTOFF_C4` | `0.55` | MoE-TETRIS survival cutoff anchor at concurrency 4. |
@@ -98,10 +294,51 @@ All proven lossless TP4 settings are now the built-in C++/CUDA defaults. Set any
 | `DS41_PREFILL_HYBRID_16K_W1W3` | `1` | Mode-4 hybrid unified-W1W3 + split-W2 prefill schedule for `M >= 8193`. Set `0` to disable. |
 | `DS41_CED_P42D_FUSE_SHARED` | `1` | Fused shared-expert reduction in tiled Direct-MR CED W2. Set `0` to disable. |
 | `DS41_CED_W2_P24B_MIN_M` | `320` | Minimum CED token count for Direct-MR tiled W2 (`320..INT_MAX`). |
-| `DS41_PP_M1_P24B` | `1` | Direct-MR tiled W2 on Mode-1 ping-pong prefill (`M <= 4608`). Set `0` to disable. |
-| `DS41_PP_W1W3_P43A` | `1` | Mix single-tile and multi-tile experts in W1/W3 prefill waves for `4096 <= M <= 16384` by default. Mixing at `3584 <= M < 4096` requires `DS41_PREFILL_MOE_TMA_W1W3=1` and `DS41_W1W3_P24D=1`. These overrides lower the TMA and P24D thresholds to `129` for all eligible prefills. Set `DS41_PP_W1W3_P43A=0` to disable mixing. |
+| `DS41_PP_M1_P24B` | `0` | Direct-MR tiled W2 on Mode-1 ping-pong prefill (`M <= 4608`). Set `1` to opt in. |
+| `DS41_PP_W1W3_P43A` | `1` | Mix single-tile and multi-tile experts in W1/W3 prefill waves for `4096 <= M <= 32768` by default. Mixing at `3584 <= M < 4096` requires `DS41_PREFILL_MOE_TMA_W1W3=1` and `DS41_W1W3_P24D=1`. These overrides lower the TMA and P24D thresholds to `129` for all eligible prefills. Set `DS41_PP_W1W3_P43A=0` to disable mixing. |
+| `DS41_PREFILL_CQSP64_ALL_CHUNKS` | `1` | Enables HalfRegQQ4 CQSP-64 encoder prefill across all eligible chunks (requires prewarmed phys-cache; folded into startup agreement). Set `0` to restrict HalfRegQQ4 to the initial chunk. |
+| `DS41_W2_DECOUPLED_TX` | `2` | Default-on Mode `2` (`0` disables, `1` early RX fence, `2` late RX fence before signal) decoupled stream-side W2 Direct-MR TX overlap in prefill (`DS41_P32K_W2_DECOUPLED_TX=0` disables it inside paired 32K only). |
+| `DS41_PREFILL_PAIRED_32K_W1W3` | `1` | Default-on (`0` disables) paired 32K W1/W3 prefill across two adjacent 16K-class chunks so the 384 routed experts are read once per pair (cluster-agreed at boot and per step; requires empty prefill queue at admission; ~169 MiB extra scratch per rank). |
+| `DS41_PREFILL_28B_UNBLOCKED_C1` | `1` | Default-on (`0`/`false`/`no`/`off` disables; `1`/`true`/`yes`/`on` enables; unrecognized disables) unblocked cross-chunk C0->C1 Direct-MR W2 pipelining inside paired 32K using disjoint quarter-packed slices of `d_sub_out_` (0 extra VRAM; removes 20 per-layer C0->C1 Mode-2 drains; snapshotted at init and folded into startup and step agreement). |
+| `DS41_PF_SCRATCH` | `1` | Default-on (`0`/`false`/`no`/`off` disables; `1`/`true`/`yes`/`on` enables; unrecognized disables) typed 4-phase prefill scratch arena aliasing disjoint runtime scratch buffers (~992 MiB/rank saved at 16K; snapshotted and folded into startup agreement). |
 | `DS41_PP_FUSE_P43B` | `1` | Fused ping-pong prefill epilogue path. Set `0` to disable. |
+| `DS41_PREFILL_MHC_PIPE` | `1` | Read-ahead and FP64-light prefill mHC kernels (P21B). Same output bits. Set `0` for the previous kernels. |
+| `DS41_PP_P39E_ROUTER` | `1` | Four-row top-6 router blocks in the packed ping-pong encoder path. Same output bits. Set `0` for one row per block. |
+| `DS41_ENGRAM_GATE_PREFILL` | `1` | Faster Engram gate kernel (all but the prestaged decode-graph path). Same output bits. Set `0` for the previous kernel. |
+| `DS41_RING_WIDE_COPY` | `2` | Bulk byte AllGather copies: `0` one load in flight per thread, `1` eight, `2` also unpacks each peer as its phase lands. Copies the same bytes, so ranks need not agree. |
 | `DS41_W2_P24A_WEIGHT_REUSE` | `1` | Sibling L2 weight reuse in prefill W2. Set `0` to disable. |
+| `DS41_W2_ONE_FENCE` | `1` | One GPU-scope memory barrier per ticket release instead of two in the split (16K ping-pong) W2 kernel. Same output bits. `0` = two. |
+
+### Layer-Sliced Prefill (experimental, default off)
+
+A cold prefill chunk of 16,384 tokens takes about 1.1 s, and without slicing no other stream decodes during it. With `DS41_PREFILL_SLICE=1` the chunk can be suspended between encoder layers for a decode step, and then continues with the same kernels, buffers and reductions. Chunk sizes and boundaries never change. With no decoding stream the chunk is not sliced. Rank 0 chooses the cuts and sends them with the command, so only rank 0 reads the scheduling variables. All four ranks must run the same build (checked at startup).
+
+The reserve of committed tokens decides when to cut in deadline mode (`DS41_PREFILL_SLICE=1`, `DS41_PREFILL_SLICE_ADAPTIVE=0`). While a long prompt waits for its first token, the server holds the tokens of each streaming response in a FIFO, releases them evenly, and tells the engine when the first stream would run dry (`ds41_engine_set_stream_slack`). In deadline mode, prefill runs until the decode step that prevents this has to start, and if no reserve runs out there are no cuts.
+
+In adaptive mode (`DS41_PREFILL_SLICE_ADAPTIVE=1`), encoder slices target `clamp(4096 / max(rows, 1), 1, 7)` layers (`1` layer at `2049..16384` rows, `2` at `1366..2048`, `3` at `1025..1365` under the `DS41_PREFILL_SLICE_MIN_ROWS >= 1025` floor), extending across Engram boundaries (`L1` and `L14`, so at the 1-layer target `L0..L1` and `L13..L14` run as 2-layer slices while wider targets extend past `L1`/`L14`, e.g. `L0..L2` at `1200` rows or `L12..L14` at `2048` rows) and interleaving an eligible resident decode step between slices even while a reserve exists (including non-streaming decoders, trading some incoming prompt TTFT for lower resident-stream latency). `DS41_PREFILL_SLICE_GRACE_MS` still applies unless set to `0`. Ping-pong mid-encoder slicing requires `DS41_PREFILL_MHC_P13E=1`, `DS41_PREFILL_MHC_SKIP_H4B=1`, and either `DS41_PREFILL_MHC64=0` or both ping-pong collective strides `< 1024` (with `DS41_PREFILL_MHC64=1`, ping-pong chunks where `max(Ma_sp_stride, Mb_sp_stride) >= 1024` run unsliced).
+
+When no long prompt is waiting, tokens are sent at once, as without this feature. A finish, a cancel or an error sends all held tokens first. Pacing changes delivery times only: the stop filter, tool calls and finish reasons see the same token sequence. With no active resident decoder (`C=1`), neither mode suspends prefill or allocates slice CUDA events.
+
+| Variable | Built-in Default | Override / Notes |
+| :--- | :--- | :--- |
+| `DS41_PREFILL_SLICE` | `0` | `1` enables slicing. It also needs a chunk of at least `DS41_PREFILL_SLICE_MIN_ROWS`, `DS41_C1_GPU_PIPELINE=0`, `DS41_PROFILE_STEP=0`, `DS41_PROFILE_OPS=0`, and rank-uniform `h4_b`-skip eligibility on ping-pong chunks; otherwise the chunk runs whole. |
+| `DS41_PREFILL_SLICE_ADAPTIVE` | `0` | `1` enables adaptive inverse-chunk-width slicing (target step `clamp(4096 / max(rows, 1), 1, 7)` layers — `1..3` reachable for chunks `>= 1025` rows — extending over Engram boundaries `L1`/`L14` and interleaving resident decode between slices). Implies `DS41_PREFILL_SLICE=1` when `DS41_PREFILL_SLICE` is unset; an explicit `DS41_PREFILL_SLICE=0` disables both. Takes zero suspensions and allocates zero slice events when no resident decoder is active (`C=1`). |
+| `DS41_PREFILL_SLICE_GAP_MS` | `250` | Target time between two visible tokens of a stream during a long prefill (60..5000). Read by the engine and the server. Higher values cost the new prompt less time. It is a soft target: a slice holds at least one layer, and the decoder layers of a final chunk run as one piece. In deadline mode (`DS41_PREFILL_SLICE_ADAPTIVE=0`), non-streaming requests get a decode step about every 1.1 s. |
+| `DS41_PREFILL_SLICE_GRACE_MS` | `600` | A prompt expected to finish within this many ms of its start is never interrupted (0..5000). The default covers cold prompts up to about 5,000 tokens: they lose no time, and other streams see one pause of that length. `0` applies the gap target to every prompt. |
+| `DS41_STREAM_PACE` | follows `DS41_PREFILL_SLICE` | `0` disables pacing in the server. The engine then assumes an empty reserve after every decode step, which costs the new prompt more time. |
+| `DS41_PREFILL_SLICE_MIN_ROWS` | `2048` | Smallest chunk that may be sliced (at least 1025). |
+| `DS41_PREFILL_SLICE_LOG` | `0` | `1` logs one `[ds41_slice]` line per sliced chunk. |
+| `DS41_PREFILL_SLICE_FORCE` | `0` | Tests: fixed cut mask (bit L = suspend before layer L, layers 2..20, `0x1FFFFC` = all), also without decoding streams. |
+| `DS41_PREFILL_SLICE_TEST` | `0` | Tests, set on all ranks: `1` verifies that all live state is unchanged after every resume, including the rows that stay in place; `2` parks everything, overwrites the scratch and restores it, which finds state missing from the live set; `3` both. Use `1` and `2` in separate runs: `2` disables the in-place rows that `1` is meant to check. Slow. |
+| `DS41_PREFILL_DIGEST` | `0` | Tests, set on all ranks: logs a `[ds41_digest]` checksum of the KV pages, rings and last hidden state after every single-prompt prefill chunk. Slow. |
+
+### Server API
+
+Read by `ds41-serve` on rank 0. Set it in `DS41_ENV`.
+
+| Variable | Built-in Default | Override / Notes |
+| :--- | :--- | :--- |
+| `DS41_JSON_SCHEMA` | `0` | Opt-in (`1`): enforces `response_format` (`/v1/chat/completions`) and `text.format` (`/v1/responses`) of type `json_schema` or `json_object` during decoding. With `0`, `response_format` is ignored on chat completions and a non-`text` `text.format` is rejected with HTTP `400`. See [running.md](running.md#prompt-format). |
 
 ### RoCEv2 Transport
 

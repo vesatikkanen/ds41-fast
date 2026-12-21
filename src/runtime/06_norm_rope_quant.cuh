@@ -83,11 +83,24 @@ __global__ void rt_rmsnorm_bf16_and_quant_fp8_inplace_kernel(
         const __nv_bfloat162 b0 = __floats2bfloat162_rn(nw0 * (fx0.x * inv_rms), nw1 * (fx0.y * inv_rms));
         const __nv_bfloat162 b1 = __floats2bfloat162_rn(nw2 * (fx1.x * inv_rms), nw3 * (fx1.y * inv_rms));
         if constexpr (WRITE_BF16) {
-            *reinterpret_cast<uint2*>(xm + col) = make_uint2(
-                *reinterpret_cast<const uint32_t*>(&b0),
-                *reinterpret_cast<const uint32_t*>(&b1));
+            ds41::prim::st_global_u2(xm + col, make_uint2(
+                ds41::prim::bf16x2_to_u32(b0),
+                ds41::prim::bf16x2_to_u32(b1)));
         }
 
+#if DS41_HAS_PTX92_DEQUANT
+        const __nv_bfloat162 amax_b2 = __hmax2(__habs2(b0), __habs2(b1));
+        const float2 af = __bfloat1622float2(amax_b2);
+        float amax = fmaxf(af.x, af.y);
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+        const uint8_t s = dev_ue8m0_from_amax_fp8(amax);
+        const uint32_t inv_bf2 = ds41::prim::ue8m0_to_inv_bf16x2_u32(s);
+        const uint32_t pk4 = ds41::prim::bf16x4_scale_to_fp8_e4m3x4_clamped(
+            ds41::prim::bf16x2_to_u32(b0), ds41::prim::bf16x2_to_u32(b1), inv_bf2);
+        ds41::prim::st_global_u32(x_fp8 + static_cast<size_t>(m) * D + col, pk4);
+#else
         const float2 fy0 = __bfloat1622float2(b0);
         const float2 fy1 = __bfloat1622float2(b1);
         float amax = fmaxf(fmaxf(fabsf(fy0.x), fabsf(fy0.y)), fmaxf(fabsf(fy1.x), fabsf(fy1.y)));
@@ -102,6 +115,7 @@ __global__ void rt_rmsnorm_bf16_and_quant_fp8_inplace_kernel(
         const uint32_t q3 = dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, fy1.y * inv_s)));
         *reinterpret_cast<uint32_t*>(x_fp8 + static_cast<size_t>(m) * D + col) =
             q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+#endif
         if (sub == 0) x_scale[static_cast<size_t>(m) * d_blks + kb] = s;
     }
 }
@@ -175,15 +189,19 @@ __global__ void rt_kv_win_norm_rope_fp8qdq_kernel(
     for (int it = 0; it < 2; ++it) {
         const int kb = it * 8 + wid;
         const int col = kb * 32 + lane;
-        const float v = __bfloat162float(sm_x[col]);
-        float amax = fabsf(v);
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+        const __nv_bfloat16 xb = sm_x[col];
+        const float v = __bfloat162float(xb);
+        const float amax = ds41::prim::warp_amax_f32_full(v);
         const uint8_t s = dev_ue8m0_from_amax_fp8(amax);
+#if DS41_HAS_PTX92_DEQUANT
+        const uint8_t q = ds41::prim::bf16_scale_to_fp8_e4m3_clamped(xb, ds41::prim::ue8m0_to_inv_bf16x2_u32(s));
+        sm_x[col] = ds41::prim::fp8_e4m3_ue8m0_to_bf16(q, s);
+#else
         const float sc = dev_ue8m0_to_float(s);
         const float inv_s = dev_ue8m0_to_inv_float(s);
         const uint8_t q = dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, v * inv_s)));
         sm_x[col] = __float2bfloat16(dev_fp8_e4m3_to_float(q) * sc);
+#endif
     }
     __syncthreads();
     if (tid < 64) {
@@ -195,7 +213,19 @@ __global__ void rt_rmsnorm_bf16_inplace_kernel(
     __nv_bfloat16* __restrict__ x, // [M, D]
     const void* __restrict__ w,    // [D]
     uint32_t w_dtype,
-    int M, int D, float eps
+    int M, int D, float eps,
+    // Numerical quarantine: host-mapped words, set to fault_seq when a row's sum of squares is
+    // NaN/Inf. Row m belongs to fault_rows[m], or to fault_slot when fault_rows is null.
+    // pair_positions: 2:1 pooled rows. Only a row at an odd position holds a latent; the others
+    // hold whatever was in the buffer before and must not be reported.
+    uint32_t* __restrict__ slot_fault = nullptr,
+    const int32_t* __restrict__ fault_rows = nullptr,
+    int fault_slot = -1,
+    const int32_t* __restrict__ pair_positions = nullptr,
+    uint32_t fault_seq = 1u,
+    uint32_t* __restrict__ slot_fault_pos = nullptr,
+    const int32_t* __restrict__ fault_positions = nullptr,
+    const uint32_t* __restrict__ fault_seq_ptr = nullptr
 ) {
     const int m = static_cast<int>(blockIdx.x);
     if (m >= M) return;
@@ -213,6 +243,20 @@ __global__ void rt_rmsnorm_bf16_inplace_kernel(
     for (int s = 128; s > 0; s >>= 1) {
         if (tid < s) sm[tid] += sm[tid + s];
         __syncthreads();
+    }
+    if (slot_fault != nullptr && tid == 0 && !isfinite(sm[0]) &&
+        (pair_positions == nullptr || (pair_positions[m] & 1) != 0)) {
+        const int slot = (fault_rows != nullptr) ? fault_rows[m] : fault_slot;
+        if (slot >= 0 && slot < kMaxSlots) {
+            if (slot_fault_pos != nullptr) {
+                const uint32_t fpos = (fault_positions != nullptr && fault_positions[m] >= 0)
+                    ? static_cast<uint32_t>(fault_positions[m])
+                    : 0u;
+                atomicMin_system(slot_fault_pos + slot, fpos);
+                __threadfence_system();
+            }
+            slot_fault[slot] = (fault_seq_ptr != nullptr) ? *fault_seq_ptr : fault_seq;
+        }
     }
     const float inv_rms = static_cast<float>(
         1.0 / sqrt(sm[0] / static_cast<double>(D) + static_cast<double>(eps)));
@@ -252,10 +296,23 @@ __global__ void rt_rmsnorm_scale_and_quant_fp8_kernel(
 
     const __nv_bfloat162 b0 = __floats2bfloat162_rn(fw0.x * (fx0.x * inv_rms), fw0.y * (fx0.y * inv_rms));
     const __nv_bfloat162 b1 = __floats2bfloat162_rn(fw1.x * (fx1.x * inv_rms), fw1.y * (fx1.y * inv_rms));
-    const uint2 yv = make_uint2(*reinterpret_cast<const uint32_t*>(&b0),
-                                *reinterpret_cast<const uint32_t*>(&b1));
-    *reinterpret_cast<uint2*>(x + static_cast<size_t>(m) * K + col) = yv;
+    const uint2 yv = make_uint2(ds41::prim::bf16x2_to_u32(b0),
+                                ds41::prim::bf16x2_to_u32(b1));
+    ds41::prim::st_global_u2(x + static_cast<size_t>(m) * K + col, yv);
 
+#if DS41_HAS_PTX92_DEQUANT
+    const __nv_bfloat162 amax_b2 = __hmax2(__habs2(b0), __habs2(b1));
+    const float2 af = __bfloat1622float2(amax_b2);
+    float amax = fmaxf(af.x, af.y);
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+
+    const uint8_t s = dev_ue8m0_from_amax_fp8(amax);
+    const uint32_t inv_bf2 = ds41::prim::ue8m0_to_inv_bf16x2_u32(s);
+    const uint32_t pk4 = ds41::prim::bf16x4_scale_to_fp8_e4m3x4_clamped(yv.x, yv.y, inv_bf2);
+    ds41::prim::st_global_u32(x_fp8 + static_cast<size_t>(m) * K + col, pk4);
+#else
     const float2 fy0 = __bfloat1622float2(b0);
     const float2 fy1 = __bfloat1622float2(b1);
     float amax = fmaxf(fmaxf(fabsf(fy0.x), fabsf(fy0.y)), fmaxf(fabsf(fy1.x), fabsf(fy1.y)));
@@ -271,6 +328,7 @@ __global__ void rt_rmsnorm_scale_and_quant_fp8_kernel(
     const uint32_t q3 = dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, fy1.y * inv_s)));
     *reinterpret_cast<uint32_t*>(x_fp8 + static_cast<size_t>(m) * K + col) =
         q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+#endif
     if (sub == 0) {
         x_scale[static_cast<size_t>(m) * k_blocks + kb] = s;
     }
@@ -291,17 +349,19 @@ __global__ void rt_rmsnorm_scale_and_quant_fp8_kernel(
     const int m = blk_global / k_blocks;
     const int kb = blk_global - m * k_blocks;
     const size_t idx = static_cast<size_t>(m) * K + kb * 32 + lane;
-    const float v = __bfloat162float(x[idx]);
-    float amax = fabsf(v);
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
-    }
+    const __nv_bfloat16 xb = x[idx];
+    const float v = __bfloat162float(xb);
+    const float amax = ds41::prim::warp_amax_f32_full(v);
     const uint8_t s = dev_ue8m0_from_amax_fp8(amax);
+#if DS41_HAS_PTX92_DEQUANT
+    const uint8_t q = ds41::prim::bf16_scale_to_fp8_e4m3_clamped(xb, ds41::prim::ue8m0_to_inv_bf16x2_u32(s));
+    x[idx] = ds41::prim::fp8_e4m3_ue8m0_to_bf16(q, s);
+#else
     const float sc = dev_ue8m0_to_float(s);
     const float inv_s = dev_ue8m0_to_inv_float(s);
     const uint8_t q = dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, v * inv_s)));
     x[idx] = __float2bfloat16(dev_fp8_e4m3_to_float(q) * sc);
+#endif
 }
 
 // Block-32 UE8M0 FP4 quant-dequant in-place (for index_q and index_k)
@@ -319,11 +379,7 @@ __global__ void rt_fp4_quant_dequant_ue8m0_inplace_kernel(
     const int db = blk_global - v_idx * d_blocks;
     const size_t idx = static_cast<size_t>(v_idx) * D + db * 32 + lane;
     const float v = __bfloat162float(x[idx]);
-    float amax = fabsf(v);
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
-    }
+    const float amax = ds41::prim::warp_amax_f32_full(v);
     const uint8_t s = dev_ue8m0_from_amax_fp4(amax);
     const float sc = dev_ue8m0_to_float(s);
     const float inv_s = dev_ue8m0_to_inv_float(s);

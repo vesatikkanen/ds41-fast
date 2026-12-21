@@ -5,15 +5,79 @@
 // ============================================================================
 // Engine State
 // ============================================================================
+// DS41_PREFILL_SLICE: the single prefill chunk that may be suspended between encoder layers. Used on
+// every rank; scheduling fields are rank 0 only. The vectors are the forward's inputs and stay put
+// until the chunk completes.
+struct PrefillSliceRun {
+    ds41::prefill_slice::Config cfg = ds41::prefill_slice::Config::from_env();
+    ds41::prefill_slice::CostModel cost{};
+    bool digest = ds41::prefill_slice::env_int("DS41_PREFILL_DIGEST", 0, 0, 1) != 0;
+
+    uint32_t generation = 0u;
+    uint32_t cuts = 0u;
+    uint32_t prompt_total_len = 0u;
+    bool has_vision_roce_tx = false; // A4: active published vision chunk across slice suspend/resume
+    bool vision_tx_is_roce = false;  // A4: true when suspended vision chunk used RoCE Direct-MR (5s timer vs 60s legacy TCP)
+    std::chrono::steady_clock::time_point vision_tx_tp{}; // A4: deadline anchor for suspended vision slice
+    int layer = 0; // next encoder layer of the suspended chunk
+    std::vector<int32_t> slot_ids, token_ids, positions;
+    std::vector<ds41::SampleParams> sample_params;
+    ds41::runtime::ForwardOutput fout{};
+    std::string err;
+
+    // Rank 0
+    uint64_t request_id = 0u;
+    bool final_chunk = false;
+    bool cold_chunk = false;
+    int next_rows = 0;  // prompt rows after this chunk
+    int held = 0;       // consecutive decode-only steps while prefill work waits
+    int slices = 0;
+    int decode_steps = 0;
+    double park_ms = 0.0;
+    double pending_save_ms = 0.0;  // save overhead of the currently suspended cut, paired on resume
+    double engram_save_ms = 0.0;   // Engram park_batch() wait at the end of a suspended slice
+    double engram_resume_ms = 0.0; // Engram unpark_batch() wait at the start of a resumed slice
+    // ds41_engine_set_stream_slack(): valid for one step. Without it the engine assumes that every
+    // committed token was sent at once.
+    bool slack_set = false;
+    std::chrono::steady_clock::time_point deadline{};
+    std::chrono::steady_clock::time_point last_decode{};
+    uint64_t prompt_id = 0u; // prompt whose prefill started last, and when
+    std::chrono::steady_clock::time_point prompt_t0{};
+    double max_slice_ms = 0.0;
+    double sum_slice_ms = 0.0;
+
+    // Last member: destroyed first, so an abandoned chunk unwinds while its inputs still exist.
+    ds41::prefill_slice::Coroutine co;
+
+    bool active() const noexcept { return co.suspended(); }
+    int rows() const noexcept { return static_cast<int>(slot_ids.size()); }
+    void reserve_for_max_batch() {
+        const size_t r = static_cast<size_t>(ds41::runtime::kMaxPrefillBatch);
+        slot_ids.reserve(r);
+        token_ids.reserve(r);
+        positions.reserve(r);
+        sample_params.reserve(r);
+    }
+};
+
 struct ds41_engine_t {
     ds41_init_cfg_t cfg{};
     std::mutex mu;
     std::unordered_map<uint64_t, ActiveReq> reqs;
     std::unordered_map<uint64_t, std::vector<ds41_step_token_t>> pending_out;
+    // DS41_EARLY_PUBLISH: sink of the ds41_engine_step_early call in progress (null otherwise).
+    bool early_publish_enabled = true;
+    ds41_early_tokens_fn early_fn = nullptr;
+    void* early_user = nullptr;
+    std::vector<ds41_step_token_t> early_buf;
+    size_t early_step_tokens = 0u;                         // published early by the current step
+    std::chrono::steady_clock::time_point early_step_t0{}; // when the first of them was published
     ds41::TargetLogitRecycler recycler{4096};
 
     // Real 40-layer TP4 runtime path
     bool use_tp4_runtime = false;
+    bool fatal_faulted = false; // Latched on fatal distributed teardown so direct C ABI callers fail closed.
     int num_bound_layers = 0;
     int max_prefill_chunk = 4096;
     ds41::PrefillFairness prefill_fairness{};
@@ -34,11 +98,61 @@ struct ds41_engine_t {
     bool clairvoyant_b18_weight_explicit = false;
     bool wrong_path_reuse_enabled = true; // Pass 15S Wave 1: DS41_WRONG_PATH_REUSE (default 1) — stale-row target recycling (TVD=0)
     bool wpr_v2_enabled = true;           // Pass 23B Action 4: DS41_WPR_V2 (default 1) — multi-depth stale target recycling (<=4 depths, BINV=1, TVD=0)
+    bool wpr_no_stale_promo = true;       // Wave 4: DS41_WPR_NO_STALE_PROMO (default 1; =0 rollback) — suppress WPR Case 4/5 synthetic stale insertions (TVD=0)
+    bool w4_prune_stats = false;          // Diagnostic-only opt-in: DS41_W4_PRUNE_STATS (default 0) — rank-0 Wave-4 provenance counters & summary log
+    uint64_t wpr_agree_primary = 0;       // WPR provenance: Case 1 primary agreement boosts (candidate-level)
+    uint64_t wpr_agree_fork = 0;          // WPR provenance: Case 2/3 genuine DSpark fork agreement boosts (candidate-level)
+    uint64_t wpr_promo_inserted = 0;      // WPR provenance: Case 4/5 synthetic stale-candidate insertions (candidate-level)
+    uint64_t wpr_promo_suppressed = 0;    // WPR provenance: Case 4/5 synthetic insertions suppressed by DS41_WPR_NO_STALE_PROMO=1
+    uint64_t w4_exec_forks = 0;           // Materialized C1 fork branches executed on rank 0 (after cap/SAM/row/KV filtering)
+    uint64_t w4_exec_promo_forks = 0;     // Materialized C1 fork branches originating from WPR Case 4/5 synthetic promotions
+    uint64_t w4_sib_hits = 0;             // Materialized C1 fork branches that won verification on rank 0
+    uint64_t w4_promo_sib_hits = 0;       // Materialized WPR Case 4/5 synthetic-promo fork branches that won verification
+    uint64_t dual_conf_eligible = 0;      // DualConf steps passing enable + temperature gate + k_neural >= 2
+    uint64_t dual_conf_cut = 0;           // DualConf steps that shortened k_neural
+    uint64_t dual_conf_invalid = 0;       // DualConf eligible steps skipped due to missing/sentinel/non-finite conf or p1
+    uint64_t dual_conf_cut_depth[8]{};    // Histogram of DualConf cut depths [1..7]
+    uint64_t w4_stats_steps = 0;          // C1 Bayes-tree steps observed while DS41_W4_PRUNE_STATS=1
+
+    void log_w4_prune_stats(const char* tag) const noexcept {
+        if (!w4_prune_stats || cfg.rank != 0) return;
+        std::fprintf(stderr,
+            "[ds41_w4_stats] rank=0 tag=%s steps=%llu wpr_agree_primary=%llu wpr_agree_fork=%llu "
+            "wpr_promo_inserted=%llu wpr_promo_suppressed=%llu exec_forks=%llu exec_promo_forks=%llu "
+            "sib_hits=%llu promo_sib_hits=%llu "
+            "dual_conf_eligible=%llu dual_conf_cut=%llu dual_conf_invalid=%llu "
+            "dual_conf_cut_depth=[d1=%llu,d2=%llu,d3=%llu,d4=%llu,d5=%llu,d6=%llu,d7=%llu]\n",
+            tag ? tag : "summary",
+            static_cast<unsigned long long>(w4_stats_steps),
+            static_cast<unsigned long long>(wpr_agree_primary),
+            static_cast<unsigned long long>(wpr_agree_fork),
+            static_cast<unsigned long long>(wpr_promo_inserted),
+            static_cast<unsigned long long>(wpr_promo_suppressed),
+            static_cast<unsigned long long>(w4_exec_forks),
+            static_cast<unsigned long long>(w4_exec_promo_forks),
+            static_cast<unsigned long long>(w4_sib_hits),
+            static_cast<unsigned long long>(w4_promo_sib_hits),
+            static_cast<unsigned long long>(dual_conf_eligible),
+            static_cast<unsigned long long>(dual_conf_cut),
+            static_cast<unsigned long long>(dual_conf_invalid),
+            static_cast<unsigned long long>(dual_conf_cut_depth[1]),
+            static_cast<unsigned long long>(dual_conf_cut_depth[2]),
+            static_cast<unsigned long long>(dual_conf_cut_depth[3]),
+            static_cast<unsigned long long>(dual_conf_cut_depth[4]),
+            static_cast<unsigned long long>(dual_conf_cut_depth[5]),
+            static_cast<unsigned long long>(dual_conf_cut_depth[6]),
+            static_cast<unsigned long long>(dual_conf_cut_depth[7]));
+    }
+
     bool c1_bayes_dynamic_tree_enabled = true; // Pass 23A: DS41_C1_BAYES_DYNAMIC_TREE (default 1) — C1 exact renewal tree K=0..7, F=0..2
-    int32_t c1_tree_max_forks = 4;             // DS41_C1_TREE_MAX_FORKS (default 4 when dynamic tree ON; =1..2 narrower; =0 off)
+    int32_t c1_tree_max_forks = 1;             // DS41_C1_TREE_MAX_FORKS (default 1; =2..4 wider; =0 off)
     int32_t c1_tree_min_k = 1;                 // DS41_C1_TREE_MIN_K (default 1, supports 0..7)
     bool c1_tree_ratio_plan = true;
     bool c1_routing_tree = true;
+    ds41::c1::TreeCostV2Config c1_tree_cost_v2{};
+    ds41::c1::TreePlantIdTable c1_tree_plant_id{};
+    ds41::routing::DualConfCutoffConfig c1_dual_conf_cfg{}; // Wave 4 opt-in: DS41_C1_DUAL_CONF_CUTOFF (default 0, TVD=0)
+    ds41::routing::C2TCalibratorConfig c1_c2t_calib_cfg{};  // Opt-in: DS41_C1_C2T_CALIB (default 0, 30-param logistic, TVD=0, BINV=1)
     ds41::p36c::TreePolicy tree_policy{};
     ds41::StaticSpecCostTable static_spec_cost{}; // Pass 23A: Calibrated GB10 deterministic latency table (env-overridable, BINV=1 exact)
     ds41::gumbel_top8::C1BayesRenewalTreeController c1_bayes_tree_ctrl{}; // Pass 16G/16N/23A: causal EMA lambda_ema + online-calibrated latency curve
@@ -66,12 +180,16 @@ struct ds41_engine_t {
     int b18_policy = ds41::GlobalScoredPrefixBudget::kPolicyScored; // Pass 15B: DS41_B18_POLICY (default 3)
     bool b18_snap_canonical_m = true; // Pass 17I: DS41_B18_SNAP_CANONICAL_M (default 1) — causal M snap to canonical CUDA-Graph buckets
     ds41::moe_tetris::TetrisConfig moe_tetris_cfg{}; // Pass 27A: DS41_MOE_TETRIS (default 1) + DS41_B18_RENEWAL_STOP (default 1)
+    ds41::conc_unify::EffectiveConfig conc_unify_cfg{}; // Opt-in DS41_CONC_UNIFY=1 (default off)
+    ds41::profiled_budget::Config   profiled_budget_cfg{}; // DS41_PROFILED_BUDGET (default 0): 2..16 (2..64 under DS41_CONC_UNIFY=1)
+    ds41::profiled_budget::SweepLog budget_sweep{};
     bool dspark_slot_compact_enabled = true;  // Pass 27D: DS41_DSPARK_SLOT_COMPACT (default 1) — Level-1 whole-slot DSpark compaction
     int  dspark_c16_blk = 0;                  // Pass 27D: DS41_DSPARK_C16_BLK (default 0=5, opt-in 2|3 for B>=8 A/B)
     bool ctrl_coalesce_trunc_enabled = true;  // Pass 27D: DS41_CTRL_COALESCE_TRUNC (default 1) — piggyback truncate onto next draft/fwd
     ds41::predraft_p27d::StragglerLeadParams predraft_straggler_params{};
     ds41::BatchConfidenceSchedule conf_sched = ds41::BatchConfidenceSchedule::default_schedule(); // Pass 15B: DS41_CONF_SCHED
     uint64_t b18_epoch = 0u;
+    uint64_t exact_bv_rr_cursor = 0u; // Dedicated rotation cursor for BINV exact-BV microbatches (immune to prefill-slice skips)
     bool spec_mem_enabled = ds41::explicit_opt_in("DS41_SPEC_MEM");
     std::string spec_mem_path;
     ds41::spec_mem::PersistentSpecMemory spec_memory;
@@ -88,20 +206,56 @@ struct ds41_engine_t {
     // Default on: reuses KV across requests of the same cache namespace. Cross-request state
     // is meant for single-tenant deployments; set DS41_PREFIX_PARK=0 for multi-tenant serving.
     bool prefix_park_enabled = ds41::default_on_unless_zero("DS41_PREFIX_PARK");
+    bool terminal_fault = false;     // latched on fatal cluster teardown to block subsequent graph/step execution
+    bool step_committed_mutation = false; // set once a step irreversibly mutates request/output state
     bool end_early_enabled = true;   // Pass 6A: DS41_END_EARLY (default 1) — immediate DONE flush & slot release!
     // Pass 19E: Opt-in live W=128 <think> trace collector (`DS41_TRACE_DUMP_PATH`, strictly OFF by default!)
     bool trace_dump_enabled = false;
     std::ofstream trace_dump_file;
     uint64_t trace_dump_step = 0u;
     bool batch_prefill_enabled = true; // Pass 10C: DS41_BATCH_PREFILL (default 1) — pack multi-request short prefill!
+    bool paired_32k_ready = false;     // Opt-in DS41_PREFILL_PAIRED_32K_W1W3=1 cluster-agreed 32K W1/W3 scratch ready.
     uint64_t end_early_releases = 0;
     ds41::ParkedSlotPrefixManager parked_mgr{ds41::ParkedSlotPrefixManager::kDefaultMinPrefixTokens};
     // DS41_PREFIX_RESUME (0 off by default, 1 strict, 2 cone): cone resume from parked slots.
     // Requires DS41_PREFIX_PARK=1. Decisions on rank 0; provenance is rank-0 bookkeeping only.
     int32_t prefix_resume_level = 0;
     std::vector<ds41::prefix_resume::Provenance> slot_resume_prov;
+    // DS41_PREFIX_XMODAL (default 1, rank 0): image spans of the prompt each slot holds, next to
+    // slot_history (include/ds41_prefix_image.hpp). Empty for text prompts.
+    bool prefix_xmodal_enabled = ds41::prefix_image::enabled_from_env();
+    std::vector<ds41::prefix_image::Marks> slot_images;
     uint64_t prefix_resume_hits = 0;
     uint64_t prefix_resume_saved_tokens = 0;
+    // DS41_PREFIX_CANCEL_PARK (default 1): a cancelled request parks whatever exact state its
+    // slot still holds (include/ds41_prefix_cancel_park.hpp) instead of resetting the slot.
+    bool prefix_cancel_park_enabled = ds41::prefix_cancel_park::enabled_from_env();
+    // DS41_PREFIX_SHARE (default 1): a checkpoint hit on a parked slot runs in a new slot that
+    // shares the donor's pages (copy of the partial tail page + the checkpoint snapshot); the
+    // donor stays parked for other requests (concurrent turns, side requests, retries).
+    bool prefix_share_enabled = ds41::prefix_resume::share_enabled_from_env();
+    // Bounds on parked state (include/ds41_prefix_limits.hpp): parked slots per lineage and host
+    // bytes of checkpoint snapshots (same env on every rank; evictions are rank-0 decisions).
+    int32_t prefix_chain_max = ds41::prefix_limits::chain_max_from_env();
+    uint64_t prefix_ckpt_host_budget = ds41::prefix_limits::ckpt_host_budget_from_env();
+    ds41_prefix_stats_t prefix_stats{};
+    // DS41_NVME_KV (default off): parked slots also kept in a private file on the local NVMe.
+    std::unique_ptr<NvmeKvState> nvme_kv;
+    // DS41_KV_VMM (default off): elastic CUDA VMM KV pool grow/shrink timing & terminal fault latch.
+    bool startup_complete = false;
+    bool kv_vmm_enabled = false;
+    bool kv_vmm_faulted = false;
+    bool kv_vmm_worker_pressure = false;
+    uint32_t kv_vmm_next_tx_id = 1u;
+    std::chrono::steady_clock::time_point kv_vmm_last_grow{};
+    std::chrono::steady_clock::time_point kv_vmm_last_shrink_tick{};
+    std::chrono::steady_clock::time_point kv_vmm_last_probe{};
+    std::vector<int32_t> kv_vmm_scratch_slabs;
+    uint32_t alloc_kv_vmm_tx_id() noexcept {
+        uint32_t id = kv_vmm_next_tx_id++;
+        if (id == 0u) id = kv_vmm_next_tx_id++;
+        return id;
+    }
     // TEST ONLY (negative control): move the replay start later by this many rows (multiple of
     // 128) so the replay is deliberately too short; outputs are then EXPECTED to diverge.
     int32_t prefix_resume_unsafe_shift = 0;
@@ -185,10 +339,15 @@ struct ds41_engine_t {
     bool                            has_all_bias_vl = false;
     ds41::vision::VisionEncoder1214 vision_encoder;
     DeviceVisionSlab                worker_vis_slab;
+    DeviceVisionRxCompletion        worker_vis_rx_comp;
     std::vector<uint32_t>           worker_vis_positions;
     std::vector<uint16_t>           rank0_vis_bcast_host;
     uint32_t                        next_vis_chunk_seq = 1u;
     uint32_t                        worker_staged_vis_seq = 0u;
+    bool                            worker_staged_vis_is_roce = false;
+    std::chrono::steady_clock::time_point worker_staged_vis_tp{};
+
+    PrefillSliceRun slice;
 
     uint32_t alloc_vision_chunk_seq() noexcept {
         uint32_t seq = next_vis_chunk_seq++;
@@ -219,7 +378,8 @@ struct ds41_engine_t {
 
         void reserve_for(size_t max_slots, size_t max_rows) {
             const size_t s = std::max<size_t>(max_slots, 32u);
-            const size_t r = std::max<size_t>(max_rows, 128u);
+            const size_t r = std::max<size_t>(
+                max_rows, static_cast<size_t>(ds41::runtime::kMaxPrefillBatch));
             slot_ids.reserve(r);
             token_ids.reserve(r);
             positions.reserve(r);

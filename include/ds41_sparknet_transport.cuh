@@ -14,6 +14,15 @@
 #error "ds41-fast requires dgx-spark-networking v0.7.0 or newer (SPARKNET_ROCE_MESH_RELAY_SLOTS >= 64)"
 #endif
 
+// Before v0.8.0 sparknet has no version macros.
+#if defined(SPARKNET_VERSION_NUMBER)
+#define DS41_SPARKNET_VERSION_NUMBER SPARKNET_VERSION_NUMBER
+#define DS41_SPARKNET_VERSION_STRING SPARKNET_VERSION_STRING
+#else
+#define DS41_SPARKNET_VERSION_NUMBER 0
+#define DS41_SPARKNET_VERSION_STRING "0.7.x"
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -175,6 +184,7 @@ public:
             return false;
         }
         cfg_.traffic_class = resolve_sparknet_traffic_class_env(/*warn_on_invalid=*/true);
+        log_links(map_path);
 
         host_slot_bytes_ = kDefaultHostSlotBytes;
         single_lane_max_bytes_ = 24576u;
@@ -235,6 +245,22 @@ public:
             }
         }
 
+        // Configure sparknet host-wake policy BEFORE creating/starting either the Direct-MR
+        // mesh or host_ctx_ so ring4's relay thread (sparknet >= v0.9.0) cannot race with
+        // init_host_wake_env() or park indefinitely on relay_parked.
+        // host_ctx_ is driven strictly by roce_host_op() (which calls roce_wake_all()
+        // on every collective), so event-driven futex parking stays enabled by default on
+        // safe topologies/versions unless SPARKNET_ROCE_HOST_WAKE disables it.
+        const HostWakePolicy host_wake_policy = apply_host_wake_policy(
+            DS41_SPARKNET_VERSION_NUMBER, cfg_.ring4 == 1, std::getenv("SPARKNET_ROCE_HOST_WAKE"),
+            [](int enable) { roce_set_host_wake(enable); },
+            [rank](const HostWakePolicy&) {
+                std::fprintf(stderr,
+                    "[ds41_sparknet] rank=%d WARNING: built with sparknet %s on ring4; forcing host_wake=0 "
+                    "before roce_mesh_create() to avoid the v0.9.x relay oversleep race (docs/switchless-ring.md)\n",
+                    rank, DS41_SPARKNET_VERSION_STRING);
+            });
+
         // 1. Initialize Direct-MR 4-node RoCE mesh on the caller's GpuDirectRing slab.
         const int mesh_blob_sz = roce_mesh_blob_size();
         std::vector<uint8_t> local_mesh_blob(static_cast<size_t>(mesh_blob_sz), 0u);
@@ -266,6 +292,9 @@ public:
             err_out = std::string("roce_mesh_start failed: ") + roce_mesh_error(mesh_);
             shutdown();
             return false;
+        }
+        if (host_wake_policy.forced_off_for_oversleep) {
+            roce_set_host_wake(0);
         }
         ring_mesh_.bind(mesh_, rank, ds41::comm::kRingSlotRxBytes);
 
@@ -310,18 +339,13 @@ public:
             shutdown();
             return false;
         }
-        // host_ctx_ is driven strictly by roce_host_op() (which calls roce_wake_all()
-        // on every collective), so enable event-driven futex parking by default to keep
-        // idle CPU near 0% unless SPARKNET_ROCE_HOST_WAKE is explicitly overridden.
-        const char* host_wake_env = std::getenv("SPARKNET_ROCE_HOST_WAKE");
-        const bool enable_host_wake =
-            (host_wake_env == nullptr || host_wake_env[0] == '\0') ||
-            (host_wake_env[0] == '1' && host_wake_env[1] == '\0');
-        roce_set_host_wake(enable_host_wake ? 1 : 0);
         if (roce_start(host_ctx_) != 0) {
             err_out = std::string("host roce_ctx bringup failed: ") + roce_error(host_ctx_);
             shutdown();
             return false;
+        }
+        if (host_wake_policy.forced_off_for_oversleep) {
+            roce_set_host_wake(0);
         }
 
         host_seq_ = 0u;
@@ -348,6 +372,23 @@ public:
         }
     }
 
+    // Fatal GPU-fault teardown: deactivate and retain mesh_ MR/QP over the retained
+    // ring slab while still freeing host-only control/collective state.
+    void abandon_mesh_on_gpu_fault() noexcept {
+        active_.store(false, std::memory_order_release);
+        std::lock_guard<std::mutex> lk(host_mu_);
+        ring_mesh_.reset();
+        mesh_ = nullptr;
+        if (host_ctx_) {
+            roce_destroy(host_ctx_);
+            host_ctx_ = nullptr;
+        }
+        if (host_region_) {
+            std::free(host_region_);
+            host_region_ = nullptr;
+        }
+    }
+
     bool active() const noexcept { return active_.load(std::memory_order_acquire); }
     bool healthy() const noexcept {
         if (!active_.load(std::memory_order_acquire) || !mesh_ || !host_ctx_) return false;
@@ -361,6 +402,9 @@ public:
             return false;
         }
         return true;
+    }
+    bool host_healthy() const noexcept {
+        return active_.load(std::memory_order_acquire) && host_ctx_ != nullptr && !roce_failed(host_ctx_);
     }
     bool ctrl_ready() const noexcept {
         return active_.load(std::memory_order_acquire) && mesh_ != nullptr && !roce_mesh_failed(mesh_);
@@ -396,11 +440,16 @@ public:
     // Host-Side Collectives (isolated host_ctx_, thread-safe via host_mu_)
     // ========================================================================
 
-    bool host_allgather_bytes(const void* local_in, void* out_all, size_t bytes_per_rank) {
+    bool host_allgather_bytes(
+        const void* local_in,
+        void* out_all,
+        size_t bytes_per_rank,
+        bool allow_mesh_fault = false
+    ) {
         if (bytes_per_rank == 0u) return true;
         if (!local_in || !out_all) return false;
         std::lock_guard<std::mutex> lk(host_mu_);
-        if (!healthy()) return false;
+        if (!(allow_mesh_fault ? host_healthy() : healthy())) return false;
         auto* dst = static_cast<uint8_t*>(out_all);
         std::memcpy(dst + static_cast<size_t>(cfg_.rank) * bytes_per_rank, local_in, bytes_per_rank);
 
@@ -430,8 +479,14 @@ public:
     bool host_allreduce_argmax(ds41::runtime::DistributedArgmaxCandidate* cands, int M) {
         if (M <= 0) return true;
         const size_t nbytes = static_cast<size_t>(M) * sizeof(ds41::runtime::DistributedArgmaxCandidate);
-        std::vector<ds41::runtime::DistributedArgmaxCandidate> all(static_cast<size_t>(kWorld * M));
-        if (!host_allgather_bytes(cands, all.data(), nbytes)) return false;
+        ds41::runtime::DistributedArgmaxCandidate stack_all[kWorld * 64];
+        std::vector<ds41::runtime::DistributedArgmaxCandidate> heap_all;
+        ds41::runtime::DistributedArgmaxCandidate* all = stack_all;
+        if (M > 64) {
+            heap_all.resize(static_cast<size_t>(kWorld * M));
+            all = heap_all.data();
+        }
+        if (!host_allgather_bytes(cands, all, nbytes)) return false;
         for (int m = 0; m < M; ++m) {
             auto best = all[static_cast<size_t>(m)];
             for (int r = 1; r < kWorld; ++r) {
@@ -697,6 +752,28 @@ public:
     }
 
 private:
+    // One line per cable, and a warning for everything that costs bandwidth or cannot connect.
+    void log_links(const char* map_path) const {
+        std::array<HcaLinkInfo, kSparknetMaxLocalHcas> info{};
+        for (int h = 0; h < cfg_.n_hca; ++h) {
+            info[static_cast<size_t>(h)] =
+                read_hca_link_info("/sys/class/infiniband", cfg_.hca_names[static_cast<size_t>(h)]);
+        }
+        LinkReport rep = describe_links(cfg_, info);
+        if (cfg_.ring4 == 1) {
+            std::ifstream ifs(map_path);
+            std::ostringstream text;
+            text << ifs.rdbuf();
+            for (auto& w : ring_map_warnings(text.str())) rep.warnings.push_back(std::move(w));
+        }
+        for (const auto& l : rep.lines) {
+            std::fprintf(stderr, "[ds41_sparknet] rank=%d %s\n", cfg_.rank, l.c_str());
+        }
+        for (const auto& w : rep.warnings) {
+            std::fprintf(stderr, "[ds41_sparknet] rank=%d WARNING: %s\n", cfg_.rank, w.c_str());
+        }
+    }
+
     SparknetRankConfig cfg_{};
     std::atomic<bool> active_{false};
     mutable std::atomic<bool> fault_logged_{false};

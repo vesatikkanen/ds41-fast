@@ -1,14 +1,14 @@
-# Native Vision (`--vision`)
+# Native Vision
 
-`ds41-fast` v0.7.0 adds opt-in image input for DeepSeek-V4.1-Flash-1214. It runs the model's own 32-layer BF16 ViT and 3×3 aligner in CUDA, with learned span delimiters, MoE `bias_vl` routing and Engram image-boundary masking.
+`ds41-fast` includes native image input for DeepSeek-V4.1-Flash-1214. It runs the model's own 32-layer BF16 ViT and 3×3 aligner in CUDA, with learned span delimiters, MoE `bias_vl` routing and Engram image-boundary masking.
 
-**Upgrading from v0.6.0 needs no repacking.** Existing `rank0.ds41`..`rank3.ds41` packs already contain every tensor Vision needs.
+**Upgrading from v0.6.0 or later needs no repacking.** Existing `rank0.ds41`..`rank3.ds41` packs already contain every tensor Vision needs.
 
-Vision is **off by default**, and text-only deployments pay nothing for it:
+Since **v0.10.1**, Vision is **on by default** (zero-copy weights, `211.3 MiB` workspace, `0-ULP` match on text-only requests). To run text-only and reclaim the workspace, pass `--no-vision` (or set `DS41_VISION=0` in `cluster.conf`):
 
-- `0 B` extra VRAM and `0` extra kernels
-- `libcublas` is never loaded (it loads through `dlopen` only with `--vision`)
-- Image requests get HTTP `400` before base64 decoding
+- `0 B` extra VRAM and `0` extra kernels when disabled
+- `libcublas` is never loaded when disabled (it loads through `dlopen` only when vision is enabled)
+- Image requests get HTTP `400` before base64 decoding when disabled
 
 ## Live 4-Spark Verification
 
@@ -23,21 +23,23 @@ Vision is **off by default**, and text-only deployments pay nothing for it:
 | Text-only requests with `--vision` on | **0-ULP** match vs stock |
 | ConnectX-7 `packet_seq_err` | **16/16** counters at `delta=0` |
 
-## Enable Vision
+## Enable or Disable Vision
 
-Use the launcher, which passes the flag to all four ranks:
+Vision is enabled by default in both `scripts/cluster_4x_start.sh` and `ds41-serve`. Passing `--vision` remains accepted for backwards compatibility.
 
-```bash
-scripts/cluster_4x_start.sh --config cluster.conf --vision
-```
-
-If you run `ds41-serve` directly, pass `--vision` on **all four ranks**:
+To disable Vision for text-only serving, pass `--no-vision` (or set `DS41_VISION=0` in `cluster.conf`):
 
 ```bash
-ds41-serve --lib libds41_fast.so --rank 0 --world-size 4 --pack rank0.ds41 --vision ...
+scripts/cluster_4x_start.sh --config cluster.conf --no-vision
 ```
 
-At startup:
+If you run `ds41-serve` directly, pass `--no-vision` on **all four ranks** to disable it (or omit it to keep Vision on):
+
+```bash
+ds41-serve --lib libds41_fast.so --rank 0 --world-size 4 --pack rank0.ds41 --no-vision ...
+```
+
+When Vision is enabled, at startup:
 
 - **Rank 0** binds the 266 BF16 vision tensors (`vision.*`, `aligner.*`, `image_start/newline/end`) directly from the loaded `rank0.ds41`. It reserves the encoder workspace before the Engram cache is sized.
 - **All ranks** check that `layers.*.ffn.gate.bias_vl` is present on all 40 layers and agree on `(vision_enabled, has_bias_vl)`. Any mismatch stops the launch.
@@ -50,7 +52,7 @@ You only need this if your pack had its vision tensors stripped. Rank 0 can load
 scripts/cluster_4x_start.sh --config cluster.conf --vision-pack ~/models/ds41-pack-tp4/vision_1214.ds41
 ```
 
-- `--vision-pack` implies `--vision`. Without it, the engine falls back to `<pack_dir>/vision_1214.ds41` when the main pack has no vision tensors.
+- `--vision-pack` requires Vision to be enabled and conflicts with `--no-vision` or `DS41_VISION=0`. Without it, the engine falls back to `<pack_dir>/vision_1214.ds41` when the main pack has no vision tensors.
 - The file's `checkpoint_sha256` must match the loaded model pack.
 - Synthetic packs are rejected unless `DS41_ALLOW_SYNTHETIC_VISION_PACK=1` is set for unit tests.
 
@@ -78,6 +80,23 @@ Images must be inline base64 PNG or JPEG. Remote and file URLs are rejected to p
 
 Resizing uses a pure-Rust version of PIL's separable antialiased bicubic algorithm, equivalent to `PIL.ImageOps.pad(..., method=Image.Resampling.BICUBIC, color=(127, 127, 127))`. Output stays within 1 LSB of PIL (`91.69 dB` PSNR).
 
+## Prefix reuse and feature cache
+
+An agent that adds, replaces or removes a screenshot keeps the cached text before it (`DS41_PREFIX_XMODAL`, default `1`).
+
+**What is matched.** Every image row has the same placeholder token, so token IDs alone do not identify an image. Each cached prefix also keeps its image spans: position, length, grid and a SHA-256 over the source bytes, the preprocessing version and the vision weights identity. Reuse stops before the first image that differs on either side. The same picture in another file encoding counts as a different image.
+
+**Exactness.** The [exactness rule](running.md#exactness-rule) still decides what is reused. Images add two points:
+
+- *Reused rows.* A prefill chunk with an image never uses the dual-microbatch ping-pong path, so its text rows run in another dispatch class than in a text chunk. Reuse therefore also stops at the first 16K cold chunk that holds an image in only one of the two prompts (`cap=vision_chunk_class`). The cap does not apply (`class_rule=0`) where a GLP vector switches ping-pong off for every chunk: `residual_stream_post_layer` vectors on an encoder layer, or `DS41_PP_GLP=0`.
+- *Recomputed rows.* If the image of a cold chunk lies inside the reused prefix, the replayed rest of that chunk still runs as a vision chunk on all ranks, with no image row.
+
+`bias_vl` and the Engram image mask are per row, and the Engram lookback depends on token history only, so they do not affect other rows.
+
+**Feature cache.** `ds41-serve` on rank 0 keeps the encoder output of recent images in RAM and copies those bytes back instead of decoding and encoding again. Limits: `DS41_VISION_CACHE_MIB` and memory pressure ([tuning.md](tuning.md)). An image that lies entirely inside the reused prefix is neither decoded, encoded nor sent to the other ranks.
+
+**Observability.** One engine log line per image request: `prefix_images req=... images= skipped= cached= encoded= reused= cap=`. `/metrics`: `ds41_vision_images_total{result="skipped|cached|encoded"}`, `ds41_vision_cache_bytes`, `ds41_vision_cache_images`, `ds41_vision_cache_evictions_total`, `ds41_vision_late_decodes_total`.
+
 ## Guardrails & Limits
 
 | Limit | Value | Enforced by |
@@ -91,6 +110,6 @@ Resizing uses a pure-Rust version of PIL's separable antialiased bicubic algorit
 | Outstanding vision buffers | `256 MiB` total | Frontend + engine |
 | Free RAM needed to admit an image | `min_free_ram_mib + 4 × slab + 64 MiB` | Checked before encoding |
 
-Requests with images are never parked in the prefix cache, so image embeddings cannot leak into text-only prefixes.
+Requests with images are parked in the prefix cache together with their image spans, and no prefix is reused at or after an image that differs ([details](#prefix-reuse-and-feature-cache)). `DS41_PREFIX_XMODAL=0` keeps them out of the cache.
 
-See the [architecture spec](vision_1214_spec.md) for tensor shapes and encoder math, and [quality.md](quality.md#3-opt-in-feature-contracts-v070) for the verification contract.
+See the [architecture spec](vision_1214_spec.md) for tensor shapes and encoder math, and [quality.md](quality.md#3-vision-and-glp-contracts-v070) for the verification contract.

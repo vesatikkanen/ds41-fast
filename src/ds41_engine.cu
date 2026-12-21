@@ -14,19 +14,27 @@
 // ============================================================================
 
 #include "ds41_fast.h"
+#include "ds41_arm64_wfet.hpp"
 #include "ds41_block_verify.hpp"
+#include "ds41_c1_decode.hpp"
+#include "ds41_conc_unify.hpp"
 #include "ds41_config.h"
+#include "ds41_grammar_mask.hpp"
 #include "ds41_ctrl_fastpath.hpp"
 #include "ds41_predraft_compact.hpp"
+#include "ds41_early_publish.hpp"
+#include "ds41_profiled_budget.hpp"
 #include "ds41_engram_draft_prefetch.hpp"
 #include "ds41_engram_hot_cache.hpp"
 #include "ds41_engram_hash_exact.hpp"
 #include "ds41_engram_prewarm.hpp"
 #include "ds41_engram_uring.hpp"
+#include "ds41_engram_read_rings.hpp"
 #include "ds41_gb10_affinity.hpp"
 #include "ds41_gpu_direct_ring.hpp"
 #include "ds41_cdfp16_ring_cuda.cuh"
 #include "ds41_prefill_w2_cdfp16_cuda.cuh"
+#include "ds41_prefill_w2_reuse_policy.hpp"
 #include "ds41_kv_state.hpp"
 #include "ds41_pdl_fused_epilogue.cuh"
 #define DS41_DSPARK_P17F_ENGINE_ONLY 1
@@ -39,12 +47,18 @@
 #include "ds41_sparknet_transport.cuh"
 #include "ds41_sampler.hpp"
 #include "ds41_sched.hpp"
+#include "ds41_mhc_sharded.hpp"
 #include "ds41_sharded_embed.hpp"
 #include "ds41_sharded_reads.cuh"
 #include "ds41_c1_dinkelbach.hpp"
 #include "ds41_c1_routing_tree.hpp"
 #include "ds41_spec.hpp"
 #include "ds41_prefix_resume.hpp"
+#include "ds41_prefix_cancel_park.hpp"
+#include "ds41_prefix_limits.hpp"
+#include "ds41_prefix_image.hpp"
+#include "ds41_vision_roce_bcast.hpp"
+#include "ds41_sync_opt.hpp"
 #include "../vision/ds41_vision.hpp"
 #include "ds41_spec_fork_exact.hpp"
 #include "ds41_spec_memory.hpp"
@@ -57,7 +71,9 @@
 #include "ds41_request_spec_state.hpp"
 #include "ds41_decode_stage_telemetry.hpp"
 #include "ds41_spec_tree_budget.hpp"
+#include "ds41_nvme_kv_tier.hpp"
 #include "ds41_startup_agree.hpp"
+#include "ds41_prefill_slice.hpp"
 #include "ds41_tp4_runtime.hpp"
 #include "ds41_vmm_loader.hpp"
 
@@ -79,6 +95,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #ifdef __linux__
+#include <dlfcn.h>
 #include <sched.h>
 #endif
 #include <sys/socket.h>
@@ -95,12 +112,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
+#include <random>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -110,7 +130,6 @@
 
 namespace ds41::runtime {
 extern thread_local bool (*prewarm_prefill_resources)(Ds41Tp4Runtime&, std::string*);
-uint64_t prefill_w2_startup_digest(uint64_t h) noexcept;
 }
 #define DS41_ENGINE_TU 1
 #include "engine/01_request_state.cuh"
@@ -123,9 +142,11 @@ namespace {
 #include "engine/07_engram_store.cuh"
 } // namespace
 #include "engine/08_gpu_workspace.cuh"
+#include "engine/08b_nvme_kv_state.cuh"
 #include "engine/09_engine_state.cuh"
 namespace {
 #include "engine/10_step_common.cuh"
+#include "engine/10b_nvme_kv.cuh"
 #include "engine/11_worker_step.cuh"
 #include "engine/12_step_tp4.cuh"
 #include "engine/13_step_bringup.cuh"

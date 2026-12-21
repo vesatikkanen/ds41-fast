@@ -1,6 +1,6 @@
 # Precision & Verification Contract
 
-`ds41-fast` v0.7.0 serves the original target weights losslessly: no lossy weight quantization, no expert dropping (`OEA`) and no approximate attention. The one exception is deliberate: GLP steering with a non-zero alpha changes the output by design.
+`ds41-fast` serves the original target weights losslessly: no lossy weight quantization, no expert dropping (`OEA`) and no approximate attention kernels. "Lossless" does not mean bit-identical to the official code; [section 2](#2-reference-parity) lists a known difference. The one exception is deliberate: GLP steering with a non-zero alpha changes the output by design.
 
 This page keeps two claims apart:
 
@@ -49,20 +49,45 @@ The reference is DeepSeek's official `inference/model.py` and `inference/kernel.
 | Layer 2 top-6 router and CSR packer | `0/48` ID differences, `rw_err = 0` |
 | `norm.weight` → certified INT8 LM head, vs the full BF16 head | `0/8` token differences at `T=0` and `T=1.0` |
 
-**Whole-model reference** — `tools/golden_teacher_1214.py` runs an independent 40-layer forward pass of the official math in plain PyTorch on one Spark. It supplies reference logits and routing traces. See [tools/README.md](../tools/README.md).
+**Known difference: index scores are ranked in FP32, not BF16.** Sparse attention picks the 512 best keys per query (and, in layer 20, the best blocks) by index score. The checkpoint's `inference/model.py` computes and ranks these scores in BF16, which turns close scores into ties whose order `torch.topk` does not define. We rank the same scores in FP32 and break ties by the lower index, as Hugging Face Transformers does for DeepSeek V3.2 and V4 (which compute them in FP32 too).
 
-**End-to-end task scores** — these catch quality regressions, but they do not prove numerical parity:
+- On one 8K-token prompt with the real weights, 63–98% of the queries selected a different set, but only 0.2–1% of their 512 keys differed.
+- Changing only the tie order in the official BF16 arithmetic replaces a similar number of keys, so there is no single official selection to match.
+- The effect on the logits has not been measured.
+- The golden teacher below also ranks in FP32, so agreement with it does not cover this step.
 
-| Suite | Score |
-| :--- | :--- |
-| RealMark (quick) | **1,533.2&nbsp;·&nbsp;98.4%&nbsp;(A)** |
-| qeval | **71/75** |
+**Whole-model reference** — `tools/golden_teacher_1214.py` runs an independent 40-layer forward pass of the official math in plain PyTorch on one Spark. It supplies reference logits and routing traces. It follows the official math, except that it ranks index scores in FP32 (see above). See [tools/README.md](../tools/README.md).
+
+**End-to-end task scores** — RealMark and `qeval` ([below](#release-qualification)) catch quality regressions, but they do not prove numerical parity.
 
 The operator results are small floating-point errors, not a `0-ULP` claim against `model.py`. `0-ULP` on this page refers to internal determinism, or to comparison with stock `ds41-fast` output.
 
-## 3. Opt-In Feature Contracts (`v0.7.0`)
+## Release Qualification
 
-With `--vision` and `--glp` both unset, the engine adds `0 B` of VRAM and `0` kernels. `qualify` passes 6/6 with `delta=0` on 16/16 RDMA counters.
+The [changelog](../CHANGELOG.md#documentation) lists the build behind these results.
+
+| Check | Result | Scope |
+| :--- | :--- | :--- |
+| RealMark (quick) | **1,898.1&nbsp;·&nbsp;98.7%&nbsp;(A)** | 1 lane, 3 tool-calling tasks, 21K ctx, thinking off, 33.4&nbsp;s, 0% leak |
+| qeval (75 tasks) | **72/75&nbsp;(96.0%)** | code&nbsp;24/25 · format&nbsp;7/7 · json&nbsp;6/8 · math&nbsp;14/14 · prose&nbsp;5/5 · reason&nbsp;16/16 |
+| Determinism | **PASS&nbsp;(8/8&nbsp;+&nbsp;solo=C8)** | T=0 and T=1.0 thinking on, BINV=1, byte-identical |
+| RDMA counters | **PASS&nbsp;(delta=0)** | 16/16 ConnectX-7 `packet_seq_err` counters across 4 nodes |
+| Needle retrieval | **PASS&nbsp;(2/2)** | 118,752&nbsp;tokens (14.7K&nbsp;tok/s) and 459,951&nbsp;tokens (14.4K&nbsp;tok/s) |
+| C64 isolation | **PASS&nbsp;(0&nbsp;leaks)** | 64 concurrent slots, 4.81–5.78&nbsp;GiB free RAM post-peak |
+| SSE & disconnect | **PASS** | `[DONE]` + usage, mid-stream abort reaps slot to 0 |
+
+Live checks on four Sparks (originally qualified on v0.7.0; RDMA `delta=0` on 16/16 counters in every mode):
+
+| Mode | Result | Free RAM per node |
+| :--- | :--- | ---: |
+| Vision and GLP off (`--no-vision`) | **PASS&nbsp;(6/6)** `qualify`, 0&nbsp;B extra VRAM, 0 extra kernels | 5.33–6.13&nbsp;GiB |
+| Vision on (default since v0.10.1) | **PASS** OpenAI PNG OCR and shapes · Anthropic JPEG in 0.69&nbsp;s · 9.5K-token context with a late PNG in 2.02&nbsp;s | 5.07–6.06&nbsp;GiB |
+| Vision on, text-only requests | **0-ULP** match vs stock | — |
+| `--glp` | **PASS** alpha 0.0 is a 0-ULP no-op · alpha 1.0 steering active, alone and with Vision | 4.99–6.16&nbsp;GiB |
+
+## 3. Vision and GLP Contracts (`v0.7.0+`)
+
+With `--no-vision` passed and `--glp` unset, the engine adds `0 B` of VRAM and `0` kernels. `qualify` passes 6/6 with `delta=0` on 16/16 RDMA counters. Since v0.10.1, Vision is enabled by default (`--no-vision` disables it).
 
 ### Vision (`--vision`)
 

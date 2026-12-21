@@ -32,19 +32,59 @@ struct DeviceVisionSlab {
             nbytes = 0u;
         }
     }
-    bool alloc(size_t bytes) {
+    void leak_for_quarantine() noexcept {
+        ptr = nullptr;
+        nbytes = 0u;
+    }
+    bool alloc(size_t bytes, bool* oom_out = nullptr) {
+        if (oom_out) *oom_out = false;
         if (bytes == 0u) {
             reset();
             return true;
         }
         if (ptr && nbytes >= bytes) return true;
         reset();
-        if (cudaMalloc(&ptr, bytes) != cudaSuccess) {
+        const cudaError_t cerr = cudaMalloc(&ptr, bytes);
+        if (cerr != cudaSuccess) {
+            if (cerr == cudaErrorMemoryAllocation) {
+                (void)cudaGetLastError();
+                if (oom_out) *oom_out = true;
+            }
             ptr = nullptr;
             nbytes = 0u;
             return false;
         }
         nbytes = bytes;
+        return true;
+    }
+};
+
+// Worker-local 16-byte device completion record for fail-closed RoCE Vision BF16 receives (P0-3).
+// Lazily allocated once on the first worker RoCE vision chunk; zero overhead when off or text-only.
+struct DeviceVisionRxCompletion {
+    ds41::vision::VisionRxCompletion* ptr = nullptr;
+
+    DeviceVisionRxCompletion() = default;
+    ~DeviceVisionRxCompletion() { reset(); }
+    DeviceVisionRxCompletion(const DeviceVisionRxCompletion&) = delete;
+    DeviceVisionRxCompletion& operator=(const DeviceVisionRxCompletion&) = delete;
+
+    void reset() noexcept {
+        if (ptr) {
+            cudaFree(ptr);
+            ptr = nullptr;
+        }
+    }
+    bool ensure_alloc() {
+        if (ptr) return true;
+        if (cudaMalloc(&ptr, sizeof(ds41::vision::VisionRxCompletion)) != cudaSuccess) {
+            ptr = nullptr;
+            return false;
+        }
+        if (cudaMemset(ptr, 0, sizeof(ds41::vision::VisionRxCompletion)) != cudaSuccess) {
+            reset();
+            return false;
+        }
         return true;
     }
 };
@@ -63,8 +103,25 @@ struct ActiveReq {
     int32_t resume_first_chunk = 0;
     // Validation builds only: a deliberately wrong (negative-control) resume never parks its slot.
     bool resume_no_park = false;
+    // DS41_PREFIX_CANCEL_PARK: lengths of the copied checkpoint snapshots that were still valid
+    // right after a checkpoint adoption (0 = none). A cancel may re-park exactly these.
+    int32_t adopted_ckpt_len[2] = {0, 0};
+    // Prefix-cache outcome at admission (ds41_engine_prefix_info): DS41_PREFIX_KIND_* and the
+    // prompt positions that were not prefilled again.
+    uint32_t prefix_kind = 0u;
+    int32_t prefix_reused = 0;
+    // Pages shared with a parked donor (resume child or DS41_PREFIX_SHARE child): passed to
+    // park_slot so the shared prefix is counted once in the parked-token budget.
+    ds41::ParkedSlotPrefixManager::ShareLink share_link{};
     bool pending_prompt_ckpt = false; // Pass 16J: Defer 45 MB prompt-end checkpoint off TTFT critical path
     bool cancelled = false;
+    bool ignore_eos = false;
+    uint64_t cache_salt_id = 0ULL;
+    // Numerical quarantine: set when a row this request consumed has no exact sample. Nothing
+    // more is published; the next step reports finish reason 4, resets the slot on every rank
+    // and never parks it.
+    ds41::numeric_guard::Fault fault = ds41::numeric_guard::Fault::kNone;
+    bool faulted() const noexcept { return fault != ds41::numeric_guard::Fault::kNone; }
     bool exact_prefix_hit_pending_sample = false;
     uint64_t spec_verify_step = 0; // Pass 8C: monotonic per-request counter for independent verify Philox seeds
     int32_t last_accepted_drafts = 0; // Pass 12J: strictly-causal prior-step accepted count for DS41_DRAFT_DYN
@@ -89,5 +146,11 @@ struct ActiveReq {
     DeviceVisionSlab      vis_embeds;
     std::vector<uint32_t> vis_positions;
     bool                  has_vision = false;
+    // DS41_PREFIX_XMODAL: every image span of the prompt (also those inside a reused prefix).
+    ds41::prefix_image::Marks images;
+    bool                  vision_no_park = false; // image request with DS41_PREFIX_XMODAL=0
+    // Per-request constrained JSON-schema grammar controller (inactive / zero overhead by default).
+    ds41::grammar::GrammarController grammar;
+    bool                  stepped = false;
 };
 

@@ -428,40 +428,6 @@ __global__ __launch_bounds__(256, 2) void rt_prefill_mxfp8_128x128_k64_s3_kernel
     __syncthreads();
 
     if constexpr (OUT_BF16) {
-        // Optional 0-ULP fused tail-64 forward RoPE for wq_b (cols 448..511 of each 512-dim head!)
-        if constexpr (FUSE_ROPE_TAIL64) {
-            if (positions != nullptr && freqs32 != nullptr && ((n_cta & 511) == 384) && (nw >= 2)) {
-                const int pair_base = (nw - 2) * 16; // nw=2 -> pairs 0..15, nw=3 -> pairs 16..31
-                #pragma unroll
-                for (int mi = 0; mi < 4; ++mi) {
-                    const int gr0 = m_cta + wm + mi * 16 + g;
-                    const int gr1 = gr0 + 8;
-                    const float pos0 = (gr0 < M) ? static_cast<float>(__ldg(positions + gr0)) : 0.0f;
-                    const float pos1 = (gr1 < M) ? static_cast<float>(__ldg(positions + gr1)) : 0.0f;
-                    #pragma unroll
-                    for (int ni = 0; ni < 4; ++ni) {
-                        const int pair = pair_base + ni * 4 + t;
-                        const float freq = __ldg(freqs32 + pair);
-                        // Exact match to rt_prefill_rope_tail64_bf16_kernel: BF16 round BEFORE RoPE, sincosf, exact FMA!
-                        {
-                            const float2 v = __bfloat1622float2(__floats2bfloat162_rn(d0[mi][ni], d1[mi][ni]));
-                            float sn, cs;
-                            sincosf(pos0 * freq, &sn, &cs);
-                            d0[mi][ni] = __fmaf_rn(cs, v.x, -__fmul_rn(sn, v.y));
-                            d1[mi][ni] = __fmaf_rn(cs, v.y,  __fmul_rn(sn, v.x));
-                        }
-                        {
-                            const float2 v = __bfloat1622float2(__floats2bfloat162_rn(d2[mi][ni], d3[mi][ni]));
-                            float sn, cs;
-                            sincosf(pos1 * freq, &sn, &cs);
-                            d2[mi][ni] = __fmaf_rn(cs, v.x, -__fmul_rn(sn, v.y));
-                            d3[mi][ni] = __fmaf_rn(cs, v.y,  __fmul_rn(sn, v.x));
-                        }
-                    }
-                }
-            }
-        }
-
         #pragma unroll
         for (int mi = 0; mi < 4; ++mi) {
             const int lr0 = wm + mi * 16 + g;
@@ -474,6 +440,33 @@ __global__ __launch_bounds__(256, 2) void rt_prefill_mxfp8_128x128_k64_s3_kernel
             }
         }
         __syncthreads();
+
+        // Optional 0-ULP fused tail-64 forward RoPE for wq_b (cols 448..511 of each 512-dim head!).
+        // Executed in-place on BF16-rounded smC_bf AFTER all 64 accumulator registers are dead:
+        // zero register pressure, 1x zero-stack sincosf_exact_nostack site (instead of 32x unrolled
+        // Payne-Hanek slowpaths), zero SMEM bank conflicts (32 consecutive uint32 pairs/warp), 0-ULP!
+        if constexpr (FUSE_ROPE_TAIL64) {
+            if (positions != nullptr && freqs32 != nullptr && ((n_cta & 511) == 384)) {
+                const int pair = tid & 31;
+                const float freq = __ldg(freqs32 + pair);
+                const int col_off = 64 + pair * 2;
+                #pragma unroll 1
+                for (int r = (tid >> 5); r < M_TILE; r += 8) {
+                    const int gm = m_cta + r;
+                    if (gm < M) {
+                        const float pos = static_cast<float>(__ldg(positions + gm));
+                        const float2 v = __bfloat1622float2(
+                            *reinterpret_cast<const __nv_bfloat162*>(&sm.smC_bf[r][col_off]));
+                        float sn, cs;
+                        ds41::prim::sincosf_exact_nostack(pos * freq, &sn, &cs);
+                        *reinterpret_cast<__nv_bfloat162*>(&sm.smC_bf[r][col_off]) = __floats2bfloat162_rn(
+                            __fmaf_rn(cs, v.x, -__fmul_rn(sn, v.y)),
+                            __fmaf_rn(cs, v.y,  __fmul_rn(sn, v.x)));
+                    }
+                }
+                __syncthreads();
+            }
+        }
 
         if constexpr (FUSE_QUANT) {
             const int c_k_blocks = c_stride_eff >> 5;
@@ -1061,6 +1054,55 @@ __global__ __launch_bounds__(256, 2) void rt_prefill_bf16_64x128_k64_opt_kernel(
 __device__ __forceinline__ void pa_dequant_fp4_to_bf16_smem(
     uint4* smKV_u4, int row, int lane, uint2 raw, uint8_t sc_byte
 ) {
+#if DS41_HAS_PTX92_DEQUANT
+    const uint16_t sc_u16 = static_cast<uint16_t>(sc_byte);
+    uint32_t sc_bf2_lo;
+    asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(sc_bf2_lo) : "h"(sc_u16));
+    const __nv_bfloat162 sc_b2 = __bfloat162bfloat162(
+        __low2bfloat16(ds41::prim::u32_to_bf16x2(sc_bf2_lo)));
+    uint32_t t0, t1, t2, t3, t4, t5, t6, t7;
+    asm(
+        "{\n\t"
+        ".reg .b8 b0, b1, b2, b3;\n\t"
+        "mov.b32 {b0, b1, b2, b3}, %4;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %0, b0;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %1, b1;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %2, b2;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %3, b3;\n\t"
+        "}"
+        : "=r"(t0), "=r"(t1), "=r"(t2), "=r"(t3)
+        : "r"(raw.x)
+    );
+    asm(
+        "{\n\t"
+        ".reg .b8 b0, b1, b2, b3;\n\t"
+        "mov.b32 {b0, b1, b2, b3}, %4;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %0, b0;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %1, b1;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %2, b2;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %3, b3;\n\t"
+        "}"
+        : "=r"(t4), "=r"(t5), "=r"(t6), "=r"(t7)
+        : "r"(raw.y)
+    );
+    const __nv_bfloat162 m0 = __hmul2(ds41::prim::u32_to_bf16x2(t0), sc_b2);
+    const __nv_bfloat162 m1 = __hmul2(ds41::prim::u32_to_bf16x2(t1), sc_b2);
+    const __nv_bfloat162 m2 = __hmul2(ds41::prim::u32_to_bf16x2(t2), sc_b2);
+    const __nv_bfloat162 m3 = __hmul2(ds41::prim::u32_to_bf16x2(t3), sc_b2);
+    const __nv_bfloat162 m4 = __hmul2(ds41::prim::u32_to_bf16x2(t4), sc_b2);
+    const __nv_bfloat162 m5 = __hmul2(ds41::prim::u32_to_bf16x2(t5), sc_b2);
+    const __nv_bfloat162 m6 = __hmul2(ds41::prim::u32_to_bf16x2(t6), sc_b2);
+    const __nv_bfloat162 m7 = __hmul2(ds41::prim::u32_to_bf16x2(t7), sc_b2);
+    const uint4 out0 = make_uint4(
+        ds41::prim::bf16x2_to_u32(m0), ds41::prim::bf16x2_to_u32(m1),
+        ds41::prim::bf16x2_to_u32(m2), ds41::prim::bf16x2_to_u32(m3));
+    const uint4 out1 = make_uint4(
+        ds41::prim::bf16x2_to_u32(m4), ds41::prim::bf16x2_to_u32(m5),
+        ds41::prim::bf16x2_to_u32(m6), ds41::prim::bf16x2_to_u32(m7));
+    const int swz = row & 7;
+    smKV_u4[row * 64 + ((lane * 2 + 0) ^ swz)] = out0;
+    smKV_u4[row * 64 + ((lane * 2 + 1) ^ swz)] = out1;
+#else
     const __half_raw sc_hr = __nv_cvt_fp8_to_halfraw(sc_byte, __NV_E4M3);
     const __half2 sc_h2 = __half2half2(*reinterpret_cast<const __half*>(&sc_hr));
     const uint32_t words[2] = {raw.x, raw.y};
@@ -1081,6 +1123,7 @@ __device__ __forceinline__ void pa_dequant_fp4_to_bf16_smem(
     const int swz = row & 7;
     smKV_u4[row * 64 + ((lane * 2 + 0) ^ swz)] = out[0];
     smKV_u4[row * 64 + ((lane * 2 + 1) ^ swz)] = out[1];
+#endif
 }
 
 inline constexpr size_t kPrefillFlashOptSmemBytes = 50176u; // 49 KiB exact => 2 CTAs/SM on GB10!
@@ -1504,14 +1547,14 @@ inline cudaError_t launch_prefill_wq_a_wkv_fused(
     if (allow_tma && ds41::prefill_tma::try_launch_wq_a_wkv_tma(
             A_fp8, A_scale, Wqa_fp8, Wqa_scale, C_qa_out, N_qa,
             Wkv_fp8, Wkv_scale, C_kv_out, N_kv, M, K, stream)) {
-        return cudaGetLastError();
+        return cudaPeekAtLastError();
     }
     const dim3 grid((N_qa + N_kv + 127) / 128, (M + 127) / 128);
     rt_prefill_mxfp8_128x128_k64_s3_kernel<true, false, false, true><<<grid, 256, 0, stream>>>(
         A_fp8, A_scale, Wqa_fp8, Wqa_scale, C_qa_out, M, N_qa, K,
         0, 0, K, K, 0, N_qa, 0, 0, nullptr, nullptr, false, nullptr, nullptr,
         Wkv_fp8, Wkv_scale, C_kv_out, N_kv);
-    return cudaGetLastError();
+    return cudaPeekAtLastError();
 }
 
 inline cudaError_t launch_prefill_wq_b_rope_fused(
@@ -1524,13 +1567,13 @@ inline cudaError_t launch_prefill_wq_b_rope_fused(
 ) {
     if (allow_tma && ds41::prefill_tma::try_launch_wq_b_rope_tma(
             A_fp8, A_scale, W_fp8, W_scale, Q_out, positions, freqs32, M, N, K, w_row_off, stream)) {
-        return cudaGetLastError();
+        return cudaPeekAtLastError();
     }
     const dim3 grid((N + 127) / 128, (M + 127) / 128);
     rt_prefill_mxfp8_128x128_k64_s3_kernel<true, false, true, false><<<grid, 256, 0, stream>>>(
         A_fp8, A_scale, W_fp8, W_scale, Q_out, M, N, K,
         w_row_off, 0, K, K, 0, N, 0, 0, nullptr, nullptr, false, positions, freqs32);
-    return cudaGetLastError();
+    return cudaPeekAtLastError();
 }
 
 // Pass 16C GB10 silicon receipt (M_sp=4096, 8 groups, GM=8):
@@ -1555,7 +1598,7 @@ inline cudaError_t launch_prefill_wo_a_quant(
             M, N_per_grp, K_per_grp, num_groups,
             a_row_stride, a_group_off, c_row_stride, c_group_off,
             w_row_off, w_group_row_stride, stream, a_evict_first)) {
-        return cudaGetLastError();
+        return cudaPeekAtLastError();
     }
     const dim3 grid((N_per_grp + 127) / 128, (M + 127) / 128, num_groups);
     if (a_evict_first) {
@@ -1569,7 +1612,7 @@ inline cudaError_t launch_prefill_wo_a_quant(
             w_row_off, 0, K_per_grp, a_row_stride, a_group_off, c_row_stride, c_group_off,
             w_group_row_stride, C_fp8_out, C_sc_out, false);
     }
-    return cudaGetLastError();
+    return cudaPeekAtLastError();
 }
 
 inline cudaError_t launch_prefill_mxfp8_128x128(
@@ -1583,7 +1626,7 @@ inline cudaError_t launch_prefill_mxfp8_128x128(
     if (allow_tma && !out_bf16 && ds41::prefill_tma::try_launch_dense_fp32_tma(
             A_fp8, A_scale, W_fp8, W_scale, C_out, M, N, K,
             w_row_off, w_col_off, w_cols_stride, a_row_stride, c_row_stride, c_evict_last, stream)) {
-        return cudaGetLastError();
+        return cudaPeekAtLastError();
     }
     const dim3 grid((N + 127) / 128, (M + 127) / 128);
     if (out_bf16) {
@@ -1597,7 +1640,7 @@ inline cudaError_t launch_prefill_mxfp8_128x128(
             w_row_off, w_col_off, w_cols_stride, a_row_stride, 0, c_row_stride, 0, 0,
             nullptr, nullptr, c_evict_last);
     }
-    return cudaGetLastError();
+    return cudaPeekAtLastError();
 }
 
 inline cudaError_t launch_prefill_shared_w1w3_opt(
@@ -1613,13 +1656,13 @@ inline cudaError_t launch_prefill_shared_w1w3_opt(
     if (allow_tma && ds41::prefill_tma::try_launch_shared_w1w3_tma(
             A_fp8, A_scale, W1_fp8, W1_scale, W3_fp8, W3_scale, out_fp8, out_scale, M, N, K, stream,
             -999, a_row_stride, a_sc_row_stride)) {
-        return cudaGetLastError();
+        return cudaPeekAtLastError();
     }
     const dim3 grid((N + 63) / 64, (M + 127) / 128);
     rt_prefill_shared_w1w3_128x64_k64_s3_kernel<<<grid, 256, 0, stream>>>(
         A_fp8, A_scale, W1_fp8, W1_scale, W3_fp8, W3_scale, out_fp8, out_scale, M, N, K,
         a_row_stride, a_sc_row_stride);
-    return cudaGetLastError();
+    return cudaPeekAtLastError();
 }
 
 template <bool OUT_BF16 = false, int EPILOGUE = 1>
@@ -1630,7 +1673,7 @@ inline cudaError_t launch_prefill_bf16_opt(
     const dim3 grid((N + 127) / 128, (M + 63) / 64);
     rt_prefill_bf16_64x128_k64_opt_kernel<OUT_BF16, EPILOGUE><<<grid, 256, 0, stream>>>(
         X, W, Y, M, N, K, scale_out, row_scale);
-    return cudaGetLastError();
+    return cudaPeekAtLastError();
 }
 
 inline void launch_ffn_router_p43b(
@@ -1683,7 +1726,7 @@ inline cudaError_t launch_prefill_csa2_flash_attn_opt(
         O_local, O_fp8_out, O_sc_out, softmax_scale,
         M, H_local, head_base_global, layer_id, num_layers, src_idx, ratio, max_pages_per_slot,
         inline_win_p0);
-    return cudaGetLastError();
+    return cudaPeekAtLastError();
 }
 
 } // namespace ds41::prefill_attn_opt

@@ -22,6 +22,24 @@ bool Ds41Tp4Runtime::run_engram_layer(
     const bool k_is_4 = (lw.engram.k_weight.rows == kHcMult && lw.engram.k_weight.cols == kHiddenSize) ||
                         (lw.engram.k_weight.rows == kHcMult * kHiddenSize);
 
+    auto launch_gate = [&](__nv_bfloat16* h4, const __nv_bfloat16* kv, int rows,
+                           const int32_t* row_map, const uint8_t* image_mask) {
+        if (!env_engram_gate_fast()) {
+            rt_engram_gate_add_kernel<<<dim3(kHcMult, rows), 256, 0, stream_>>>(
+                h4, kv,
+                lw.engram.q_weight.data, lw.engram.q_weight.dtype, q_is_4,
+                lw.engram.k_weight.data, lw.engram.k_weight.dtype, k_is_4,
+                rows, kHiddenSize, kRmsNormEps, row_map, image_mask);
+            return;
+        }
+        const auto gate = lw.engram.qk_prod ? rt_engram_gate_add_fast_kernel<true> : rt_engram_gate_add_fast_kernel<false>;
+        gate<<<dim3(kHcMult, rows), 256, 0, stream_>>>(
+            h4, kv, lw.engram.qk_prod, q_is_4 || k_is_4,
+            lw.engram.q_weight.data, lw.engram.q_weight.dtype, q_is_4,
+            lw.engram.k_weight.data, lw.engram.k_weight.dtype, k_is_4,
+            rows, kHiddenSize, kRmsNormEps, row_map, image_mask);
+    };
+
     // Pass 6A: CUDA-Graph-safe pre-staged Engram path (rows fetched & H2D copied BEFORE graph launch!)
     if ((prestaged_engram_mask_ & 0x80u) != 0u) {
         const uint8_t bit = (layer_id == ds41::kEngramLayers[0])
@@ -29,15 +47,12 @@ bool Ds41Tp4Runtime::run_engram_layer(
             : ((layer_id == ds41::kEngramLayers[1]) ? 2u : 0u);
         if ((prestaged_engram_mask_ & bit) == 0u) return true;
         __nv_bfloat16* d_rows_src = (layer_id == ds41::kEngramLayers[1]) ? d_engram_rows_l14_ : d_engram_rows_;
-        if (!run_engram_wkv_proj(d_rows_src, lw.engram.wkv, M, /*sp_active=*/false, err_out)) {
+        // Bit 0x40: layer 14 was projected ahead on the side stream (joined before this segment).
+        const bool ahead = layer_id == ds41::kEngramLayers[1] && (prestaged_engram_mask_ & 0x40u) != 0u;
+        if (!ahead && !run_engram_wkv_proj(d_rows_src, lw.engram.wkv, M, /*sp_active=*/false, err_out)) {
             return false;
         }
-        rt_engram_gate_add_kernel<<<dim3(kHcMult, M), 256, 0, stream_>>>(
-            d_h4,
-            d_engram_kv_,
-            lw.engram.q_weight.data, lw.engram.q_weight.dtype, q_is_4,
-            lw.engram.k_weight.data, lw.engram.k_weight.dtype, k_is_4,
-            M, kHiddenSize, kRmsNormEps);
+        launch_gate(d_h4, ahead ? d_engram_kv_l14_ : d_engram_kv_, M, nullptr, nullptr);
         return check_cuda(cudaGetLastError(), "run_engram_layer_prestaged", err_out);
     }
 
@@ -67,7 +82,7 @@ bool Ds41Tp4Runtime::run_engram_layer(
 
         // Pass 24D: Exact 4-Gram `engram.wkv` Row Deduplication (0-ULP bit-exact, BINV=1).
         ds41::engram_dedup_p24d::EngramDedupPlan dedup;
-        if (d_engram_dedup_src_ != nullptr && d_engram_dedup_map_ != nullptr) {
+        if (plan.dedup_sources_owned() && d_engram_dedup_src_ != nullptr && d_engram_dedup_map_ != nullptr) {
             const bool preserve_binv_cublas =
                 (env_batch_invariant_exact() == 1) && env_prefill_cublaslt_enabled();
             ds41::engram_dedup_p24d::build_exact_4gram_dedup_plan(
@@ -98,14 +113,17 @@ bool Ds41Tp4Runtime::run_engram_layer(
             // Note: plan.run_lo is already the global batch row index in [0, M) (includes m0).
             const uint8_t* engram_vis_mask =
                 (vis_chunk_active_ && d_vis_row_mask_ != nullptr) ? (d_vis_row_mask_ + plan.run_lo) : nullptr;
-            rt_engram_gate_add_kernel<<<dim3(kHcMult, plan.run_mc), 256, 0, stream_>>>(
-                d_h4 + static_cast<size_t>(plan.run_lo) * kHcMult * kHiddenSize,
-                d_engram_kv_,
-                lw.engram.q_weight.data, lw.engram.q_weight.dtype, q_is_4,
-                lw.engram.k_weight.data, lw.engram.k_weight.dtype, k_is_4,
-                plan.run_mc, kHiddenSize, kRmsNormEps,
-                d_engram_dedup_map_ + plan.kv_gate_off,
-                engram_vis_mask);
+            if (env_engram_gate_prefill()) {
+                launch_engram_gate_add(
+                    d_h4 + static_cast<size_t>(plan.run_lo) * kHcMult * kHiddenSize,
+                    d_engram_kv_,
+                    lw.engram.q_weight.data, lw.engram.q_weight.dtype, q_is_4,
+                    lw.engram.k_weight.data, lw.engram.k_weight.dtype, k_is_4,
+                    plan.run_mc, d_engram_dedup_map_ + plan.kv_gate_off, engram_vis_mask, stream_);
+            } else {
+                launch_gate(d_h4 + static_cast<size_t>(plan.run_lo) * kHcMult * kHiddenSize, d_engram_kv_,
+                            plan.run_mc, d_engram_dedup_map_ + plan.kv_gate_off, engram_vis_mask);
+            }
         } else {
             if (!run_engram_wkv_proj(
                     d_engram_rows_ + static_cast<size_t>(plan.proj_row_off) * kEngramFlatDim,
@@ -115,14 +133,18 @@ bool Ds41Tp4Runtime::run_engram_layer(
 
             const uint8_t* engram_vis_mask =
                 (vis_chunk_active_ && d_vis_row_mask_ != nullptr) ? (d_vis_row_mask_ + plan.run_lo) : nullptr;
-            rt_engram_gate_add_kernel<<<dim3(kHcMult, plan.run_mc), 256, 0, stream_>>>(
-                d_h4 + static_cast<size_t>(plan.run_lo) * kHcMult * kHiddenSize,
-                d_engram_kv_ + static_cast<size_t>(plan.kv_gate_off) * kEngramKvOutDim,
-                lw.engram.q_weight.data, lw.engram.q_weight.dtype, q_is_4,
-                lw.engram.k_weight.data, lw.engram.k_weight.dtype, k_is_4,
-                plan.run_mc, kHiddenSize, kRmsNormEps,
-                nullptr,
-                engram_vis_mask);
+            if (env_engram_gate_prefill()) {
+                launch_engram_gate_add(
+                    d_h4 + static_cast<size_t>(plan.run_lo) * kHcMult * kHiddenSize,
+                    d_engram_kv_ + static_cast<size_t>(plan.kv_gate_off) * kEngramKvOutDim,
+                    lw.engram.q_weight.data, lw.engram.q_weight.dtype, q_is_4,
+                    lw.engram.k_weight.data, lw.engram.k_weight.dtype, k_is_4,
+                    plan.run_mc, nullptr, engram_vis_mask, stream_);
+            } else {
+                launch_gate(d_h4 + static_cast<size_t>(plan.run_lo) * kHcMult * kHiddenSize,
+                            d_engram_kv_ + static_cast<size_t>(plan.kv_gate_off) * kEngramKvOutDim,
+                            plan.run_mc, nullptr, engram_vis_mask);
+            }
         }
     }
     return check_cuda(cudaGetLastError(), "run_engram_layer", err_out);
@@ -142,10 +164,11 @@ bool Ds41Tp4Runtime::run_kv_source_write(
     const __nv_bfloat16* d_x_in,
     std::string* err_out,
     bool sp_active,
-    cudaStream_t comm_s
+    cudaStream_t comm_s,
+    cudaStream_t exec_s
 ) {
     if (kv_pool_.resume_redirects_armed() <= 0) {
-        return run_kv_source_write_impl(layer_id, h_slot_ids, h_positions, M, d_x_in, err_out, sp_active, comm_s);
+        return run_kv_source_write_impl(layer_id, h_slot_ids, h_positions, M, d_x_in, err_out, sp_active, comm_s, exec_s);
     }
     kv_pool_.disarm_completed_resume_redirects(); // idempotent safety net
     const int src_idx = kv_source_index_for_layer(layer_id);
@@ -176,7 +199,7 @@ bool Ds41Tp4Runtime::run_kv_source_write(
             return false;
         }
     }
-    const bool ok = run_kv_source_write_impl(layer_id, h_slot_ids, h_positions, M, d_x_in, err_out, sp_active, comm_s);
+    const bool ok = run_kv_source_write_impl(layer_id, h_slot_ids, h_positions, M, d_x_in, err_out, sp_active, comm_s, exec_s);
     for (int t = 0; t < n_touched; ++t) {
         if (!kv_pool_.apply_resume_redirect(touched[t], src_idx, /*suppress=*/false, stream_)) {
             if (err_out) *err_out = "prefix resume: redirect restore failed";
@@ -194,16 +217,18 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
     const __nv_bfloat16* d_x_in,
     std::string* err_out,
     bool sp_active,
-    cudaStream_t comm_s
+    cudaStream_t comm_s,
+    cudaStream_t exec_s
 ) {
     const int ratio = compress_ratio_for_layer(layer_id);
     const int src_idx = kv_source_index_for_layer(layer_id);
     if (ratio <= 0 || src_idx < 0 || !is_kv_source_layer(layer_id)) return true;
 
+    const cudaStream_t s = (exec_s != nullptr) ? exec_s : stream_;
     const LayerWeights& lw = weights_->layer(layer_id);
     const float* freqs32 = d_rope_freqs_ + ((ratio > 0) ? 32 : 0);
 
-    if (op_prof_) cudaEventRecord(prof_ev0_, stream_);
+    if (op_prof_) cudaEventRecord(prof_ev0_, s);
     // Ensure paged compressed pool capacity for all slots in this batch
     // (skipped inside CUDA Graph capture/replay when already pre-checked before launch!)
     if (!kv_cap_prechecked_) {
@@ -215,7 +240,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
         }
         for (const auto& [slot, c_need] : max_c_per_slot) {
             if (c_need > 0) {
-                if (!kv_pool_.ensure_compressed_capacity(slot, src_idx, c_need, stream_)) {
+                if (!kv_pool_.ensure_compressed_capacity(slot, src_idx, c_need, s)) {
                     if (err_out) *err_out = "Ds41KvPool compressed page pool exhausted";
                     return false;
                 }
@@ -232,6 +257,33 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
     const int M_sp = shard_kv ? std::max(0, std::min(M_sp_stride, M - R * M_sp_stride)) : M;
     const size_t sp_ro = shard_kv ? (static_cast<size_t>(R) * static_cast<size_t>(M_sp_stride)) : 0u;
     const __nv_bfloat16* x_sp = d_x_in + sp_ro * kHiddenSize;
+
+    // Numerical quarantine: the FP4 and index writers below turn a NaN latent into ordinary
+    // nibbles and the indexer skips NaN scores, so a bad row must be caught at its norm.
+    // Even on prestaged / CUDA-graph-captured decode segments (`kv_cap_prechecked_`), keep fault
+    // collection active via replay-safe device `d_slot_ids_`, `d_positions_`, and host-mapped
+    // `&h_fault_sink_->current_fault_seq` so both eager prestaged and graph-replayed decode steps
+    // report exact per-slot, per-position KV faults with zero overhead on healthy rows!
+    uint32_t* const kv_fault     = h_fault_sink_ ? h_fault_sink_->slot_fault : nullptr;
+    uint32_t* const kv_fault_pos = h_fault_sink_ ? h_fault_sink_->slot_fault_pos : nullptr;
+    const uint32_t* const kv_fault_seq_ptr =
+        (kv_cap_prechecked_ && h_fault_sink_) ? &h_fault_sink_->current_fault_seq : nullptr;
+    bool one_slot = !kv_cap_prechecked_;
+    for (int m = 1; m < M && one_slot; ++m) one_slot = (h_slot_ids[m] == h_slot_ids[0]);
+    const int fault_slot = one_slot ? h_slot_ids[0] : -1;
+    // Batch row -> slot, only where latent row m is batch row sp_ro + m.
+    const int32_t* const fault_rows = one_slot ? nullptr : d_slot_ids_ + sp_ro;
+#ifdef DS41_TEST_POISON
+    if (test_poison.on) poison_checked_buffers(/*latents_only=*/true);
+    if (test_poison.layer == layer_id) {
+        for (int m = static_cast<int>(sp_ro); m < static_cast<int>(sp_ro) + M_sp; ++m) {
+            if (h_slot_ids[m] != test_poison.slot || h_positions[m] != test_poison.pos) continue;
+            ++test_poison.hits;
+            (void)cudaMemsetAsync(const_cast<__nv_bfloat16*>(d_x_in) + static_cast<size_t>(m) * kHiddenSize, 0xFF,
+                                  kHiddenSize * sizeof(__nv_bfloat16), stream_);
+        }
+    }
+#endif
 
     if (ratio == 1) {
         // L=20: latent = rms_norm(linear(x, comp_wkv), comp_norm)
@@ -251,11 +303,15 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
             uint8_t* pack_all = reinterpret_cast<uint8_t*>(d_comp_ckv_); // M_pad*2048 B >> M_pad*356 B
             uint8_t* pack_q   = pack_all + static_cast<size_t>(R) * M_sp_stride * ds41::prefill_cqsp64::kCompKvPairWireBytes;
             if (M_sp > 0) {
-                launch_linear_dense<true, 0>(
-                    x_sp, lw.comp_wkv.data, lw.comp_wkv.dtype, lat_sp,
-                    M_sp, kHeadDim, kHiddenSize, 1.0f, nullptr, stream_);
+                if (!check_cuda(launch_linear_dense<true, 0>(
+                                    x_sp, lw.comp_wkv.data, lw.comp_wkv.dtype, lat_sp,
+                                    M_sp, kHeadDim, kHiddenSize, 1.0f, nullptr, stream_),
+                                "kv_source r1 local comp_wkv", err_out)) {
+                    return false;
+                }
                 rt_rmsnorm_bf16_inplace_kernel<<<M_sp, 256, 0, stream_>>>(
-                    lat_sp, lw.comp_norm.data, lw.comp_norm.dtype, M_sp, kHeadDim, kRmsNormEps);
+                    lat_sp, lw.comp_norm.data, lw.comp_norm.dtype, M_sp, kHeadDim, kRmsNormEps,
+                    kv_fault, fault_rows, fault_slot, nullptr, fault_seq_, kv_fault_pos, d_positions_ + sp_ro);
                 ds41::prefill_cqsp64::rt_prefill_csa2_pack_356b_local_kernel<<<
                     (M_sp + 7) / 8, 128, 0, stream_>>>(
                     lat_sp,
@@ -303,11 +359,15 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
         if (shard_kv) {
             __nv_bfloat16* lat_sp = d_comp_latent_ + sp_ro * kHeadDim;
             if (M_sp > 0) {
-                launch_linear_dense<true, 0>(
-                    x_sp, lw.comp_wkv.data, lw.comp_wkv.dtype, lat_sp,
-                    M_sp, kHeadDim, kHiddenSize, 1.0f, nullptr, stream_);
+                if (!check_cuda(launch_linear_dense<true, 0>(
+                                    x_sp, lw.comp_wkv.data, lw.comp_wkv.dtype, lat_sp,
+                                    M_sp, kHeadDim, kHiddenSize, 1.0f, nullptr, stream_),
+                                "kv_source r1 shard comp_wkv", err_out)) {
+                    return false;
+                }
                 rt_rmsnorm_bf16_inplace_kernel<<<M_sp, 256, 0, stream_>>>(
-                    lat_sp, lw.comp_norm.data, lw.comp_norm.dtype, M_sp, kHeadDim, kRmsNormEps);
+                    lat_sp, lw.comp_norm.data, lw.comp_norm.dtype, M_sp, kHeadDim, kRmsNormEps,
+                    kv_fault, fault_rows, fault_slot, nullptr, fault_seq_, kv_fault_pos, d_positions_ + sp_ro);
             }
             const cudaStream_t ag_s = (comm_s != nullptr) ? comm_s : stream_;
             if (ag_s != stream_) {
@@ -329,11 +389,15 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
                 }
             }
         } else {
-            launch_linear_dense<true, 0>(
-                d_x_in, lw.comp_wkv.data, lw.comp_wkv.dtype, d_comp_latent_,
-                M, kHeadDim, kHiddenSize, 1.0f, nullptr, stream_);
-            rt_rmsnorm_bf16_inplace_kernel<<<M, 256, 0, stream_>>>(
-                d_comp_latent_, lw.comp_norm.data, lw.comp_norm.dtype, M, kHeadDim, kRmsNormEps);
+            if (!check_cuda(launch_linear_dense<true, 0>(
+                                d_x_in, lw.comp_wkv.data, lw.comp_wkv.dtype, d_comp_latent_,
+                                M, kHeadDim, kHiddenSize, 1.0f, nullptr, s),
+                            "kv_source r1 comp_wkv", err_out)) {
+                return false;
+            }
+            rt_rmsnorm_bf16_inplace_kernel<<<M, 256, 0, s>>>(
+                d_comp_latent_, lw.comp_norm.data, lw.comp_norm.dtype, M, kHeadDim, kRmsNormEps,
+                kv_fault, fault_rows, fault_slot, nullptr, fault_seq_, kv_fault_pos, d_positions_, kv_fault_seq_ptr);
         }
     } else {
         // L in {2, 8, 14}: 2:1 softmax-pooled compression with exact odd-token carry!
@@ -362,17 +426,22 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
             uint8_t* pack_all = reinterpret_cast<uint8_t*>(d_comp_ckv_); // M_pad*2048 B >> M_pad*178 B
             uint8_t* pack_q   = pack_all + static_cast<size_t>(R) * pairs_stride * ds41::prefill_cqsp64::kCompKvPairWireBytes;
             if (pairs_local > 0) {
-                launch_linear_dense<false, 0>(
-                    x_sp, lw.comp_wkv.data, lw.comp_wkv.dtype, ckv_sp,
-                    M_sp, kHeadDim, kHiddenSize, 1.0f, nullptr, stream_);
-                launch_linear_dense<false, 0>(
-                    x_sp, lw.comp_wgate.data, lw.comp_wgate.dtype, csc_sp,
-                    M_sp, wg_rows, kHiddenSize, 1.0f, nullptr, stream_);
+                if (!check_cuda(launch_linear_dense<false, 0>(
+                                    x_sp, lw.comp_wkv.data, lw.comp_wkv.dtype, ckv_sp,
+                                    M_sp, kHeadDim, kHiddenSize, 1.0f, nullptr, stream_),
+                                "kv_source local_pair comp_wkv", err_out) ||
+                    !check_cuda(launch_linear_dense<false, 0>(
+                                    x_sp, lw.comp_wgate.data, lw.comp_wgate.dtype, csc_sp,
+                                    M_sp, wg_rows, kHiddenSize, 1.0f, nullptr, stream_),
+                                "kv_source local_pair comp_wgate", err_out)) {
+                    return false;
+                }
                 ds41::prefill_cqsp64::rt_prefill_csa2_local_pool_2to1_kernel<<<
                     dim3((kHeadDim + 255) / 256, pairs_local), 256, 0, stream_>>>(
                     ckv_sp, csc_sp, lat_pairs_sp, pairs_local, wg_rows);
                 rt_rmsnorm_bf16_inplace_kernel<<<pairs_local, 256, 0, stream_>>>(
-                    lat_pairs_sp, lw.comp_norm.data, lw.comp_norm.dtype, pairs_local, kHeadDim, kRmsNormEps);
+                    lat_pairs_sp, lw.comp_norm.data, lw.comp_norm.dtype, pairs_local, kHeadDim, kRmsNormEps,
+                    kv_fault, nullptr, fault_slot, nullptr, fault_seq_, kv_fault_pos, nullptr);
                 ds41::prefill_cqsp64::rt_prefill_csa2_pack_356b_local_kernel<<<
                     (pairs_local + 7) / 8, 128, 0, stream_>>>(
                     lat_pairs_sp,
@@ -449,12 +518,16 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
             uint8_t* pack_q   = pack_all + static_cast<size_t>(R) * any_plan.q_bytes;
 
             if (M_sp > 0) {
-                launch_linear_dense<false, 0>(
-                    x_sp, lw.comp_wkv.data, lw.comp_wkv.dtype, ckv_sp,
-                    M_sp, kHeadDim, kHiddenSize, 1.0f, nullptr, stream_);
-                launch_linear_dense<false, 0>(
-                    x_sp, lw.comp_wgate.data, lw.comp_wgate.dtype, csc_sp,
-                    M_sp, wg_rows, kHiddenSize, 1.0f, nullptr, stream_);
+                if (!check_cuda(launch_linear_dense<false, 0>(
+                                    x_sp, lw.comp_wkv.data, lw.comp_wkv.dtype, ckv_sp,
+                                    M_sp, kHeadDim, kHiddenSize, 1.0f, nullptr, stream_),
+                                "kv_source any_m comp_wkv", err_out) ||
+                    !check_cuda(launch_linear_dense<false, 0>(
+                                    x_sp, lw.comp_wgate.data, lw.comp_wgate.dtype, csc_sp,
+                                    M_sp, wg_rows, kHiddenSize, 1.0f, nullptr, stream_),
+                                "kv_source any_m comp_wgate", err_out)) {
+                    return false;
+                }
                 if (pairs_loc > 0) {
                     ds41::prefill_cqsp64::rt_prefill_csa2_local_pool_2to1_off_kernel<<<
                         dim3((kHeadDim + 255) / 256, pairs_loc), 256, 0, stream_>>>(
@@ -480,7 +553,8 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
             }
             if (pairs_loc > 0) {
                 rt_rmsnorm_bf16_inplace_kernel<<<pairs_loc, 256, 0, stream_>>>(
-                    lat_pairs_sp, lw.comp_norm.data, lw.comp_norm.dtype, pairs_loc, kHeadDim, kRmsNormEps);
+                    lat_pairs_sp, lw.comp_norm.data, lw.comp_norm.dtype, pairs_loc, kHeadDim, kRmsNormEps,
+                    kv_fault, nullptr, fault_slot, nullptr, fault_seq_, kv_fault_pos, nullptr);
                 ds41::prefill_cqsp64::rt_prefill_csa2_pack_356b_local_kernel<<<
                     (pairs_loc + 7) / 8, 128, 0, stream_>>>(
                     lat_pairs_sp,
@@ -535,7 +609,8 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
                     dim3((kHeadDim + 255) / 256, 2), 256, 0, stream_>>>(
                     pack_all, any_plan.q_bytes, any_plan.trailer_off, lat_str2, wg_rows);
                 rt_rmsnorm_bf16_inplace_kernel<<<2, 256, 0, stream_>>>(
-                    lat_str2, lw.comp_norm.data, lw.comp_norm.dtype, 2, kHeadDim, kRmsNormEps);
+                    lat_str2, lw.comp_norm.data, lw.comp_norm.dtype, 2, kHeadDim, kRmsNormEps,
+                    kv_fault, nullptr, fault_slot, nullptr, fault_seq_, kv_fault_pos, nullptr);
                 const int sp_idx[2] = {any_plan.straddle_pair0, any_plan.straddle_pair1};
                 for (int si = 0; si < 2; ++si) {
                     uint8_t* p356 = str2_356 + static_cast<size_t>(si) * ds41::prefill_cqsp64::kCompKvPairWireBytes;
@@ -557,6 +632,13 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
                     static_cast<size_t>(3) * any_plan.q_bytes + any_plan.trailer_off +
                     (any_plan.s_odd ? any_plan.raw_row_bytes : 0u);
                 const float* carry_raw = reinterpret_cast<const float*>(pack_all + carry_off);
+                if (kv_fault != nullptr) {
+                    rt_csa2_check_even_carry_kernel<<<1, 256, 0, stream_>>>(
+                        carry_raw, (wg_rows > 0) ? (carry_raw + kHeadDim) : nullptr,
+                        nullptr, nullptr, 1, wg_rows,
+                        kv_fault, kv_fault_pos, kv_fault_seq_ptr, fault_seq_,
+                        h_slot_ids[0], h_positions[M - 1]);
+                }
                 ds41::prefill_cqsp64::rt_prefill_csa2_save_trailer_carry_kernel<<<
                     (kHeadDim + 255) / 256, 256, 0, stream_>>>(
                     carry_raw,
@@ -578,13 +660,19 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
             float* ckv_sp = d_comp_ckv_ + sp_ro * kHeadDim;
             float* csc_sp = d_comp_cscore_ + sp_ro * static_cast<size_t>(wg_rows);
             if (M_sp > 0) {
-                launch_linear_dense<false, 0>(
-                    x_sp, lw.comp_wkv.data, lw.comp_wkv.dtype, ckv_sp,
-                    M_sp, kHeadDim, kHiddenSize, 1.0f, nullptr, stream_);
+                if (!check_cuda(launch_linear_dense<false, 0>(
+                                    x_sp, lw.comp_wkv.data, lw.comp_wkv.dtype, ckv_sp,
+                                    M_sp, kHeadDim, kHiddenSize, 1.0f, nullptr, stream_),
+                                "run_kv_source_write sp comp_wkv", err_out)) {
+                    return false;
+                }
                 if (lw.comp_wgate.valid() && wg_rows > 0) {
-                    launch_linear_dense<false, 0>(
-                        x_sp, lw.comp_wgate.data, lw.comp_wgate.dtype, csc_sp,
-                        M_sp, wg_rows, kHiddenSize, 1.0f, nullptr, stream_);
+                    if (!check_cuda(launch_linear_dense<false, 0>(
+                                        x_sp, lw.comp_wgate.data, lw.comp_wgate.dtype, csc_sp,
+                                        M_sp, wg_rows, kHiddenSize, 1.0f, nullptr, stream_),
+                                    "run_kv_source_write sp comp_wgate", err_out)) {
+                        return false;
+                    }
                 }
             }
             const cudaStream_t ag_s = (comm_s != nullptr) ? comm_s : stream_;
@@ -615,41 +703,52 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
                 }
             }
         } else {
-            launch_linear_dense<false, 0>(
-                d_x_in, lw.comp_wkv.data, lw.comp_wkv.dtype, d_comp_ckv_,
-                M, kHeadDim, kHiddenSize, 1.0f, nullptr, stream_);
-            launch_linear_dense<false, 0>(
-                d_x_in, lw.comp_wgate.data, lw.comp_wgate.dtype, d_comp_cscore_,
-                M, wg_rows, kHiddenSize, 1.0f, nullptr, stream_);
+            if (!check_cuda(launch_linear_dense<false, 0>(
+                                d_x_in, lw.comp_wkv.data, lw.comp_wkv.dtype, d_comp_ckv_,
+                                M, kHeadDim, kHiddenSize, 1.0f, nullptr, s),
+                            "kv_source comp_wkv", err_out) ||
+                !check_cuda(launch_linear_dense<false, 0>(
+                                d_x_in, lw.comp_wgate.data, lw.comp_wgate.dtype, d_comp_cscore_,
+                                M, wg_rows, kHiddenSize, 1.0f, nullptr, s),
+                            "kv_source comp_wgate", err_out)) {
+                return false;
+            }
         }
 
         int32_t* d_pair_even = d_comp_pair_even_;
         int32_t* d_save_even = d_comp_save_even_;
         if (!comp_pair_preloaded_) {
-            rt_csa2_build_pairs_kernel<<<(M + 255) / 256, 256, 0, stream_>>>(
+            rt_csa2_build_pairs_kernel<<<(M + 255) / 256, 256, 0, s>>>(
                 d_slot_ids_, d_positions_, d_pair_even, d_save_even, M);
             if (kv_pool_.has_active_fork() && d_fork_meta_ != nullptr && M <= 32) {
-                rt_fork_fix_pair_kernel<<<1, 32, 0, stream_>>>(
+                rt_fork_fix_pair_kernel<<<1, 32, 0, s>>>(
                     static_cast<const ForkMetaDev*>(d_fork_meta_), d_slot_ids_, d_positions_, d_pair_even, M);
             }
         }
-        rt_csa2_pool_2to1_kernel<<<dim3((kHeadDim + 255) / 256, M), 256, 0, stream_>>>(
+        rt_csa2_pool_2to1_kernel<<<dim3((kHeadDim + 255) / 256, M), 256, 0, s>>>(
             d_comp_ckv_, d_comp_cscore_, d_slot_ids_, d_positions_, d_pair_even,
             kv_pool_.d_carry_ckv(), kv_pool_.d_carry_cscore(), kv_pool_.d_carry_pos(),
             d_comp_latent_, M, src_idx, wg_rows);
-        rt_csa2_save_even_carry_kernel<<<dim3((kHeadDim + 255) / 256, M), 256, 0, stream_>>>(
+        if (kv_fault != nullptr) {
+            rt_csa2_check_even_carry_kernel<<<M, 256, 0, s>>>(
+                d_comp_ckv_, d_comp_cscore_, d_slot_ids_, d_positions_,
+                M, wg_rows, kv_fault, kv_fault_pos, kv_fault_seq_ptr, fault_seq_);
+        }
+        rt_csa2_save_even_carry_kernel<<<dim3((kHeadDim + 255) / 256, M), 256, 0, s>>>(
             d_comp_ckv_, d_comp_cscore_, d_slot_ids_, d_positions_, d_save_even,
             kv_pool_.d_carry_ckv(), kv_pool_.d_carry_cscore(), kv_pool_.d_carry_pos(),
             M, src_idx, wg_rows);
         if (kv_pool_.has_any_spec_snapshot()) {
-            rt_csa2_record_spec_even_kernel<<<dim3((kHeadDim + 255) / 256, M), 256, 0, stream_>>>(
+            rt_csa2_record_spec_even_kernel<<<dim3((kHeadDim + 255) / 256, M), 256, 0, s>>>(
                 d_comp_ckv_, d_comp_cscore_, d_slot_ids_, d_positions_,
                 kv_pool_.d_slot_snap_base(),
                 kv_pool_.d_spec_even_ckv(), kv_pool_.d_spec_even_cscore(), kv_pool_.d_spec_even_pos(),
                 M, src_idx, wg_rows);
         }
-        rt_rmsnorm_bf16_inplace_kernel<<<M, 256, 0, stream_>>>(
-            d_comp_latent_, lw.comp_norm.data, lw.comp_norm.dtype, M, kHeadDim, kRmsNormEps);
+        rt_rmsnorm_bf16_inplace_kernel<<<M, 256, 0, s>>>(
+            d_comp_latent_, lw.comp_norm.data, lw.comp_norm.dtype, M, kHeadDim, kRmsNormEps,
+            kv_fault, one_slot ? nullptr : d_slot_ids_, fault_slot, d_positions_, fault_seq_,
+            kv_fault_pos, d_positions_, kv_fault_seq_ptr); // row m is batch row m here
     }
 
     // Write packed MLA and index keys, plus optional BF16 shadows.
@@ -687,7 +786,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
                 M, src_idx, ratio, kv_pool_.max_pages_per_slot(), kRmsNormEps);
         }
     } else {
-        rt_csa2_write_compressed_pool_kernel<<<M, 256, 0, stream_>>>(
+        rt_csa2_write_compressed_pool_kernel<<<M, 256, 0, s>>>(
             d_comp_latent_,
             lw.idx_wk.data, lw.idx_wk.dtype,
             lw.idx_k_norm.data, lw.idx_k_norm.dtype,
@@ -697,7 +796,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
             M, src_idx, ratio, kv_pool_.max_pages_per_slot(), kRmsNormEps,
             kv_pool_.d_idx_k_packed_pool());
         if (kv_pool_.has_active_fork() && d_fork_meta_ != nullptr) {
-            rt_fork_sync_prefix_comp_kv_kernel<<<8, 256, 0, stream_>>>(
+            rt_fork_sync_prefix_comp_kv_kernel<<<8, 256, 0, s>>>(
                 static_cast<const ForkMetaDev*>(d_fork_meta_),
                 kv_pool_.d_page_tables(),
                 kv_pool_.d_comp_kv_pool(),
@@ -708,7 +807,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
         }
     }
     if (op_prof_) {
-        cudaEventRecord(prof_ev1_, stream_);
+        cudaEventRecord(prof_ev1_, s);
         cudaEventSynchronize(prof_ev1_);
         float ms = 0.0f;
         cudaEventElapsedTime(&ms, prof_ev0_, prof_ev1_);

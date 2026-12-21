@@ -321,6 +321,41 @@ __global__ __launch_bounds__(256, 2) void rt_p15k_wo_a_quant_sp_a2a_kernel(
     for (int mi = 0; mi < 4; ++mi) {
         const int lr0 = wm + mi * 16 + g;
         const int lr1 = lr0 + 8;
+#if DS41_HAS_PTX92_DEQUANT
+        __nv_bfloat162 b0[4], b1[4];
+        __nv_bfloat162 amax0_b2 = ds41::prim::u32_to_bf16x2(0u);
+        __nv_bfloat162 amax1_b2 = ds41::prim::u32_to_bf16x2(0u);
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            b0[ni] = __floats2bfloat162_rn(d0[mi][ni], d1[mi][ni]);
+            b1[ni] = __floats2bfloat162_rn(d2[mi][ni], d3[mi][ni]);
+            amax0_b2 = __hmax2(amax0_b2, __habs2(b0[ni]));
+            amax1_b2 = __hmax2(amax1_b2, __habs2(b1[ni]));
+        }
+        const float2 a0f = __bfloat1622float2(amax0_b2);
+        const float2 a1f = __bfloat1622float2(amax1_b2);
+        float amax0 = fmaxf(a0f.x, a0f.y);
+        float amax1 = fmaxf(a1f.x, a1f.y);
+        amax0 = fmaxf(amax0, __shfl_xor_sync(0xFFFFFFFFu, amax0, 1));
+        amax0 = fmaxf(amax0, __shfl_xor_sync(0xFFFFFFFFu, amax0, 2));
+        amax1 = fmaxf(amax1, __shfl_xor_sync(0xFFFFFFFFu, amax1, 1));
+        amax1 = fmaxf(amax1, __shfl_xor_sync(0xFFFFFFFFu, amax1, 2));
+        const uint16_t sf01 = ds41::prim::ue8m0x2_from_amax_fp8(amax0, amax1);
+        const uint8_t s0 = static_cast<uint8_t>(sf01 & 0xFFu);
+        const uint8_t s1 = static_cast<uint8_t>(sf01 >> 8);
+        const uint32_t inv_bf2_0 = ds41::prim::ue8m0_to_inv_bf16x2_u32(s0);
+        const uint32_t inv_bf2_1 = ds41::prim::ue8m0_to_inv_bf16x2_u32(s1);
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const int lc = wn + ni * 8 + t * 2;
+            const uint16_t p0 = ds41::prim::bf16x2_scale_to_fp8_e4m3x2_clamped(
+                ds41::prim::bf16x2_to_u32(b0[ni]), inv_bf2_0);
+            const uint16_t p1 = ds41::prim::bf16x2_scale_to_fp8_e4m3x2_clamped(
+                ds41::prim::bf16x2_to_u32(b1[ni]), inv_bf2_1);
+            std::memcpy(&sm.q.fp8[lr0][lc], &p0, sizeof(p0));
+            std::memcpy(&sm.q.fp8[lr1][lc], &p1, sizeof(p1));
+        }
+#else
         float2 f0[4], f1[4];
         float amax0 = 0.0f, amax1 = 0.0f;
         #pragma unroll
@@ -348,6 +383,7 @@ __global__ __launch_bounds__(256, 2) void rt_p15k_wo_a_quant_sp_a2a_kernel(
             *reinterpret_cast<uint16_t*>(&sm.q.fp8[lr0][lc]) = p0;
             *reinterpret_cast<uint16_t*>(&sm.q.fp8[lr1][lc]) = p1;
         }
+#endif
         if (t == 0) {
             sm.q.sc[lr0][nw] = s0;
             sm.q.sc[lr1][nw] = s1;
@@ -406,7 +442,7 @@ inline cudaError_t launch_p15k_wo_a_quant_sp_a2a(
         M, M_pad, N_per_grp, K_per_grp,
         a_row_stride, a_group_off, w_row_off, w_group_row_stride,
         c4_q_off, M_sp_stride);
-    return cudaGetLastError();
+    return cudaPeekAtLastError();
 }
 
 
@@ -684,7 +720,7 @@ inline cudaError_t launch_p15k_wo_b_sp_a2a_64x128_reg(
         rt_p15k_wo_b_sp_a2a_64x128_reg_kernel<16><<<grid, 256, 0, stream>>>(
             a2a_rx, W_fp8, W_scale, out_bf16, M_sp, M_sp_stride, H);
     }
-    return cudaGetLastError();
+    return cudaPeekAtLastError();
 }
 
 // ============================================================================
@@ -945,7 +981,7 @@ inline cudaError_t launch_p15k_wo_b_sp_a2a_64x128_k128(
         rt_p15k_wo_b_sp_a2a_64x128_k128_kernel<16><<<grid, 256, 0, stream>>>(
             a2a_rx, W_fp8, W_scale, out_bf16, M_sp, M_sp_stride, H);
     }
-    return cudaGetLastError();
+    return cudaPeekAtLastError();
 }
 
 
@@ -1454,7 +1490,7 @@ inline cudaError_t launch_p15k_csa2_flash_attn_opt(
         O_local, O_fp8_out, O_sc_out, softmax_scale,
         M, H_local, head_base_global, layer_id, num_layers, src_idx, ratio, max_pages_per_slot,
         inline_win_p0, comp_topk_phys);
-    return cudaGetLastError();
+    return cudaPeekAtLastError();
 }
 
 // ============================================================================
@@ -1555,17 +1591,27 @@ __global__ void rt_p15k_kv_win_norm_rope_qkv_ag_pack_kernel(
     for (int it = 0; it < 2; ++it) {
         const int kb = it * 8 + wid;
         const int col = kb * 32 + lane;
-        const float v = __bfloat162float(sm_x[col]);
-        float amax = fabsf(v);
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+        const __nv_bfloat16 xb = sm_x[col];
+        const float v = __bfloat162float(xb);
+        const float amax = ds41::prim::warp_amax_f32_full(v);
         const uint8_t s = pa_ue8m0_from_amax_fp8(amax);
+#if DS41_HAS_PTX92_DEQUANT
+        const uint8_t q = ds41::prim::bf16_scale_to_fp8_e4m3_clamped(xb, ds41::prim::ue8m0_to_inv_bf16x2_u32(s));
+        sm_kv_fp8[col] = q;
+        if (lane == 0) sm_kv_sc[kb] = s;
+        // Preserve exact p15k_ue8m0_to_float semantics for s==0 (+0) and s==255 (+Inf),
+        // matching the remote unpack kernel on receiving ranks 0-ULP!
+        sm_x[col] = (s == 0u || s == 255u)
+            ? __float2bfloat16(p15k_fp8_e4m3_to_float(q) * p15k_ue8m0_to_float(s))
+            : ds41::prim::fp8_e4m3_ue8m0_to_bf16(q, s);
+#else
         const float sc = p15k_ue8m0_to_float(s);
         const float inv_s = pa_ue8m0_to_inv_float(s);
         const uint8_t q = pa_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, v * inv_s)));
         sm_kv_fp8[col] = q;
         if (lane == 0) sm_kv_sc[kb] = s;
         sm_x[col] = __float2bfloat16(p15k_fp8_e4m3_to_float(q) * sc);
+#endif
     }
     __syncthreads();
 
@@ -1661,7 +1707,7 @@ inline cudaError_t launch_p15k_kv_win_norm_rope_qkv_ag_pack(
     if (M_sp <= 0) return cudaSuccess;
     rt_p15k_kv_win_norm_rope_qkv_ag_pack_kernel<<<M_sp, 256, 0, stream>>>(
         kv_sp, w, w_dtype, positions, freqs32, qr_fp8_sp, qr_sc_sp, packed_q, M_sp, eps);
-    return cudaGetLastError();
+    return cudaPeekAtLastError();
 }
 
 inline cudaError_t launch_p15k_sp_unpack_qkv_ag_mxfp8(
@@ -1672,7 +1718,7 @@ inline cudaError_t launch_p15k_sp_unpack_qkv_ag_mxfp8(
     if (M <= 0) return cudaSuccess;
     rt_p15k_sp_unpack_qkv_ag_mxfp8_kernel<<<M, 128, 0, stream>>>(
         packed_all, qr_fp8_full, qr_sc_full, kv_full, M, M_sp_stride, self_rank);
-    return cudaGetLastError();
+    return cudaPeekAtLastError();
 }
 
 // Pass 16H: Cyclic-4 MXFP8 QKV AllGather Unpack (1,856 B/row vs 2,352 B/row -> -21.1% wire + 0-ULP exact!)
@@ -1740,7 +1786,7 @@ inline cudaError_t launch_p15k_c4_unpack_qkv_ag_mxfp8(
     if (M_win <= 0) return cudaSuccess;
     rt_p15k_c4_unpack_qkv_ag_mxfp8_kernel<<<M_win, 128, 0, stream>>>(
         packed_all, qr_fp8_q, qr_sc_q, kv_full, trim_off, M_win, delta_q, M_sp_stride);
-    return cudaGetLastError();
+    return cudaPeekAtLastError();
 }
 
 } // namespace ds41::prefill_p15k
