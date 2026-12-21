@@ -35,7 +35,8 @@ can fast-forward.
 | Branch | Contents |
 | :--- | :--- |
 | `qspark-ring-v0.7.8` | Last known-good ring state: upstream **v0.7.8** + fork metrics (ABI 3). Roll back to this if a newer merge misbehaves. |
-| `qspark-ring-v0.10.1` | Upstream **v0.10.1** merged into the fork (ABI **4**). Integration branch; validate on the ring before fast-forwarding `qspark-ring`. |
+| `qspark-ring-v0.10.1` | Upstream **v0.10.1** merged into the fork (ABI **4**). Previous integration branch; kept for rollback. |
+| `qspark-ring-v0.11.1` | Upstream **v0.11.1** merged into the fork (ABI **4**). Integration branch; validate on the ring before fast-forwarding `qspark-ring`. |
 | `qspark-ring` | Ring branch the nodes track. |
 
 On the ring (clone of the fork, `origin` only) the simplest update is:
@@ -152,3 +153,40 @@ and the launcher fills in the rest:
 - **`/metrics`** keeps the fork's `ds41_prefill_tokens_total`, `ds41_cached_tokens_total`,
   `ds41_slots_total`, `ds41_kv_pool_tokens` and `"owned_by":"ds41"`, and adds upstream's
   `ds41_prefix_*`, `ds41_numerical_faults_total` and frontend latency histograms.
+
+## Upstream v0.11.1 notes for the ring
+
+v0.11.1 is a drop-in merge on top of v0.10.1 for the ring: `deploy/qspark/` is unchanged, the
+rendered `cluster.conf` still wins for everything it sets explicitly, and the launcher fills in
+the rest. No repacking is needed.
+
+- **New default-ON engine paths** (no launcher env needed; `=0` in `DS41_ENV` turns each off):
+  `DS41_C1_ADAPT_DEPTH=1` (request-local `C=1` adaptive draft depth `K=5..8`, `DS41_C1_ADAPT_MAX_K=8`
+  since v0.11.1), `DS41_C1_PLD=1` / `DS41_C1_PLD_STOCHASTIC=1` (indexed Prompt Lookup Decoding),
+  `DS41_LMHEAD_PDL=1` (Blackwell `sm_121a` target LM head PDL chain), `DS41_KV_BATCH_SNAPSHOT=1`
+  (batched speculative KV snapshot). All are `0-ULP` bit-exact and folded into the startup
+  agreement when on.
+- **v0.10.1 launcher defaults are now built into C++/Rust** (`DS41_KV_VMM`, `DS41_CONC_UNIFY`,
+  `DS41_PREFILL_SLICE_ADAPTIVE`, `DS41_C1_TREE_COST_V2`, `DS41_C1_DUAL_CONF_CUTOFF`,
+  `DS41_GRAPH_NODE_PRIO=0`), so the launcher's `env_default` lines are redundant but harmless.
+- **Prefill tuning:** `DS41_PREFILL_SLICE_GRACE_MS` default `600 → 1500` ms (single-chunk prompts up
+  to 16K finish undisturbed; multi-chunk prompts still slice), and the 16K split is now tile-aligned
+  `9216 / 7168`.
+- **`DS41_SPEC_K=5` is now a launcher default**; the rendered config already sets it explicitly.
+- **Ring caveat:** upstream still states the fast paths were checked for `ring4` by code review but
+  not benchmarked on a physical ring. If the ring misbehaves, turn the new paths off one at a time
+  in `DS41_ENV` (`DS41_C1_ADAPT_DEPTH=0`, `DS41_C1_PLD=0`, `DS41_LMHEAD_PDL=0`,
+  `DS41_KV_BATCH_SNAPSHOT=0`) and fall back to the v0.10.1 flags listed above.
+- **Opt-in low-CPU / power profile for the ring** (timing-only, `0-ULP` bit-identical): add
+  `DS41_HOST_WFET=1 DS41_HOST_WFET_MASK=7 DS41_HOST_WFET_SPIN_NS=20000 DS41_HOST_WFET_NS=1000
+  DS41_RING_RSAG_HELPER_SPIN_MS=2` (and optionally `DS41_DECODE_BLOCKING_SYNC=1`) to `DS41_ENV`.
+  See `docs/switchless-ring.md#opt-in-low-cpu-and-power-tuning`.
+- **ABI is still 4** in this fork (upstream v0.11.1 uses 3 for its own layout). `ds41-serve` and
+  `libds41_fast.so` must come from the same build; a mismatch is refused at startup.
+- **Startup protocol revision is still 18**, but mixed v0.10.1 and v0.11.1 ranks fail closed at
+  startup because `DS41_C1_ADAPT_MAX_K` default changed `7 → 8` and the new default-ON paths are in
+  the startup agreement digest. Upgrade all four ranks together.
+- **`/metrics`** keeps the fork's `ds41_prefill_tokens_total`, `ds41_cached_tokens_total`,
+  `ds41_slots_total`, `ds41_kv_pool_tokens` and `"owned_by":"ds41"`, and adds upstream's v0.11
+  series (prompt token counters, completion outcome labels, TTFT and request duration histograms).
+- **`max_tokens` cap** is now `131072` (was `32768`).
