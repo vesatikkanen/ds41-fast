@@ -78,7 +78,7 @@ With alpha > 0, some optimizations are switched off around steered layers:
 - Cross-layer mHC and PDL fusions stop only at steered layer boundaries.
 - Prefill ping-pong keeps running with `hc_fold_pre_engram` vectors. Both hooks project single rows that each microbatch already holds, so they add no communication and no event. The FFN post-update and the fold run as one kernel at steered boundaries. With CED active, direction `19` folds while the last ping-pong layer closes, before the Layer `20` KV write.
 - `residual_stream_post_layer` vectors still disable ping-pong for its whole range if any steered layer falls inside it.
-- Both steered and unsteered chunks run ping-pong from 7,168 rows; smaller chunks keep single-batch prefill, which is faster there (3.9K rows: 8,148 against 7,436 tok/s on 4 nodes). `DS41_PREFILL_PINGPONG_MIN_M` overrides this floor. The prefix cache class stays at 4,096 rows, because both paths give the same bits from there on. Startup prints both bounds.
+- Both steered and unsteered chunks run ping-pong from 7,168 rows; smaller chunks keep single-batch prefill, which is faster there (3.9K rows: 8,148 against 7,436 tok/s on 4 nodes). `DS41_PREFILL_PINGPONG_MIN_M` overrides this floor. The prefix cache class does not depend on this floor: it starts at 1,025 rows (`DS41_PREFIX_CLASS_MIN_M`), because both paths give the same bits. Startup prints both bounds.
 - `DS41_PP_GLP=0` restores the single-batch prefill of v0.7.9 and earlier for every GLP vector.
 
 **Numerics.** The GLP arithmetic per row is the same in ping-pong and single-batch prefill, and both paths give identical bits for chunks of 4,096 rows or more (`test_glp_pingpong_runtime_gpu`). Alpha `0` stays bit-identical to a run without GLP. `DS41_PP_GLP` is part of the startup agreement, so ranks with different values refuse to start.
@@ -100,10 +100,10 @@ With alpha > 0, some optimizations are switched off around steered layers:
 
 ## Server & Cluster Usage
 
-GLP is fixed at startup on all four ranks. The vector file must exist at the same path on every node. Preview with `--dry-run`, then start with alpha `0` as an identity control:
+GLP is fixed at startup on all ranks. The vector file must exist at the same path on every node. Preview with `--dry-run`, then start with alpha `0` as an identity control:
 
 ```bash
-scripts/cluster_4x_start.sh --config cluster.conf \
+scripts/cluster_start.sh --config cluster.conf \
   --glp /path/to/vector.gguf --glp-alpha 0 --dry-run
 ```
 
@@ -114,11 +114,42 @@ Or pass flags directly to `ds41-serve` on each rank:
 ```bash
 ds41-serve --lib /path/to/libds41_fast.so \
   --rank 0 --world-size 4 \
-  --pack /path/to/rank0.ds41 \
+  --pack /path/to/rank0.ds41 --tokenizer /path/to/tokenizer.json \
   --peers ... --verbs ... \
   --glp /path/to/vector.gguf \
   --glp-alpha 0.65
 ```
+
+## Serving Stock and Weightless GLP Simultaneously (`--glp-dual-model`)
+
+You can serve both the unsteered stock model and the Weightless GLP-steered model from a single engine instance at the same time — zero extra model weights, zero repacking, and `0-ULP` bit-exact stock outputs on normal requests.
+
+Pass `--glp-dual-model` (and optionally `--glp-model-name NAME`, which implies `--glp-dual-model`) together with `--glp`:
+
+```bash
+# Cluster launcher (also configurable via DS41_GLP_DUAL_MODEL=1 / DS41_GLP_MODEL_NAME in cluster.conf)
+scripts/cluster_start.sh --config cluster.conf \
+  --glp /path/to/vector.gguf --glp-alpha 1.0 --glp-dual-model
+
+# Direct ds41-serve on rank 0 (workers only need --glp / --glp-alpha)
+ds41-serve --lib /path/to/libds41_fast.so \
+  --rank 0 --world-size 4 \
+  --pack /path/to/rank0.ds41 --tokenizer /path/to/tokenizer.json \
+  --peers ... --verbs ... \
+  --glp /path/to/vector.gguf \
+  --glp-alpha 1.0 \
+  --glp-dual-model
+```
+
+- **`/v1/models` lists both models:**
+  1. `<model-name>` (default `deepseek-v4.1-flash-1214`) — runs with GLP **OFF** (`0-ULP` bit-identical to running without `--glp`, zero GLP kernels executed).
+  2. `<glp-model-name>` (default `<model-name>-weightless`, e.g. `deepseek-v4.1-flash-1214-weightless`) — runs with GLP **ON** (`0-ULP` bit-identical to single-model `--glp`).
+- **Routing:** Select the model via the `"model"` field on `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, and `/v1/messages`. Unknown model IDs return HTTP `404` (`model_not_found`).
+- **Strict isolation & full speed:**
+  - Stock requests use `cache_namespace_id = 0` and steered requests use the GLP namespace ID, so prefix caches, prefix resume, in-flight prefix sharing, and NVMe KV L2 entries never mix between the two models.
+  - Decode CUDA Graphs are keyed by the step's GLP state (`glp_active`), keeping separate cached graphs for stock and steered steps with zero re-capture when alternating.
+  - When both stock and steered requests are active concurrently, the scheduler partitions steps by GLP class with fair round-robin alternation so every step is homogeneous across all ranks.
+- **Backwards compatibility:** Omitting `--glp-dual-model` and `--glp-model-name` preserves the single-model `--glp` behavior where `<model-name>` is steered.
 
 ### Safety checks
 

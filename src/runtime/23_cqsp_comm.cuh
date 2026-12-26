@@ -26,20 +26,28 @@ static uint64_t read_host_mem_available_mib_cqsp64() noexcept {
 static bool cqsp64_shard_eligible(const LayerWeights& lw) noexcept {
     return lw.bound && lw.attn_sharded_in_pack && lw.wq_b.valid() && lw.wo_a.valid() &&
            lw.wo_b.valid() && lw.attn_sink.valid() &&
-           lw.wo_b.cols == prefill_cqsp64::kCqsp64OMidAllDim &&
-           lw.wq_b.rows == prefill_cqsp64::kCqsp64OFlatAllDim / kWorldSize &&
-           lw.wq_b.cols == kQLoraRank &&
-           lw.wo_a.rows == prefill_cqsp64::kCqsp64OMidAllDim / kWorldSize &&
-           lw.wo_a.cols == 4096 && lw.attn_sink.rows == kNumHeads / kWorldSize;
+           prefill_cqsp64::is_quarter_attn_shard({lw.wq_b.rows, lw.wq_b.cols, lw.wo_a.rows, lw.wo_a.cols,
+                                                  lw.wo_b.cols, lw.attn_sink.rows});
 }
 
 bool Ds41Tp4Runtime::init_enc_cqsp64_weights(std::string* /*err_out*/) {
     release_enc_cqsp64_weights();
+    const bool is_tp2 = (weights_ != nullptr && tp_policy_.nvme_offload);
+    auto explicit_on = [](const char* name) noexcept -> bool {
+        const char* v = std::getenv(name);
+        return v && (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
+                     std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "on") == 0);
+    };
+    // Two ranks run it in the encoder as well. It uses the same two-term sum over the ranks (RNE_BF16(p0 + p1) over
+    // 2 x 4096 columns) as the ordinary attention path, and both gave the same text on two nodes. Two ranks never match
+    // the bits of four: those add four terms. The decoder tail of two ranks runs it on request only.
     const bool enc_want = env_enc_cqsp64();
-    const bool dec_want = ds41::prefill_cqsp64::env_dec_cqsp64_enabled();
-    if (!weights_ || weights_->world_size() != kWorldSize || (!enc_want && !dec_want)) {
+    const bool dec_want = is_tp2 ? explicit_on("DS41_DEC_CQSP64") : ds41::prefill_cqsp64::env_dec_cqsp64_enabled();
+    if (!sp_world_ok() || (!enc_want && !dec_want)) {
         return false;
     }
+    // Three ranks run it from unsharded packs only: the gather of pre-sharded weights below needs four equal
+    // shards. Rank 2 of three would pass cqsp64_shard_eligible() alone, and the startup agreement would fail.
 
     auto scan_range = [&](int l_begin, int l_end, int& out_sharded, int& out_unsharded) {
         out_sharded = 0;
@@ -62,7 +70,7 @@ bool Ds41Tp4Runtime::init_enc_cqsp64_weights(std::string* /*err_out*/) {
                     dst.ready     = true;
                     ++out_unsharded;
                 }
-            } else if (cqsp64_shard_eligible(lw)) {
+            } else if (tp_policy_.cqsp64_gather && cqsp64_shard_eligible(lw)) {
                 ++out_sharded;
             }
         }
@@ -218,7 +226,7 @@ bool Ds41Tp4Runtime::ensure_enc_cqsp64_sharded_gathered(std::string* err_out, bo
     if (fatal_out) *fatal_out = false;
     if (!enc_cqsp64_needs_lazy_gather_) return enc_cqsp64_enabled_;
     enc_cqsp64_needs_lazy_gather_ = false;
-    if (!weights_ || weights_->world_size() != kWorldSize || !env_enc_cqsp64() ||
+    if (!weights_ || !tp_policy_.cqsp64_gather || !env_enc_cqsp64() ||
         !static_cast<bool>(comm_.allgather_bytes) || enc_cqsp64_num_sharded_ <= 0) {
         return enc_cqsp64_enabled_;
     }
@@ -255,7 +263,7 @@ bool Ds41Tp4Runtime::ensure_dec_cqsp64_sharded_gathered(std::string* err_out, bo
     if (fatal_out) *fatal_out = false;
     if (!dec_cqsp64_needs_lazy_gather_) return dec_cqsp64_enabled_;
     dec_cqsp64_needs_lazy_gather_ = false;
-    if (!weights_ || weights_->world_size() != kWorldSize || !ds41::prefill_cqsp64::env_dec_cqsp64_enabled() ||
+    if (!weights_ || !tp_policy_.cqsp64_gather || !ds41::prefill_cqsp64::env_dec_cqsp64_enabled() ||
         !static_cast<bool>(comm_.allgather_bytes) || dec_cqsp64_num_sharded_ <= 0) {
         return dec_cqsp64_enabled_;
     }
@@ -292,13 +300,17 @@ DecodeGraphCacheStats Ds41Tp4Runtime::decode_graph_stats() const noexcept {
     return decode_graphs_.stats();
 }
 
-bool Ds41Tp4Runtime::run_allreduce_f32(float* d_buf, size_t num_elems, std::string* err_out, bool bf16_ag_exact) {
+bool Ds41Tp4Runtime::run_allreduce_f32(
+    float* d_buf, size_t num_elems, std::string* err_out, bool bf16_ag_exact, comm::RingArSite site
+) {
     const int W = weights_->world_size();
     if (W <= 1 || num_elems == 0) return true; // Exact no-op when world_size == 1!
 
     const uint32_t seq = comm_seq_++;
-    if (bf16_ag_exact && comm_.allreduce_f32_bf16ag) {
-        if (!comm_.allreduce_f32_bf16ag(d_buf, num_elems, stream_, seq)) {
+    const auto& bf16ag = (site == comm::RingArSite::Attention && comm_.allreduce_f32_bf16ag_attn)
+        ? comm_.allreduce_f32_bf16ag_attn : comm_.allreduce_f32_bf16ag;
+    if (bf16_ag_exact && bf16ag) {
+        if (!bf16ag(d_buf, num_elems, stream_, seq)) {
             if (err_out) *err_out = "TP4 AllReduce (FP32-RS/BF16-AG) callback failed";
             return false;
         }
@@ -316,6 +328,14 @@ bool Ds41Tp4Runtime::run_allreduce_f32(float* d_buf, size_t num_elems, std::stri
     return false;
 }
 
+// Sequence-parallel byte exchanges on a single rank. In place they are the identity (the layer 20 checkpoint resume
+// gathers that way). With a separate output they would leave it unwritten, so they fail instead of reporting success.
+static bool sp_single_rank_exchange(const void* d_in, const void* d_out, const char* what, std::string* err_out) {
+    if (d_in == d_out) return true;
+    if (err_out) *err_out = std::string(what) + " with a separate output is not supported at world_size 1";
+    return false;
+}
+
 bool Ds41Tp4Runtime::run_sp_reducescatter_f32_to_bf16(
     const float* d_in,
     __nv_bfloat16* d_out_bf16,
@@ -324,6 +344,10 @@ bool Ds41Tp4Runtime::run_sp_reducescatter_f32_to_bf16(
     std::string* err_out
 ) {
     if (total_elems == 0u) return true;
+    if (weights_->world_size() <= 1) { // converts FP32 to BF16, so it is never the identity
+        if (err_out) *err_out = "SP ReduceScatter is not supported at world_size 1";
+        return false;
+    }
     if (!comm_.reducescatter_f32_to_bf16) {
         if (err_out) *err_out = "SP ReduceScatter requires comm_.reducescatter_f32_to_bf16";
         return false;
@@ -343,14 +367,29 @@ bool Ds41Tp4Runtime::run_sp_reducescatter_f32_to_bf16(
     return true;
 }
 
+// Sums the experts of a chunk of M rows over the ranks and leaves the block of this rank in BF16. The rows behind M up
+// to sp_pad(M) are cleared first, so d_moe_out has to have them.
+bool Ds41Tp4Runtime::run_sp_block_moe_reducescatter(float* d_moe_out, __nv_bfloat16* d_out_bf16, int M, std::string* err_out) {
+    const int pad = sp_pad(M) - M;
+    if (pad > 0 && !check_cuda(cudaMemsetAsync(d_moe_out + static_cast<size_t>(M) * kHiddenSize, 0,
+                                               static_cast<size_t>(pad) * kHiddenSize * sizeof(float), stream_),
+                               "SP experts pad memset", err_out)) {
+        return false;
+    }
+    return run_sp_reducescatter_f32_to_bf16(
+        d_moe_out, d_out_bf16, static_cast<size_t>(sp_pad(M)) * kHiddenSize, stream_, err_out);
+}
+
 bool Ds41Tp4Runtime::run_sp_allgather_bytes(
     const void* d_in_quarter,
     void* d_out_full,
     size_t quarter_bytes,
     cudaStream_t stream,
-    std::string* err_out
+    std::string* err_out,
+    const std::function<bool()>& on_wire
 ) {
     if (quarter_bytes == 0u) return true;
+    if (weights_->world_size() <= 1) return sp_single_rank_exchange(d_in_quarter, d_out_full, "SP AllGather", err_out);
     if (!comm_.allgather_bytes) {
         if (err_out) *err_out = "SP AllGather requires comm_.allgather_bytes";
         return false;
@@ -360,8 +399,36 @@ bool Ds41Tp4Runtime::run_sp_allgather_bytes(
     }
     const auto t0 = op_prof_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const uint32_t seq = comm_seq_++;
-    if (!comm_.allgather_bytes(d_in_quarter, d_out_full, quarter_bytes, stream, seq)) {
-        if (err_out) *err_out = "TP4 SP allgather_bytes callback failed";
+    const bool behind = on_wire && comm_.allgather_bytes_behind;
+    if (on_wire && !behind && !on_wire()) return false;
+    if (behind ? !comm_.allgather_bytes_behind(d_in_quarter, d_out_full, quarter_bytes, stream, on_wire)
+               : !comm_.allgather_bytes(d_in_quarter, d_out_full, quarter_bytes, stream, seq)) {
+        if (err_out && err_out->empty()) *err_out = "TP4 SP allgather_bytes callback failed";
+        return false;
+    }
+    if (op_prof_) {
+        op_prof_->sp_ag_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+    return true;
+}
+
+bool Ds41Tp4Runtime::run_sp_swa_boundary_exchange(
+    const void* d_in_quarter,
+    void* d_out_full,
+    size_t quarter_bytes,
+    cudaStream_t stream,
+    std::string* err_out
+) {
+    if (!comm_.swa_boundary_exchange) {
+        return run_sp_allgather_bytes(d_in_quarter, d_out_full, quarter_bytes, stream, err_out);
+    }
+    if (!check_cuda(cudaPeekAtLastError(), "pre-SWA-boundary pending CUDA error", err_out)) {
+        return false;
+    }
+    const auto t0 = op_prof_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    ++comm_seq_; // as for the all-gather it stands in for
+    if (!comm_.swa_boundary_exchange(d_in_quarter, d_out_full, quarter_bytes, stream)) {
+        if (err_out) *err_out = "TP4 SP swa_boundary_exchange callback failed";
         return false;
     }
     if (op_prof_) {
@@ -378,6 +445,7 @@ bool Ds41Tp4Runtime::run_sp_alltoall_bytes(
     std::string* err_out
 ) {
     if (quarter_bytes == 0u) return true;
+    if (weights_->world_size() <= 1) return sp_single_rank_exchange(d_in_4q, d_out_4q, "SP All-to-All", err_out);
     if (!comm_.alltoall_bytes) {
         if (err_out) *err_out = "SP All-to-All requires comm_.alltoall_bytes";
         return false;
@@ -560,7 +628,8 @@ void Ds41Tp4Runtime::launch_prefill_mxf4_full_indexer(
     int layer_id,
     int src_idx,
     int ratio,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool small_class
 ) {
     if (m_q <= 0) return;
     const auto* iq_pk = static_cast<const ds41::longctx::PackedIndexQuery*>(d_iq_packed);
@@ -611,6 +680,24 @@ void Ds41Tp4Runtime::launch_prefill_mxf4_full_indexer(
         }
         return;
     }
+    if (small_class && iq_pk != nullptr && slot_id >= 0 && lctx_ws_max_m_ > 0 && max_c_len <= lctx_ws_max_c_len_) {
+        // DS41_FORCE_PREFILL_FAST bit 2. All rows belong to one slot. The page cutoffs live in the
+        // radix workspace, so the kept certificates of the eight-query path stay valid.
+        const auto ws = workspace();
+        const bool cert_prune = csa2_cert_layer(layer_id) && env_longctx_cert_prune();
+        for_each_lctx_tile(m_q, lctx_ws_max_m_, [&](int m0, int cm, int qgrp) {
+            ds41::longctx::launch_decode_indexer_mxf4_radix(
+                iq_pk + m0, d_iw + static_cast<size_t>(m0) * kIndexHeads, d_slot_ids + m0, d_positions + m0,
+                kv_pool_.d_page_tables(), kv_pool_.d_idx_k_packed_pool(), ws,
+                d_topk + static_cast<size_t>(m0) * kIndexTopK, d_topk_n + m0,
+                d_cblk ? d_cblk + static_cast<size_t>(m0) * kCandidateTopKBlocks : nullptr,
+                d_ccnt ? d_ccnt + m0 : nullptr,
+                cm, max_c_len, layer_id, src_idx, ratio, kv_pool_.max_pages_per_slot(),
+                0, 1, nullptr, nullptr, stream, /*allow_shared_slot=*/qgrp > 1, /*graph_safe=*/false,
+                qgrp, /*fork_aware=*/false, cert_prune);
+        });
+        return;
+    }
     const int total_pages = (max_c_len + 63) >> 6;
     const int num_super_pages_aligned =
         ((total_pages + ds41::csa2_prune::kSuperPagePages - 1) / ds41::csa2_prune::kSuperPagePages) *
@@ -619,21 +706,32 @@ void Ds41Tp4Runtime::launch_prefill_mxf4_full_indexer(
         (slot_id >= 0) &&
         (d_csa2_super_c_ != nullptr) && (d_csa2_r_lo_ != nullptr) && (d_csa2_r_hi_ != nullptr) &&
         ds41::csa2_prune::should_use_prefill_csa2_prune(
-            ds41::csa2_prune::env_prefill_csa2_prune_mode(),
+            ds41::csa2_prune::env_prefill_csa2_prune_mode(weights_->world_size()),
             max_ctx_tokens, max_c_len, num_super_pages_aligned, csa2_cert_max_pages_,
             ds41::csa2_prune::env_prefill_csa2_prune_min_ctx());
+    const bool q8 = ds41::csa2_prune::prefill_indexer_takes_q8(
+        prefill_indexer_q8_ && iq_pk != nullptr, m_q, slot_id, src_idx);
     if (use_csa2_prune) {
         ds41::csa2_prune::Csa2PrefillCertWorkspace cws{};
         cws.d_super_c = static_cast<ds41::longctx::PackedIndexPage*>(d_csa2_super_c_);
         cws.d_r_lo    = d_csa2_r_lo_;
         cws.d_r_hi    = d_csa2_r_hi_;
-        cws.max_pages = csa2_cert_max_pages_;
-        cws.d_stats   = nullptr;
-        const cudaError_t st = ds41::csa2_prune::launch_prefill_indexer_mxf4_csa2_pruned(
+        cws.max_pages = csa2_cert_max_pages_; // per KV source
+        // Q8 certifies only the pages written since the last call for this slot and source. Q4 certifies
+        // all of them at the start of the workspace and drops what Q8 had kept.
+        const cudaError_t st = ds41::csa2_prune::launch_prefill_indexer_mxf4_pruned_tracked(
             iq_pk, d_iw, d_slot_ids, d_positions,
-            kv_pool_.d_page_tables(), kv_pool_.d_idx_k_packed_pool(), cws,
+            kv_pool_.d_page_tables(), kv_pool_.d_idx_k_packed_pool(), cws, kv_pool_.csa2_certs(), q8,
             d_topk, d_topk_n, d_cblk, d_ccnt,
             m_q, slot_id, max_c_len, layer_id, src_idx, ratio, kv_pool_.max_pages_per_slot(), stream);
+        if (st != cudaSuccess) ds41_record_cublaslt_fatal(st);
+        return;
+    }
+    if (q8) {
+        const cudaError_t st = ds41::longctx::launch_prefill_indexer_mxf4_q8_512t(
+            iq_pk, d_iw, d_slot_ids, d_positions,
+            kv_pool_.d_page_tables(), kv_pool_.d_idx_k_packed_pool(),
+            d_topk, d_topk_n, m_q, layer_id, src_idx, ratio, kv_pool_.max_pages_per_slot(), stream);
         if (st != cudaSuccess) ds41_record_cublaslt_fatal(st);
         return;
     }
@@ -679,6 +777,20 @@ bool Ds41Tp4Runtime::run_allgather_bf16(
     return true;
 }
 
+// Whole rows from the start of what `run_engram_wkv_proj` reads for `lw` when it is sharded.
+l2pf_windows::Span Ds41Tp4Runtime::engram_wkv_head_span(const LayerWeights& lw, int M) const {
+    const Fp8WeightView& w = lw.engram.wkv;
+    const bool sharded = d_sharded_ag_tx_ != nullptr && d_sharded_ag_buf_ != nullptr && M <= sharded_max_m_ &&
+        ds41::sharded::should_shard_engram_wkv(weights_->world_size(), M, kEngramKvOutDim,
+            static_cast<bool>(comm_.allgather_bf16), comm_.ring_decode_ag_enabled, /*sp_active=*/false,
+            m192_on(ds41::m192_fast::kEngramWkv, M));
+    if (!sharded || !w.valid() || w.rows != kEngramKvOutDim || w.cols != kEngramFlatDim) return {};
+    const auto rows = ds41::tp::engram_wkv_range(weights_->rank(), weights_->world_size());
+    return l2pf_windows::span_head({w.weight + static_cast<size_t>(rows.begin()) * kEngramFlatDim,
+                                    static_cast<size_t>(rows.size()) * kEngramFlatDim},
+                                   kEngramFlatDim, l2pf_windows::kSpanCapBytes);
+}
+
 bool Ds41Tp4Runtime::run_engram_wkv_proj(
     const __nv_bfloat16* d_rows_src,
     const Fp8WeightView& wkv,
@@ -692,14 +804,16 @@ bool Ds41Tp4Runtime::run_engram_wkv_proj(
         d_sharded_ag_tx_ != nullptr && d_sharded_ag_buf_ != nullptr && M <= sharded_max_m_ &&
         ds41::sharded::should_shard_engram_wkv(
             W, M, kEngramKvOutDim, static_cast<bool>(comm_.allgather_bf16),
-            comm_.ring_decode_ag_enabled, sp_active);
+            comm_.ring_decode_ag_enabled, sp_active,
+            m192_on(ds41::m192_fast::kEngramWkv, M, force_prefill_class_active_, sp_active));
     if (d_unique_src != nullptr) {
         ds41::engram_dedup_p24d::launch_engram_gather_quant_mxfp8(
             d_rows_src, d_unique_src, d_act_fp8_, d_act_scale_, M, kEngramFlatDim, stream_);
     }
     if (use_shard) {
-        const int n_local = kEngramKvOutDim / 4; // 6400 (6400 % 32 == 0!)
-        const int row_off = weights_->rank() * n_local;
+        const auto rows = ds41::sharded::row_shard(kEngramKvOutDim, weights_->rank(), W); // 6400 on four ranks
+        const int n_local = rows.rows;
+        const int row_off = rows.first;
         if (d_unique_src != nullptr) {
             if (!check_cuda(launch_linear_fp8_prequant(
                                 d_act_fp8_, d_act_scale_, wkv, d_sharded_ag_tx_, true,
@@ -712,13 +826,13 @@ bool Ds41Tp4Runtime::run_engram_wkv_proj(
             if (!check_cuda(launch_linear_fp8(
                                 d_rows_src, d_act_fp8_, d_act_scale_,
                                 wkv, d_sharded_ag_tx_, true,
-                                M, n_local, kEngramFlatDim, row_off, 0, stream_),
+                                M, n_local, kEngramFlatDim, row_off, 0, stream_, force_prefill_class_active_),
                             "engram_wkv sharded", err_out)) {
                 return false;
             }
         }
-        const size_t elems_per_rank = static_cast<size_t>(M) * static_cast<size_t>(n_local);
-        if (M == 1) {
+        const size_t elems_per_rank = static_cast<size_t>(M) * static_cast<size_t>(rows.slot);
+        if (M == 1 && W == kWorldSize) {
             // [4, 6400] IS [1, 25600] directly — zero extra unpack launch!
             if (!run_allgather_bf16(d_sharded_ag_tx_, d_engram_kv_, elems_per_rank, stream_, err_out)) {
                 return false;
@@ -727,8 +841,9 @@ bool Ds41Tp4Runtime::run_engram_wkv_proj(
             if (!run_allgather_bf16(d_sharded_ag_tx_, d_sharded_ag_buf_, elems_per_rank, stream_, err_out)) {
                 return false;
             }
-            ds41::sharded::launch_unpack_rowshard_bf16(
-                d_sharded_ag_buf_, d_engram_kv_, M, n_local, stream_);
+            if (!check_cuda(ds41::sharded::launch_unpack_shards_bf16(
+                    d_sharded_ag_buf_, d_engram_kv_, M, kEngramKvOutDim, W, stream_),
+                    "engram_wkv unpack", err_out)) return false;
         }
         return true;
     }
@@ -744,7 +859,7 @@ bool Ds41Tp4Runtime::run_engram_wkv_proj(
         if (!check_cuda(launch_linear_fp8(
                             d_rows_src, d_act_fp8_, d_act_scale_,
                             wkv, d_engram_kv_, true,
-                            M, kEngramKvOutDim, kEngramFlatDim, 0, 0, stream_),
+                            M, kEngramKvOutDim, kEngramFlatDim, 0, 0, stream_, force_prefill_class_active_),
                         "engram_wkv", err_out)) {
             return false;
         }

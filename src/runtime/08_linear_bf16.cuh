@@ -591,7 +591,8 @@ cudaError_t launch_linear_dense(
     bool force_prefill_kernels = false,
     int batch_inv_override = -1,
     int tc_decode_gemv_override = -1,
-    int prefill_attn_opt_override = -1
+    int prefill_attn_opt_override = -1,
+    bool w_once = false // decode router of 49 to 64 rows: DS41_DECODE_EVICT_FIRST bit 2
 ) {
     const bool use_tc = (w_dtype == ds41::pack::DTYPE_BF16) && ((K & 31) == 0) && (N >= 8) &&
                         ((reinterpret_cast<uintptr_t>(d_w) & 15u) == 0u);
@@ -615,6 +616,12 @@ cudaError_t launch_linear_dense(
             if (M >= 33 && N >= 128 && use_pf_attn_opt &&
                 ((K & 63) == 0) && ((N & 1) == 0) &&
                 (((reinterpret_cast<uintptr_t>(d_x) | reinterpret_cast<uintptr_t>(w_bf16)) & 15u) == 0u)) {
+                if constexpr (!OUT_BF16 && EPILOGUE == 2) {
+                    if (w_once) {
+                        return ds41::prefill_attn_opt::launch_router_bf16_once(
+                            d_x, w_bf16, d_y, M, N, K, scale_out, d_row_scale, stream);
+                    }
+                }
                 ds41::prefill_attn_opt::launch_prefill_bf16_opt<OUT_BF16, EPILOGUE>(
                     d_x, w_bf16, d_y, M, N, K, scale_out, d_row_scale, stream);
             } else if (M <= 16) {
@@ -665,7 +672,7 @@ cudaError_t launch_linear_dense(
             rt_linear_bf16_mma_large_kernel<OUT_BF16, EPILOGUE, 32, 32, 2, 4><<<grid, 256, 0, stream>>>(
                 d_x, w_bf16, d_y, M, N, K, scale_out, d_row_scale);
         } else {
-            if (M >= 129 && env_prefill_opt_enabled() && env_prefill_cublaslt_enabled() && EPILOGUE == 0 &&
+            if (M >= 129 && env_prefill_opt_enabled() && prefill_cublaslt_allowed() && EPILOGUE == 0 &&
                 (batch_inv == 0 || (batch_inv == 1 && M > 1024))) {
                 bool fatal = false;
                 const bool ok = env_prefill_superbatch()
@@ -674,7 +681,10 @@ cudaError_t launch_linear_dense(
                           ds41::prefill_sb::frozen_rowsplit_config(), &fatal, /*allow_alloc=*/false)
                     : ds41_prefill_try_cublaslt_bf16(
                           d_x, w_bf16, d_y, OUT_BF16, M, N, K, scale_out, stream, &fatal, /*allow_alloc=*/false);
-                if (ok) return cudaPeekAtLastError();
+                if (ok) {
+                    ++g_tl_prefill_cublaslt_gemms;
+                    return cudaPeekAtLastError();
+                }
                 if (fatal) {
                     const cudaError_t perr = cudaPeekAtLastError();
                     const cudaError_t ferr = (perr != cudaSuccess) ? perr : cudaErrorLaunchFailure;

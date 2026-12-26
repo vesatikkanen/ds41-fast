@@ -8,6 +8,17 @@
 constexpr uint32_t kCtrlMagic                  = 0x4453434Du; // "DSCM"
 constexpr uint32_t kCtrlHandshakeMagic         = 0x44535357u; // "DSSW" (switched RoCE)
 constexpr uint32_t kCtrlHandshakeSparknetMagic = 0x4453534Eu; // "DSSN" (sparknet Direct-MR)
+constexpr uint32_t kCtrlHandshakeTp3SwitchedMagic = 0x44535333u; // "DSS3" (three ranks behind a switch)
+
+// The first message between ranks. Ranks that use different links refuse each other here, before any RDMA setup.
+enum class CtrlTransport { Roce, Sparknet, Tp3Switched };
+constexpr uint32_t ctrl_handshake_magic(CtrlTransport t) noexcept {
+    return t == CtrlTransport::Sparknet ? kCtrlHandshakeSparknetMagic
+         : t == CtrlTransport::Tp3Switched ? kCtrlHandshakeTp3SwitchedMagic : kCtrlHandshakeMagic;
+}
+static_assert(ctrl_handshake_magic(CtrlTransport::Roce) == kCtrlHandshakeMagic &&
+              ctrl_handshake_magic(CtrlTransport::Sparknet) == kCtrlHandshakeSparknetMagic &&
+              ctrl_handshake_magic(CtrlTransport::Tp3Switched) == kCtrlHandshakeTp3SwitchedMagic);
 constexpr uint32_t kCtrlMeshReadyMagic         = 0x524F4345u; // "ROCE"
 
 enum StepCmdOp : uint32_t {
@@ -36,18 +47,21 @@ enum StepCmdOp : uint32_t {
     CMD_SAMPLE_FROM_HIDDEN_BATCH = 22, // A8 (DS41_SYNC_BATCH_PREFIX_SAMPLE=1): batched exact-prefix hit sampling
     CMD_PROMPT_LOGPROBS          = 23, // Exact chunked distributed FP64 prompt logprobs from last forward hidden states
     CMD_GRAMMAR_MASK             = 24, // Constrained JSON-schema per-row vocab bitmasks staged for next forward/sample
+    CMD_VISION_ENCODE            = 25, // DS41_VISION_TP: lockstep 4-rank TP4 ViT + 3x3 aligner image encoding
+    CMD_VISION_ENCODE_DP         = 26, // DS41_VISION_DP: each rank encodes whole images of one request (2 to 4 ranks)
 };
 
 constexpr uint32_t kKvVmmOpGrow          = 1u;
 constexpr uint32_t kKvVmmOpShrink        = 2u;
 constexpr uint32_t kKvVmmOpProbe         = 3u;
+constexpr uint32_t kKvVmmOpProbeRing     = 4u; // the probe while a request runs: RDMA control + ring votes, no TCP
 // Distinct named CMD_EVICT_PARKED flags (single source of truth in ds41::ctrl):
 constexpr uint32_t kEvictFlagVmmAck       = ds41::ctrl::kEvictFlagVmmAck;
 constexpr uint32_t kEvictFlagVerifiedVote = ds41::ctrl::kEvictFlagVerifiedVote;
 constexpr uint32_t kEvictFlagValidMask    = ds41::ctrl::kEvictFlagValidMask;
 static_assert((kEvictFlagVmmAck & kEvictFlagVerifiedVote) == 0u);
 struct WireKvVmmCmd {
-    uint32_t op;         // kKvVmmOpGrow, kKvVmmOpShrink, or kKvVmmOpProbe
+    uint32_t op;         // one of kKvVmmOp*
     uint32_t n_slabs;    // number of int32_t slab IDs following on the wire
     uint32_t tx_id;      // monotonic transaction ID assigned by Rank 0
     uint32_t flags;      // reserved (0)
@@ -62,6 +76,8 @@ constexpr uint32_t kNvmeKvSpill = 1u;
 constexpr uint32_t kNvmeKvRestore = 2u;
 constexpr uint32_t kNvmeKvRetain = 3u;
 constexpr uint32_t kNvmeKvMaxSupersede = 4u;
+// WireNvmeKvCmd::reserved bit 0: record belongs to stock namespace (0ULL) on a GLP-enabled engine.
+constexpr uint32_t kNvmeKvFlagStockNs = 1u;
 struct WireNvmeKvCmd {
     uint32_t kind;
     int32_t  slot;
@@ -108,11 +124,63 @@ constexpr uint32_t kFwdFlagVisionClass           = 1u << 21;
 constexpr uint32_t kFwdFlagPrefillSlice          = 1u << 22;
 // DS41_PREFILL_PAIRED_32K_W1W3: a WirePaired32k trailer ends the frame (two 16K-class chunks paired).
 constexpr uint32_t kFwdFlagPaired32k             = 1u << 23;
+// DS41_ROCE_PREFILL_CTRL: the rows are in the compact form of ds41_prefill_ctrl.hpp. Only on the wire: the
+// parser expands the rows and clears the bit.
+constexpr uint32_t kFwdFlagCompactPrefill        = 1u << 25;
+// DS41_PREFILL_MULTI_PAIR_CMD: the token ids of this pair and of its lookahead come from the run that
+// ds41_prefill_pair_run.hpp describes. Only on the wire, like the bit above, and only with kFwdFlagPaired32k.
+constexpr uint32_t kFwdFlagPairRun               = 1u << 26;
+// DS41_TP2_COLD_SHIELD: a cold_shield::Rows trailer ends the frame. The rank may cut rows off this verify pass, and all
+// ranks agree on the live rows behind it (Ds41Tp4Runtime::agree_cold_shield).
+constexpr uint32_t kFwdFlagColdShield            = 1u << 28;
+// DS41_PREFILL_SHARED: the rows are the chunk of one prompt in a pass over several. The next command brings another one,
+// and the first command without the bit is the last chunk and starts the pass.
+constexpr uint32_t kFwdFlagSharedPrefill         = 1u << 30;
+// DS41_TP2_LAYER_MAJOR: a WireLayerMajor trailer ends the frame. The rows are several prefill chunks that share the
+// encoder expert reads (forward_tokens_tp1_layer_major).
+constexpr uint32_t kFwdFlagLayerMajor            = 1u << 29;
+// Per-request GLP dual-model control: run this forward with GLP OFF (0-ULP stock) on a GLP-loaded engine.
+constexpr uint32_t kFwdFlagGlpDisable            = 1u << 27;
+// DS41_PREFIX_MICRO_CONT: run this forward (<= 1024 prompt rows of one slot) with the prefill kernels
+// of a cold chunk of > 1024 rows (Ds41Tp4Runtime::set_next_force_prefill_class). No trailer.
+constexpr uint32_t kFwdFlagForcePrefillClass     = ds41::prefix_resume::kForwardFlagForcePrefillClass;
+// It never goes with these: other chunk kinds, batched prefill, decode extras.
+constexpr uint32_t kFwdForcePrefillExcludes =
+    kFwdFlagHasVisionChunk | kFwdFlagVisionClass | kFwdFlagPrefillSlice | kFwdFlagPaired32k |
+    kFwdFlagSeedPrefillDsparkWin | kFwdFlagLmHeadSliceTails | kFwdFlagInlineSnapshotSpec |
+    kFwdFlagInlinePrepareFork;
+static_assert(kFwdFlagForcePrefillClass == (1u << 24) &&
+              (kFwdFlagForcePrefillClass & (kFwdForcePrefillExcludes | kFwdFlagDisablePbCert |
+                                            kFwdFlagInlineEngramLookahead | kFwdFlagInlineTruncate |
+                                            ds41::c1_pipe::kCommandMask | 31u)) == 0u);
+static_assert(((kFwdFlagCompactPrefill | kFwdFlagPairRun | kFwdFlagGlpDisable) &
+               (kFwdFlagForcePrefillClass | kFwdForcePrefillExcludes | kFwdFlagDisablePbCert |
+                kFwdFlagInlineEngramLookahead | kFwdFlagInlineTruncate | ds41::c1_pipe::kCommandMask | 31u)) == 0u &&
+              kFwdFlagCompactPrefill != kFwdFlagPairRun &&
+              kFwdFlagGlpDisable != kFwdFlagCompactPrefill &&
+              kFwdFlagGlpDisable != kFwdFlagPairRun);
+static_assert((kFwdFlagColdShield & (kFwdFlagCompactPrefill | kFwdFlagPairRun | kFwdFlagGlpDisable | kFwdFlagForcePrefillClass |
+                                     kFwdForcePrefillExcludes | kFwdFlagDisablePbCert | kFwdFlagInlineEngramLookahead |
+                                     kFwdFlagInlineTruncate | ds41::c1_pipe::kCommandMask | 31u)) == 0u);
+static_assert((kFwdFlagSharedPrefill & (kFwdFlagColdShield | kFwdFlagCompactPrefill | kFwdFlagPairRun | kFwdFlagGlpDisable |
+                                        kFwdFlagForcePrefillClass | kFwdForcePrefillExcludes | kFwdFlagDisablePbCert |
+                                        kFwdFlagInlineEngramLookahead | kFwdFlagInlineTruncate |
+                                        ds41::c1_pipe::kCommandMask | 31u)) == 0u);
 static_assert((kFwdFlagHasVisionChunk & (kFwdFlagVisionClass | kFwdFlagPrefillSlice | kFwdFlagPaired32k)) == 0u &&
               (kFwdFlagVisionClass & (kFwdFlagPrefillSlice | kFwdFlagPaired32k)) == 0u &&
               (kFwdFlagPrefillSlice & kFwdFlagPaired32k) == 0u);
+// It goes with the flags of a plain prefill chunk alone.
+constexpr uint32_t kFwdLayerMajorAllows = 1u | 2u | 4u | kFwdFlagLayerMajor | kFwdFlagCompactPrefill | kFwdFlagInlineTruncate |
+                                          kFwdFlagGlpDisable;
+static_assert((kFwdFlagLayerMajor & (kFwdFlagSharedPrefill | kFwdFlagColdShield | kFwdFlagCompactPrefill | kFwdFlagPairRun | kFwdFlagGlpDisable |
+                                     kFwdFlagForcePrefillClass | kFwdForcePrefillExcludes | kFwdFlagDisablePbCert |
+                                     kFwdFlagInlineEngramLookahead | kFwdFlagInlineTruncate |
+                                     ds41::c1_pipe::kCommandMask | 31u)) == 0u);
 constexpr uint32_t kDraftFlagSlotDepth = 0x40000000u;
 constexpr uint32_t kDraftFlagInlineTruncate      = 0x20000000u;
+// DS41_DSPARK_BLK_BY_CHATS: the step has 8 chats or more, so the drafter may run its short block (predraft_p27d::wide_step_mark).
+constexpr uint32_t kDraftFlagWideStep = 0x8000u;
+constexpr uint32_t kDraftDepthMask    = 0x7FFFu; // the draft depth K
 
 struct WireEngramLookaheadHdr {
     int32_t  slot_id    = -1;
@@ -142,6 +210,16 @@ struct WirePaired32k {
 };
 static_assert(sizeof(WirePaired32k) == 8 && std::is_trivially_copyable<WirePaired32k>::value);
 
+struct WireLayerMajor {
+    ds41::tp1_lm::Group group{};
+    bool valid(int total_m) const noexcept {
+        return group.count >= 2 && group.count <= ds41::tp1_lm::kMaxSubchunks && group.chunk_rows > 0 &&
+               group.chunk_rows <= ds41::runtime::kMaxPrefillBatch && group.last_rows > 0 &&
+               group.last_rows <= group.chunk_rows && group.rows() == total_m;
+    }
+};
+static_assert(sizeof(WireLayerMajor) == 12 && std::is_trivially_copyable<WireLayerMajor>::value);
+
 using ds41::ctrl::kMaxWireForkBranches;
 using ds41::ctrl::WireForkCmd;
 static_assert(kMaxWireForkBranches == ds41::runtime::Ds41KvPool::kMaxForkBranches);
@@ -150,7 +228,7 @@ struct StepCmdHeader {
     uint32_t magic;
     uint32_t op;
     uint32_t count; // M for CMD_FORWARD, slot_id for RESET/CHECKPOINT/ADOPT/EVICT/SAMPLE, B for DSpark/Snapshot/Truncate
-    uint32_t flags; // CMD_FORWARD bit 0: has_sp; CMD_DRAFT_DSPARK low 16b: K, bit 16: has_sp; CHECKPOINT/ADOPT: ckpt_id
+    uint32_t flags; // CMD_FORWARD bit 0: has_sp; CMD_DRAFT_DSPARK low 15b: K, bit 15: kDraftFlagWideStep, bit 16: has_sp; CHECKPOINT/ADOPT: ckpt_id
     uint32_t prompt_total_len; // Full prompt length P for prefill CED trapezoid (0 => no crop / decode)
 };
 
@@ -170,6 +248,20 @@ struct WireSampleParams {
     int32_t  draft_k = 0; // Former tail padding, valid only with kDraftFlagSlotDepth.
 };
 static_assert(sizeof(WireSampleParams) == 24);
+
+// Bound the complete decode command including a deferred truncate and finish-fork.
+constexpr size_t kDecodeTrailerBytes = sizeof(ds41::ctrl::InlineTruncateWireHdr) +
+    sizeof(WireForkCmd) + ds41::kMaxSlots * sizeof(WireTruncateItem);
+constexpr size_t kDecodeRowBytes = 3 * sizeof(int32_t) + sizeof(WireSampleParams);
+static_assert(sizeof(StepCmdHeader) + ds41::kMaxVerifyRows * kDecodeRowBytes +
+    sizeof(uint32_t) + ds41::kMaxSlots * 2 * sizeof(int32_t) + sizeof(WireForkCmd) +
+    kDecodeTrailerBytes + sizeof(ds41::cold_shield::Rows) <= ds41::ctrl::kRdmaCtrlMaxPayloadBytes);
+static_assert(std::is_trivially_copyable<ds41::cold_shield::Rows>::value);
+static_assert(sizeof(StepCmdHeader) + sizeof(uint64_t) + kDecodeTrailerBytes +
+    ds41::kMaxSlots * (kDecodeRowBytes + sizeof(ds41::propcal_p19c::DevicePropCalTable5x4) +
+        sizeof(ds41::propcal_p19c::DeviceSlotSuffixTable) + sizeof(float) +
+        sizeof(ds41::p25b::DeviceSamSoftPriorTable) + sizeof(int32_t)) <=
+    ds41::ctrl::kRdmaCtrlMaxPayloadBytes);
 
 struct WireDsparkForkContCmd {
     WireSampleParams sp{};
@@ -203,6 +295,8 @@ enum class WorkerPollStatus {
     CmdBlockVerify,
     CmdEvalDsparkProbs,
     CmdVisionChunk,
+    CmdVisionEncode,
+    CmdVisionEncodeDp,
     CmdPrefillResume,
     CmdTraceGatherTop32,
     CmdDsparkForkCont,

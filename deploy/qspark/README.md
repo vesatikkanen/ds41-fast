@@ -36,7 +36,8 @@ can fast-forward.
 | :--- | :--- |
 | `qspark-ring-v0.7.8` | Last known-good ring state: upstream **v0.7.8** + fork metrics (ABI 3). Roll back to this if a newer merge misbehaves. |
 | `qspark-ring-v0.10.1` | Upstream **v0.10.1** merged into the fork (ABI **4**). Previous integration branch; kept for rollback. |
-| `qspark-ring-v0.11.1` | Upstream **v0.11.1** merged into the fork (ABI **4**). Integration branch; validate on the ring before fast-forwarding `qspark-ring`. |
+| `qspark-ring-v0.11.1` | Upstream **v0.11.1** merged into the fork (ABI **4**). Previous integration branch; kept for rollback. |
+| `qspark-ring-v0.19.0` | Upstream **v0.19.0** merged into the fork (ABI **4**). Integration branch; validate on the ring before fast-forwarding `qspark-ring`. |
 | `qspark-ring` | Ring branch the nodes track. |
 
 On the ring (clone of the fork, `origin` only) the simplest update is:
@@ -190,3 +191,55 @@ the rest. No repacking is needed.
   `ds41_slots_total`, `ds41_kv_pool_tokens` and `"owned_by":"ds41"`, and adds upstream's v0.11
   series (prompt token counters, completion outcome labels, TTFT and request duration histograms).
 - **`max_tokens` cap** is now `131072` (was `32768`).
+
+## Upstream v0.19.0 notes for the ring
+
+v0.19.0 is a drop-in merge on top of v0.11.1 for the ring: `deploy/qspark/` is unchanged apart
+from the config line below, the rendered `cluster.conf` still wins for everything it sets
+explicitly, and the launcher fills in the rest. No repacking is needed (3/4-Spark packs stay valid).
+
+- **Startup protocol revision is now 22** (was 18). All four ranks must be rebuilt and redeployed
+  together; mixed v0.11.1 and v0.19.0 ranks refuse to start.
+- **Launcher rewritten:** `scripts/cluster_4x_start.sh` / `cluster_4x_stop.sh` are now thin wrappers
+  around `scripts/cluster_start.sh` / `cluster_stop.sh` plus `scripts/cluster_common.sh`. `deploy.sh`
+  keeps calling the 4x wrappers; the whole `scripts/` directory must be present (it is, via git pull).
+  `DS41_SSH` (the `ssh-local.sh` wrapper) is still honoured.
+- **`SPARKNET_ROCE_QP_TIMEOUT=10` removed from `DS41_ENV`** (post-v0.19.0 hotfix, upstream #69): the
+  queue-pair ack timeout default is now `14` (67 ms per try) and `10` (4 ms) let a short network
+  pause kill the cluster. The ring no longer lowers sparknet's own default. If an older rendered
+  `cluster.conf` still has `SPARKNET_ROCE_QP_TIMEOUT=10`, remove it and re-run `deploy.sh config`.
+- **New launcher defaults** (all already set explicitly in the rendered config, or harmless):
+  `DS41_VERIFY_ENGRAM=1` (first start reads the Engram tables in full, ~52 GB per node; later starts
+  only re-read changed files), `DS41_PREBOOT_COMPACT=1` (now also best-effort `drop_caches=3`),
+  `DS41_VISION=1`, `DS41_KV_TOKENS=20971520`, `DS41_MAX_MODEL_LEN=1048576`, `DS41_SPEC_K=5`.
+- **`DS41_ENV` validation is stricter:** `DS41_VISION` / `DS41_VISION_PACK` / `DS41_GLP_*` /
+  `DS41_PORT` / `DS41_KV_TOKENS` etc. are rejected inside `DS41_ENV` (they are top-level settings).
+  The rendered config already keeps them out of `DS41_ENV`.
+- **ring4 defaults promoted to ON** (live-verified on a physical 4-Spark ring in v0.17.0 / v0.18.0,
+  `0-ULP` bit-identical, each overridable with `=0` in `DS41_ENV`): `DS41_RING4_AG_MIN_BYTES=131072`,
+  `DS41_RING4_AG_ARRIVAL_UNPACK=1`, `DS41_RING4_PAIRED_RS=1`, `DS41_RING4_VISION_ROCE=1`,
+  `DS41_RING4_BF16_AG_MIN_BYTES=65536`, `DS41_RING4_SPARSE_SWA=1`, `DS41_ROCE_PREFILL_CTRL=1`,
+  `DS41_W2_DECOUPLED_TX_UNIFIED=1`, `DS41_ENGRAM_P32K_DOUBLE_BUF=1`, `DS41_ENGRAM_QUEUE_LOOKAHEAD=1`,
+  `DS41_PREFILL_MULTI_PAIR_CMD=1`, `DS41_MOE_REDASYNC_FAST_M8=3`. `DS41_RING4_WORMHOLE_PAIRED_RS`
+  stays opt-in `0`.
+- **New default-ON engine paths** (no launcher env needed; `=0` turns each off):
+  `DS41_PREFIX_MICRO_CONT=1`, `DS41_CSA2_SHARED_BIGM=1`, `DS41_PREFILL_SRTF=1`,
+  `DS41_PREFIX_INFLIGHT_SHARE=1`, `DS41_LMHEAD_G16=1`, `DS41_DECODE_M32_FAST=14`,
+  `DS41_DECODE_M64_FAST=14`, `DS41_DECODE_M192_FAST=94`, `DS41_FORCE_PREFILL_FAST=15`,
+  `DS41_DSPARK_PREP_FAST=1`, `DS41_PREFILL_W1W3_PIPE=1`, `DS41_PREFILL_W1W3_PIPE_SINGLE=1`,
+  `DS41_L2PF_W1_WQB_TAIL=1`, `DS41_FIRST_TOKEN_FIRST=1`, `DS41_VISION_VIT_MMA=1`,
+  `DS41_ENGRAM_SP_GRID=1`, `DS41_C1_OPT_TREE=1`, `DS41_DSPARK_C2_ADAPT_K7=1`,
+  `DS41_DSPARK_C8_ADAPT_BLK=1`, `DS41_DSPARK_K7_PROTECT_MASK=1`, `DS41_PREFILL_INDEXER_Q8=1`,
+  `DS41_H16_HOIST_SHARED_W2_A=0`, `DS41_SP_MIN_M=640`, `DS41_PREFIX_CLASS_MIN_M=1025`.
+- **Ring caveat:** upstream's ring4 results were measured on a physical 4-Spark ring with pure
+  built-in defaults (v0.17.0 / v0.18.0). If the ring misbehaves, turn the new paths off one at a
+  time in `DS41_ENV` and fall back to the v0.11.1 flags.
+- **ABI is still 4** in this fork (upstream v0.19.0 uses 3 for its own layout). `ds41-serve` and
+  `libds41_fast.so` must come from the same build; a mismatch is refused at startup.
+- **`/metrics`** keeps the fork's `ds41_prefill_tokens_total`, `ds41_cached_tokens_total`,
+  `ds41_slots_total`, `ds41_kv_pool_tokens` and `"owned_by":"ds41"`, and adds upstream's v0.12–v0.19
+  series. `cached_tokens_total` is now counted in `note_prefix_outcome_locked` (once per request,
+  including held requests when they leave the hold); `prefill_tokens_total` is counted in
+  `complete_chunk` and the batched-prefill loop.
+- **`max_tokens` cap** is `131072`; generation timeouts default to 1 h / 2 h (`DS41_REQ_TIMEOUT_SECS` /
+  `DS41_STREAM_TIMEOUT_SECS`).

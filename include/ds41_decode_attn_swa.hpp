@@ -10,6 +10,7 @@
 
 #include "ds41_config.h"
 #include "ds41_decode_graph.hpp"
+#include "ds41_tp2_cold_shield.hpp"
 
 namespace ds41::p17g {
 
@@ -66,11 +67,16 @@ inline HeadSplitMode parse_head_split_env() noexcept {
     return parse_head_split_mode_str(std::getenv("DS41_DECODE_ATTN_HEAD_SPLIT"));
 }
 
+// 24 local heads (ranks 0 and 1 of three nodes) as two 16-head CTAs per split: [0,16) and [8,24), the
+// second one storing its upper eight heads only. KV loads per row: 2x of one 16-head CTA, against 3x
+// with 8-head CTAs, which cost about as much each.
+inline constexpr bool decode_attn_tail_window(int H_local) noexcept { return H_local == 24; }
+
 // Returns HEADS_PER_CTA in {4, 8, 16}.
-// `H_local` must be a multiple of 16 for split-K CQSP decode attention.
+// `H_local` must be a multiple of 8 for split-K CQSP decode attention.
 // Guaranteed:
-//   - M > 12 -> always 16 (unless explicitly forced via Force8 / Force4)
-//   - Always divides H_local evenly (H_local % ret == 0)
+//   - M > 12 -> always 16 (unless explicitly forced via Force8 / Force4, or H_local == 24)
+//   - Always divides H_local evenly (H_local % ret == 0), except 16 for 24 heads (decode_attn_tail_window)
 //   - Only changes head ownership, never the number of softmax partials.
 inline constexpr int select_decode_attn_heads_per_cta(
     int M,
@@ -80,7 +86,19 @@ inline constexpr int select_decode_attn_heads_per_cta(
     int max_pos,
     HeadSplitMode mode = HeadSplitMode::Auto
 ) noexcept {
-    if (H_local <= 0 || (H_local & 15) != 0) return 16;
+    if (H_local <= 0 || (H_local & 7) != 0) return 16;
+    if ((H_local & 15) != 0) {
+        // 24 heads: 16-head CTAs (tail window) from 8 rows, once they fill the 48 SMs (8 rows at three
+        // splits). Below that more, smaller CTAs: 6x4 while it fits one wave (96 CTAs) at low M, else 3x8.
+        // Not calibrated on hardware yet; DS41_DECODE_ATTN_HEAD_SPLIT=8 keeps the 8-head CTAs.
+        const bool tail = decode_attn_tail_window(H_local);
+        const int64_t row_splits = int64_t(num_splits > 0 ? num_splits : 1) * M;
+        if (mode == HeadSplitMode::Force4) return 4;
+        if (mode == HeadSplitMode::Force16) return tail ? 16 : 8;
+        if (mode == HeadSplitMode::Force8) return 8;
+        if (M >= 1 && M <= 4 && row_splits * (H_local / 4) <= 96) return 4;
+        return (tail && M >= 8 && row_splits * 2 >= 48) ? 16 : 8;
+    }
     if (mode == HeadSplitMode::Force16) return 16;
     if (mode == HeadSplitMode::Force8)  return 8;
     if (mode == HeadSplitMode::Force4)  return 4;
@@ -188,7 +206,7 @@ inline constexpr int resolve_swa_read_slot(
 // pinned-host / fixed-device slab so `forward_tokens` replaces up to 11 small
 // `cudaMemcpyAsync` calls (including the stack-pageable `ForkMetaDev` copy!)
 // with ONE single async DMA of `decode_meta_slab_copy_bytes(M)` bytes
-// (e.g., 7,360 B for M=6, 7,872 B for M=7!).
+// including the window prefix for the current number of rows.
 //
 // Every field lives at a fixed offset -> 100% CUDA-Graph pointer-invariant!
 // ============================================================================
@@ -204,21 +222,23 @@ struct alignas(64) DecodeMetaForkPod {
 static_assert(sizeof(DecodeMetaForkPod) == 64u, "DecodeMetaForkPod must be 64 bytes");
 
 struct alignas(64) DecodeMetaSlab {
-    static constexpr int kMaxM = ds41::runtime::kDecodeGraphMaxM; // 96
+    static constexpr int kMaxM = ds41::runtime::kDecodeGraphMaxM;
     static_assert((kMaxM * static_cast<int>(sizeof(int32_t))) % 64 == 0,
                   "kMaxM * 4 must be 64-byte aligned");
 
-    int32_t           slot_ids[kMaxM];                       // offset    0 (384 B)
-    int32_t           positions[kMaxM];                      // offset  384 (384 B)
-    int32_t           token_ids[kMaxM];                      // offset  768 (384 B)
-    int32_t           tap_slot_dst[kMaxM];                   // offset 1152 (384 B)
-    int32_t           comp_pair_even[kMaxM];                 // offset 1536 (384 B)
-    int32_t           comp_save_even[kMaxM];                 // offset 1920 (384 B)
-    DecodeMetaForkPod fork_meta;                             // offset 2304 ( 64 B)
-    uint64_t          sample_seeds[kMaxM];                   // offset 2368 (768 B)
-    uint64_t          sample_pos[kMaxM];                     // offset 3136 (768 B)
-    float             sample_temps[kMaxM];                   // offset 3904 (384 B)
-    int32_t           batch_win_prev[kMaxM * ds41::kSwaWindow]; // offset 4288 (49,152 B)
+    int32_t           slot_ids[kMaxM];
+    int32_t           positions[kMaxM];
+    int32_t           token_ids[kMaxM];
+    int32_t           tap_slot_dst[kMaxM];
+    int32_t           comp_pair_even[kMaxM];
+    int32_t           comp_save_even[kMaxM];
+    DecodeMetaForkPod fork_meta;
+    uint64_t          sample_seeds[kMaxM];
+    uint64_t          sample_pos[kMaxM];
+    float             sample_temps[kMaxM];
+    ds41::runtime::LctxQueryGroups csa2_groups[ds41::runtime::kLctxMaxTiles]; // DS41_CSA2_SHARED_BIGM
+    alignas(64) ds41::cold_shield::Rows cold_shield; // DS41_TP2_COLD_SHIELD; the GPU lowers `live` during the pass
+    alignas(64) int32_t batch_win_prev[kMaxM * ds41::kSwaWindow];
 };
 
 static_assert(offsetof(DecodeMetaSlab, slot_ids)       % 64u == 0u, "slot_ids 64B align");
@@ -231,6 +251,8 @@ static_assert(offsetof(DecodeMetaSlab, fork_meta)      % 64u == 0u, "fork_meta 6
 static_assert(offsetof(DecodeMetaSlab, sample_seeds)   % 64u == 0u, "sample_seeds 64B align");
 static_assert(offsetof(DecodeMetaSlab, sample_pos)     % 64u == 0u, "sample_pos 64B align");
 static_assert(offsetof(DecodeMetaSlab, sample_temps)   % 64u == 0u, "sample_temps 64B align");
+static_assert(offsetof(DecodeMetaSlab, csa2_groups)    % 64u == 0u, "csa2_groups 64B align");
+static_assert(offsetof(DecodeMetaSlab, cold_shield)    % 64u == 0u, "cold_shield 64B align");
 static_assert(offsetof(DecodeMetaSlab, batch_win_prev) % 64u == 0u, "batch_win_prev 64B align");
 
 inline constexpr size_t decode_meta_slab_copy_bytes(int M, bool include_win_prev = true) noexcept {

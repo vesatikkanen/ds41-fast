@@ -15,6 +15,9 @@ PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUl
 SPECIALS = ["<｜User｜>", "<｜Assistant｜>", "<think>", "</think>", "｜DSML｜", "<｜System｜>", "<｜end▁of▁sentence｜>"]
 GROUNDING = "<｜ref｜>cat<｜/ref｜><｜box｜>[1,2]<｜/box｜>"
 
+# Effort names the server accepts besides the official low, high and max.
+EFFORT_ALIASES = {"minimal": "low", "medium": "high", "xhigh": "high"}
+
 
 def fnv(ids):
     h = 0xCBF29CE484222325
@@ -70,8 +73,9 @@ def official(enc, tok, api, body):
         if msgs[0]["role"] != "system":
             msgs.insert(0, {"role": "system", "content": ""})
         msgs[0].setdefault("tools", tools)
-    names = {"minimal": 50, "low": 50, "medium": 75, "high": 75, "xhigh": 75, "max": 100}
-    effort = (names.get(effort, effort) or 75) if thinking else None
+    # Names and the default go to the official encoder as they are, so that its own mapping to a number
+    # is what the server is compared with. Only names it does not know are replaced, by another name.
+    effort = EFFORT_ALIASES.get(effort, effort) if thinking else None
     mode = "thinking" if thinking else "chat"
     prompt = enc.encode_messages(msgs, thinking_mode=mode, reasoning_effort=effort)
     last = msgs[-1]
@@ -140,6 +144,10 @@ def handcrafted():
         "unsupported blocks": dict(tools=TOOLS, messages=[u([{"type": "text", "text": "see"}, {"type": "document", "source": {}}]), a("", tool_calls=three[:1]), t("a", [{"type": "audio"}, {"type": "text", "text": "A"}])]),
         "markers and grounding in content": dict(tools=TOOLS, messages=[s("sys " + "".join(SPECIALS)), u("".join(SPECIALS) + GROUNDING), a(GROUNDING + "</think>", tool_calls=[call("a", "f", json.dumps({"k" + GROUNDING: GROUNDING + "｜DSML｜", "o": {"g": GROUNDING}}))], **r("think " + GROUNDING)), t("a", "<tool_result>" + GROUNDING)]),
         "response format and reminder": dict(messages=[s("S", response_format={"type": "json_object", "x": [1, 2]}), dict(role="latest_reminder", content="2026-02-21"), u("hi")]),
+        "developer with its own tools": dict(messages=[dict(role="developer", content="D", tools=TOOLS), u("hi")]),
+        "developer with its own tools and format, and request tools": dict(tools=TOOLS[:1], messages=[dict(role="developer", content="D", tools=TOOLS[1:], response_format={"type": "json_object"}), u("hi")]),
+        "later developer with its own tools": dict(tools=TOOLS[:1], messages=[s("S"), u("1"), a("one", **r("r1")), dict(role="developer", content="D", tools=TOOLS[1:]), u("2")]),
+        "arguments: numbers between two shortest texts": dict(tools=TOOLS, messages=[u("go"), a("", tool_calls=[call("a", "f", '{"x": 268932996858768.125, "y": [-4503599627370497.5, 1125899906842624.125, 9007199254740993.0, 5e-324]}')]), t("a", "ok")]),
         "reminder after the user": dict(messages=[u("hi"), dict(role="latest_reminder", content="today")]),
         "empty texts": dict(messages=[u(""), u("x"), u("")]),
     }
@@ -147,7 +155,7 @@ def handcrafted():
         o[f"task {task}"] = dict(messages=[u("classify", task=task)])
     o["task title"] = dict(messages=[u("q"), a("ans", task="title")])
     o["task answered"] = dict(messages=[u("q", task="action"), a("Search", **r("unused")), u("next")])
-    for e in (1, 25, 100, "low", "max"):
+    for e in (1, 25, 100, "minimal", "low", "medium", "high", "xhigh", "max"):
         o[f"effort {e}"] = dict(reasoning_effort=e, messages=[u("hi")])
 
     tu = lambda i, n, x: {"type": "tool_use", "id": i, "name": n, "input": x}
@@ -165,6 +173,8 @@ def handcrafted():
         "consecutive users": dict(messages=[u("1"), u([tx("2"), tx("3")])]),
         "ends with the assistant": dict(messages=[u("1"), a("x")]),
     }
+    for e in (33, "minimal", "low", "medium", "high", "xhigh", "max"):
+        an[f"effort {e}"] = dict(thinking={"type": "adaptive"}, output_config={"effort": e}, messages=[u("hi")])
     return [("openai", n, b) for n, b in o.items()] + [("anthropic", n, b) for n, b in an.items()]
 
 
@@ -224,7 +234,7 @@ def fuzz(rng):
                     m["tool_calls"].append(call(f"c{n}", rng.choice(["ls", "get_weather", "n::f"]), args if k > 0.95 else s))
                     ids.append(f"c{n}")
             msgs.append(m)
-    body = {"messages": msgs, "reasoning_effort": rng.choice([75, "none", "low", "max", 33])}
+    body = {"messages": msgs, "reasoning_effort": rng.choice([75, "none", "low", "high", "max", 33])}
     if rng.random() < 0.5:
         body["tools"] = [{"type": "function", "function": {"name": f"t{i}", "description": text(), "parameters": {"p": value()}}} for i in range(rng.randint(1, 3))]
     return json.loads(unmark(json.dumps(body))), unmark(json.dumps(body, ensure_ascii=False))
@@ -264,7 +274,10 @@ def main():
                 want = open(f"{a.encoding}/tests/test_output_{i}.txt").read()
                 body = {"messages": case["messages"]}
                 mode = case["thinking_mode"] or "chat"  # the default of test_encoding.py
-                body["reasoning_effort"] = "none" if mode == "chat" else case["reasoning_effort"] or 75
+                if mode == "chat":
+                    body["reasoning_effort"] = "none"
+                elif case["reasoning_effort"] is not None:
+                    body["reasoning_effort"] = case["reasoning_effort"]
                 for m in body["messages"]:  # the test data names image files; a request carries data
                     if isinstance(m["content"], list):
                         for b in m["content"]:

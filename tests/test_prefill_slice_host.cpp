@@ -16,6 +16,9 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <iterator>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -116,6 +119,23 @@ static void test_policy() {
     cfg.grace_ms = 1500;
     CHECK(ps::in_grace(cfg, cost, 0, {16384, true, true, 0}, 0.0));
     CHECK(!ps::in_grace(cfg, cost, 0, big, 0.0));
+    // Three ranks: a cold 16K prompt takes 1.4 to 1.6 s, so 1500 ms could stop it half way. 1900 ms covers it,
+    // also when measured again between two layers, and 32K is still sliced.
+    CHECK(ps::default_grace_ms(4) == 1500 && ps::default_grace_ms(3) == 1900);
+    for (double total : {1400.0, 1600.0}) {
+        ps::CostModel tp3{};
+        tp3.layer_ms_16k = (total - tp3.start_ms - tp3.tail_ms) / 20.0;
+        const ps::Chunk prompt{16384, true, true, 0};
+        ps::Config c3{};
+        c3.grace_ms = ps::default_grace_ms(3);
+        CHECK(std::abs(ps::remaining_ms(tp3, 0, prompt) - total) < 1e-6);
+        CHECK(ps::in_grace(cfg, tp3, 0, prompt, 0.0) == (total <= 1500.0));
+        for (int layer = 0; layer <= ps::kMaxCutLayer; ++layer) {
+            const double spent = total - ps::remaining_ms(tp3, layer, prompt);
+            CHECK(ps::in_grace(c3, tp3, layer, prompt, spent + 250.0));
+        }
+        CHECK(!ps::in_grace(c3, tp3, 0, {16384, true, false, 16384}, 0.0));
+    }
 
     cfg.force_mask = ps::kCutMaskAll;
     CHECK(ps::plan_cut(cfg, cost, 0, small, 0, 1e9) == ps::kCutMaskAll);
@@ -420,6 +440,17 @@ static void test_adaptive_policy_and_c1_zero_tax() {
     ::unsetenv("DS41_PREFILL_SLICE_GAP_MS");
     ::unsetenv("DS41_PREFILL_SLICE_MIN_ROWS");
     clear_env();
+    // The grace default depends on the world size, a value from the environment does not.
+    ::unsetenv("DS41_PREFILL_SLICE_GRACE_MS");
+    CHECK(ps::Config::from_env().grace_ms == 1500 && ps::Config::from_env(4).grace_ms == 1500);
+    CHECK(ps::Config::from_env(3).grace_ms == 1900);
+    for (int world : {3, 4}) {
+        for (const auto& [value, want] : {std::pair{"1500", 1500}, {"0", 0}, {"9999", 5000}, {" ", ps::default_grace_ms(world)}}) {
+            ::setenv("DS41_PREFILL_SLICE_GRACE_MS", value, 1);
+            CHECK(ps::Config::from_env(world).grace_ms == want);
+        }
+    }
+    ::unsetenv("DS41_PREFILL_SLICE_GRACE_MS");
 
     ps::Config cfg{};
     cfg.enabled = true;
@@ -744,7 +775,7 @@ static void test_startup_agreement_and_ring4_parity() {
     // on workers MUST pass StartupAgreement, while any execution-capability mismatch on any rank
     // (mhc_skip_h4b, mhc_p13e, mhc64, profile_step, profile_ops) MUST fail closed.
     CHECK(ps::kProtocolTag == 0x534C4331u);
-    CHECK(ds41::kStartupProtocolRev == 18ULL);
+    CHECK(ds41::kStartupProtocolRev == 22ULL);
     static_assert(sizeof(ds41::StartupAgreement) == 64);
 
     auto make_agree = [](const ps::ExecCapabilities& caps) {
@@ -829,6 +860,7 @@ static void test_startup_agreement_and_ring4_parity() {
     mutate_and_reject([](ps::ExecCapabilities& c) { c.enc_cqsp64 = false; });
     mutate_and_reject([](ps::ExecCapabilities& c) { c.longctx_opt = false; });
     mutate_and_reject([](ps::ExecCapabilities& c) { c.longctx_shared_idx = false; });
+    mutate_and_reject([](ps::ExecCapabilities& c) { c.csa2_shared_bigm = false; });
     mutate_and_reject([](ps::ExecCapabilities& c) { c.ced_w2_stream_p18b = false; });
     mutate_and_reject([](ps::ExecCapabilities& c) { c.decode_moe_opt = false; });
     mutate_and_reject([](ps::ExecCapabilities& c) { c.tc_decode_gemv = false; });
@@ -867,6 +899,7 @@ static void test_startup_agreement_and_ring4_parity() {
     mutate_and_reject([](ps::ExecCapabilities& c) { c.dspark_c16_blk = 2; });
     mutate_and_reject([](ps::ExecCapabilities& c) { c.early_work_collective_mask = 1; });
     mutate_and_reject([](ps::ExecCapabilities& c) { c.early_work_collective_mask = 2; });
+    mutate_and_reject([](ps::ExecCapabilities& c) { c.early_work_collective_mask = 16; });
     mutate_and_reject([](ps::ExecCapabilities& c) {
         const float s = 0.9f;
         std::memcpy(&c.dspark_base_scale_bits, &s, sizeof(s));
@@ -1081,7 +1114,102 @@ static void test_startup_agreement_and_ring4_parity() {
     }
 }
 
+static void test_deadline_cut_steps_back_from_engram_l14() {
+    // Regression: when a deadline cut lands on forbidden Engram L14 and an earlier legal cut
+    // (L13) is still ahead of `next_layer`, step backward to L13 rather than forward to L15.
+    ps::Config cfg{};
+    cfg.enabled = true;
+    cfg.adaptive = true;
+    cfg.min_rows = 2048;
+    ps::CostModel cost{};
+    const ps::Chunk k{16384, false, true, 0};
+    const double l = cost.layer_ms(k.rows);
+    // From next_layer=10, pieces 10..13 cost 4*l (fits), adding piece 14 makes 5*l (exceeds).
+    const double budget_4_5 = 4.5 * l;
+    const double slack = budget_4_5 + 1.2 * cost.decode_ms + cost.overhead_ms + 16.0;
+    const uint32_t queued_cut = ps::plan_cut(cfg, cost, 10, k, 2, slack, /*queued=*/true);
+    CHECK(queued_cut == (1u << 13));
+    // From next_layer=13, min_cut is 14 (cannot step backward), so it must advance to 15.
+    const double budget_1_5 = 1.5 * l;
+    const double slack13 = budget_1_5 + 1.2 * cost.decode_ms + cost.overhead_ms + 16.0;
+    const uint32_t cut13 = ps::plan_cut(cfg, cost, 13, k, 2, slack13, /*queued=*/true);
+    CHECK(cut13 == (1u << 15));
+}
+
+// Two ranks with NVMe offload, an answer that is being written, and two new prompts of 2,048 tokens. Both are short there
+// and in one plan, but too long for one batch: two groups. The first one stops at its first cut, and the second one must not
+// start over it.
+static void test_one_suspended_chunk_per_step() {
+    constexpr int kChunk = 16384, kRows = 2048;
+    const ds41::packed_prefill::PackedShortPrefillPlanner packed(ds41::packed_prefill::PackedShortPrefillConfig::from_env(2));
+    const int thresh = std::max(ds41::prefill_short_prompt_threshold(true), packed.effective_slice_cap(512));
+    const int batch = packed.effective_batch_cap(ds41::kPrefillBatchMaxRows, kChunk, /*clamp_to_default_cap=*/true);
+    const ps::Config cfg = ps::Config::from_env(2);
+    CHECK(cfg.dual_regime.enabled);
+
+    struct Prompt { int left = kRows; int runs = 0; };
+    std::map<uint64_t, Prompt> prompts{{1, {}}, {2, {}}};
+    ps::Coroutine co;       // the one suspended chunk of an engine
+    uint64_t      owner = 0;
+    int           layer = 0, overwritten = 0, most_groups = 0, steps = 0;
+    uint32_t      cut = 0u;
+    const auto next_cut = [&] { return ps::plan_dual_regime_prefill(cfg.dual_regime, 1, kChunk, layer, kRows, true, cfg.min_rows).next_cut_mask; };
+    const auto done = [&](ps::Coroutine::State st) {
+        if (st != ps::Coroutine::State::Done) return;
+        CHECK(co.result());
+        prompts.at(owner).left = 0;
+        ++prompts.at(owner).runs;
+    };
+    for (; steps < 100 && (co.suspended() || prompts.at(1).left + prompts.at(2).left > 0); ++steps) {
+        std::vector<ds41::PrefillQueueItem> queue;
+        if (co.suspended()) {
+            cut = next_cut();
+            done(co.resume());
+        } else {
+            for (const auto& [id, p] : prompts) if (p.left > 0) queue.push_back({id, p.left, kRows});
+        }
+        ds41::PrefillFairness fairness;
+        const auto plan = ds41::plan_interleaved_prefill(queue, kChunk, thresh, 16, &fairness, ds41::PrefillOrder{true});
+        const auto groups = ds41::group_prefill_slices(plan, kChunk, true, batch, packed.effective_slice_cap(512));
+        most_groups = std::max(most_groups, static_cast<int>(groups.size()));
+        for (const auto& g : groups) {
+            if (!ds41::prefill_group_may_start(co.suspended())) break;
+            CHECK(!g.is_batched);
+            overwritten += co.suspended() ? 1 : 0;
+            owner = plan[g.start_idx].request_id;
+            layer = 0;
+            cut = next_cut();
+            CHECK(cut != 0u);
+            done(co.start([&] {
+                for (int l = 0; l < ds41::kNumLayers; ++l) {
+                    if (!ps::cut_before(cut, l)) continue;
+                    layer = l;
+                    if (!co.yield()) return false;
+                }
+                return true;
+            }));
+        }
+    }
+    CHECK(most_groups == 2); // the plan that was the problem
+    CHECK(overwritten == 0 && steps < 100);
+    for (const auto& [id, p] : prompts) CHECK(p.left == 0 && p.runs == 1);
+
+    // A second start over a suspended chunk does not run at all.
+    ps::Coroutine one;
+    CHECK(one.start([&] { return one.yield(); }) == ps::Coroutine::State::Suspended);
+    bool ran = false;
+    CHECK(one.start([&] { return ran = true; }) == ps::Coroutine::State::Suspended && !ran);
+    CHECK(one.resume() == ps::Coroutine::State::Done && one.result());
+
+    // The engine asks before it does anything else for a group.
+    std::ifstream f("src/engine/12_step_tp4.cuh");
+    const std::string src{std::istreambuf_iterator<char>(f), {}};
+    const std::string loop = "    for (const auto& grp : pf_groups) {\n        if (!ds41::prefill_group_may_start(slice.active())) break;\n";
+    CHECK(src.find(loop) != std::string::npos);
+}
+
 int main() {
+    test_one_suspended_chunk_per_step();
     test_masks();
     test_parking();
     test_overlap();
@@ -1095,6 +1223,7 @@ int main() {
     test_rank_uniform_pingpong_eligibility();
     test_exact_prefix_hit_decoder_classification();
     test_startup_agreement_and_ring4_parity();
+    test_deadline_cut_steps_back_from_engram_l14();
     std::puts("PASS prefill slice host");
     return 0;
 }

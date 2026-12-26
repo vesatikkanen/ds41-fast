@@ -28,6 +28,9 @@ DS41_CUT_HD bool eligible(bool enabled, bool binv, bverify::SpecVerifyMode mode)
     return enabled && binv && mode == bverify::SpecVerifyMode::Gumbel;
 }
 
+// The planner runs on rank 0. Its route history comes from the router taps of rank 0, which hold all 384
+// experts at any world size, and the workers receive the finished tree.
+
 inline bool routing_sam_chain_enabled() noexcept {
     const char* v = std::getenv("DS41_C1_ROUTING_SAM_CHAIN");
     return v && std::strcmp(v, "1") == 0;
@@ -98,8 +101,8 @@ struct DualConfCutoffConfig {
         return parse_range(v, def, 0.0, 1.0);
     }
 
-    static double parse_max_temp(const char* v) noexcept {
-        return parse_range(v, kDefaultMaxTemp, 0.0, kMaxValidTemp);
+    static double parse_max_temp(const char* v, double def = kDefaultMaxTemp) noexcept {
+        return parse_range(v, def, 0.0, kMaxValidTemp);
     }
 
     void canonicalize() noexcept {
@@ -108,12 +111,12 @@ struct DualConfCutoffConfig {
         max_temp = static_cast<double>(std::llround(std::clamp(max_temp, 0.0, kMaxValidTemp) * 10000.0)) / 10000.0;
     }
 
-    static DualConfCutoffConfig from_env() noexcept {
+    static DualConfCutoffConfig from_env(double default_max_temp = kDefaultMaxTemp) noexcept {
         DualConfCutoffConfig cfg{};
         cfg.enabled  = parse_enabled(std::getenv("DS41_C1_DUAL_CONF_CUTOFF"));
         cfg.c_thresh = parse_prob(std::getenv("DS41_C1_DUAL_CONF_C"), kDefaultCThresh);
         cfg.p_thresh = parse_prob(std::getenv("DS41_C1_DUAL_CONF_P"), kDefaultPThresh);
-        cfg.max_temp = parse_max_temp(std::getenv("DS41_C1_DUAL_CONF_MAX_TEMP"));
+        cfg.max_temp = parse_max_temp(std::getenv("DS41_C1_DUAL_CONF_MAX_TEMP"), default_max_temp);
         cfg.canonicalize();
         return cfg;
     }
@@ -239,16 +242,16 @@ struct C2TCalibratorConfig {
     double max_temp = kDefaultMaxTemp;
 
     // Optional request-local upper temperature gate (`DS41_C1_C2T_MAX_TEMP`, default 0.70):
-    //   unset / empty / invalid / negative -> kDefaultMaxTemp (0.70)
+    //   unset / empty / invalid / negative -> `def` (0.70)
     //   explicit 0.0 or > kMaxValidTemp    -> 0.0 (unrestricted, enables T=1.0 calibration)
     //   in (0.0, kMaxValidTemp]            -> active upper temperature cap (floored at kMinPositiveTemp)
-    static double parse_max_temp(const char* v) noexcept {
-        if (!v || !*v) return kDefaultMaxTemp;
+    static double parse_max_temp(const char* v, double def = kDefaultMaxTemp) noexcept {
+        if (!v || !*v) return def;
         errno = 0;
         char* end = nullptr;
         const double d = std::strtod(v, &end);
         if (end == v || *end != '\0' || !std::isfinite(d) || d < 0.0 || std::signbit(d)) {
-            return kDefaultMaxTemp;
+            return def;
         }
         if (d == 0.0) {
             // Positive numeric underflow (e.g. "1e-400") sets ERANGE: preserve positive cap instead of unrestricted 0.0.
@@ -269,10 +272,10 @@ struct C2TCalibratorConfig {
         max_temp = normalized_max_temp(max_temp);
     }
 
-    static C2TCalibratorConfig from_env() noexcept {
+    static C2TCalibratorConfig from_env(double default_max_temp = kDefaultMaxTemp) noexcept {
         C2TCalibratorConfig cfg{};
         cfg.enabled  = DualConfCutoffConfig::parse_bool(std::getenv("DS41_C1_C2T_CALIB"));
-        cfg.max_temp = parse_max_temp(std::getenv("DS41_C1_C2T_MAX_TEMP"));
+        cfg.max_temp = parse_max_temp(std::getenv("DS41_C1_C2T_MAX_TEMP"), default_max_temp);
         cfg.canonicalize();
         return cfg;
     }
@@ -546,9 +549,9 @@ inline constexpr double prior(int k, int forks, int cont = 0,
     return Cost::union_size(k + cont) + forks * sibling_experts;
 }
 
-inline int64_t step_us(top16_bayes::RenewalCostUs prices, double experts) noexcept {
-    return std::max<int64_t>(0, prices.step_us(5, 0) - std::llround(expert_us * prior(5, 0)))
-           + std::llround(expert_us * experts);
+inline int64_t step_us(top16_bayes::RenewalCostUs prices, double experts, double us_per_expert = expert_us) noexcept {
+    return std::max<int64_t>(0, prices.step_us(5, 0) - std::llround(us_per_expert * prior(5, 0)))
+           + std::llround(us_per_expert * experts);
 }
 
 struct Routes {
@@ -636,6 +639,7 @@ struct Planner {
     c1::TreeCostV2Config cost_v2{};
     int64_t kv_delta_us = 0;
     const double* plant_t_ms = nullptr;
+    double us_per_expert = expert_us; // one routed expert of this rank in all layers
     float primary[Cost::max_k]{}, second[Cost::max_k]{}, third[Cost::max_k]{};
     const Routes* chain[max_rows]{};
     const Routes* alt[2*Cost::max_k]{};
@@ -699,17 +703,17 @@ struct Planner {
             }
             int chosen[c1::TreeBudget::max_forks]{};
             const double sib_exp_eff = cost_v2.enabled
-                ? (cost_v2.sibling_ms * 1000.0 / expert_us)
+                ? (cost_v2.sibling_ms * 1000.0 / us_per_expert)
                 : Cost::sibling;
             const int64_t min_us = cost_v2.enabled
                 ? std::max<int64_t>(0, static_cast<int64_t>(0.75 * static_cast<double>(cost_v2.sibling_us())) - 1)
-                : static_cast<int64_t>(.75 * Cost::sibling * expert_us);
+                : static_cast<int64_t>(.75 * Cost::sibling * us_per_expert);
             auto search = [&](auto&& self, int first, int f, int c, float extra, const Union& u) -> void {
                 const int64_t total_us = cost_v2.enabled
                     ? (cost_v2.step_us(k, f, c, kv_delta_us,
-                                       std::llround(expert_us * u.correction(sib_exp_eff)),
+                                       std::llround(us_per_expert * u.correction(sib_exp_eff)),
                                        plant_t_ms) + setup)
-                    : (step_us(prices, prior(k, f, c) + u.correction()) + setup);
+                    : (step_us(prices, prior(k, f, c) + u.correction(), us_per_expert) + setup);
                 const auto rate = Rate::from(emit + extra, total_us);
                 if (c1_dink::better_tree(rate, best_rate, hurdle)) {
                     best_rate = rate;

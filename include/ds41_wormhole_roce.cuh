@@ -1,14 +1,11 @@
 #pragma once
+#include "ds41_cuda_primitives.cuh"
 
 // ============================================================================
 // include/ds41_wormhole_roce.cuh — Pass 15O Blackwell sm_121a CUDA Kernels
 //   for Symmetric 4-Wave Cut-Through / Wormhole RoCE AllReduce
 //
 // Kernels:
-//   1. `ds41_wormhole_begin_op_kernel`:
-//        1-warp CUDA-Graph-safe slot send-credit wait + descriptor arming into
-//        both `WormholeControl` (HOST_NUMA) and `WormholeDevState` (GPU-HBM).
-//        Can run BEFORE `W1W3` so `W1W3 -> W2` hardware PDL stays 100% unbroken!
 //   2. `rt_moe_decode_w2_wormhole_p15o_kernel`:
 //        Wave-outer (`wave = 0..3` OUTER, `ei` MIDDLE, `nt_in_wave` INNER)
 //        adaptation of `rt_moe_decode_w2_fast_p13c_kernel`:
@@ -22,14 +19,7 @@
 //          - Optional wave-ordered `shared_w2` poll (`shared_wave_ready[4]`)
 //            before slot-0 reads `d_shared_out_`, eliminating
 //            `cudaStreamWaitEvent(ev_shared_done_)`!
-//   3. `ds41_wormhole_wait_waves_1warp_kernel`:
-//        1-warp (1 SM) warp-parallel C2C poll of `peer_wave_rx_flag[0..2][w]`
-//        (+ `local_wave_aux_ready_seq[w]` in High-M), checking tail wave `w=3`
-//        first so waves `0..2` hit in 1 cycle!
-//   4. `ds41_wormhole_unpack_bf16_reduce_kernel`:
-//        Wave-aware 0-ULP canonical `((r0+r1)+(r2+r3))` Low-M FP32->FP32/BF16
-//        reduction AND High-M 320-col sub-quarter BF16 unpack, CUDA-Graph safe
-//        with monotonic `seq` + optional per-wave progressive polling!
+//   Begin-op, wait and unpack are the `ds41_ring_wormhole_*` kernels (Pass 15Q, below).
 // ============================================================================
 
 #include "ds41_config.h"
@@ -51,18 +41,6 @@ namespace ds41::wormhole {
 
 namespace detail {
 
-__device__ __forceinline__ void wh_ensure_ds_cfg(
-    const WormholeControl* __restrict__ ctrl,
-    WormholeDevState* __restrict__ ds
-) {
-    if (ds && ds->direct_mr_enabled == 0xFFFFFFFFu) {
-        ds->direct_mr_enabled = ctrl->direct_mr_enabled;
-        ds->rsbal_enabled     = ctrl->rsbal_enabled;
-        ds->rsbal_min_bytes   = ctrl->rsbal_min_bytes;
-        ds->rx_capacity_bytes = ctrl->slots[0].rx_capacity_bytes;
-    }
-}
-
 __device__ __forceinline__ int64_t wh_globaltimer_ns() {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
     uint64_t t = 0ull;
@@ -71,145 +49,6 @@ __device__ __forceinline__ int64_t wh_globaltimer_ns() {
 #else
     return static_cast<int64_t>(clock64());
 #endif
-}
-
-__device__ __forceinline__ uint32_t wh_load_fault_sys(const WormholeControl* __restrict__ ctrl) {
-    return ds41::comm::ds41_ld_acq_sys_u32(&ctrl->fault);
-}
-
-// Warp-0 parallel Direct-MR send-credit wait (1 NVLink-C2C RTT in steady state).
-__device__ __forceinline__ bool wh_wait_send_credit_warp(
-    WormholeControl* __restrict__ ctrl,
-    WormholeSlot* __restrict__ slot,
-    WormholeDevState* __restrict__ ds,
-    uint64_t next_seq,
-    uint32_t max_spin_iters = 20000000u
-) {
-    const unsigned lane = threadIdx.x & 31u;
-    if (lane == 0u) wh_ensure_ds_cfg(ctrl, ds);
-    __syncwarp(0xFFFFFFFFu);
-
-    const uint32_t dmr      = ds ? ds->direct_mr_enabled : ctrl->direct_mr_enabled;
-    const uint64_t init_seq = ds ? ds->initial_seq : ctrl->initial_seq;
-    const bool need_credit  = (dmr != 0u) && ((next_seq - init_seq) > static_cast<uint64_t>(kWormholeSlots));
-    if (!need_credit) {
-        int ok = 1;
-        if (lane == 0u) ok = (wh_load_fault_sys(ctrl) == 0u) ? 1 : 0;
-        return __shfl_sync(0xFFFFFFFFu, ok, 0) != 0;
-    }
-
-    const uint64_t prev_seq = next_seq - static_cast<uint64_t>(kWormholeSlots);
-    uint32_t spins = 0u;
-    for (;;) {
-        int my_ready = 1;
-        int my_fault = 0;
-        if (lane == 0u) {
-            my_ready = ds41::comm::ring_seq_reached(
-                ds41::comm::ds41_ld_acq_sys_u64(&slot->send_done_seq), prev_seq) ? 1 : 0;
-        } else if (lane == 1u) {
-            if ((spins & 15u) == 0u) {
-                my_fault = (wh_load_fault_sys(ctrl) != 0u) ? 1 : 0;
-            }
-        }
-        if (__ballot_sync(0xFFFFFFFFu, my_fault != 0) != 0u) return false;
-        if (__ballot_sync(0xFFFFFFFFu, my_ready != 0) == 0xFFFFFFFFu) return true;
-        if (++spins >= max_spin_iters) {
-            if (lane == 0u) {
-                atomicOr_system(reinterpret_cast<unsigned int*>(&ctrl->fault),
-                                static_cast<unsigned int>(ds41::comm::kRingStatusTimeout));
-                __threadfence_system();
-            }
-            __syncwarp(0xFFFFFFFFu);
-            return false;
-        }
-        __nanosleep(16u);
-    }
-}
-
-// Warp-parallel poll for ONE wave `w` of `(slot, target_seq)`:
-//   lanes 0..5 check peer_wave_rx_flag[p][w][rail]
-//   lane  6    checks local_wave_aux_ready_seq[w] (when require_local_aux)
-//   lane  7    checks ctrl->fault
-__device__ __forceinline__ bool wh_wait_single_wave_warp(
-    WormholeControl* __restrict__ ctrl,
-    WormholeSlot* __restrict__ slot,
-    int wave,
-    uint64_t target_seq,
-    bool dual,
-    bool require_local_aux,
-    uint32_t max_spin_iters = 40000000u
-) {
-    const unsigned lane = threadIdx.x & 31u;
-    uint32_t spins = 0u;
-    for (;;) {
-        int my_ready = 1;
-        int my_fault = 0;
-        if (lane < 6u) {
-            const uint32_t k    = lane >> 1;
-            const uint32_t rail = lane & 1u;
-            if (rail == 0u || dual) {
-                my_ready = ds41::comm::ring_seq_reached(
-                    ds41::comm::ds41_ld_acq_sys_u64(&slot->peer_wave_rx_flag[k][wave][rail].seq),
-                    target_seq) ? 1 : 0;
-            }
-        } else if (lane == 6u) {
-            if (require_local_aux) {
-                my_ready = ds41::comm::ring_seq_reached(
-                    ds41::comm::ds41_ld_acq_sys_u64(&slot->local_wave_aux_ready_seq[wave].seq),
-                    target_seq) ? 1 : 0;
-            }
-        } else if (lane == 7u) {
-            if ((spins & 15u) == 0u) {
-                my_fault = (wh_load_fault_sys(ctrl) != 0u) ? 1 : 0;
-            }
-        }
-
-        if (__ballot_sync(0xFFFFFFFFu, my_fault != 0) != 0u) return false;
-        if (__ballot_sync(0xFFFFFFFFu, my_ready != 0) == 0xFFFFFFFFu) return true;
-
-        if (++spins >= max_spin_iters) {
-            if (lane == 0u) {
-                atomicOr_system(reinterpret_cast<unsigned int*>(&ctrl->fault),
-                                static_cast<unsigned int>(ds41::comm::kRingStatusTimeout));
-                __threadfence_system();
-            }
-            __syncwarp(0xFFFFFFFFu);
-            return false;
-        }
-        const uint32_t ns = (spins < 4096u) ? 16u : ((spins < 16384u) ? 256u : 1024u);
-        __nanosleep(ns);
-    }
-}
-
-__device__ __forceinline__ bool wh_wait_cpu_done_thread0(
-    WormholeControl* __restrict__ ctrl,
-    WormholeSlot* __restrict__ slot,
-    uint64_t target_seq,
-    uint32_t max_spin_iters = 40000000u
-) {
-    uint32_t spins = 0u;
-    for (;;) {
-        if (wh_load_fault_sys(ctrl) != 0u) return false;
-        const uint64_t done = ds41::comm::ds41_ld_acq_sys_u64(&slot->cpu_done_seq);
-        if (ds41::comm::ring_seq_reached(done, target_seq)) {
-            __threadfence_system();
-            const uint32_t st = *reinterpret_cast<const volatile uint32_t*>(&slot->status);
-            if (st != ds41::comm::kRingStatusOk) {
-                atomicOr_system(reinterpret_cast<unsigned int*>(&ctrl->fault),
-                                static_cast<unsigned int>(st));
-                __threadfence_system();
-                return false;
-            }
-            return wh_load_fault_sys(ctrl) == 0u;
-        }
-        if (++spins >= max_spin_iters) {
-            atomicOr_system(reinterpret_cast<unsigned int*>(&ctrl->fault),
-                            static_cast<unsigned int>(ds41::comm::kRingStatusTimeout));
-            __threadfence_system();
-            return false;
-        }
-        __nanosleep(64u);
-    }
 }
 
 } // namespace detail
@@ -226,9 +65,7 @@ __device__ __forceinline__ void wormhole_shared_w2_signal_wave_cta_done(
     uint32_t expected_ctas_per_wave
 ) {
     __threadfence();
-    const uint32_t prev = atomicAdd(&sync->shared_wave_ctas[wave], 1u);
-    if (prev + 1u == expected_ctas_per_wave) {
-        sync->shared_wave_ctas[wave] = 0u;
+    if (ds41::prim::last_arrival_gpu(&sync->shared_wave_ctas[wave], expected_ctas_per_wave)) {
         const uint32_t next_ep = sync->shared_wave_ready[wave] + 1u;
         ds41::decode_moe_opt::detail::st_release_gpu_u32(&sync->shared_wave_ready[wave], next_ep);
     }
@@ -247,73 +84,12 @@ __device__ __forceinline__ void wormhole_wob_signal_wave_cta_done(
 ) {
     if (!ctrl || !ds || !sync || ds->fault_cached != 0u) return;
     __threadfence_system();
-    const uint32_t prev = atomicAdd(&sync->wob_wave_done[wave], 1u);
-    if (prev + 1u == expected_ctas_per_wave) {
-        sync->wob_wave_done[wave] = 0u;
+    if (ds41::prim::last_arrival_gpu(&sync->wob_wave_done[wave], expected_ctas_per_wave)) {
         __threadfence_system();
         ds41::comm::ds41_st_rel_sys_u64(
             &ctrl->slots[ds->active_slot_idx].gpu_wave_ready_seq[wave].seq,
             ds->active_seq);
     }
-}
-
-// ============================================================================
-// 1. `ds41_wormhole_begin_op_kernel` (`<<<1, 32>>>`, CUDA-Graph Safe)
-//    Arms next slot descriptor + checks Direct-MR send credit BEFORE producer
-//    `W2` or `wo_b` launches. Can run BEFORE `W1W3` so `W1W3 -> W2` hardware
-//    PDL has ZERO intervening kernel!
-// ============================================================================
-template <bool USE_PDL = false>
-__global__ void ds41_wormhole_begin_op_kernel(
-    WormholeControl* __restrict__ ctrl,
-    WormholeDevState* __restrict__ ds,
-    WormholeMode mode,
-    uint32_t M,
-    uint32_t flags = ds41::comm::kRingFlagDefault,
-    uint32_t max_spin_iters = 20000000u
-) {
-    if (blockIdx.x != 0 || threadIdx.x >= 32) return;
-    ds41::decode_moe_opt::detail::pdl_wait<USE_PDL>();
-
-    if (ds && ds->fault_cached != 0u) {
-        ds41::decode_moe_opt::detail::pdl_launch_dependents<USE_PDL>();
-        return;
-    }
-
-    const uint64_t next_seq = (ds ? ds->gpu_seq_counter
-                                  : (*reinterpret_cast<const volatile uint64_t*>(&ctrl->gpu_seq_counter))) + 1ull;
-    const uint64_t init_seq = ds ? ds->initial_seq : ctrl->initial_seq;
-    const uint32_t sidx     = wormhole_slot_index(next_seq, init_seq);
-    WormholeSlot* slot      = &ctrl->slots[sidx];
-
-    const bool ok = detail::wh_wait_send_credit_warp(ctrl, slot, ds, next_seq, max_spin_iters);
-    if (threadIdx.x == 0) {
-        if (!ok) {
-            if (ds) ds->fault_cached = 1u;
-        } else {
-            slot->mode      = mode;
-            slot->flags     = flags;
-            slot->M         = M;
-            slot->H         = static_cast<uint32_t>(kWormholeHiddenSize);
-            slot->armed_seq = next_seq;
-            ctrl->gpu_seq_counter = next_seq;
-            __threadfence_system();
-            if (ds) {
-                ds->gpu_seq_counter  = next_seq;
-                ds->active_seq       = next_seq;
-                ds->active_slot_idx  = sidx;
-                ds->active_mode      = static_cast<uint32_t>(mode);
-                ds->active_M         = M;
-                ds->active_H         = static_cast<uint32_t>(kWormholeHiddenSize);
-                ds->active_flags     = flags;
-                ds->slot_mode[sidx]  = static_cast<uint32_t>(mode);
-                ds->slot_M[sidx]     = M;
-                ds->slot_flags[sidx] = flags;
-                ds->fault_cached     = 0u;
-            }
-        }
-    }
-    ds41::decode_moe_opt::detail::pdl_launch_dependents<USE_PDL>();
 }
 
 // ============================================================================
@@ -890,9 +666,10 @@ __global__ __launch_bounds__(128, (M_SUB == 1 ? 4 : 3)) void rt_moe_decode_w2_wo
     }
 }
 
-// Clean drop-in launch helper mirroring `launch_decode_w2_fused_combine_p13c`.
+// Clean drop-in launch helper mirroring `launch_decode_w2_fused_combine_p13c`. Widths 512 and 576 only:
+// at any other width it launches nothing and returns cudaErrorInvalidValue.
 template <WormholeTxLayout TX_LAYOUT, typename CtrlT = WormholeControl, typename DevStateT = WormholeDevState>
-inline void launch_decode_w2_wormhole_p15o(
+inline cudaError_t launch_decode_w2_wormhole_p15o(
     const uint8_t* d_act_fp8, const uint8_t* d_act_scale,
     const int32_t* d_expert_offs, const int32_t* d_active_exp, const int32_t* d_num_active,
     const uint8_t* const* d_w2_ptrs, const uint8_t* const* d_s2_ptrs, const uint32_t* const* d_s2_offs,
@@ -907,6 +684,7 @@ inline void launch_decode_w2_wormhole_p15o(
     int64_t* wave_clock_out = nullptr,
     int pdl_override = -1
 ) {
+    if (!ds41::moe_w2::wormhole_width(K)) return cudaErrorInvalidValue;
     const int max_active = (M * ds41::kTopK < ds41::kNumRoutedExperts) ? (M * ds41::kTopK) : ds41::kNumRoutedExperts;
     const int ntiles     = (N + 63) / 64;
     const int wave_tasks = max_active * kWormholeW2NTilesPerWave;
@@ -986,308 +764,7 @@ inline void launch_decode_w2_wormhole_p15o(
     };
     if (K == 576) dispatch_k(std::integral_constant<int, 576>{});
     else if (K == 512) dispatch_k(std::integral_constant<int, 512>{});
-}
-
-// ============================================================================
-// 3. `ds41_wormhole_wait_waves_1warp_kernel` (`<<<1, 32>>>`, 1 SM, 0 C2C Storm)
-//    Polls tail wave `w = 3` FIRST, then verifies `w = 2, 1, 0` (already landed
-//    -> 1-cycle coherent hit!). 100% CUDA-Graph safe with monotonic `seq_lag`.
-// ============================================================================
-template <bool USE_PDL = false>
-__global__ void ds41_wormhole_wait_waves_1warp_kernel(
-    WormholeControl* __restrict__ ctrl,
-    WormholeDevState* __restrict__ ds,
-    uint64_t seq_lag = 0ull,
-    uint32_t max_spin_iters = 40000000u
-) {
-    if (blockIdx.x != 0 || threadIdx.x >= 32) return;
-    ds41::decode_moe_opt::detail::pdl_wait<USE_PDL>();
-
-    if (ds && ds->fault_cached != 0u) {
-        ds41::decode_moe_opt::detail::pdl_launch_dependents<USE_PDL>();
-        return;
-    }
-    if (threadIdx.x == 0) detail::wh_ensure_ds_cfg(ctrl, ds);
-    __syncwarp(0xFFFFFFFFu);
-
-    const uint64_t seq      = (ds ? ds->gpu_seq_counter
-                                  : (*reinterpret_cast<const volatile uint64_t*>(&ctrl->gpu_seq_counter))) - seq_lag;
-    const uint64_t init_seq = ds ? ds->initial_seq : ctrl->initial_seq;
-    const uint32_t sidx     = wormhole_slot_index(seq, init_seq);
-    WormholeSlot* slot      = &ctrl->slots[sidx];
-    const bool direct_mr    = ((ds ? ds->direct_mr_enabled : ctrl->direct_mr_enabled) != 0u);
-
-    bool ok = true;
-    if (direct_mr) {
-        const WormholeMode mode = static_cast<WormholeMode>(ds ? ds->slot_mode[sidx] : static_cast<uint32_t>(slot->mode));
-        const uint32_t M        = ds ? ds->slot_M[sidx] : slot->M;
-        const uint32_t sflags   = ds ? ds->slot_flags[sidx] : slot->flags;
-        const bool rsbal_on     = ((ds ? ds->rsbal_enabled : ctrl->rsbal_enabled) != 0u);
-        const size_t rsbal_min  = static_cast<size_t>(ds ? ds->rsbal_min_bytes : ctrl->rsbal_min_bytes);
-        const bool is_high_m    = (mode == WormholeMode::HIGH_M_RS_F32_AG_BF16);
-        const size_t wire_bytes = is_high_m
-            ? wormhole_subq_bf16_bytes(static_cast<int>(M))
-            : wormhole_wave_bytes_low_m(static_cast<int>(M));
-        const bool dual = ds41::comm::ring_use_dual_rail(wire_bytes, sflags, rsbal_on, rsbal_min);
-
-        // Poll Wave 3 (tail) FIRST, then Waves 2, 1, 0
-        #pragma unroll
-        for (int wi = 0; wi < kWormholeNumWaves; ++wi) {
-            const int w = 3 - wi;
-            if (!detail::wh_wait_single_wave_warp(ctrl, slot, w, seq, dual, is_high_m, max_spin_iters)) {
-                ok = false;
-                break;
-            }
-        }
-    } else {
-        int done_ok = 0;
-        if (threadIdx.x == 0) {
-            done_ok = detail::wh_wait_cpu_done_thread0(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
-        }
-        ok = __shfl_sync(0xFFFFFFFFu, done_ok, 0) != 0;
-    }
-
-    if (threadIdx.x == 0 && ds) {
-        ds->fault_cached = ok ? 0u : 1u;
-    }
-    ds41::decode_moe_opt::detail::pdl_launch_dependents<USE_PDL>();
-}
-
-// ============================================================================
-// 4. `ds41_wormhole_unpack_bf16_reduce_kernel`
-//    Wave-aware 0-ULP canonical `((r0+r1)+(r2+r3))` reduction (Low-M) AND
-//    320-col symmetric sub-quarter BF16 unpack (High-M) into row-major
-//    `[M, 5120]` `out_bf16` / `out_f32`!
-//      - Grid: `dim3(ctas_per_wave, 4)` (`blockIdx.y == wave in 0..3`)
-//      - Block: `dim3(256)`
-//      - CUDA-Graph safe with monotonic `seq = ds->gpu_seq_counter - seq_lag`!
-//      - When `POLL_PER_WAVE == true`, each wave's CTAs poll ONLY their own
-//        wave `w` flag so waves `0..2` unpack progressively before wave 3 lands!
-// ============================================================================
-template <bool USE_PDL = false, bool POLL_PER_WAVE = false>
-__global__ __launch_bounds__(256, 2) void ds41_wormhole_unpack_bf16_reduce_kernel(
-    WormholeControl* __restrict__ ctrl,
-    const WormholeDevState* __restrict__ ds,
-    __nv_bfloat16* __restrict__ out_bf16, // [M, 5120] row-major (nullable if out_f32 != nullptr)
-    float* __restrict__ out_f32,          // [M, 5120] row-major (nullable if out_bf16 != nullptr)
-    uint64_t seq_lag = 0ull,
-    uint32_t max_spin_iters = 40000000u
-) {
-    ds41::decode_moe_opt::detail::pdl_wait<USE_PDL>();
-
-    const int wave = static_cast<int>(blockIdx.y);
-    if (wave < 0 || wave >= kWormholeNumWaves) {
-        ds41::decode_moe_opt::detail::pdl_launch_dependents<USE_PDL>();
-        return;
-    }
-
-    int self_rank = 0;
-    uint32_t sidx = 0u;
-    uint64_t seq  = 0ull;
-    WormholeMode mode = WormholeMode::DISABLED;
-    int M = 0;
-    const uint8_t* tx_p  = nullptr;
-    const uint8_t* aux_p = nullptr;
-    const uint8_t* rx0_p = nullptr;
-    const uint8_t* rx1_p = nullptr;
-    const uint8_t* rx2_p = nullptr;
-
-    if (ds != nullptr) {
-        if (ds->fault_cached != 0u) {
-            ds41::decode_moe_opt::detail::pdl_launch_dependents<USE_PDL>();
-            return;
-        }
-        seq       = ds->gpu_seq_counter - seq_lag;
-        sidx      = wormhole_slot_index(seq, ds->initial_seq);
-        self_rank = static_cast<int>(ds->self_rank);
-        mode      = static_cast<WormholeMode>(ds->slot_mode[sidx]);
-        M         = static_cast<int>(ds->slot_M[sidx]);
-        tx_p      = ds->tx_buf[sidx];
-        aux_p     = ds->aux_buf[sidx];
-        rx0_p     = ds->rx_buf[sidx][0];
-        rx1_p     = ds->rx_buf[sidx][1];
-        rx2_p     = ds->rx_buf[sidx][2];
-    } else if (ctrl != nullptr) {
-        if (detail::wh_load_fault_sys(ctrl) != 0u) {
-            ds41::decode_moe_opt::detail::pdl_launch_dependents<USE_PDL>();
-            return;
-        }
-        seq       = (*reinterpret_cast<const volatile uint64_t*>(&ctrl->gpu_seq_counter)) - seq_lag;
-        sidx      = wormhole_slot_index(seq, ctrl->initial_seq);
-        const WormholeSlot* sl = &ctrl->slots[sidx];
-        self_rank = static_cast<int>(ctrl->self_rank);
-        mode      = sl->mode;
-        M         = static_cast<int>(sl->M);
-        tx_p      = sl->dev_tx_buf;
-        aux_p     = sl->dev_aux_buf;
-        rx0_p     = sl->dev_rx_buf[0];
-        rx1_p     = sl->dev_rx_buf[1];
-        rx2_p     = sl->dev_rx_buf[2];
-    } else {
-        ds41::decode_moe_opt::detail::pdl_launch_dependents<USE_PDL>();
-        return;
-    }
-
-    if (M <= 0 || mode == WormholeMode::DISABLED) {
-        ds41::decode_moe_opt::detail::pdl_launch_dependents<USE_PDL>();
-        return;
-    }
-
-    if constexpr (POLL_PER_WAVE) {
-        __shared__ int sm_wave_ok;
-        if (threadIdx.x < 32 && ctrl != nullptr) {
-            WormholeSlot* sl = &ctrl->slots[sidx];
-            const bool direct_mr = ((ds ? ds->direct_mr_enabled : ctrl->direct_mr_enabled) != 0u);
-            bool ok = true;
-            if (direct_mr) {
-                const uint32_t sflags  = ds ? ds->slot_flags[sidx] : sl->flags;
-                const bool rsbal_on    = ((ds ? ds->rsbal_enabled : ctrl->rsbal_enabled) != 0u);
-                const size_t rsbal_min = static_cast<size_t>(ds ? ds->rsbal_min_bytes : ctrl->rsbal_min_bytes);
-                const bool is_high_m   = (mode == WormholeMode::HIGH_M_RS_F32_AG_BF16);
-                const size_t wbytes    = is_high_m ? wormhole_subq_bf16_bytes(M) : wormhole_wave_bytes_low_m(M);
-                const bool dual        = ds41::comm::ring_use_dual_rail(wbytes, sflags, rsbal_on, rsbal_min);
-                ok = detail::wh_wait_single_wave_warp(ctrl, sl, wave, seq, dual, is_high_m, max_spin_iters);
-            } else {
-                int done_ok = 0;
-                if (threadIdx.x == 0) {
-                    done_ok = detail::wh_wait_cpu_done_thread0(ctrl, sl, seq, max_spin_iters) ? 1 : 0;
-                }
-                ok = __shfl_sync(0xFFFFFFFFu, done_ok, 0) != 0;
-            }
-            if (threadIdx.x == 0) sm_wave_ok = ok ? 1 : 0;
-        }
-        __syncthreads();
-        if (ctrl != nullptr && !sm_wave_ok) {
-            ds41::decode_moe_opt::detail::pdl_launch_dependents<USE_PDL>();
-            return;
-        }
-    }
-
-    const int tid_in_wave    = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    const int stride_in_wave = static_cast<int>(gridDim.x * blockDim.x);
-
-    if (mode == WormholeMode::LOW_M_1HOP_AR) {
-        // Canonical 4-rank FP32 reduction: ((r0 + r1) + (r2 + r3)) via 128-bit `__ldcv`!
-        const float* tx  = reinterpret_cast<const float*>(tx_p);
-        const float* rx0 = reinterpret_cast<const float*>(rx0_p);
-        const float* rx1 = reinterpret_cast<const float*>(rx1_p);
-        const float* rx2 = reinterpret_cast<const float*>(rx2_p);
-        const float *r0, *r1, *r2, *r3;
-        if (self_rank == 0)      { r0 = tx;  r1 = rx0; r2 = rx1; r3 = rx2; }
-        else if (self_rank == 1) { r0 = rx0; r1 = tx;  r2 = rx2; r3 = rx1; }
-        else if (self_rank == 2) { r0 = rx1; r1 = rx2; r2 = tx;  r3 = rx0; }
-        else                     { r0 = rx2; r1 = rx1; r2 = rx0; r3 = tx;  }
-
-        constexpr int kVec4PerRowWave = kWormholeWaveCols / 4; // 320
-        const int total_v4 = M * kVec4PerRowWave;
-        const size_t wave_v4_base = static_cast<size_t>(wave) * static_cast<size_t>(total_v4);
-
-        const float4* r0v = reinterpret_cast<const float4*>(r0) + wave_v4_base;
-        const float4* r1v = reinterpret_cast<const float4*>(r1) + wave_v4_base;
-        const float4* r2v = reinterpret_cast<const float4*>(r2) + wave_v4_base;
-        const float4* r3v = reinterpret_cast<const float4*>(r3) + wave_v4_base;
-
-        for (int idx = tid_in_wave; idx < total_v4; idx += stride_in_wave) {
-            const int tok    = idx / kVec4PerRowWave;
-            const int c4_w   = idx - tok * kVec4PerRowWave;
-            const int dst_v4 = tok * (kWormholeHiddenSize / 4) + wave * kVec4PerRowWave + c4_w;
-
-            const float4 v0 = __ldcv(r0v + idx);
-            const float4 v1 = __ldcv(r1v + idx);
-            const float4 v2 = __ldcv(r2v + idx);
-            const float4 v3 = __ldcv(r3v + idx);
-
-            float4 s;
-            s.x = __fadd_rn(__fadd_rn(v0.x, v1.x), __fadd_rn(v2.x, v3.x));
-            s.y = __fadd_rn(__fadd_rn(v0.y, v1.y), __fadd_rn(v2.y, v3.y));
-            s.z = __fadd_rn(__fadd_rn(v0.z, v1.z), __fadd_rn(v2.z, v3.z));
-            s.w = __fadd_rn(__fadd_rn(v0.w, v1.w), __fadd_rn(v2.w, v3.w));
-
-            if (out_f32) {
-                reinterpret_cast<float4*>(out_f32)[dst_v4] = s;
-            }
-            if (out_bf16) {
-                const __nv_bfloat162 b01 = __floats2bfloat162_rn(s.x, s.y);
-                const __nv_bfloat162 b23 = __floats2bfloat162_rn(s.z, s.w);
-                uint2 pk{};
-                pk.x = *reinterpret_cast<const uint32_t*>(&b01);
-                pk.y = *reinterpret_cast<const uint32_t*>(&b23);
-                reinterpret_cast<uint2*>(out_bf16)[dst_v4] = pk;
-            }
-        }
-    } else if (mode == WormholeMode::HIGH_M_RS_F32_AG_BF16) {
-        // Symmetric 320-col sub-quarter BF16 unpack via 128-bit `__ldcv` (8 BF16s/load)!
-        const uint16_t* aux = reinterpret_cast<const uint16_t*>(aux_p);
-        const uint16_t* rx0 = reinterpret_cast<const uint16_t*>(rx0_p);
-        const uint16_t* rx1 = reinterpret_cast<const uint16_t*>(rx1_p);
-        const uint16_t* rx2 = reinterpret_cast<const uint16_t*>(rx2_p);
-        const uint16_t *q0, *q1, *q2, *q3;
-        if (self_rank == 0)      { q0 = aux; q1 = rx0; q2 = rx1; q3 = rx2; }
-        else if (self_rank == 1) { q0 = rx0; q1 = aux; q2 = rx2; q3 = rx1; }
-        else if (self_rank == 2) { q0 = rx1; q1 = rx2; q2 = aux; q3 = rx0; }
-        else                     { q0 = rx2; q1 = rx1; q2 = rx0; q3 = aux; }
-
-        constexpr int kVec8PerRowSubQ = kWormholeSubQuarterCols / 8; // 40
-        constexpr int kVec8PerRowWave = kWormholeWaveCols / 8;       // 160
-        const int total_v8 = M * kVec8PerRowWave;
-        const size_t wave_subq_v8_base = static_cast<size_t>(wave) * static_cast<size_t>(M * kVec8PerRowSubQ);
-
-        for (int idx = tid_in_wave; idx < total_v8; idx += stride_in_wave) {
-            const int tok    = idx / kVec8PerRowWave;
-            const int c8_w   = idx - tok * kVec8PerRowWave;
-            const int owner  = c8_w / kVec8PerRowSubQ; // 0..3
-            const int c8_q   = c8_w - owner * kVec8PerRowSubQ;
-            const size_t src_v8 = wave_subq_v8_base + static_cast<size_t>(tok) * kVec8PerRowSubQ + static_cast<size_t>(c8_q);
-
-            const uint16_t* src_buf = (owner == 0) ? q0 : ((owner == 1) ? q1 : ((owner == 2) ? q2 : q3));
-            const uint4 bv = __ldcv(reinterpret_cast<const uint4*>(src_buf) + src_v8);
-
-            const int dst_v8 = tok * (kWormholeHiddenSize / 8) + wave * kVec8PerRowWave + c8_w;
-            if (out_bf16) {
-                reinterpret_cast<uint4*>(out_bf16)[dst_v8] = bv;
-            }
-            if (out_f32) {
-                const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bv.x));
-                const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bv.y));
-                const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bv.z));
-                const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bv.w));
-                float4* df4 = reinterpret_cast<float4*>(out_f32) + static_cast<size_t>(dst_v8) * 2u;
-                df4[0] = make_float4(f0.x, f0.y, f1.x, f1.y);
-                df4[1] = make_float4(f2.x, f2.y, f3.x, f3.y);
-            }
-        }
-    }
-
-    ds41::decode_moe_opt::detail::pdl_launch_dependents<USE_PDL>();
-}
-
-// Convenience launcher for Wait + Unpack/Reduce
-inline void launch_wormhole_wait_and_unpack(
-    WormholeControl* ctrl,
-    WormholeDevState* ds,
-    __nv_bfloat16* out_bf16,
-    float* out_f32,
-    int M,
-    cudaStream_t stream,
-    uint64_t seq_lag = 0ull,
-    bool use_pdl = false
-) {
-    const int ctas_per_wave = (M <= 2) ? 2 : ((M <= 8) ? 4 : ((M <= 32) ? 8 : 12));
-    if (use_pdl) {
-        ds41::decode_moe_opt::detail::launch_pdl_kernel<true>(
-            dim3(1), dim3(32), 0, stream,
-            ds41_wormhole_wait_waves_1warp_kernel<true>,
-            ctrl, ds, seq_lag, 40000000u);
-        ds41::decode_moe_opt::detail::launch_pdl_kernel<true>(
-            dim3(ctas_per_wave, kWormholeNumWaves), dim3(256), 0, stream,
-            ds41_wormhole_unpack_bf16_reduce_kernel<true, false>,
-            ctrl, ds, out_bf16, out_f32, seq_lag, 40000000u);
-    } else {
-        ds41_wormhole_wait_waves_1warp_kernel<false><<<1, 32, 0, stream>>>(
-            ctrl, ds, seq_lag, 40000000u);
-        ds41_wormhole_unpack_bf16_reduce_kernel<false, false><<<dim3(ctas_per_wave, kWormholeNumWaves), 256, 0, stream>>>(
-            ctrl, ds, out_bf16, out_f32, seq_lag, 40000000u);
-    }
+    return cudaPeekAtLastError();
 }
 
 // ============================================================================
@@ -1763,9 +1240,13 @@ __global__ void ds41_ring_wormhole_2wave_wait_1warp_kernel(
                 #pragma unroll
                 for (int wi = 0; wi < 2; ++wi) {
                     const int w = 1 - wi;
-                    const size_t wire_bytes = static_cast<size_t>(M) * static_cast<size_t>(w_subq[w]) * sizeof(uint16_t);
+                    // Striped tail: the peers' FP32 is the final data, there is no local sum to wait for.
+                    const bool hop = w == 1 && ds41::comm::ring_wormhole_2wave_tail_1hop(w0_cols);
+                    const size_t wire_bytes = hop
+                        ? ds41::comm::ring_wormhole_2wave_w1_f32_rx_bytes(M, w0_cols)
+                        : static_cast<size_t>(M) * static_cast<size_t>(w_subq[w]) * sizeof(uint16_t);
                     const bool dual = ds41::comm::ring_use_dual_rail(wire_bytes, sflags, rsbal_on, rsbal_min);
-                    if (!detail::ring_wh_wait_single_wave_warp(ctrl, slot, w, seq, dual, /*require_local_aux=*/true, max_spin_iters)) {
+                    if (!detail::ring_wh_wait_single_wave_warp(ctrl, slot, w, seq, dual, /*require_local_aux=*/!hop, max_spin_iters)) {
                         ok = false;
                         break;
                     }
@@ -1798,7 +1279,8 @@ __global__ void ds41_ring_wormhole_2wave_wait_1warp_kernel(
     ds41::decode_moe_opt::detail::pdl_launch_dependents<USE_PDL>();
 }
 
-template <bool USE_PDL = false>
+// STRIPE_TAIL: wave 1 arrived as four FP32 copies (3840 + 1280 columns) and is summed here.
+template <bool USE_PDL = false, bool STRIPE_TAIL = false>
 __global__ __launch_bounds__(256, 2) void ds41_ring_wormhole_2wave_unpack_kernel(
     const ds41::comm::GpuDirectRingControl* __restrict__ ctrl,
     const ds41::comm::GpuRingDevState* __restrict__ ds,
@@ -1873,6 +1355,12 @@ __global__ __launch_bounds__(256, 2) void ds41_ring_wormhole_2wave_unpack_kernel
     else if (self_rank == 2) { q0 = rx1; q1 = rx2; q2 = aux; q3 = rx0; }
     else                     { q0 = rx2; q1 = rx1; q2 = rx0; q3 = aux; }
 
+    const float *t0 = nullptr, *t1 = nullptr, *t2 = nullptr, *t3 = nullptr;
+    if constexpr (STRIPE_TAIL) {
+        if (!ds41::comm::ring_wormhole_2wave_tail_1hop(static_cast<uint32_t>(w0_cols)) ||
+            !ds41::comm::ds41_ring_stripe_tail_ptrs(ctrl, ds, seq_lag, M, t0, t1, t2, t3)) return;
+    }
+
     const int w0_subq = w0_cols >> 2;
     const int cur_cols = (wave == 0) ? w0_cols : (kWormholeHiddenSize - w0_cols);
     const int cur_subq = cur_cols >> 2;
@@ -1892,8 +1380,15 @@ __global__ __launch_bounds__(256, 2) void ds41_ring_wormhole_2wave_unpack_kernel
         const int c8_q   = c8_w - owner * v8_per_subq;
         const size_t src_v8 = wave_subq_v8_base + static_cast<size_t>(tok) * static_cast<size_t>(v8_per_subq) + static_cast<size_t>(c8_q);
 
-        const uint16_t* src_buf = (owner == 0) ? q0 : ((owner == 1) ? q1 : ((owner == 2) ? q2 : q3));
-        const uint4 bv = __ldcv(reinterpret_cast<const uint4*>(src_buf) + src_v8);
+        uint4 bv;
+        if (STRIPE_TAIL && wave == 1) {
+            const size_t off = ds41::comm::ring_wormhole_2wave_tx_index(M, tok, w0_cols + c8_w * 8, w0_cols) -
+                               static_cast<size_t>(M) * static_cast<size_t>(w0_cols);
+            bv = ds41::comm::ds41_ring_sum4_f32x8_to_bf16(t0 + off, t1 + off, t2 + off, t3 + off);
+        } else {
+            const uint16_t* src_buf = (owner == 0) ? q0 : ((owner == 1) ? q1 : ((owner == 2) ? q2 : q3));
+            bv = __ldcv(reinterpret_cast<const uint4*>(src_buf) + src_v8);
+        }
 
         const int dst_v8 = tok * (kWormholeHiddenSize / 8) + col_base_v8 + c8_w;
         if (out_bf16) {
@@ -1928,13 +1423,14 @@ inline cudaError_t launch_ring_wormhole_2wave_wait_and_unpack(
     const void* pf_ptr1 = nullptr,
     size_t pf_bytes1 = 0u,
     ds41::l2pf_windows::PostCursor* pf_cursor = nullptr,  // non-PDL only
-    AfterWait after_wait = nullptr                        // host callback between wait and unpack
+    AfterWait after_wait = nullptr,                       // host callback between wait and unpack
+    bool stripe_tail = false                              // 3840 + 1280 columns, non-PDL only
 ) {
     const bool attach_pf = (pf_ptr0 != nullptr && pf_bytes0 > 0u) || (pf_ptr1 != nullptr && pf_bytes1 > 0u);
     const unsigned int wait_thr = attach_pf ? 256u : 32u;
     const int ctas_per_wave = (M <= 4) ? 4 : ((M <= 12) ? 8 : ((M <= 32) ? 16 : 24));
     cudaError_t err = cudaSuccess;
-    if (use_pdl && M <= ds41::decode_moe_opt::kPdlMaxM) {
+    if (use_pdl && !stripe_tail && M <= ds41::decode_moe_opt::kPdlMaxM) {
         err = ds41::decode_moe_opt::detail::launch_pdl_kernel<true>(
             dim3(1), dim3(wait_thr), 0, stream,
             ds41_ring_wormhole_2wave_wait_1warp_kernel<true>,
@@ -1955,6 +1451,11 @@ inline cudaError_t launch_ring_wormhole_2wave_wait_and_unpack(
         if constexpr (!std::is_same_v<AfterWait, std::nullptr_t>) {
             after_wait();
             if ((err = cudaGetLastError()) != cudaSuccess) return err;
+        }
+        if (stripe_tail) {
+            ds41_ring_wormhole_2wave_unpack_kernel<false, true><<<dim3(ctas_per_wave, 2), 256, 0, stream>>>(
+                ctrl, ds, out_bf16, out_f32, seq_lag);
+            return cudaGetLastError();
         }
         ds41_ring_wormhole_2wave_unpack_kernel<false><<<dim3(ctas_per_wave, 2), 256, 0, stream>>>(
             ctrl, ds, out_bf16, out_f32, seq_lag);

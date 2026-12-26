@@ -27,6 +27,10 @@ inline constexpr int kQLoraRank              = 1280;
 inline constexpr int kOLoraRank              = 1024;
 inline constexpr int kOGroups                = 8;
 inline constexpr int kSwaWindow              = 128;
+// Most rows a batch of short prompts may hold. Under BINV=1 every text prefill chunk up to this size
+// runs one M-invariant kernel class (forward_tokens in src/runtime/29_decode_forward.cuh), so the
+// scheduler and the runtime must use the same number.
+inline constexpr int kPrefillBatchMaxRows    = 2048;
 inline constexpr float kSwiGluLimit          = 10.0f;
 inline constexpr float kRmsNormEps           = 1e-20f;
 
@@ -58,6 +62,20 @@ inline constexpr int kMoeInterPerRank        = kMoeInterSize / kWorldSize; // 57
 inline constexpr float kRoutedScalingFactor  = 1.5f;
 inline constexpr int kMxfp4BlockSize         = 32;
 
+// Canonical per-world-size shard dimensions (W in {1, 2, 3, 4})
+inline constexpr int kInter1                 = kMoeInterSize;              // 2304 (W=1)
+inline constexpr int kInter2                 = kMoeInterSize / 2;          // 1152 (W=2)
+inline constexpr int kInter3                 = kMoeInterSize / 3;          // 768  (W=3)
+inline constexpr int kInter4                 = kMoeInterSize / 4;          // 576  (W=4)
+
+inline constexpr int kVocabRows1             = kVocabSize;                 // 129280 (W=1)
+inline constexpr int kVocabRows2             = kVocabSize / 2;             // 64640  (W=2)
+inline constexpr int kVocabRows4             = kVocabSize / 4;             // 32320  (W=4)
+
+inline constexpr int kLocalHeads1            = kNumHeads;                  // 64 (W=1)
+inline constexpr int kLocalHeads2            = kNumHeads / 2;              // 32 (W=2)
+inline constexpr int kLocalHeads4            = kNumHeads / 4;              // 16 (W=4)
+
 // Single-Pass mHC Hyper-Connections
 inline constexpr int kHcMult                 = 4;
 inline constexpr int kHcSinkhornIters        = 20;
@@ -74,7 +92,7 @@ inline constexpr int kEngramCompressedVocab  = 99092;
 inline constexpr int kEngramVocab            = 16000000;
 inline constexpr int64_t kEngramTableSizeL1  = 384006168LL;
 inline constexpr int64_t kEngramTableSizeL14 = 384016682LL;
-inline constexpr int kEngramApstKeepaliveMs  = 25;
+inline constexpr int kEngramApstKeepaliveMs  = 7; // Below Samsung Gen4 NVMe Stage-1 APST cliff (+500-950us)
 
 // Built-in DSpark drafter (mtp.0, mtp.1, mtp.2)
 inline constexpr int kDsparkLayers           = 3;
@@ -107,6 +125,13 @@ inline constexpr uint64_t resolve_min_free_ram_mib(uint64_t cfg_min_free_ram_mib
 inline constexpr uint64_t kOdirectAlignBytes = 65536; // 64 KiB O_DIRECT alignment
 
 // Batching limits (v0.3 supports C1..C64 slots, up to M=512 decode rows, 12 prose / 256 copy spec rows)
+inline constexpr int kMaxVerifyRows = 192;
+inline constexpr int kDsparkRouterWords = 8;
+inline constexpr int kDsparkRouterRows = 32 * kDsparkRouterWords;
+inline constexpr bool dspark_router_rows_ok(int rows) noexcept {
+    return rows > 0 && rows <= kDsparkRouterRows;
+}
+static_assert(kMaxVerifyRows <= kDsparkRouterRows && kDsparkRouterRows * kDsparkTopK < 65536);
 inline constexpr int kMaxSlots               = 64;
 inline constexpr int kMaxProseSpecRowsPerReq = 12;  // 1 root + variable-length Markov/EAGLE tree
 inline constexpr int kMaxCopySpecRowsPerReq  = 256; // 8 -> 32 -> 64 -> 128 -> 192 -> 256 copy verifier

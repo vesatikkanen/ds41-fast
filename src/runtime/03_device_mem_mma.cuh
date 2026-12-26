@@ -2,6 +2,7 @@
 #ifndef DS41_TP4_RUNTIME_TU
 #error "src/runtime/03_device_mem_mma.cuh must only be included from src/ds41_tp4_runtime.cu"
 #endif
+
 [[maybe_unused]] __device__ __forceinline__ uint32_t dev_ld_acquire_u32(const uint32_t* p) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
     uint32_t v;
@@ -121,8 +122,10 @@ __global__ void rt_sp_wo_a2a_unpack_kernel(
     }
 }
 
+// Two ranks (W = 2) sum y0 + y1; three ranks (W = 3) sum (y0 + y1) + y2; four ranks sum (y0 + y1) + (y2 + y3).
+template <int W = 4>
 __global__ void rt_sp_wo_a2a_reduce4_to_bf16_kernel(
-    const float* __restrict__ y_4q,      // [4, M_sp, H] FP32
+    const float* __restrict__ y_4q,      // [W, M_sp, H] FP32
     __nv_bfloat16* __restrict__ out_bf16,// [M_sp, H] BF16
     size_t elems_per_q
 ) {
@@ -131,18 +134,23 @@ __global__ void rt_sp_wo_a2a_reduce4_to_bf16_kernel(
     const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
     const float4* y0 = reinterpret_cast<const float4*>(y_4q + 0u * elems_per_q);
     const float4* y1 = reinterpret_cast<const float4*>(y_4q + 1u * elems_per_q);
-    const float4* y2 = reinterpret_cast<const float4*>(y_4q + 2u * elems_per_q);
-    const float4* y3 = reinterpret_cast<const float4*>(y_4q + 3u * elems_per_q);
     uint2* dst = reinterpret_cast<uint2*>(out_bf16);
+    auto sum = [](float a, float b, float c, float d) -> float {
+        if constexpr (W == 4) return __fadd_rn(__fadd_rn(a, b), __fadd_rn(c, d));
+        else if constexpr (W == 2) return __fadd_rn(a, b);
+        else return __fadd_rn(__fadd_rn(a, b), c);
+    };
     for (size_t i = tid; i < n4; i += stride) {
         const float4 a = y0[i];
         const float4 b = y1[i];
-        const float4 c = y2[i];
-        const float4 d = y3[i];
-        const float s0 = __fadd_rn(__fadd_rn(a.x, b.x), __fadd_rn(c.x, d.x));
-        const float s1 = __fadd_rn(__fadd_rn(a.y, b.y), __fadd_rn(c.y, d.y));
-        const float s2 = __fadd_rn(__fadd_rn(a.z, b.z), __fadd_rn(c.z, d.z));
-        const float s3 = __fadd_rn(__fadd_rn(a.w, b.w), __fadd_rn(c.w, d.w));
+        float4 c{};
+        if constexpr (W > 2) c = reinterpret_cast<const float4*>(y_4q + 2u * elems_per_q)[i];
+        float4 d{};
+        if constexpr (W == 4) d = reinterpret_cast<const float4*>(y_4q + 3u * elems_per_q)[i];
+        const float s0 = sum(a.x, b.x, c.x, d.x);
+        const float s1 = sum(a.y, b.y, c.y, d.y);
+        const float s2 = sum(a.z, b.z, c.z, d.z);
+        const float s3 = sum(a.w, b.w, c.w, d.w);
         const __nv_bfloat162 b01 = __floats2bfloat162_rn(s0, s1);
         const __nv_bfloat162 b23 = __floats2bfloat162_rn(s2, s3);
         uint2 pk;
@@ -152,84 +160,12 @@ __global__ void rt_sp_wo_a2a_reduce4_to_bf16_kernel(
     }
 }
 
-// Pass 14D: Packed Attention SP QKV AllGather (qr_fp8[1280B] + qr_sc[40B+8B] + kv_bf16[1024B] = 2352 B/row)
-__attribute__((unused)) __global__ void rt_sp_pack_qkv_ag_kernel(
-    const uint8_t* __restrict__ qr_fp8_sp,     // [M_sp, 1280]
-    const uint8_t* __restrict__ qr_sc_sp,      // [M_sp, 40]
-    const __nv_bfloat16* __restrict__ kv_sp,   // [M_sp, 512]
-    uint8_t* __restrict__ packed_q,            // [M_sp_stride, 2352]
-    int M_sp
-) {
-    const size_t tot_u4 = static_cast<size_t>(M_sp) * kSpQkvAgRowU4;
-    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
-    const uint4* fp8_4 = reinterpret_cast<const uint4*>(qr_fp8_sp);
-    const uint4* kv_4  = reinterpret_cast<const uint4*>(kv_sp);
-    uint4* dst_4       = reinterpret_cast<uint4*>(packed_q);
-    for (size_t idx = tid; idx < tot_u4; idx += stride) {
-        const size_t m   = idx / kSpQkvAgRowU4;
-        const size_t col = idx - m * kSpQkvAgRowU4;
-        if (col < 80u) {
-            dst_4[idx] = fp8_4[m * 80u + col];
-        } else if (col < 83u) {
-            const uint8_t* srow = qr_sc_sp + m * 40u; // 40 B/row is 8B-aligned (NOT 16B-aligned for odd m!)
-            uint4 v = make_uint4(0u, 0u, 0u, 0u);
-            if (col == 80u) {
-                const uint2 a = *reinterpret_cast<const uint2*>(srow + 0u);
-                const uint2 b = *reinterpret_cast<const uint2*>(srow + 8u);
-                v = make_uint4(a.x, a.y, b.x, b.y);
-            } else if (col == 81u) {
-                const uint2 a = *reinterpret_cast<const uint2*>(srow + 16u);
-                const uint2 b = *reinterpret_cast<const uint2*>(srow + 24u);
-                v = make_uint4(a.x, a.y, b.x, b.y);
-            } else {
-                const uint2 a = *reinterpret_cast<const uint2*>(srow + 32u);
-                v.x = a.x;
-                v.y = a.y;
-            }
-            dst_4[idx] = v;
-        } else {
-            dst_4[idx] = kv_4[m * 64u + (col - 83u)];
-        }
-    }
-}
-
-__attribute__((unused)) __global__ void rt_sp_unpack_qkv_ag_kernel(
-    const uint8_t* __restrict__ packed_all,    // [4, M_sp_stride, 2352]
-    uint8_t* __restrict__ qr_fp8_full,         // [M, 1280]
-    uint8_t* __restrict__ qr_sc_full,          // [M, 40]
-    __nv_bfloat16* __restrict__ kv_full,       // [M, 512]
-    int M, int M_sp_stride, int self_rank
-) {
-    const size_t tot_u4 = static_cast<size_t>(M) * kSpQkvAgRowU4;
-    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
-    const uint4* src_4 = reinterpret_cast<const uint4*>(packed_all);
-    uint4* fp8_4       = reinterpret_cast<uint4*>(qr_fp8_full);
-    uint4* kv_4        = reinterpret_cast<uint4*>(kv_full);
-    for (size_t idx = tid; idx < tot_u4; idx += stride) {
-        const size_t m   = idx / kSpQkvAgRowU4;
-        const int owner  = static_cast<int>(m) / M_sp_stride;
-        if (owner == self_rank) continue; // Own quarter already in place!
-        const size_t col = idx - m * kSpQkvAgRowU4;
-        const uint4 v    = src_4[idx];
-        if (col < 80u) {
-            fp8_4[m * 80u + col] = v;
-        } else if (col < 83u) {
-            uint8_t* drow = qr_sc_full + m * 40u; // 40 B/row is 8B-aligned
-            if (col == 80u) {
-                *reinterpret_cast<uint2*>(drow + 0u)  = make_uint2(v.x, v.y);
-                *reinterpret_cast<uint2*>(drow + 8u)  = make_uint2(v.z, v.w);
-            } else if (col == 81u) {
-                *reinterpret_cast<uint2*>(drow + 16u) = make_uint2(v.x, v.y);
-                *reinterpret_cast<uint2*>(drow + 24u) = make_uint2(v.z, v.w);
-            } else {
-                *reinterpret_cast<uint2*>(drow + 32u) = make_uint2(v.x, v.y);
-            }
-        } else {
-            kv_4[m * 64u + (col - 83u)] = v;
-        }
-    }
+// Launches the reduction above for `world` partials.
+inline void launch_sp_wob_reduce(int world, unsigned int blocks, const float* y, __nv_bfloat16* out,
+                                 size_t elems_per_q, cudaStream_t stream) {
+    if (world == 2)      rt_sp_wo_a2a_reduce4_to_bf16_kernel<2><<<blocks, 256, 0, stream>>>(y, out, elems_per_q);
+    else if (world == 3) rt_sp_wo_a2a_reduce4_to_bf16_kernel<3><<<blocks, 256, 0, stream>>>(y, out, elems_per_q);
+    else                 rt_sp_wo_a2a_reduce4_to_bf16_kernel<><<<blocks, 256, 0, stream>>>(y, out, elems_per_q);
 }
 
 // Pass 14D/24C: Packed MoE SP AllGather (fp8[5120B] + sc[160B] + eids[24B] + rw[24B] [+ 48B L2-line pad in Ping-Pong])

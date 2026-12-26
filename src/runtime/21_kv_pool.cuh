@@ -101,10 +101,35 @@ struct Ds41KvPool::CudaVmmState final : public ds41::kv_vmm::VmmBackend {
         return true;
     }
 
+    // Physical pages that belong to no buffer. map_granule takes these first. They come from vmm_hold_pages at the start,
+    // which is optional: it stops at the first failure and after 3 s, when the kernel already has to compact memory for
+    // each page. While keep_released is set, unmap_granule puts its pages here.
+    std::vector<CUmemGenericAllocationHandle> held;
+    bool keep_released = false;
+    size_t hold_pages(size_t bytes) noexcept {
+        const auto& api = DriverApi::get();
+        if (!api.ready || quarantined || gpu_sync_lost || gran == 0u) return 0u;
+        try { held.reserve(held.size() + bytes / gran); } catch (...) { return 0u; }
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        size_t got = 0u;
+        for (CUmemGenericAllocationHandle h = 0; got + gran <= bytes && std::chrono::steady_clock::now() < until &&
+             api.create(&h, gran, &prop, 0ULL) == CUDA_SUCCESS; got += gran) {
+            held.push_back(h);
+        }
+        return got;
+    }
+    bool drop_held_pages() noexcept { // a page that the driver does not take back stays here for release_all
+        held.erase(std::remove_if(held.begin(), held.end(), [](CUmemGenericAllocationHandle h) {
+            return DriverApi::get().release(h) == CUDA_SUCCESS;
+        }), held.end());
+        return held.empty();
+    }
+
     bool reserve_buffers(const ds41::kv_vmm::ElasticKvVmm& st) {
         const auto& api = DriverApi::get();
         if (!api.ready || gran == 0u) return false;
         num_bufs = st.num_bufs();
+        held.reserve(st.reserved_va_bytes() / gran + 1u); // unmap_granule must not allocate
         for (int b = 0; b < num_bufs; ++b) {
             const size_t bytes = st.buf_va_bytes(b);
             const size_t ng = st.buf_num_granules(b);
@@ -137,8 +162,10 @@ struct Ds41KvPool::CudaVmmState final : public ds41::kv_vmm::VmmBackend {
         if (g >= gs.size() || gs[g].mapped || gs[g].handle != 0) return GranuleOpResult::kFailedFatalClean;
         const CUdeviceptr addr = va[static_cast<size_t>(buf_idx)] + g * gran_bytes;
         CUmemGenericAllocationHandle h = 0;
-        const CUresult rc_create = api.create(&h, gran_bytes, &prop, 0ULL);
-        if (rc_create != CUDA_SUCCESS) {
+        if (!held.empty()) {
+            h = held.back();
+            held.pop_back();
+        } else if (const CUresult rc_create = api.create(&h, gran_bytes, &prop, 0ULL); rc_create != CUDA_SUCCESS) {
             return classify_clean_cu_err(rc_create);
         }
         const CUresult rc_map = api.map(addr, gran_bytes, 0u, h, 0ULL);
@@ -206,7 +233,9 @@ struct Ds41KvPool::CudaVmmState final : public ds41::kv_vmm::VmmBackend {
             sl.mapped = false;
         }
         if (sl.handle != 0) {
-            if (api.release(sl.handle) != CUDA_SUCCESS) {
+            if (keep_released && held.size() < held.capacity()) {
+                held.push_back(sl.handle);
+            } else if (api.release(sl.handle) != CUDA_SUCCESS) {
                 quarantined = true;
                 return false;
             }
@@ -224,7 +253,7 @@ struct Ds41KvPool::CudaVmmState final : public ds41::kv_vmm::VmmBackend {
             return false;
         }
         const auto& api = DriverApi::get();
-        bool all_clean = true;
+        bool all_clean = drop_held_pages();
         for (int b = 0; b < ds41::kv_vmm::kMaxVmmBufs; ++b) {
             const size_t ub = static_cast<size_t>(b);
             if (va[ub] == 0) {
@@ -292,6 +321,10 @@ struct Ds41KvPool::CudaVmmState final : public ds41::kv_vmm::VmmBackend {
     bool zero_granule(int, size_t, size_t) override { return false; }
     bool sync_stream() override { return false; }
     bool unmap_granule(int, size_t, size_t) override { return false; }
+    std::vector<int> held;
+    bool keep_released = false;
+    size_t hold_pages(size_t) noexcept { return 0u; }
+    bool drop_held_pages() noexcept { return true; }
     bool release_all() noexcept { return !gpu_sync_lost && !quarantined; }
     ~CudaVmmState() override = default;
 #endif
@@ -554,7 +587,8 @@ bool Ds41KvPool::init(int max_slots, int kv_pool_tokens, int num_layers, int max
 ds41::kv_vmm::MapResult Ds41KvPool::vmm_map_slabs(
     const std::vector<int32_t>& slabs,
     uint64_t floor_mib,
-    cudaStream_t stream
+    cudaStream_t stream,
+    std::chrono::steady_clock::time_point until
 ) {
     if (!vmm_enabled_ || !vmm_cuda_ || vmm_faulted_) return ds41::kv_vmm::MapResult::kFatal;
     if (slabs.empty()) return ds41::kv_vmm::MapResult::kOk;
@@ -562,7 +596,8 @@ ds41::kv_vmm::MapResult Ds41KvPool::vmm_map_slabs(
     // 1. Pre-map MemAvailable check (fresh read; fail closed if /proc/meminfo unreadable).
     uint64_t avail_before = 0ULL;
     const bool has_before = kv_vmm_read_proc_memavailable_mib(avail_before);
-    const size_t add_bytes = vmm_state_.estimate_map_additional_bytes(slabs);
+    const size_t need_bytes = vmm_state_.estimate_map_additional_bytes(slabs);
+    const size_t add_bytes  = need_bytes - std::min(need_bytes, vmm_cuda_->held.size() * vmm_state_.gran_bytes());
     if (!ds41::kv_vmm::fits_mem_floor(avail_before, has_before, floor_mib, add_bytes)) {
         return ds41::kv_vmm::MapResult::kRejectedClean;
     }
@@ -572,7 +607,13 @@ ds41::kv_vmm::MapResult Ds41KvPool::vmm_map_slabs(
     vmm_cuda_->zero_stream = s;
 #endif
     // 2. Three-phase map -> zero -> sync -> publish (allocation-free!).
-    const ds41::kv_vmm::MapResult mr = vmm_state_.map_slabs(slabs, *vmm_cuda_);
+    vmm_cuda_->keep_released = true;
+    ds41::kv_vmm::MapResult mr = vmm_state_.map_slabs(slabs, *vmm_cuda_, until);
+    vmm_cuda_->keep_released = false;
+    // Out of time: the pages stay for the next try. Otherwise nothing is kept.
+    if ((mr != ds41::kv_vmm::MapResult::kRejectedClean || std::chrono::steady_clock::now() < until) && !vmm_cuda_->drop_held_pages()) {
+        mr = ds41::kv_vmm::MapResult::kFatal;
+    }
     if (mr != ds41::kv_vmm::MapResult::kOk) {
         if (mr == ds41::kv_vmm::MapResult::kFatal) vmm_faulted_ = true;
         return mr;
@@ -591,6 +632,17 @@ ds41::kv_vmm::MapResult Ds41KvPool::vmm_map_slabs(
     return ds41::kv_vmm::MapResult::kOk;
 }
 
+size_t Ds41KvPool::vmm_hold_pages(size_t bytes) noexcept {
+    return vmm_enabled_ && vmm_cuda_ && !vmm_faulted_ ? vmm_cuda_->hold_pages(bytes) : 0u;
+}
+
+bool Ds41KvPool::vmm_drop_held_pages() noexcept {
+    if (vmm_cuda_ && !vmm_cuda_->drop_held_pages()) vmm_faulted_ = true;
+    return !vmm_faulted_;
+}
+
+size_t Ds41KvPool::vmm_held_pages() const noexcept { return vmm_cuda_ ? vmm_cuda_->held.size() : 0u; }
+
 bool Ds41KvPool::vmm_validate_shrink_slabs(const std::vector<int32_t>& slabs) const noexcept {
     if (!vmm_enabled_ || !vmm_cuda_ || vmm_faulted_ || has_active_fork()) return false;
     return vmm_state_.validate_shrink_slabs(slabs);
@@ -608,7 +660,7 @@ bool Ds41KvPool::vmm_unmap_slabs(const std::vector<int32_t>& slabs, cudaStream_t
         set_vmm_gpu_sync_lost();
         return false;
     }
-    if (!vmm_state_.unmap_slabs(slabs, *vmm_cuda_)) {
+    if (!vmm_state_.unmap_slabs(slabs, *vmm_cuda_) || !vmm_cuda_->drop_held_pages()) {
         vmm_faulted_ = true;
         return false;
     }
@@ -637,6 +689,7 @@ bool Ds41KvPool::ensure_vmm_local_free_pages_(int need_free, cudaStream_t stream
 }
 
 void Ds41KvPool::destroy(bool force_preserve) {
+    csa2_certs_.reset();
     const bool preserve_transfer_buffers = vmm_destroy_(force_preserve);
     auto freep = [preserve_transfer_buffers](auto*& p) {
         if (p) {
@@ -699,6 +752,7 @@ void Ds41KvPool::destroy(bool force_preserve) {
 
 bool Ds41KvPool::reset_slot(int slot_id, cudaStream_t stream) {
     if (slot_id < 0 || slot_id >= max_slots_) return false;
+    csa2_certs_.invalidate_slot(slot_id);
     if (gpu_sync_lost_ || (vmm_enabled_ && vmm_faulted_)) return false;
     const cudaStream_t s = (stream != nullptr) ? stream : stream_;
     const bool touches_forks =
@@ -878,6 +932,7 @@ bool Ds41KvPool::queue_c1_rollback(const c1_pipe::Plan& p, c1_pipe::Device* dev,
     if (!dev || p.slot < 0 || p.slot >= max_slots_ || !slot_snap_valid_[p.slot] || slot_snap_base_pos_[p.slot] != p.base ||
         slot_snap_k_[p.slot] < p.primary - 1 || slot_seq_len_[p.slot] != p.base + p.primary ||
         num_active_forks_ != p.forks) return false;
+    csa2_certs_.rewind_slot(p.slot, p.base);
     for (int i = 0; i < num_active_forks_; ++i) {
         if (fork_src_slot(i) != p.slot || fork_dst_slot(i) != p.fork_slot[i] ||
             fork_j_star(i) != p.depth[i] || fork_base_pos(i) != p.base || fork_len(i) != p.fork_len[i]) return false;
@@ -885,9 +940,11 @@ bool Ds41KvPool::queue_c1_rollback(const c1_pipe::Plan& p, c1_pipe::Device* dev,
     // A continuation may cross a page boundary beyond the last primary row.
     // The engine preflights this growth before preparing the private pages.
     if (p.span > p.primary) {
+        int need_comp[kNumKvSources];
         for (int src = 0; src < kNumKvSources; ++src)
-            if (!ensure_compressed_capacity(p.slot, src, (p.base + p.span) / kKvCompressRatios[src], stream))
-                return false;
+            need_comp[src] = (p.base + p.span) / kKvCompressRatios[src];
+        if (!ensure_compressed_capacity_all_sources(p.slot, need_comp, stream))
+            return false;
     }
     const c1_pipe::KvView<__nv_bfloat16> kv{
         d_win_ring_, d_snap_win_ring_, num_layers_, d_carry_ckv_, d_carry_cscore_,
@@ -903,6 +960,7 @@ bool Ds41KvPool::truncate_slot(int slot_id, int new_len, cudaStream_t stream, bo
     if (gpu_sync_lost_ || (vmm_enabled_ && vmm_faulted_)) return false;
     const int old_len = slot_seq_len_[slot_id];
     if (new_len > old_len) return false;
+    csa2_certs_.rewind_slot(slot_id, new_len);
 
     const bool had_snap = (slot_snap_valid_[slot_id] != 0u);
     const int base_pos = slot_snap_base_pos_[slot_id];
@@ -1004,9 +1062,13 @@ bool Ds41KvPool::ensure_compressed_capacity(int slot_id, int src_idx, int min_co
     const int add = need_pages - old_pages;
     if (free_mapped_pages_() < add && !ensure_vmm_local_free_pages_(add, stream)) return false;
 
-    // Under VMM, geometrically pre-reserve destination capacity BEFORE popping any page so
-    // std::bad_alloc can never leak a live page while avoiding O(N^2) exact-fit reallocs.
-    reserve_page_table_vmm_(tbl, static_cast<size_t>(need_pages));
+    // Pre-reserve destination capacity BEFORE popping any page in both VMM and fixed-pool modes
+    // so std::bad_alloc can never leak a live page while avoiding O(N^2) exact-fit reallocs.
+    if (vmm_enabled_) {
+        reserve_page_table_vmm_(tbl, static_cast<size_t>(need_pages));
+    } else if (tbl.capacity() < static_cast<size_t>(need_pages)) {
+        tbl.reserve(static_cast<size_t>(need_pages));
+    }
     const size_t entry_off = static_cast<size_t>(slot_id * kNumKvSources + src_idx) * max_pages_per_slot_ + old_pages;
     int32_t* h_dst = (h_page_tables_ != nullptr) ? (h_page_tables_ + entry_off) : nullptr;
     for (int i = 0; i < add; ++i) {
@@ -1053,6 +1115,72 @@ bool Ds41KvPool::ensure_compressed_capacity(int slot_id, int src_idx, int min_co
     return true;
 }
 
+int Ds41KvPool::slot_page_count(int slot_id, int src_idx) const noexcept {
+    if (slot_id < 0 || slot_id >= max_slots_ || src_idx < 0 || src_idx >= kNumKvSources) return 0;
+    return static_cast<int>(host_page_tables_[slot_id][src_idx].size());
+}
+
+void Ds41KvPool::rollback_compressed_capacity(
+    int slot_id, int src_idx, int old_pages, int old_comp_len, cudaStream_t stream
+) {
+    if (slot_id < 0 || slot_id >= max_slots_ || src_idx < 0 || src_idx >= kNumKvSources) return;
+    if (gpu_sync_lost_ || (vmm_enabled_ && vmm_faulted_)) return;
+    auto& tbl = host_page_tables_[slot_id][src_idx];
+    const int cur_pages = static_cast<int>(tbl.size());
+    if (cur_pages > old_pages) {
+        if (h_page_tables_ != nullptr && slot_h2d_pending_[slot_id]) {
+            if (cudaStreamSynchronize(stream) != cudaSuccess) {
+                set_vmm_gpu_sync_lost();
+                return;
+            }
+            std::fill(slot_h2d_pending_.begin(), slot_h2d_pending_.end(), 0u);
+        }
+        const size_t entry_off =
+            static_cast<size_t>(slot_id * kNumKvSources + src_idx) * max_pages_per_slot_ + old_pages;
+        int32_t* d_dst = d_page_tables_ + entry_off;
+        if (cudaMemsetAsync(d_dst, 0xFF,
+                            static_cast<size_t>(cur_pages - old_pages) * sizeof(int32_t), stream) != cudaSuccess) {
+            set_vmm_gpu_sync_lost();
+            return;
+        }
+        int32_t* h_dst = (h_page_tables_ != nullptr) ? (h_page_tables_ + entry_off) : nullptr;
+        for (int i = cur_pages - old_pages - 1; i >= 0; --i) {
+            push_free_page_(tbl.back());
+            tbl.pop_back();
+            if (h_dst != nullptr) h_dst[i] = -1;
+        }
+    }
+    slot_comp_len_[slot_id][src_idx] = old_comp_len;
+}
+
+bool Ds41KvPool::ensure_compressed_capacity_all_sources(
+    int slot_id, const int min_comp_len[kNumKvSources], cudaStream_t stream, bool update_comp_len
+) {
+    if (slot_id < 0 || slot_id >= max_slots_) return false;
+    int old_pages[kNumKvSources];
+    int old_comp_len[kNumKvSources];
+    for (int src = 0; src < kNumKvSources; ++src) {
+        old_pages[src] = static_cast<int>(host_page_tables_[slot_id][src].size());
+        old_comp_len[src] = slot_comp_len_[slot_id][src];
+    }
+    for (int src = 0; src < kNumKvSources; ++src) {
+        if (min_comp_len[src] > 0 && !ensure_compressed_capacity(slot_id, src, min_comp_len[src], stream)) {
+            for (int r = src - 1; r >= 0; --r) {
+                rollback_compressed_capacity(slot_id, r, old_pages[r], old_comp_len[r], stream);
+            }
+            return false;
+        }
+    }
+    if (update_comp_len) {
+        for (int src = 0; src < kNumKvSources; ++src) {
+            if (min_comp_len[src] > slot_comp_len_[slot_id][src]) {
+                slot_comp_len_[slot_id][src] = min_comp_len[src];
+            }
+        }
+    }
+    return true;
+}
+
 bool Ds41KvPool::prepare_fork_slots(
     int src_slot,
     int num_forks,
@@ -1079,6 +1207,7 @@ bool Ds41KvPool::prepare_fork_slots(
         if (flen < 1 || flen > ds41::ytree_p28a::kMaxForkLen || (f && flen != 1)) {
             return false;
         }
+        csa2_certs_.invalidate_slot(fork_slots[f]);
         resolved_lens[f] = flen;
         for (int g = 0; g < f; ++g) {
             if (fork_slots[f] == fork_slots[g]) return false;
@@ -1314,13 +1443,13 @@ bool Ds41KvPool::finish_fork_slots(int src_slot, int winner_idx, cudaStream_t st
             ok = false;
         } else {
             // 2. Ensure src_slot has compressed capacity for `new_len = pos_s + kv_len`
-            for (int src = 0; src < kNumKvSources && ok; ++src) {
-                const int ratio = kKvCompressRatios[src];
-                const int c_new = new_len / ratio;
-                if (c_new > 0 && !ensure_compressed_capacity(src_slot, src, c_new, stream)) {
-                    if (gpu_sync_lost_ || (vmm_enabled_ && vmm_faulted_)) return false;
-                    ok = false;
-                }
+            int need_comp[kNumKvSources];
+            for (int src = 0; src < kNumKvSources; ++src) {
+                need_comp[src] = new_len / kKvCompressRatios[src];
+            }
+            if (!ensure_compressed_capacity_all_sources(src_slot, need_comp, stream)) {
+                if (gpu_sync_lost_ || (vmm_enabled_ && vmm_faulted_)) return false;
+                ok = false;
             }
         }
         if (ok) {
@@ -1468,7 +1597,10 @@ bool Ds41KvPool::finish_fork_slot(int src_slot, int fork_slot, bool took_sibling
 }
 
 void Ds41KvPool::set_slot_seq_len(int slot_id, int new_seq_len) {
-    if (slot_id >= 0 && slot_id < max_slots_) slot_seq_len_[slot_id] = new_seq_len;
+    if (slot_id >= 0 && slot_id < max_slots_) {
+        if (new_seq_len < slot_seq_len_[slot_id]) csa2_certs_.rewind_slot(slot_id, new_seq_len);
+        slot_seq_len_[slot_id] = new_seq_len;
+    }
 }
 
 int Ds41KvPool::slot_seq_len(int slot_id) const noexcept {
@@ -1482,6 +1614,7 @@ int Ds41KvPool::slot_comp_len(int slot_id, int src_idx) const noexcept {
 
 void Ds41KvPool::set_slot_comp_len(int slot_id, int src_idx, int new_comp_len) {
     if (slot_id >= 0 && slot_id < max_slots_ && src_idx >= 0 && src_idx < kNumKvSources) {
+        if (new_comp_len < slot_comp_len_[slot_id][src_idx]) csa2_certs_.note_write(slot_id, src_idx, new_comp_len);
         slot_comp_len_[slot_id][src_idx] = new_comp_len;
     }
 }
@@ -1499,6 +1632,7 @@ void Ds41KvPool::release_page_(int32_t page) {
 }
 
 bool Ds41KvPool::share_prefix_pages(int dst_slot, int src_slot, int len) {
+    csa2_certs_.invalidate_slot(dst_slot);
     if (gpu_sync_lost_ || (vmm_enabled_ && vmm_faulted_)) return false;
     if (dst_slot < 0 || dst_slot >= max_slots_ || src_slot < 0 || src_slot >= max_slots_ ||
         dst_slot == src_slot || len <= 0 || (len % (2 * kKvPageTokens)) != 0 ||
@@ -1591,6 +1725,7 @@ bool Ds41KvPool::cow_shared_tail_pages_(int slot_id, cudaStream_t stream) {
 }
 
 bool Ds41KvPool::clone_prefix_pages(int dst_slot, int src_slot, int len, const int32_t* comp_lens) {
+    csa2_certs_.invalidate_slot(dst_slot);
     if (gpu_sync_lost_ || (vmm_enabled_ && vmm_faulted_)) return false;
     if (dst_slot < 0 || dst_slot >= max_slots_ || src_slot < 0 || src_slot >= max_slots_ ||
         dst_slot == src_slot || len <= 0 || comp_lens == nullptr ||

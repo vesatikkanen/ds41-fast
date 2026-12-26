@@ -161,6 +161,38 @@ bool Ds41Tp4Runtime::checkpoint_slot_state(
     return true;
 }
 
+// Staging of A7: 5.4 MiB pinned and up to 0.4 MiB on the GPU. init() reserves the largest layout, so
+// that no request pays for the allocation and a failure stops the start instead of a running cluster.
+bool Ds41Tp4Runtime::ensure_async_ckpt_stage(const ds41::sync_opt::AsyncCkptLayout& lay, std::string* err_out) {
+    if (h_ckpt_stage_cap_ < lay.total_bytes) {
+        if (h_ckpt_stage_) {
+            (void)cudaFreeHost(h_ckpt_stage_);
+            h_ckpt_stage_ = nullptr;
+            h_ckpt_stage_cap_ = 0u;
+        }
+        if (!check_cuda(cudaHostAlloc(reinterpret_cast<void**>(&h_ckpt_stage_),
+                                      lay.total_bytes, cudaHostAllocDefault),
+                        "cudaHostAlloc h_ckpt_stage", err_out)) {
+            return false;
+        }
+        h_ckpt_stage_cap_ = lay.total_bytes;
+    }
+    if (d_ckpt_dspark_stage_elems_ < lay.dspark_elems) {
+        if (d_ckpt_dspark_stage_) {
+            (void)cudaFree(d_ckpt_dspark_stage_);
+            d_ckpt_dspark_stage_ = nullptr;
+            d_ckpt_dspark_stage_elems_ = 0u;
+        }
+        if (!check_cuda(cudaMalloc(reinterpret_cast<void**>(&d_ckpt_dspark_stage_),
+                                   lay.dspark_elems * sizeof(__nv_bfloat16)),
+                        "cudaMalloc d_ckpt_dspark_stage", err_out)) {
+            return false;
+        }
+        d_ckpt_dspark_stage_elems_ = lay.dspark_elems;
+    }
+    return true;
+}
+
 bool Ds41Tp4Runtime::begin_async_checkpoint_slot_state(
     int slot_id,
     SlotStateCheckpoint& out_snap,
@@ -208,36 +240,11 @@ bool Ds41Tp4Runtime::begin_async_checkpoint_slot_state(
         return false;
     }
 
-    if (h_ckpt_stage_cap_ < lay.total_bytes) {
-        if (h_ckpt_stage_) {
-            (void)cudaFreeHost(h_ckpt_stage_);
-            h_ckpt_stage_ = nullptr;
-            h_ckpt_stage_cap_ = 0u;
-        }
-        if (!check_cuda(cudaHostAlloc(reinterpret_cast<void**>(&h_ckpt_stage_),
-                                      lay.total_bytes, cudaHostAllocDefault),
-                        "cudaHostAlloc h_ckpt_stage", err_out)) {
-            return false;
-        }
-        h_ckpt_stage_cap_ = lay.total_bytes;
-    }
+    if (!ensure_async_ckpt_stage(lay, err_out)) return false;
 
     // Protect d_dspark_win_kv_ from Step #1 draft_dspark_block cache-miss repair write race:
     // serialize its D2D snapshot into private d_ckpt_dspark_stage_ on stream_ BEFORE ev_ckpt_ready_!
     if (dspark_n_mtp > 0) {
-        if (d_ckpt_dspark_stage_elems_ < lay.dspark_elems) {
-            if (d_ckpt_dspark_stage_) {
-                (void)cudaFree(d_ckpt_dspark_stage_);
-                d_ckpt_dspark_stage_ = nullptr;
-                d_ckpt_dspark_stage_elems_ = 0u;
-            }
-            if (!check_cuda(cudaMalloc(reinterpret_cast<void**>(&d_ckpt_dspark_stage_),
-                                       lay.dspark_elems * sizeof(__nv_bfloat16)),
-                            "cudaMalloc d_ckpt_dspark_stage", err_out)) {
-                return false;
-            }
-            d_ckpt_dspark_stage_elems_ = lay.dspark_elems;
-        }
         const size_t per_layer_elems = static_cast<size_t>(kSwaWindow) * kHeadDim;
         for (int m = 0; m < dspark_n_mtp; ++m) {
             if (!check_cuda(cudaMemcpyAsync(
@@ -437,11 +444,7 @@ bool Ds41Tp4Runtime::cancel_pending_async_checkpoint(int slot_id) noexcept {
     async_ckpt_on_complete_ = nullptr;
     async_ckpt_layout_ = ds41::sync_opt::AsyncCkptLayout{};
     async_ckpt_meta_.invalidate();
-    if (slot_id < 0) {
-        (void)async_ckpt_fsm_.finish();
-    } else {
-        (void)async_ckpt_fsm_.cancel_if_matching(slot_id);
-    }
+    (void)async_ckpt_fsm_.cancel_if_matching(async_ckpt_fsm_.slot_id); // the slot was checked above
     if (serr != cudaSuccess) {
         async_ckpt_faulted_ = true;
         return false;
@@ -506,6 +509,7 @@ bool Ds41Tp4Runtime::restore_slot_state(
         if (err_out) *err_out = "truncate_slot failed in restore_slot_state";
         return false;
     }
+    l20_store_.cut(slot_id, snap.seq_len); // other tokens may follow from here
     for (int src = 0; src < kNumKvSources; ++src) {
         kv_pool_.set_slot_comp_len(slot_id, src, snap.comp_len[src]);
     }
@@ -647,7 +651,7 @@ bool Ds41Tp4Runtime::arm_prefix_resume(
     return check_vmm_cuda(cudaStreamSynchronize(stream_), "sync arm_prefix_resume");
 }
 
-bool Ds41Tp4Runtime::vote_all_ranks(bool local_ok, bool* all_ok) {
+bool Ds41Tp4Runtime::vote_all_ranks(bool local_ok, bool* all_ok, bool work_queued) {
     if (all_ok) *all_ok = false;
     const int W = weights_ ? weights_->world_size() : 1;
     if (W <= 1) {
@@ -656,7 +660,7 @@ bool Ds41Tp4Runtime::vote_all_ranks(bool local_ok, bool* all_ok) {
     }
     if (comm_.vote_bool) {
         const uint32_t seq = comm_seq_++;
-        return comm_.vote_bool(local_ok, all_ok, seq);
+        return comm_.vote_bool(local_ok, all_ok, seq, work_queued);
     }
     if (comm_.allgather_host_small) {
         const uint64_t mine = local_ok ? 1ULL : 2ULL; // 0 never sent: a zeroed slot means "no vote"
@@ -680,21 +684,31 @@ bool Ds41Tp4Runtime::vote_all_ranks(bool local_ok, bool* all_ok) {
     return false;
 }
 
-ds41::prefix_resume::DispatchThresholds Ds41Tp4Runtime::prefix_resume_dispatch_thresholds() const noexcept {
+bool Ds41Tp4Runtime::agree_cold_shield(ds41::cold_shield::Rows& shield) {
+    if (!shield.armed() || !weights_ || weights_->world_size() <= 1) return true;
+    if (!comm_.allreduce_argmax) return false;
+    DistributedArgmaxCandidate cand{};
+    cand.score = -static_cast<double>(shield.live); // the largest wins
+    if (!comm_.allreduce_argmax(&cand, 1, comm_seq_++)) return false;
+    shield.live = std::clamp(static_cast<int32_t>(-cand.score), 1, shield.rows);
+    return true;
+}
+
+ds41::prefix_resume::DispatchThresholds Ds41Tp4Runtime::prefix_resume_dispatch_thresholds_for_glp(bool step_glp) const noexcept {
     ds41::prefix_resume::DispatchThresholds th{};
     const char* sp_env = std::getenv("DS41_SP_PREFILL");
     const bool sp_env_on = !sp_env || sp_env[0] == '\0' || std::atoi(sp_env) != 0;
-    const bool sp_avail = sp_env_on && comm_.sp_prefill_enabled && weights_ && (weights_->world_size() == 4) &&
+    const bool sp_avail = sp_env_on && comm_.sp_prefill_enabled && sp_world_ok() &&
                           static_cast<bool>(comm_.reducescatter_f32_to_bf16) &&
                           static_cast<bool>(comm_.allgather_bytes);
-    // Mirrors forward_tokens: under BINV the SP threshold is at least 1025.
     th.sp_min_m = sp_avail
-        ? ((effective_batch_invariant_exact() > 0) ? std::max(1025, env_sp_min_m()) : env_sp_min_m())
+        ? ds41::prefix_resume::sp_min_rows_from_env(effective_batch_invariant_exact() > 0, sp_ranks())
         : std::numeric_limits<int32_t>::max();
     // Ping-pong and single-batch prefill give the same bits from kKernelClassMinRows rows on
     // (test_glp_pingpong_runtime_gpu runs both paths), so the path alone never splits a class:
-    // with GLP the runtime switches path at 7,168 rows, the class stays at 4,096.
-    th.pp_min_m = std::min(pingpong_min_rows(), ds41::prefix_resume::kKernelClassMinRows);
+    // with GLP the runtime switches path at 7,168 rows, the compiled class stays at 4,096. The
+    // engine then applies DS41_PREFIX_CLASS_MIN_M (default 1025).
+    th.pp_min_m = std::min(pingpong_min_rows_for_glp(step_glp), ds41::prefix_resume::kKernelClassMinRows);
     // Kernel switches inside the ping-pong range. Forcing a kernel on below its automatic
     // threshold (DS41_PREFILL_MOE_TMA_W1W3=1, DS41_W1W3_P24D=1) only makes this conservative.
     static_assert(ds41::prefix_resume::kKernelClassMinRows >= ds41::prefill_moe_tma::kMoeTmaW1W3MinMAuto &&
@@ -702,6 +716,22 @@ ds41::prefix_resume::DispatchThresholds Ds41Tp4Runtime::prefix_resume_dispatch_t
                   "prefix resume: chunk class must lie above the W1/W3 kernel switch");
     th.kernel_min_m = ds41::prefix_resume::kKernelClassMinRows;
     return th;
+}
+
+bool Ds41Tp4Runtime::micro_cont_runtime_ready() const noexcept {
+    const auto on = [](const char* name) noexcept {
+        const char* e = std::getenv(name);
+        return !e || e[0] == '\0' || std::atoi(e) != 0;
+    };
+    const bool sp = prefix_resume_dispatch_thresholds().sp_min_m != std::numeric_limits<int32_t>::max();
+    const bool tail = ds41::prefix_resume::micro_cont_tail_ok(
+        tp_policy_.cyclic4_tail, ced_cyclic4_on(),
+        ds41::prefix_resume::micro_cont_strict_opt_in_from_env() || ds41::l20_ckpt::enabled_from_env());
+    const bool ced_exact = on("DS41_CED_PREFILL") && on("DS41_CED_EXACT_TRIM") && cfg_.start_layer == 0 &&
+                           cfg_.end_layer == kNumLayers;
+    const bool ranks = weights_ && ds41::prefix_resume::micro_cont_ranks_ok(weights_->world_size(), sp, tail);
+    return ranks && ds41::prefix_resume::micro_cont_supported(
+        /*park=*/true, effective_batch_invariant_exact() > 0, ced_exact);
 }
 
 bool Ds41Tp4Runtime::sample_from_slot_last_hidden(
@@ -811,16 +841,12 @@ bool Ds41Tp4Runtime::sample_from_slot_last_hidden(
         return false;
     }
 
-    const bool use_cert_int8 =
-        !has_grammar_mask &&
-        (env_batch_invariant_exact() == 0 || env_cert_int8_in_binv()) &&
-        weights_->has_cert_int8_head() &&
-        hw.dtype == ds41::pack::DTYPE_BF16 &&
-        weights_->cert_int8_head().vocab_local == V_local &&
-        V_local <= cert_head_rows_;
+    const auto head_path = lm_head_path(1, has_grammar_mask);
 
-    if (use_cert_int8) {
-        const auto& ch = weights_->cert_int8_head();
+    if (head_path == ds41::lmhead_g16::HeadPath::kG16) {
+        if (!run_lmhead_g16(1, /*exchange=*/false, err_out)) return false;
+    } else if (head_path == ds41::lmhead_g16::HeadPath::kInt8) {
+        const auto& ch = *target_int8_head();
         const bool use_lo4_ref = env_cert_split_nibble_lo4_refine();
         if (!check_cuda(launch_rt_cert_int8_lmhead_pass1(
                 d_x_norm_, ch, d_cert_x_norms_,
@@ -972,6 +998,8 @@ bool Ds41Tp4Runtime::sample_from_slots_last_hidden_batch(
             return false;
         }
     }
+    // Same frozen BINV and GEMV settings as the one-slot path, not what the environment says by now.
+    TcDecodeGemvScopeGuard tc_gemv_guard(freeze_tc_decode_gemv(), tc_decode_gemv_, batch_invariant_exact_);
     auto_seed_overlapped_pending_ = false;
     if (async_ckpt_faulted_ || async_ckpt_fsm_.active) {
         if (!finish_pending_async_checkpoint(err_out)) return false;
@@ -1009,12 +1037,6 @@ bool Ds41Tp4Runtime::sample_from_slots_last_hidden_batch(
 
     const int V_local = hw.rows;
     const int vocab_off = weights_->head_vocab_offset();
-    const bool cert_int8_avail =
-        (env_batch_invariant_exact() == 0 || env_cert_int8_in_binv()) &&
-        weights_->has_cert_int8_head() &&
-        hw.dtype == ds41::pack::DTYPE_BF16 &&
-        weights_->cert_int8_head().vocab_local == V_local &&
-        V_local <= cert_head_rows_;
 
     if (teardown_quarantined()) {
         if (err_out) *err_out = "Runtime quarantined after lost GPU fence in sample_from_slots_last_hidden_batch";
@@ -1027,6 +1049,8 @@ bool Ds41Tp4Runtime::sample_from_slots_last_hidden_batch(
             if (err_out) *err_out = "Zero chunk size in sample_from_slots_last_hidden_batch";
             return false;
         }
+        if (B <= 64) prepare_lm_head(B, /*needs_all_logits=*/false);
+        const auto head_path = lm_head_path(B, /*needs_all_logits=*/false);
         for (int b = 0; b < B; ++b) {
             h_fwd_slot_ids_[b] = slot_ids[off + b];
             h_fwd_seeds_[b]    = sample_params ? sample_params[off + b].seed : 0ULL;
@@ -1067,9 +1091,10 @@ bool Ds41Tp4Runtime::sample_from_slots_last_hidden_batch(
         rt_mhc_pre_mix_rmsnorm_kernel<<<B, 256, 0, stream_>>>(
             d_h4_a_, d_pre_mix_a_, fnw.data, fnw.dtype, d_x_norm_, B, kHiddenSize, kRmsNormEps);
 
-        const bool use_cert_int8 = cert_int8_avail && (B <= 64);
-        if (use_cert_int8) {
-            const auto& ch = weights_->cert_int8_head();
+        if (head_path == ds41::lmhead_g16::HeadPath::kG16) {
+            if (!run_lmhead_g16(B, /*exchange=*/false, err_out)) return false;
+        } else if (head_path == ds41::lmhead_g16::HeadPath::kInt8 && B <= 64) {
+            const auto& ch = *target_int8_head();
             const bool use_lo4_ref = env_cert_split_nibble_lo4_refine();
             if (!check_cuda(launch_rt_cert_int8_lmhead_pass1(
                     d_x_norm_, ch, d_cert_x_norms_,
@@ -1138,7 +1163,7 @@ bool Ds41Tp4Runtime::sample_from_slots_last_hidden_batch(
         }
 
         for (int b = 0; b < B; ++b) {
-            if (slot_state_faulted(slot_ids[off + b])) {
+            if (slot_state_faulted_at(slot_ids[off + b], positions[off + b])) {
                 h_lm_arg_out_[b].score = ds41::numeric_guard::fault_score();
             }
         }

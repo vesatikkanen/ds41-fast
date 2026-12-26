@@ -26,6 +26,36 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         cfg->rank >= cfg->world_size) {
         return DS41_ERR_INVALID_ARG;
     }
+    const bool tp3_opt_in = ds41::tp::parse_enable_tp3(std::getenv(ds41::tp::kEnableTp3Env));
+    if (!ds41::tp::runtime_supports_world(static_cast<int>(cfg->world_size), tp3_opt_in)) {
+        std::fprintf(stderr,
+                     "[ds41_engine] rank=%u world_size=%u is experimental and off by default. Set %s=1 on every rank to use it "
+                     "(scripts/cluster_start.sh does that for three hosts)\n",
+                     cfg->rank, cfg->world_size, ds41::tp::kEnableTp3Env);
+        return DS41_ERR_INVALID_ARG;
+    }
+    const auto tp_topo = ds41::tp::TpTopologySpec::for_world(static_cast<int>(cfg->world_size));
+    const auto& tp_policy = tp_topo.features;
+    if (cfg->world_size == 3u) {
+        std::fprintf(stderr, "[ds41_engine] rank=%u EXPERIMENTAL world_size=3 enabled by %s=1\n",
+                     cfg->rank, ds41::tp::kEnableTp3Env);
+    }
+    if (ds41::vision_tp::vision_tp_request_rejected(ds41::vision_tp::env_vision_tp(), cfg->world_size)) {
+        std::fprintf(stderr,
+                     "[ds41_engine] rank=%u FATAL: DS41_VISION_TP=1 needs four ranks and does not work at world_size=%u "
+                     "(TP%u). Unset it on every rank: vision then runs on rank 0. DS41_VISION_DP=1 spreads the images "
+                     "of a request over all %u ranks\n",
+                     cfg->rank, cfg->world_size, cfg->world_size, cfg->world_size);
+        return DS41_ERR_INVALID_ARG;
+    }
+    if (cfg->enable_vision != 0u &&
+        ds41::vision_job::conflicts_with_tp(ds41::vision_job::env_enabled(), ds41::vision_tp::env_vision_tp())) {
+        std::fprintf(stderr,
+                     "[ds41_engine] rank=%u FATAL: DS41_VISION_ASYNC=1 slices the encoder of rank 0 and cannot be combined "
+                     "with DS41_VISION_TP=1, which needs every rank for each image. Use one of the two\n",
+                     cfg->rank);
+        return DS41_ERR_INVALID_ARG;
+    }
     if (cfg->reserved_flags[0] != 0u || cfg->reserved_flags[1] != 0u) {
         std::fprintf(stderr, "[ds41_engine] rank=%u invalid non-zero reserved_flags bytes\n", cfg->rank);
         return DS41_ERR_INVALID_ARG;
@@ -58,6 +88,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             }
         } eng{new ds41_engine_t()};
         eng->cfg = *cfg;
+        eng->slice.cfg = ds41::prefill_slice::Config::from_env(static_cast<int>(cfg->world_size));
+        eng->slice.share = ds41::decode_share::Meter(ds41::decode_share::percent_from_env(static_cast<int>(cfg->world_size)));
 
         if (has_glp) {
             std::string glp_err;
@@ -114,7 +146,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         }
         if (const char* amr = std::getenv("DS41_ADAPTIVE_MAX_ROWS")) {
             int parsed = std::atoi(amr);
-            if (parsed >= 8 && parsed <= ds41::runtime::kMaxPrefillBatch) eng->adaptive_max_rows = parsed;
+            if (parsed >= 8 && parsed <= ds41::runtime::kMaxPrefillBatch) eng->adaptive_max_rows = std::min(parsed, eng->decode_max_m);
         }
         eng->prop_cal_cfg = parse_proposal_calibrator_config_from_env();
         eng->proposal_scale_ctrl = ds41::spec_fork::OnlineProposalScaleController(eng->prop_cal_cfg);
@@ -132,12 +164,19 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         eng->moe_tetris_cfg = ds41::moe_tetris::TetrisConfig::from_env();
         eng->conc_unify_cfg = ds41::conc_unify::EffectiveConfig::from_env();
         eng->c64_k0_min_slots = eng->conc_unify_cfg.c64_k0_min_slots;
-        eng->profiled_budget_cfg = ds41::profiled_budget::Config::from_env();
+        eng->tp3_cost = ds41::tp3_cost::from_env(static_cast<int>(cfg->world_size));
+        if (eng->tp3_cost.on() && cfg->rank == 0) {
+            std::fprintf(stderr, "[ds41_engine] DS41_TP3_COST_SCALE=1: draft planners use step times estimated for "
+                         "three ranks where no measured value is set\n");
+        }
+        eng->profiled_budget_cfg = ds41::profiled_budget::Config::from_env(
+            ds41::m192_fast::mask(), eng->tp3_cost, static_cast<int>(cfg->world_size));
         if (eng->profiled_budget_cfg.table_rejected) {
             std::fprintf(stderr, "[ds41_engine] DS41_PROFILED_BUDGET_TABLE is malformed; using the built-in table\n");
         }
         eng->dspark_slot_compact_enabled = ds41::predraft_p27d::env_dspark_slot_compact();
         eng->dspark_c16_blk              = eng->conc_unify_cfg.dspark_c16_blk;
+        eng->dspark_blk_by_chats         = ds41::predraft_p27d::env_dspark_blk_by_chats(static_cast<int>(cfg->world_size));
         eng->ctrl_coalesce_trunc_enabled = ds41::ctrl::ctrl_coalesce_trunc_enabled_from_env();
         eng->predraft_straggler_params   = ds41::predraft_p27d::StragglerLeadParams::from_env();
         eng->decode_scratch.reserve_for(eng->cfg.max_slots, static_cast<size_t>(eng->adaptive_max_rows));
@@ -164,20 +203,30 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         eng->c1_tree_min_k     = ds41::gumbel_top8::env_c1_tree_min_k();
         eng->c1_tree_ratio_plan = ds41::gumbel_top8::env_c1_tree_ratio_plan(eng->batch_invariant_exact);
         eng->c1_routing_tree = ds41::c1::default_on(std::getenv("DS41_C1_ROUTING_TREE"));
-        eng->c1_tree_cost_v2 = ds41::c1::TreeCostV2Config::from_env();
+        eng->c1_tree_cost_v2 = ds41::c1::TreeCostV2Config::from_env(eng->tp3_cost, static_cast<int>(cfg->world_size));
+        if (cfg->rank == 0 && (eng->profiled_budget_cfg.finish_weight > 0.0f || eng->c1_tree_cost_v2.k8_unlocked)) {
+            std::fprintf(stderr, "[ds41_engine] draft planners: DS41_BUDGET_FINISH_WEIGHT=%g, DS41_C1_K8_UNLOCK_TP3=%d "
+                         "(M=8 %.2f ms, M=9 %.2f ms)\n",
+                         static_cast<double>(eng->profiled_budget_cfg.finish_weight),
+                         eng->c1_tree_cost_v2.k8_unlocked ? 1 : 0,
+                         eng->c1_tree_cost_v2.step_ms[8], eng->c1_tree_cost_v2.step_ms[9]);
+        }
         eng->c1_tree_plant_id.seed(eng->c1_tree_cost_v2);
-        eng->c1_adapt_cfg = ds41::c1::C1AdaptConfig::from_env();
-        eng->c1_dual_conf_cfg = ds41::routing::DualConfCutoffConfig::from_env();
-        eng->c1_c2t_calib_cfg = ds41::routing::C2TCalibratorConfig::from_env();
-        eng->tree_policy = ds41::p36c::TreePolicy::from_env();
-        eng->static_spec_cost  = ds41::StaticSpecCostTable::from_env();
+        eng->c1_adapt_cfg = ds41::c1::C1AdaptConfig::from_env(static_cast<int>(cfg->world_size));
+        const double conf_max_temp = ds41::tp3_cost::draft_conf_max_temp(
+            static_cast<int>(cfg->world_size), ds41::routing::DualConfCutoffConfig::kDefaultMaxTemp);
+        eng->c1_dual_conf_cfg = ds41::routing::DualConfCutoffConfig::from_env(conf_max_temp);
+        eng->c1_c2t_calib_cfg = ds41::routing::C2TCalibratorConfig::from_env(conf_max_temp);
+        eng->c1_opt_tree_cfg = ds41::c1::OptTreeConfig::from_env();
+        eng->tree_policy = ds41::p36c::TreePolicy::from_env(eng->tp3_cost);
+        eng->static_spec_cost  = ds41::StaticSpecCostTable::from_env(eng->tp3_cost);
         eng->c1_bayes_tree_ctrl.configure_priors(
             static_cast<float>(eng->static_spec_cost.base_step_ms),
             static_cast<float>(eng->static_spec_cost.per_row_ms),
             static_cast<float>(eng->static_spec_cost.fork_row_ms));
         eng->ytree_fork_cont_cfg = ds41::ytree_p28a::YTreeForkContConfig::from_env();
         eng->c1_dink_ctrl = ds41::c1_dink::C1DinkelbachController::from_env(
-            cfg->world_size == 4u && eng->tree_policy.prose);
+            tp_policy.c1_t1 && eng->tree_policy.prose);
         eng->stoch_sam_cfg = ds41::stoch_sam::StochasticSamConfig::from_env();
         eng->propcal_p19c_cfg = ds41::propcal_p19c::PropCalP19cConfig::from_env();
         eng->oco_gumbel_cfg = ds41::p25b::OcoGumbelConfig::from_env();
@@ -215,16 +264,52 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                          eng->prefix_resume_level == 0 ? " (disabled: DS41_CED_PREFILL=0)" : "",
                          eng->prefix_resume_unsafe_shift > 0 ? " UNSAFE_SHIFT set: outputs WILL diverge (test only)" : "");
         }
-        if (const int32_t m = ds41::prefix_resume::class_min_override_from_env(); m > 0) {
-            std::fprintf(stderr, "[ds41_engine] rank=%u WARNING: DS41_PREFIX_CLASS_MIN_M=%d replaces the %d-row minimum "
-                                 "for cached prefixes. Debug only: %s\n", cfg->rank, m, ds41::prefix_resume::kKernelClassMinRows,
-                         m < ds41::prefix_resume::kKernelClassMinRows ? "outputs may differ from a cold prefill" : "more rows are recomputed");
+        // Same env on every rank (startup agreement); only rank 0 acts on it.
+        eng->prefix_inflight_share_enabled =
+            eng->prefix_resume_level > 0 && ds41::prefix_resume::inflight_share_enabled_from_env();
+        if (const int32_t m = ds41::prefix_resume::class_min_override_from_env();
+            m != ds41::prefix_resume::kDefaultClassMinRows) {
+            std::fprintf(stderr, "[ds41_engine] rank=%u DS41_PREFIX_CLASS_MIN_M: cached prefixes need chunks of %d rows "
+                                 "(default %d); more rows are recomputed\n", cfg->rank,
+                         m > 0 ? m : ds41::prefix_resume::kKernelClassMinRows, ds41::prefix_resume::kDefaultClassMinRows);
         }
         if (cfg->rank == 0 && eng->prefix_park_enabled) {
-            std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFIX_CANCEL_PARK=%d DS41_PREFIX_SHARE=%d\n",
-                         eng->prefix_cancel_park_enabled ? 1 : 0, eng->prefix_share_enabled ? 1 : 0);
+            std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFIX_CANCEL_PARK=%d DS41_PREFIX_SHARE=%d DS41_PREFIX_INFLIGHT_SHARE=%d\n",
+                         eng->prefix_cancel_park_enabled ? 1 : 0, eng->prefix_share_enabled ? 1 : 0,
+                         eng->prefix_inflight_share_enabled ? 1 : 0);
             if (cfg->enable_vision != 0u) {
                 std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFIX_XMODAL=%d\n", eng->prefix_xmodal_enabled ? 1 : 0);
+            }
+        }
+        if (cfg->rank == 0) {
+            std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFILL_SRTF=%d\n", eng->prefill_order.srtf ? 1 : 0);
+            eng->prefill_even_rows = ds41::prefill_even_rows(std::getenv("DS41_PREFILL_EVEN_ROWS"), static_cast<int>(cfg->world_size));
+            if (eng->prefill_even_rows > 0) {
+                std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFILL_EVEN_ROWS=%d\n", eng->prefill_even_rows);
+            }
+            if (eng->prefill_order.tie_rows > 0) {
+                std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFILL_SRTF_TIE_ROWS=%d%s\n", eng->prefill_order.tie_rows,
+                             eng->prefill_order.srtf ? "" : " (INACTIVE: DS41_PREFILL_SRTF=0)");
+            }
+            if (const auto& sc = eng->slice.cfg; sc.max_gap_ms > 0) {
+                std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFILL_SLICE_MAX_GAP_MS=%d%s\n", sc.max_gap_ms,
+                             !sc.enabled ? " (INACTIVE: DS41_PREFILL_SLICE=0)"
+                             : sc.grace_ms == 0 ? " (INACTIVE: DS41_PREFILL_SLICE_GRACE_MS=0)" : "");
+            }
+            if (eng->slice.share.on()) {
+                std::fprintf(stderr, "[ds41_engine] rank=0 DS41_DECODE_SHARE=%d\n",
+                             ds41::decode_share::percent_from_env(static_cast<int>(cfg->world_size)));
+            }
+            // DS41_ENGRAM_QUEUE_LOOKAHEAD (default 1 with three or four ranks, 0 with fewer): silent when off by default.
+            const char* qla_env = std::getenv("DS41_ENGRAM_QUEUE_LOOKAHEAD");
+            eng->engram_queue_lookahead =
+                ds41::engram_queue_lookahead::enabled(qla_env, static_cast<int>(cfg->world_size));
+            if (eng->engram_queue_lookahead || ds41::env_is_explicitly_set(qla_env)) {
+                std::fprintf(stderr, "[ds41_engine] rank=0 DS41_ENGRAM_QUEUE_LOOKAHEAD=%d%s%s\n",
+                             eng->engram_queue_lookahead ? 1 : 0,
+                             eng->engram_queue_lookahead && !ds41::engram::engram_lookahead_enabled_from_env()
+                                 ? " (INACTIVE: DS41_ENGRAM_LOOKAHEAD=0)" : "",
+                             ds41::bool_value_recognised(qla_env) ? "" : " WARNING: value must be 0 or 1");
             }
         }
         eng->end_early_enabled = ds41::parse_end_early_env();
@@ -232,6 +317,11 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         if (cfg->rank == 0) {
             std::fprintf(stderr, "[ds41_engine] rank=0 DS41_EARLY_PUBLISH=%d\n", eng->early_publish_enabled ? 1 : 0);
         }
+        eng->first_token_first = ds41::first_token::parse_env(std::getenv("DS41_FIRST_TOKEN_FIRST"));
+        if (cfg->rank == 0) {
+            std::fprintf(stderr, "[ds41_engine] rank=0 DS41_FIRST_TOKEN_FIRST=%d\n", eng->first_token_first ? 1 : 0);
+        }
+        eng->batch_prefix_sample = ds41::sync_opt::env_sync_batch_prefix_sample();
         if (const char* bp = std::getenv("DS41_BATCH_PREFILL")) {
             eng->batch_prefill_enabled = (std::atoi(bp) != 0);
         }
@@ -254,8 +344,36 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         const bool has_peers = (cfg->peers && cfg->peers[0] != '\0');
 
         if (has_pack) {
+            // DS41_OFFLOAD_EMBED: keep embed.weight on NVMe behind a host row cache (W <= 2).
+            const auto embed_plan = ds41::embed_offload::decide(
+                static_cast<int>(cfg->world_size), std::getenv("DS41_OFFLOAD_EMBED"),
+                ds41::c1_pipe::enabled() || ds41::causal_refiner::env_may_load_refiner());
+            if (embed_plan.note) {
+                std::fprintf(stderr, "[ds41_engine] rank=%u %s: embed.weight %s\n", cfg->rank, embed_plan.note,
+                             embed_plan.fatal ? "cannot be offloaded, set DS41_OFFLOAD_EMBED=0" : "stays resident");
+            }
+            if (embed_plan.fatal) return DS41_ERR_INVALID_ARG;
+            // Keep only a part of the draft model's experts in memory (one node).
+            const auto draft_plan = ds41::dspark_expert_cache::decide(
+                static_cast<int>(cfg->world_size), tp_policy.nvme_offload, std::getenv("DS41_TP1_DSPARK_EXPERT_CACHE"));
+            if (draft_plan.note) {
+                std::fprintf(stderr, "[ds41_engine] rank=%u DS41_TP1_DSPARK_EXPERT_CACHE %s\n", cfg->rank, draft_plan.note);
+            }
+            if (draft_plan.fatal) return DS41_ERR_INVALID_ARG;
+
             // Fail-closed: load O_DIRECT VMM pack & validate rank/world_size
-            if (!eng->vmm_loader.load_file(cfg->pack_path, true)) {
+            ds41::pack::PackLoadOptions load_opts{};
+            ds41::pack::ExternalTensorSinks sinks;
+            if (embed_plan.offload) sinks.add(&eng->embed_cache);
+            const bool draft_cache = draft_plan.slots > 0 && eng->draft_experts.configure(cfg->pack_path, draft_plan.slots);
+            if (draft_cache) {
+                sinks.add(&eng->draft_experts);
+            } else if (draft_plan.slots > 0) {
+                std::fprintf(stderr, "[ds41_engine] rank=%u DS41_TP1_DSPARK_EXPERT_CACHE needs io_uring to read '%s', all draft "
+                             "experts stay in memory\n", cfg->rank, cfg->pack_path);
+            }
+            if (!sinks.empty()) load_opts.external_sink = &sinks;
+            if (!eng->vmm_loader.load_file(cfg->pack_path, load_opts)) {
                 std::fprintf(stderr, "[ds41_engine] rank=%u failed to load pack '%s'\n",
                              cfg->rank, cfg->pack_path);
                 return DS41_ERR_INVALID_ARG;
@@ -267,26 +385,94 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     cfg->rank, hdr.rank, hdr.world_size, cfg->rank, cfg->world_size);
                 return DS41_ERR_INVALID_ARG;
             }
+            // When lazy Vision NVMe offload skipped SEC_VISION_VIT at boot (W <= 2),
+            // attach an on-demand VisionNvmeOffloadManager to `eng` (0 MiB resident while idle).
+            if (tp_policy.lazy_vision &&
+                (eng->vmm_loader.skip_section_mask() &
+                 (1u << static_cast<uint32_t>(ds41::pack::SEC_VISION_VIT))) != 0u) {
+                if (const auto* vhooks = ::ds41::vision_offload::get_engine_hooks();
+                    vhooks && vhooks->attach_pack_slices_for_owner) {
+                    std::string voff_err;
+                    const bool voff_ok = vhooks->attach_pack_slices_for_owner(
+                        eng.get(), cfg->pack_path, hdr.checkpoint_sha256,
+                        ::ds41::vision_offload::env_vision_idle_unload_sec(), &voff_err);
+                    if (voff_ok) {
+                        std::fprintf(stderr,
+                            "[ds41_engine] rank=%u attached VisionNvmeOffloadManager for skipped SEC_VISION_VIT "
+                            "(0 MiB resident while idle)\n", cfg->rank);
+                    } else if (!voff_err.empty()) {
+                        std::fprintf(stderr,
+                            "[ds41_engine] rank=%u vision offload manager not attached: %s\n",
+                            cfg->rank, voff_err.c_str());
+                    }
+                }
+            }
 
             uint64_t h = 14695981039346656037ULL;
             const uint64_t num_tensors = static_cast<uint64_t>(eng->vmm_loader.num_tensors());
-            const uint64_t payload_bytes = static_cast<uint64_t>(eng->vmm_loader.payload_bytes());
+            // Tensors that stay on the drive count, so the settings do not invalidate the KV files on disk.
+            const uint64_t payload_bytes = static_cast<uint64_t>(eng->vmm_loader.payload_bytes()) +
+                                           eng->vmm_loader.external_payload_bytes();
             h = fnv1a_update(h, hdr.checkpoint_sha256, sizeof(hdr.checkpoint_sha256));
             h = fnv1a_update(h, &num_tensors, sizeof(num_tensors));
             h = fnv1a_update(h, &payload_bytes, sizeof(payload_bytes));
             eng->startup_digest = h;
 
             // Bind zero-copy weights (accept full 40-layer packs AND partial packs for testing!)
+            std::string tp2_expb_arg;
+            if (tp_policy.nvme_offload) {
+                const char* env_expb = std::getenv("DS41_TP2_EXPERTS_BIN");
+                const std::string cand = ds41::runtime::tp2_stage_a::resolve_tp2_experts_bin_path(
+                    cfg->pack_path ? std::string(cfg->pack_path) : std::string{}, env_expb);
+                // A pack with experts of its own comes without the file: one next to it is from an earlier pack.
+                const bool named = env_expb != nullptr && env_expb[0] != '\0';
+                if (named || !ds41::runtime::tp2_stage_a::pack_has_routed_experts(eng->vmm_loader.entries())) {
+                    tp2_expb_arg = cand;
+                } else if (!cand.empty() && ::access(cand.c_str(), F_OK) == 0) {
+                    std::fprintf(stderr, "[ds41_engine] rank=%u uses the experts in %s, not %s\n",
+                                 cfg->rank, cfg->pack_path, cand.c_str());
+                }
+            }
             std::string bind_err;
+            ds41::dspark_expert_cache::DsparkExpertStore* const draft_experts =
+                draft_cache && !eng->draft_experts.empty() ? &eng->draft_experts : nullptr;
+            if (draft_experts && !draft_experts->open(&bind_err)) {
+                std::fprintf(stderr, "[ds41_engine] rank=%u FATAL: %s\n", cfg->rank, bind_err.c_str());
+                return DS41_ERR_INVALID_ARG;
+            }
+            if (draft_experts) {
+                std::fprintf(stderr, "[ds41_engine] rank=%u draft experts: %d of %d in memory (%.1f MiB), the others stay in '%s'\n",
+                             cfg->rank, draft_experts->slots(), ds41::dspark_expert_cache::kAllExperts,
+                             static_cast<double>(draft_experts->pool_bytes()) / 1048576.0, cfg->pack_path);
+            }
             if (!eng->tp4_weights.bind_from_pack(
                     eng->vmm_loader,
                     static_cast<int>(cfg->rank),
                     static_cast<int>(cfg->world_size),
                     /*require_all_40=*/false,
-                    &bind_err)) {
+                    &bind_err,
+                    tp2_expb_arg,
+                    draft_experts)) {
                 std::fprintf(stderr, "[ds41_engine] rank=%u bind_from_pack failed: %s\n",
                              cfg->rank, bind_err.c_str());
                 return DS41_ERR_INVALID_ARG;
+            }
+            const auto* const embed_e = eng->vmm_loader.find(ds41::embed_offload::kTensorName);
+            if (embed_plan.offload && embed_e && eng->vmm_loader.is_tensor_skipped(embed_e)) {
+                std::string embed_err;
+                if (!eng->embed_cache.open(cfg->pack_path, *embed_e, &embed_err) ||
+                    !eng->tp4_weights.attach_embed_cache(&eng->embed_cache, &embed_err)) {
+                    std::fprintf(stderr, "[ds41_engine] rank=%u FATAL: %s\n", cfg->rank, embed_err.c_str());
+                    return DS41_ERR_INVALID_ARG;
+                }
+                const auto& src = eng->embed_cache.source();
+                std::fprintf(stderr,
+                    "[ds41_engine] rank=%u embed.weight offloaded: %.1f MiB at offset %llu of '%s', "
+                    "%u rows cached, %.1f MiB host RAM\n",
+                    cfg->rank, static_cast<double>(src.nbytes) / 1048576.0,
+                    static_cast<unsigned long long>(src.offset), src.path.c_str(),
+                    eng->embed_cache.geometry().hot_rows,
+                    static_cast<double>(eng->embed_cache.host_bytes()) / 1048576.0);
             }
             eng->num_bound_layers = eng->tp4_weights.num_bound_layers();
             eng->use_tp4_runtime = true;
@@ -406,7 +592,20 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
 
             const uint64_t eff_min_free_mib = ds41::resolve_min_free_ram_mib(cfg->min_free_ram_mib);
             // Auto-attach 0-ULP Certified Per-Row INT8 LM Head (`ds41_cert_int8_head_rank{r}.bin`) if present
-            {
+            // DS41_LMHEAD_G16 (default 1) builds its two 4-bit planes instead. No fallback if that fails: the
+            // planes decide whether this rank takes part in the threshold exchange, so a rank without them
+            // must not start. The startup agreement compares the choice between the ranks.
+            if (ds41::lmhead_g16::wants_planes(std::getenv("DS41_LMHEAD_G16"), eng->tp4_weights.fits_lmhead_g16())) {
+                std::string g16_err;
+                if (!eng->tp4_weights.build_lmhead_g16_from_bf16(&g16_err)) {
+                    std::fprintf(stderr, "[ds41_engine] rank=%u FATAL: DS41_LMHEAD_G16=1: %s\n", cfg->rank, g16_err.c_str());
+                    return DS41_ERR_INTERNAL;
+                }
+                const int head_rows = eng->tp4_weights.lmhead_g16().vocab_local;
+                std::fprintf(stderr, "[ds41_engine] rank=%u built 0-ULP two-stage 4-bit LM head on GPU: %.1f MB, INT8 table (%.1f MB) not loaded\n",
+                             cfg->rank, 1e-6 * static_cast<double>(ds41::lmhead_g16::table_bytes(head_rows)),
+                             1e-6 * static_cast<double>(ds41::lmhead_g16::int8_table_bytes(head_rows)));
+            } else {
                 const std::string cert_path =
                     pack_dir + "/ds41_cert_int8_head_rank" + std::to_string(cfg->rank) + ".bin";
                 std::string cert_err;
@@ -454,7 +653,10 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             fcfg.max_slots = static_cast<int>(cfg->max_slots);
             fcfg.kv_pool_tokens = cfg->kv_pool_tokens ? static_cast<int>(cfg->kv_pool_tokens) : 524288;
             fcfg.max_model_len = cfg->max_model_len ? static_cast<int>(cfg->max_model_len) : ds41::kMaxCtx;
-            int env_chunk = 16384; // Default 16K Layer-Major MoE Superbatch (clamped to 8192 below if MemAvailable is tight).
+            int env_chunk = 16384; // Default 16K Layer-Major MoE Superbatch, clamped below if MemAvailable is tight.
+            if (!tp_topo.uses_rdma) {
+                env_chunk = tp_topo.default_prefill_chunk;
+            }
             if (const char* ec = std::getenv("DS41_PREFILL_CHUNK"); ec && ec[0] != '\0') {
                 int parsed = std::atoi(ec);
                 if (parsed >= 64 && parsed <= ds41::runtime::kMaxPrefillBatch) env_chunk = parsed;
@@ -463,7 +665,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             if (env_chunk > 8192) {
                 size_t avail_mib = 0u;
                 if (read_proc_memavailable_mib(avail_mib)) {
-                    const size_t est_16k_mib = static_cast<size_t>(static_cast<double>(env_chunk) * 0.215 + 64.0);
+                    // One node has all 64 heads: its Q, O and mHC buffers take more RAM per row.
+                    const double mib_per_row = tp_topo.uses_rdma ? 0.215 : 0.28;
+                    const size_t est_16k_mib = static_cast<size_t>(static_cast<double>(env_chunk) * mib_per_row + 64.0);
                     if (avail_mib < eff_min_free_mib + est_16k_mib) {
                         std::fprintf(stderr,
                             "[ds41_engine] rank=%u WARNING: MemAvailable=%zu MiB < hard_floor(%zu)+scratch(%zu) MiB for DS41_PREFILL_CHUNK=%d; clamping to 8192\n",
@@ -472,7 +676,19 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     }
                 }
             }
+            // Each rank looked at its own memory. A chunk needs the same rows on every rank.
+            int32_t agreed_chunk = env_chunk;
+            int chunk_rank = 0;
+            if (!eng->cluster.agree_on_smallest(agreed_chunk, chunk_rank, "prefill chunk")) {
+                return DS41_ERR_INTERNAL;
+            }
+            if (agreed_chunk != env_chunk) {
+                std::fprintf(stderr, "[ds41_engine] rank=%u NOTICE: prefill chunk %d instead of %d, as on rank %d\n",
+                             cfg->rank, agreed_chunk, env_chunk, chunk_rank);
+                env_chunk = agreed_chunk;
+            }
             fcfg.min_free_ram_mib = eff_min_free_mib;
+            fcfg.decode_max_m = eng->decode_max_m;
             fcfg.max_batch_tokens = std::min(env_chunk, fcfg.max_model_len);
             if (fcfg.max_batch_tokens < ds41::runtime::kMaxDecodeBatch) {
                 fcfg.max_batch_tokens = ds41::runtime::kMaxDecodeBatch;
@@ -484,8 +700,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                          static_cast<double>(eng->max_prefill_chunk) * 0.205 + 42.0);
             fcfg.start_layer = start_layer;
             fcfg.end_layer = end_layer;
-            fcfg.run_embed = eng->tp4_weights.embed_weight().valid();
+            fcfg.run_embed = eng->tp4_weights.embed_bound();
             fcfg.run_lm_head = eng->tp4_weights.final_norm().valid() && eng->tp4_weights.head_weight().valid();
+            fcfg.tp2_experts_bin_path = eng->tp4_weights.tp2_experts_bin_path();
 
             ds41::runtime::Tp4CommHooks comm_hooks = eng->cluster.make_comm_hooks();
             ds41::runtime::EngramRuntimeProvider engram_prov = eng->engram_store.make_provider();
@@ -518,12 +735,19 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             }
             eng->cluster.set_main_stream(eng->tp4_runtime.stream());
 
-            // v0.7 Native Vision: opt-in (--vision / cfg->enable_vision != 0), default OFF.
-            // Bind weights zero-copy from rank0.ds41 (0 extra MiB!) and pre-reserve encoder scratch
-            // (~211.3 MiB) BEFORE Engram cache sizing so Engram budgets accurately!
+            // Native Vision (default ON; --no-vision to disable):
+            //   - Legacy rank-0 mode (DS41_VISION_TP=0 on replicated packs): rank 0 binds 266 BF16
+            //     weights zero-copy from rank0.ds41 (0 extra MiB) and reserves ~211.3 MiB scratch.
+            //   - TP4-shared mode (DS41_VISION_TP=1, or auto-active on --shard-vision packs): all 4
+            //     ranks bind their TP4 slice zero-copy from rank{r}.ds41 (0 extra MiB on replicated
+            //     packs; 232.43 MiB/rank on --shard-vision packs, saving 693.15 MiB/rank) and reserve
+            //     only ~86.58 MiB/rank scratch BEFORE Engram cache auto-sizing.
+            //   - Data-parallel mode (DS41_VISION_DP=1, 2 to 4 ranks, replicated packs): every rank binds
+            //     the full weights zero-copy (0 extra MiB) and reserves the same ~211.3 MiB as rank 0.
             eng->vision_enabled = (cfg->enable_vision != 0u);
             eng->has_all_bias_vl = eng->tp4_runtime.has_all_bias_vl();
             eng->tp4_runtime.set_vision_enabled(eng->vision_enabled);
+            if (prefix_digest_enabled()) eng->tp4_runtime.record_index_query_spread();
             eng->engram_store.set_vision_enabled(eng->vision_enabled);
             if (eng->vision_enabled) {
                 if (!eng->has_all_bias_vl) {
@@ -532,13 +756,86 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                         cfg->rank, cfg->pack_path);
                     return DS41_ERR_INVALID_ARG;
                 }
-                if (cfg->rank == 0) {
-                    std::string explicit_vpath;
-                    if (cfg->vision_pack_path && cfg->vision_pack_path[0] != '\0') {
-                        explicit_vpath = cfg->vision_pack_path;
-                    } else if (const char* vp_env = std::getenv("DS41_VISION_PACK"); vp_env && vp_env[0] != '\0') {
-                        explicit_vpath = vp_env;
-                    }
+                std::string explicit_vpath;
+                if (cfg->vision_pack_path && cfg->vision_pack_path[0] != '\0') {
+                    explicit_vpath = cfg->vision_pack_path;
+                } else if (const char* vp_env = std::getenv("DS41_VISION_PACK"); vp_env && vp_env[0] != '\0') {
+                    explicit_vpath = vp_env;
+                }
+                const bool vis_tp_req = ds41::vision_tp::env_vision_tp();
+                const bool vis_sec_skipped =
+                    (eng->vmm_loader.skip_section_mask() &
+                     (1u << static_cast<uint32_t>(ds41::pack::SEC_VISION_VIT))) != 0u;
+                std::string layout_err;
+                const ds41::vision_tp::VisionWeightLayout pack_vis_layout =
+                    explicit_vpath.empty()
+                        ? (vis_sec_skipped
+                               ? ds41::vision::detect_pack_vision_layout_metadata(eng->vmm_loader, &layout_err)
+                               : ds41::vision::detect_pack_vision_layout(eng->vmm_loader, &layout_err))
+                        : ds41::vision_tp::VisionWeightLayout::None;
+                const bool pack_is_sharded =
+                    (pack_vis_layout == ds41::vision_tp::VisionWeightLayout::ShardedTp4);
+                if (pack_is_sharded && cfg->world_size != ds41::vision_tp::kVisionTpWorldSize) {
+                    std::fprintf(stderr,
+                        "[ds41_engine] rank=%u FATAL: pack '%s' has TP4-sharded vision weights but world_size=%u != 4\n",
+                        cfg->rank, cfg->pack_path, cfg->world_size);
+                    return DS41_ERR_INVALID_ARG;
+                }
+                eng->vision_pack_sharded = pack_is_sharded;
+                eng->vision_tp_enabled = ds41::vision_tp::effective_vision_tp(
+                    vis_tp_req, pack_is_sharded, cfg->world_size);
+                const bool vis_dp_req = ds41::vision_dp::env_enabled();
+                if (ds41::vision_dp::conflicts_with_tp(vis_dp_req, eng->vision_tp_enabled)) {
+                    std::fprintf(stderr,
+                        "[ds41_engine] rank=%u FATAL: DS41_VISION_DP=1 needs the full vision weights on every rank, but "
+                        "%s gives each rank a slice. Use one of the two\n",
+                        cfg->rank, pack_is_sharded ? "a --shard-vision pack" : "DS41_VISION_TP=1");
+                    return DS41_ERR_INVALID_ARG;
+                }
+                eng->vision_dp_enabled =
+                    ds41::vision_dp::effective(vis_dp_req, eng->vision_tp_enabled, vis_sec_skipped, cfg->world_size);
+                if (vis_dp_req && vis_sec_skipped && cfg->rank == 0) {
+                    std::fprintf(stderr,
+                        "[ds41_engine] rank=0 DS41_VISION_DP=1 ignored: the vision weights are loaded on demand, so rank 0 "
+                        "encodes every image. DS41_TP2_VISION_OFFLOAD=0 keeps them in memory on every rank\n");
+                }
+                if (eng->vision_dp_enabled && cfg->rank == 0) {
+                    std::fprintf(stderr,
+                        "[ds41_engine] rank=0 data-parallel vision ON: %u ranks share the images of a request with "
+                        "2 or more images to encode\n", cfg->world_size);
+                }
+                // Same kernel on any number of ranks: rank-0 vision, DS41_VISION_DP, DS41_VISION_TP, and DS41_VISION_ASYNC.
+                eng->vision_vit_mma = ds41::vision_vit_mma::env_enabled();
+                eng->vision_encoder.set_vit_mma(eng->vision_vit_mma);
+                if (eng->vision_vit_mma && cfg->rank == 0) {
+                    std::fprintf(stderr, "[ds41_engine] rank=0 tensor-core ViT attention ON (DS41_VISION_VIT_MMA=1)\n");
+                }
+                const bool vis_async_req = ds41::vision_job::env_enabled();
+                if (ds41::vision_job::conflicts_with_tp(vis_async_req, eng->vision_tp_enabled)) {
+                    std::fprintf(stderr,
+                        "[ds41_engine] rank=%u FATAL: DS41_VISION_ASYNC=1 needs the full vision weights on rank 0, but %s "
+                        "gives each rank a slice. Use one of the two\n",
+                        cfg->rank, pack_is_sharded ? "a --shard-vision pack" : "DS41_VISION_TP=1");
+                    return DS41_ERR_INVALID_ARG;
+                }
+                eng->vision_async_enabled =
+                    ds41::vision_job::effective(vis_async_req, eng->vision_enabled, eng->vision_tp_enabled);
+                eng->vision_async_quantum_ms = ds41::vision_job::env_quantum_ms();
+                if (cfg->rank == 0 && !ds41::vision_job::recognised(std::getenv(ds41::vision_job::kEnv))) {
+                    std::fprintf(stderr, "[ds41_engine] rank=0 WARNING: %s='%s' not recognised (expected 0 or 1), off\n",
+                                 ds41::vision_job::kEnv, std::getenv(ds41::vision_job::kEnv));
+                }
+                if (cfg->rank == 0 && eng->vision_async_enabled) {
+                    bool changed = false;
+                    (void)ds41::vision_job::quantum_ms_from_str(std::getenv(ds41::vision_job::kQuantumEnv), &changed);
+                    std::fprintf(stderr,
+                        "[ds41_engine] rank=0 sliced vision ON: images are encoded between decode steps, up to %d ms per step%s\n",
+                        eng->vision_async_quantum_ms, changed ? " (DS41_VISION_ASYNC_QUANTUM_MS was out of range 8..100)" : "");
+                }
+                const uint32_t vis_tp_size = eng->vision_tp_enabled ? cfg->world_size : 1u;
+                const uint32_t vis_tp_rank = eng->vision_tp_enabled ? cfg->rank : 0u;
+
+                if (cfg->rank == 0 || eng->vision_tp_enabled || eng->vision_dp_enabled) {
                     const char* synth_env = std::getenv("DS41_ALLOW_SYNTHETIC_VISION_PACK");
                     const bool allow_synth = (synth_env && std::strcmp(synth_env, "1") == 0);
                     std::string verr;
@@ -546,18 +843,64 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     if (!explicit_vpath.empty()) {
                         vis_ok = eng->vision_encoder.init(
                             explicit_vpath.c_str(), eng->tp4_runtime.stream(), &verr,
-                            hdr.checkpoint_sha256, allow_synth);
+                            hdr.checkpoint_sha256, allow_synth, vis_tp_rank, vis_tp_size);
                         if (vis_ok) {
                             std::fprintf(stderr,
-                                "[ds41_engine] rank=0 loaded external native 1214 vision pack '%s' (%.2f MiB VRAM)\n",
-                                explicit_vpath.c_str(),
+                                "[ds41_engine] rank=%u loaded external native 1214 vision pack '%s' (tp=%u/%u, %.2f MiB VRAM)\n",
+                                cfg->rank, explicit_vpath.c_str(), vis_tp_rank, vis_tp_size,
                                 static_cast<double>(eng->vision_encoder.weights().slab_bytes) / (1024.0 * 1024.0));
                         }
-                    } else if (eng->vision_encoder.init_from_pack(eng->vmm_loader, &verr)) {
+                    } else if (vis_sec_skipped &&
+                               pack_vis_layout == ds41::vision_tp::VisionWeightLayout::Replicated &&
+                               !eng->vision_tp_enabled) {
+                        const auto* vhooks = ::ds41::vision_offload::get_engine_hooks();
+                        auto* vmgr = (vhooks && vhooks->get_manager_for_owner)
+                            ? vhooks->get_manager_for_owner(eng.get())
+                            : nullptr;
+                        if (!vmgr || vmgr->num_tensors() != ds41::vision::VisionConfig1214::kExpectedTensors ||
+                            !tp_policy.lazy_vision) {
+                            std::fprintf(stderr,
+                                "[ds41_engine] rank=%u FATAL: SEC_VISION_VIT skipped for lazy offload but manager unavailable/invalid "
+                                "(mgr=%p tensors=%zu world=%u)\n",
+                                cfg->rank, static_cast<const void*>(vmgr),
+                                vmgr ? vmgr->num_tensors() : 0u, cfg->world_size);
+                            return DS41_ERR_INTERNAL;
+                        }
+                        eng->vision_offload_lazy = true;
+                        eng->vision_idle_unload_sec = ::ds41::vision_offload::env_vision_idle_unload_sec();
+                        eng->vision_resident_flag.store(false, std::memory_order_release);
+                        if (eng->vision_idle_unload_sec > 0u) {
+                            eng->vision_idle_stop = false;
+                            ds41_engine_t* raw_eng = eng.get();
+                            eng->vision_idle_thread = std::thread([raw_eng]() {
+                                std::unique_lock<std::mutex> ilk(raw_eng->vision_idle_mu);
+                                while (!raw_eng->vision_idle_stop) {
+                                    raw_eng->vision_idle_cv.wait_for(
+                                        ilk, std::chrono::seconds(1),
+                                        [raw_eng]() { return raw_eng->vision_idle_stop; });
+                                    if (raw_eng->vision_idle_stop) break;
+                                    if (!raw_eng->vision_resident_flag.load(std::memory_order_relaxed)) continue;
+                                    ilk.unlock();
+                                    {
+                                        std::unique_lock<std::mutex> elk(raw_eng->mu, std::try_to_lock);
+                                        if (elk.owns_lock()) {
+                                            (void)maybe_service_vision_offload_idle_locked(raw_eng);
+                                        }
+                                    }
+                                    ilk.lock();
+                                }
+                            });
+                        }
+                        std::fprintf(stderr,
+                            "[ds41_engine] rank=%u lazy native 1214 vision offload ARMED from '%s' "
+                            "(0.00 MiB weights + 0.00 MiB workspace at boot; SHA-256 on-demand reload, idle_unload=%us)\n",
+                            cfg->rank, cfg->pack_path, eng->vision_idle_unload_sec);
+                    } else if (eng->vision_encoder.init_from_pack(eng->vmm_loader, &verr, vis_tp_rank, vis_tp_size)) {
                         vis_ok = true;
                         std::fprintf(stderr,
-                            "[ds41_engine] rank=0 bound 266 native 1214 vision tensors ZERO-COPY from '%s' (0.00 MiB extra weights)\n",
-                            cfg->pack_path);
+                            "[ds41_engine] rank=%u bound 266 native 1214 vision tensors ZERO-COPY from '%s' (tp=%u/%u, layout=%s, 0.00 MiB extra weights)\n",
+                            cfg->rank, cfg->pack_path, vis_tp_rank, vis_tp_size,
+                            eng->vision_encoder.weights().pack_sharded ? "sharded-tp4" : "replicated");
                     } else {
                         const std::string fallback = pack_dir + "/vision_1214.ds41";
                         struct stat st{};
@@ -565,37 +908,42 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                             std::string ferr;
                             vis_ok = eng->vision_encoder.init(
                                 fallback.c_str(), eng->tp4_runtime.stream(), &ferr,
-                                hdr.checkpoint_sha256, allow_synth);
+                                hdr.checkpoint_sha256, allow_synth, vis_tp_rank, vis_tp_size);
                             if (vis_ok) {
                                 std::fprintf(stderr,
-                                    "[ds41_engine] rank=0 loaded fallback native 1214 vision pack '%s' (%.2f MiB VRAM)\n",
-                                    fallback.c_str(),
+                                    "[ds41_engine] rank=%u loaded fallback native 1214 vision pack '%s' (tp=%u/%u, %.2f MiB VRAM)\n",
+                                    cfg->rank, fallback.c_str(), vis_tp_rank, vis_tp_size,
                                     static_cast<double>(eng->vision_encoder.weights().slab_bytes) / (1024.0 * 1024.0));
                             } else {
                                 verr = verr + "; fallback '" + fallback + "' failed: " + ferr;
                             }
                         }
                     }
-                    if (!vis_ok || !eng->vision_encoder.reserve_max_workspace(&verr)) {
+                    if (!eng->vision_offload_lazy) {
+                        if (!vis_ok || !eng->vision_encoder.reserve_max_workspace(&verr)) {
+                            std::fprintf(stderr,
+                                "[ds41_engine] rank=%u FATAL: --vision requested but vision tower init/reserve failed: %s\n",
+                                cfg->rank, verr.c_str());
+                            return DS41_ERR_INTERNAL;
+                        }
                         std::fprintf(stderr,
-                            "[ds41_engine] rank=0 FATAL: --vision requested but vision tower init/reserve failed: %s\n",
-                            verr.c_str());
-                        return DS41_ERR_INTERNAL;
+                            "[ds41_engine] rank=%u reserved vision encoder workspace+stage (tp=%u/%u, %.2f MiB VRAM) before Engram sizing\n",
+                            cfg->rank, vis_tp_rank, vis_tp_size,
+                            static_cast<double>(eng->vision_encoder.reserved_workspace_bytes()) / (1024.0 * 1024.0));
                     }
-                    std::fprintf(stderr,
-                        "[ds41_engine] rank=0 reserved vision encoder workspace+stage (%.2f MiB VRAM) before Engram sizing\n",
-                        static_cast<double>(eng->vision_encoder.reserved_workspace_bytes()) / (1024.0 * 1024.0));
                 }
             }
 
             // Pass 26D: Now that KV pool, CUDA scratch, cert-int8/SVD heads, HFD, and (if --vision)
             // vision weights + reserved encoder scratch are allocated, auto-size Engram hot RAM cache
-            // against exact live post-runtime `MemAvailable` with a default target of 9,216 MiB free.
+            // against exact live post-runtime `MemAvailable` with a default target of 9,216 MiB free
+            // (3,072 MiB with one or two ranks, NvmeOffloadSpec::engram_floor_mib).
             const auto& kv_pool = eng->tp4_runtime.kv_pool();
             eng->kv_vmm_enabled = kv_pool.vmm_enabled();
             const size_t kv_mib = (kv_pool.allocated_bytes() + 1048575u) / 1048576u;
             size_t kv_pending_reserve_mib = 0u;
-            size_t engram_floor_mib = ds41::engram_pw::resolve_engram_safety_floor_mib_from_env();
+            size_t engram_floor_mib = ds41::engram_pw::resolve_engram_safety_floor_mib_from_env(
+                ds41::engram_pw::default_post_runtime_floor_mib(static_cast<int>(cfg->world_size)));
             size_t engram_hard_cap_mib = std::numeric_limits<size_t>::max();
             if (eng->kv_vmm_enabled) {
                 eng->cluster.preallocate_kv_vmm_buffers();
@@ -633,7 +981,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             }
 
             if (eng->num_bound_layers == ds41::kNumLayers) {
-                eng->engine_name = "ds41-fast-sm121a-v0.6-tp4";
+                eng->engine_name = tp_topo.engine_name;
             } else {
                 eng->engine_name = "ds41-fast-sm121a-v0.6-bringup";
             }
@@ -708,6 +1056,78 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             eng->draft_max_k = std::max(
                 min_draft_max, std::min(parsed_draft_max, ds41::runtime::kMaxSpecK));
 
+            // Initialize NVMe-aware Dynamic-K governor + Knapsack K, Pre-L0 dead_rows_tau,
+            // and NVMe-aware TreeCostV2 pricing when NVMe offload is active (`W <= 2`).
+            if (tp_policy.nvme_offload && eng->tp4_runtime.is_nvme_offload()) {
+                eng->engram_store.attach_tp2_nvme_arbiter(eng->tp4_runtime.tp2_nvme_arbiter());
+                // The defaults of this rank count, with explicit env overrides.
+                auto dk_cfg = ds41::tp2::DynamicKConfig::for_world(static_cast<int>(cfg->world_size));
+                dk_cfg.base_max_k = static_cast<uint32_t>(
+                    std::max(0, std::min(eng->spec_k, ds41::runtime::kMaxSpecK)));
+                if (const char* bw_e = std::getenv("DS41_TP2_DK_NVME_BW"); bw_e && *bw_e) {
+                    const double v = std::strtod(bw_e, nullptr);
+                    if (std::isfinite(v) && v >= 0.5 && v <= 50.0) dk_cfg.nvme_bw_gbs = v;
+                }
+                if (const char* mk_e = std::getenv("DS41_TP2_DK_MIN_K"); mk_e && *mk_e) {
+                    const long v = std::strtol(mk_e, nullptr, 10);
+                    dk_cfg.min_k_low_c = static_cast<uint32_t>(std::clamp<long>(v, 0, ds41::runtime::kMaxSpecK));
+                }
+                const uint32_t rt_avg_cap = eng->tp4_runtime.tp2_resolved_avg_cap();
+                const uint32_t rt_min_cap = eng->tp4_runtime.tp2_min_layer_cap();
+                if (rt_avg_cap > 0u) {
+                    dk_cfg.avg_resident_cap = rt_avg_cap;
+                }
+                if (rt_min_cap >= ds41::tp2::kTopK) {
+                    dk_cfg.min_layer_cap = rt_min_cap;
+                }
+                dk_cfg.split_row_limit = eng->tp4_runtime.tp2_split_decode_row_limit();
+                dk_cfg.c1_planner_depth = ds41::tp2::c1_planner_depth_from_env(static_cast<int>(cfg->world_size));
+                eng->tp2_dynamic_k.reset(dk_cfg);
+                if (rt_avg_cap > 0u && rt_min_cap >= ds41::tp2::kTopK) {
+                    eng->tp2_dynamic_k.update_resident_caps(rt_avg_cap, rt_min_cap);
+                }
+                eng->tp2_dynamic_k.set_knapsack_enabled(
+                    ds41::tp2::knapsack_k_enabled_from_env(static_cast<int>(cfg->world_size), true));
+                {
+                    auto dr_cfg = ds41::tp2::DeadRowsTauConfig::from_env(
+                        static_cast<int>(cfg->world_size), true);
+                    const char* dr_env = std::getenv("DS41_TP2_DEAD_ROWS_TAU");
+                    if (!dr_env || !*dr_env) {
+                        // Adaptive NVMe-aware dead-row survival threshold: gentler at warm
+                        // p_cold=0.01 (0.215) and tighter under cold misses (p_cold=0.10 -> 0.35).
+                        dr_cfg.tau              = 0.20;
+                        dr_cfg.nvme_slope_boost = 1.50;
+                        dr_cfg.enabled          = true;
+                    }
+                    eng->tp2_dynamic_k.set_dead_rows_cfg(dr_cfg);
+                }
+                // Re-price the draft planners for one or two ranks with NVMe offload, BEFORE StartupAgreement,
+                // so that the ranks agree on the prices.
+                const auto offload_scale = ds41::tp3_cost::offload_scale_from_env(static_cast<int>(cfg->world_size));
+                if (offload_scale.on()) {
+                    eng->tp3_cost = offload_scale;
+                    eng->c1_tree_cost_v2 = ds41::c1::TreeCostV2Config::from_env(
+                        eng->tp3_cost, static_cast<int>(cfg->world_size));
+                    eng->c1_tree_plant_id.seed(eng->c1_tree_cost_v2);
+                    eng->static_spec_cost = ds41::StaticSpecCostTable::from_env(eng->tp3_cost);
+                    eng->tree_policy = ds41::p36c::TreePolicy::from_env(eng->tp3_cost); // the prices at T=1
+                    eng->c1_bayes_tree_ctrl.configure_priors(
+                        static_cast<float>(eng->static_spec_cost.base_step_ms),
+                        static_cast<float>(eng->static_spec_cost.per_row_ms),
+                        static_cast<float>(eng->static_spec_cost.fork_row_ms));
+                    eng->profiled_budget_cfg = ds41::profiled_budget::Config::from_env(
+                        ds41::m192_fast::mask(), eng->tp3_cost, static_cast<int>(cfg->world_size));
+                }
+                bool dk_on = true;
+                if (const char* dk_e = std::getenv("DS41_TP2_DYNAMIC_K"); dk_e && *dk_e) {
+                    dk_on = (std::atoi(dk_e) != 0);
+                }
+                eng->tp2_dynamic_k_active = dk_on;
+            } else {
+                eng->tp2_dynamic_k.set_dead_rows_cfg(
+                    ds41::tp2::DeadRowsTauConfig::from_env(static_cast<int>(cfg->world_size), false));
+            }
+
             // Calibrate MeasuredStepCurve BEFORE StartupAgreement, NVMe startup vote, and the
             // final VMM boot barrier so a rank-local vector allocation failure can NEVER diverge
             // after collective startup agreement succeeds!
@@ -725,6 +1145,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
 
             // Pass 23A: Opt-in Rank-0 global 4-rank `DS41TRC2` live trace collector (`DS41_TRACE_DUMP_PATH`, strictly OFF by default!)
             // Opened BEFORE StartupAgreement so optional trace I/O never runs between collective startup phases.
+            if (cfg->rank == 0u) eng->spec_trace.open_from_env();
             if (cfg->rank == 0u) {
                 try {
                     const std::string tpath = ds41::res16::env_trace_dump_path();
@@ -754,7 +1175,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 }
             }
 
-            const bool prewarm_cqsp64 = cfg->world_size == ds41::kWorldSize &&
+            const bool prewarm_cqsp64 = tp_policy.sp_prefill &&
                 ds41::sharded::env_shard_flag("DS41_PREWARM_CQSP64", true);
             // Fail-closed cross-rank StartupAgreement verification (audit Pass 7A+8B P1):
             // ensures DS41_SHARD_ENGRAM_WKV, DS41_SHARD_QKV, DS41_SHARD_MAIN_PROJ,
@@ -770,21 +1191,54 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     ds41::sharded::env_shard_flag("DS41_SHARD_MAIN_PROJ", ring_dec_ag_def);
                 const int shard_qkv_max_m = ds41::sharded::env_shard_qkv_max_m();
 
+                if (eng->prefix_micro_cont_enabled &&
+                    !(eng->prefix_park_enabled && eng->tp4_runtime.micro_cont_runtime_ready())) {
+                    eng->prefix_micro_cont_enabled = false;
+                    if (ds41::prefix_resume::micro_cont_requested_in_env()) {
+                        std::fprintf(stderr,
+                            "[ds41_engine] rank=%u WARNING: DS41_PREFIX_MICRO_CONT=1 is ignored: it needs DS41_PREFIX_PARK=1, "
+                            "DS41_BATCH_INVARIANT_EXACT=1 and the default CED/SP prefill\n", cfg->rank);
+                    } else if (cfg->rank == 0 && !tp_policy.cyclic4_tail && tp_policy.sp_prefill) {
+                        std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFIX_MICRO_CONT: off with three ranks unless set to 1; "
+                                             "short turns replay about 5K rows\n");
+                    }
+                }
+                if (cfg->rank == 0 && eng->prefix_micro_cont_enabled) {
+                    std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFIX_MICRO_CONT=1\n");
+                }
+                // DS41_PREFIX_SPLIT rests on what is checked here: short continuations, shared and cancelled slots.
+                eng->prefix_split_enabled = ds41::prefix_split::enabled_from_env(static_cast<int>(cfg->world_size)) &&
+                    eng->prefix_micro_cont_enabled && eng->prefix_share_enabled && eng->prefix_cancel_park_enabled &&
+                    eng->batch_invariant_exact;
+                if (cfg->rank == 0 && eng->prefix_split_enabled) {
+                    std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFIX_SPLIT=1 (shared beginnings from %d tokens)\n",
+                                 ds41::prefix_split::kCheckpointMinTokens);
+                }
+                eng->l20_ckpt_enabled = eng->prefix_micro_cont_enabled && eng->tp4_runtime.l20_ckpt_active();
+                if (cfg->rank == 0 && eng->l20_ckpt_enabled) {
+                    const auto& st = eng->tp4_runtime.l20_ckpt_store();
+                    std::fprintf(stderr, "[ds41_engine] rank=0 DS41_L20_CKPT=1 (step %d, %llu MiB per rank)\n", st.step(),
+                                 static_cast<unsigned long long>(st.capacity() >> 20));
+                }
+
                 uint64_t pack_agree_h = 14695981039346656037ULL;
                 pack_agree_h = fnv1a_update(pack_agree_h, hdr.checkpoint_sha256, sizeof(hdr.checkpoint_sha256));
                 pack_agree_h = fnv1a_update(pack_agree_h, &num_tensors, sizeof(num_tensors));
+                const auto& pack_table = eng->vmm_loader.entries();
+                const uint64_t pack_weights = ds41::pack::replicated_weights_digest(pack_table.data(), pack_table.size());
+                pack_agree_h = fnv1a_update(pack_agree_h, &pack_weights, sizeof(pack_weights));
 
                 ds41::StartupAgreement local_agree{};
                 local_agree.abi_version    = cfg->abi_version;
                 local_agree.world_size     = cfg->world_size;
                 local_agree.max_slots      = cfg->max_slots;
                 local_agree.kv_pool_tokens = static_cast<uint32_t>(fcfg.kv_pool_tokens);
-                local_agree.max_graph_m    = static_cast<uint32_t>(std::max(1, ds41::runtime::kDecodeGraphMaxM));
+                local_agree.max_graph_m    = static_cast<uint16_t>(eng->decode_max_m);
                 local_agree.max_model_len = static_cast<uint32_t>(fcfg.max_model_len);
                 local_agree.engram_meta_digest = eng->engram_store.hash_digest();
                 local_agree.flags          = ds41::STARTUP_FLAG_NONE;
                 const auto& embed = eng->tp4_weights.embed_weight();
-                if (embed.valid() && ds41::embed_replicated(embed.rows, embed.cols)) {
+                if (eng->tp4_weights.embed_bound() && ds41::embed_replicated(embed.rows, embed.cols)) {
                     local_agree.flags |= ds41::STARTUP_FLAG_EMBED_REPLICATED;
                 }
                 if (kv_pool.packed_only())         local_agree.flags |= ds41::STARTUP_FLAG_KV_PACKED_ONLY;
@@ -812,10 +1266,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 const bool ced_exact_trim = env_def_on("DS41_CED_EXACT_TRIM");
                 const bool dspark_win_kv  = env_def_on("DS41_DSPARK_WIN_KV");
                 const bool can_comm_gpu_merge =
-                    (cfg->world_size == 1u) ||
-                    (cfg->world_size == 4u &&
-                     static_cast<bool>(comm_hooks.allgather_decode_bytes) &&
-                     comm_hooks.allgather_decode_bytes_graph_capturable);
+                    ds41::runtime::gpu_merge_comm_ready(
+                        static_cast<int>(cfg->world_size), static_cast<bool>(comm_hooks.allgather_decode_bytes),
+                        comm_hooks.allgather_decode_bytes_graph_capturable);
                 const bool bv_gpu_merge_eff = env_def_on("DS41_BV_GPU_MERGE") && can_comm_gpu_merge;
                 int32_t w2_l2_budget_mib = 0; // Pass 13 live A/B default: 0 (4 bands; set =16 for 16 MiB bands)
                 if (const char* w2b = std::getenv("DS41_W2_L2_BUDGET_MIB"); w2b && *w2b) {
@@ -829,9 +1282,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     static_cast<int32_t>(eng->tp4_runtime.effective_batch_invariant_exact());
                 eng->batch_invariant_exact = (batch_invariant_exact != 0);
                 const bool sp_wo_a2a = env_def_on("DS41_SP_WO_A2A");
-                const int32_t sp_min_m = static_cast<int32_t>(ExternalEngramStore::parse_sp_min_m());
-                const uint64_t decode_rsag_min_bytes =
-                    static_cast<uint64_t>(eng->cluster.decode_rsag_min_bytes());
+                const int32_t sp_min_m = static_cast<int32_t>(ExternalEngramStore::parse_sp_min_m(static_cast<int>(cfg->world_size)));
+                const ds41::comm::DecodeRsagMinBytes decode_rsag_min = eng->cluster.decode_rsag_min_bytes();
                 const bool pdl_fused_epilogue = env_def_on("DS41_PDL_FUSED_EPILOGUE");
                 const bool dspark_body_opt    = eng->tp4_runtime.dspark_body_opt_enabled();
                 const bool prefill_superbatch = eng->tp4_runtime.prefill_superbatch_enabled();
@@ -899,7 +1351,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     ds41::early_work::startup_tag(ds41::early_work::mask()),
                     ds41::prefix_resume::startup_proto_tag(
                         eng->prefix_resume_level, eng->prefix_park_enabled && eng->prefix_share_enabled,
-                        eng->prefix_park_enabled),
+                        eng->prefix_park_enabled, eng->prefix_inflight_share_enabled,
+                        eng->prefix_micro_cont_enabled),
                     // Allocation-free env check so OOM never bypasses startup agreement or nvme_kv_open().
                     (((std::getenv("DS41_NVME_KV") != nullptr) && (std::strcmp(std::getenv("DS41_NVME_KV"), "1") == 0))
                         ? 1ULL : 0ULL),
@@ -951,7 +1404,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     proto_rev,
                     sp_wo_a2a,
                     sp_min_m,
-                    decode_rsag_min_bytes,
+                    decode_rsag_min.shared,
                     pdl_fused_epilogue,
                     dspark_body_opt,
                     prefill_superbatch,
@@ -975,7 +1428,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                             eng->ytree_fork_cont_cfg.effective_cont_row_ms(
                                 static_cast<float>(eng->static_spec_cost.fork_row_ms))),
                         eng->ytree_fork_cont_cfg.effective_cont_row_ms(
-                            static_cast<float>(eng->tree_policy.cost.fork_row_ms))));
+                            static_cast<float>(eng->tree_policy.cost.fork_row_ms))),
+                    decode_rsag_min.attn);
                 local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
                     proto_fields, sizeof(proto_fields));
                 if (const uint64_t kv_vmm_tag = ds41::kv_vmm::startup_proto_tag(kv_pool.vmm_config());
@@ -984,6 +1438,52 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     local_agree.binary_digest_u64 = fnv1a_update(
                         local_agree.binary_digest_u64, kv_vmm_tagged, sizeof(kv_vmm_tagged));
                 }
+                if (const uint64_t stripe_tag = ds41::wormhole::c1_rdma_stripe_startup_tag(
+                        ds41::wormhole::c1_rdma_stripe_env()); stripe_tag != 0ULL) {
+                    local_agree.binary_digest_u64 = fnv1a_update(
+                        local_agree.binary_digest_u64, &stripe_tag, sizeof(stripe_tag));
+                }
+                // DS41_L20_CKPT: all ranks keep the same checkpoints and know kAdoptFlagL20.
+                if (const uint64_t l20_tag = eng->tp4_runtime.l20_ckpt_startup_tag(); l20_tag != 0ULL) {
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &l20_tag, sizeof(l20_tag));
+                }
+                // DS41_TP2_PREFILL_SEED: both ranks must keep the same experts after a prefill.
+                if (const uint64_t seed_tag = eng->tp4_runtime.tp2_prefill_seed_startup_tag(); seed_tag != 0ULL) {
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &seed_tag, sizeof(seed_tag));
+                }
+                // DS41_TP2_COLD_SHIELD: both ranks must cut the same rows, or their expert caches drift apart.
+                if (const uint64_t cs_tag = eng->tp4_runtime.cold_shield_startup_tag(); cs_tag != 0ULL) {
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &cs_tag, sizeof(cs_tag));
+                }
+                // DS41_DSPARK_HEAD_BF16_REFINE: smaller draft chunks, so more exchanges for the same draft.
+                if (const uint64_t dc_tag = eng->tp4_runtime.dspark_draft_chunk_startup_tag(); dc_tag != 0ULL) {
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &dc_tag, sizeof(dc_tag));
+                }
+                // DS41_TP3_RANK2_BALANCE: the ranks split two projections unevenly and must agree on the split.
+                if (const uint64_t r2_tag = eng->tp4_runtime.tp3_rank2_startup_tag(); r2_tag != 0ULL) {
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &r2_tag, sizeof(r2_tag));
+                }
+                // DS41_TP3_ROUTER_RANK2: one more exchange in every MoE layer of a decode pass.
+                if (const uint64_t rr_tag = eng->tp4_runtime.tp3_router_rank2_startup_tag(); rr_tag != 0ULL) {
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &rr_tag, sizeof(rr_tag));
+                }
+                // DS41_TP3_MOE_2WAVE_AR: another ring op and another payload order for the MoE all-reduce of 17..64 rows.
+                if (const uint64_t w2_tag = eng->tp4_runtime.tp3_moe_2wave_startup_tag(); w2_tag != 0ULL) {
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &w2_tag, sizeof(w2_tag));
+                }
+                // DS41_TP3_QTAIL_HEADS: one more ring op per layer, with a size that all ranks must agree on.
+                if (const uint64_t qt_tag = eng->tp4_runtime.tp3_qtail_startup_tag(); qt_tag != 0ULL) {
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &qt_tag, sizeof(qt_tag));
+                }
+                // DS41_RING4_PAIRED_RS: the ranks exchange pair sums instead of raw operands in a prefill reduce-scatter.
+                local_agree.binary_digest_u64 = ds41::comm::ring4_paired_rs_fold_startup_agreement(
+                    local_agree.binary_digest_u64, eng->cluster.ring4_paired_rs_enabled());
+                // DS41_DECODE_M64_FAST bit 8: two waves instead of four for the MoE AllReduce of 33..64 rows.
+                local_agree.binary_digest_u64 = ds41::m32_fast::fold_startup_agreement(
+                    local_agree.binary_digest_u64, ds41::m32_fast::mask());
+                // DS41_DECODE_M192_FAST: more sharded reads, larger shard buffers, one LM head exchange per part.
+                local_agree.binary_digest_u64 = ds41::m192_fast::fold_startup_agreement(
+                    local_agree.binary_digest_u64, eng->tp4_runtime.decode_m192_mask());
                 if (prefix_digest_enabled()) {
                     const uint64_t pfx_dig_tag = 0x5044475300000007ULL;
                     local_agree.binary_digest_u64 = fnv1a_update(
@@ -993,6 +1493,39 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     &eff_min_free_mib, sizeof(eff_min_free_mib));
                 local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
                     &eng->c64_k0_min_slots, sizeof(eng->c64_k0_min_slots));
+                local_agree.binary_digest_u64 = ds41::fold_scheduler_startup_agreement(
+                    local_agree.binary_digest_u64, eng->prefill_order.srtf, eng->c64_copy_only);
+                constexpr uint64_t ctrl_stride = ds41::ctrl::kRdmaCtrlSlotBytes;
+                local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
+                    &ctrl_stride, sizeof(ctrl_stride));
+                // DS41_ROCE_PREFILL_CTRL: compact CMD_FORWARD rows and RDMA control bursts.
+                local_agree.binary_digest_u64 = ds41::prefill_ctrl::fold_startup_agreement(
+                    local_agree.binary_digest_u64, eng->cluster.roce_prefill_ctrl_enabled());
+                // DS41_PREFILL_MULTI_PAIR_CMD: 32K pairs without the token ids that the workers have.
+                local_agree.binary_digest_u64 = ds41::prefill_run::fold_startup_agreement(
+                    local_agree.binary_digest_u64, eng->cluster.multi_pair_cmd_enabled());
+                if (cfg->world_size == 3u) {
+                    constexpr uint64_t ring3_rev = ds41::comm::kRing3WireRev;
+                    local_agree.binary_digest_u64 = fnv1a_update(
+                        local_agree.binary_digest_u64, &ring3_rev, sizeof(ring3_rev));
+                    // The number of rounds of a prefill all-gather.
+                    const uint64_t ag_chunk = eng->cluster.tp3_ag_chunk_bytes();
+                    local_agree.binary_digest_u64 = fnv1a_update(
+                        local_agree.binary_digest_u64, &ag_chunk, sizeof(ag_chunk));
+                }
+                if (cfg->world_size == 2u) {
+                    constexpr uint64_t ring2_rev = ds41::comm::kRing2WireRev;
+                    local_agree.binary_digest_u64 = fnv1a_update(
+                        local_agree.binary_digest_u64, &ring2_rev, sizeof(ring2_rev));
+                    const uint8_t quad_rail = eng->cluster.quad_rail_active() ? 1u : 0u;
+                    local_agree.binary_digest_u64 = fnv1a_update(
+                        local_agree.binary_digest_u64, &quad_rail, sizeof(quad_rail));
+                    const uint64_t tp2_res_digest = eng->tp4_runtime.tp2_residency_digest_u64();
+                    ds41::apply_tp2_residency_startup_agreement(local_agree, tp2_res_digest);
+                }
+                // DS41_RING4_AG_MIN_BYTES, DS41_RING4_AG_WAVE_KB: path and wave count of a byte all-gather. Off adds nothing.
+                local_agree.binary_digest_u64 = ds41::comm::ring4_ag_fold_startup_agreement(
+                    local_agree.binary_digest_u64, eng->cluster.ring4_ag());
                 {
                     // Fold effective concurrent-unification settings (0ULL when off -> frozen v0.9.0 digest).
                     auto eff_cu = eng->conc_unify_cfg;
@@ -1011,7 +1544,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     if (cu_tag != 0ULL && cfg->rank == 0u) {
                         std::fprintf(stderr,
                                      "[ds41_conc_unify] rank=0 ACTIVE (unify=%d, cert_max_m=%d, cert_wide_fused=%d, "
-                                     "k0_min_slots=%d, c16_blk=%d, pb=%d[C<=%d,M<=%d], m3_m16=%d, tag=0x%llx)\n",
+                                     "k0_min_slots=%d, c16_blk=%d, pb=%d[C<=%d,M<=%d], m3_m16=%d, c8_adapt_blk=%d, "
+                                     "c2_adapt_k7=%d, tag=0x%llx)\n",
                                      eff_cu.conc_unify ? 1 : 0,
                                      eff_cu.cert_int8_max_m,
                                      eff_cu.cert_int8_wide_fused ? 1 : 0,
@@ -1021,6 +1555,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                                      eff_cu.profiled_budget_max_c,
                                      eff_cu.profiled_budget_max_m,
                                      eff_cu.dspark_m3_allow_m16 ? 1 : 0,
+                                     eff_cu.dspark_c8_adapt_blk ? 1 : 0,
+                                     eff_cu.dspark_c2_adapt_k7 ? 1 : 0,
                                      static_cast<unsigned long long>(cu_tag));
                     }
                 }
@@ -1035,8 +1571,13 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     local_agree.binary_digest_u64, ds41::mhc_sharded::env_shard_agreement());
                 local_agree.binary_digest_u64 = ds41::prefill_swa_boundary::fold_startup_agreement(
                     local_agree.binary_digest_u64, eng->tp4_runtime.swa_boundary_ag_enabled());
+                local_agree.binary_digest_u64 = ds41::ring4_opt::fold_startup_agreement(
+                    local_agree.binary_digest_u64, eng->cluster.ring4_options());
                 local_agree.binary_digest_u64 = ds41::pdl_epilogue::fold_lmhead_pdl_startup_agreement(
                     local_agree.binary_digest_u64, eng->tp4_runtime.lmhead_pdl_enabled());
+                local_agree.binary_digest_u64 = ds41::lmhead_g16::fold_startup_agreement(
+                    local_agree.binary_digest_u64, eng->tp4_runtime.lmhead_g16_enabled(),
+                    eng->tp4_runtime.lm_head_caps().certified, eng->tp4_runtime.lmhead_g16_max_rows());
                 const uint64_t clt_startup_tag = eng->tp4_runtime.cublaslt_startup_tag();
                 local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
                     &clt_startup_tag, sizeof(clt_startup_tag));
@@ -1061,10 +1602,26 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
                         &hurdle, sizeof(hurdle));
                 }
+                if (eng->tp3_cost.on()) {
+                    constexpr uint32_t tp3_cost_tag = 0x54503343u; // "TP3C"
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
+                        &tp3_cost_tag, sizeof(tp3_cost_tag));
+                }
+                if (const float finish_weight = eng->profiled_budget_cfg.finish_weight; finish_weight > 0.0f) {
+                    constexpr uint32_t finish_tag = 0x46575431u; // "FWT1"
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
+                        &finish_tag, sizeof(finish_tag));
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
+                        &finish_weight, sizeof(finish_weight));
+                }
                 if (eng->c1_tree_cost_v2.enabled) {
                     const uint64_t tv2_digest = eng->c1_tree_cost_v2.digest_u64();
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
                         &tv2_digest, sizeof(tv2_digest));
+                } else if (eng->c1_tree_cost_v2.k8_unlocked) {
+                    constexpr uint64_t k8_tag = 0x4B38554E4C4F434BULL; // "K8UNLOCK"
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
+                        &k8_tag, sizeof(k8_tag));
                 }
                 if (const uint64_t c1_adapt_tag = eng->c1_adapt_cfg.digest_u64(); c1_adapt_tag != 0ULL) {
                     local_agree.binary_digest_u64 = ds41::fold_c1_adapt_startup_agreement(
@@ -1090,6 +1647,14 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
                         &c2t_tag, sizeof(c2t_tag));
                 }
+                if (const uint64_t opt_tree_tag = eng->c1_opt_tree_cfg.digest_u64(); opt_tree_tag != 0ULL) {
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
+                        &opt_tree_tag, sizeof(opt_tree_tag));
+                }
+                local_agree.binary_digest_u64 = ds41::predraft_p27d::fold_dspark_k7_protect_agreement(
+                    local_agree.binary_digest_u64, eng->tp4_runtime.dspark_k7_protect_mask_enabled());
+                local_agree.binary_digest_u64 = ds41::predraft_p27d::fold_dspark_blk_by_chats_agreement(
+                    local_agree.binary_digest_u64, eng->dspark_blk_by_chats);
                 // A queued draft adds collectives to CMD_FORWARD. Reject mixed
                 // binaries or incompatible graph modes before any request runs.
                 if (eng->tp4_runtime.c1_pipeline() || eng->gumbel_top8_cfg.ingraph_ycont) {
@@ -1173,12 +1738,32 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 local_agree.binary_digest_u64 = ds41::fold_vision_roce_bcast_startup_agreement(
                     local_agree.binary_digest_u64,
                     eng->vision_enabled && eng->cluster.vision_roce_bcast_active());
-                local_agree.binary_digest_u64 = ds41::sync_opt::fold_batch_prefix_sample_startup_agreement(
+                local_agree.binary_digest_u64 = ds41::fold_ring4_vision_roce_startup_agreement(
                     local_agree.binary_digest_u64,
-                    ds41::sync_opt::env_sync_batch_prefix_sample());
+                    eng->vision_enabled && eng->cluster.sparknet_ring4() && eng->cluster.vision_roce_bcast_active());
+                local_agree.binary_digest_u64 = ds41::fold_tp3_vision_roce_startup_agreement(
+                    local_agree.binary_digest_u64,
+                    eng->vision_enabled && ds41::vision_roce::tp3_vision_roce_applies(static_cast<int>(cfg->world_size)) &&
+                        eng->cluster.vision_roce_bcast_active());
+                local_agree.binary_digest_u64 = ds41::vision_tp::fold_vision_tp_startup_agreement(
+                    local_agree.binary_digest_u64,
+                    eng->vision_enabled && eng->vision_tp_enabled,
+                    static_cast<uint8_t>(eng->vision_tp_enabled ? cfg->world_size : 1u),
+                    eng->vision_enabled && eng->vision_pack_sharded);
+                local_agree.binary_digest_u64 = ds41::vision_dp::fold_startup_agreement(
+                    local_agree.binary_digest_u64, eng->vision_enabled && eng->vision_dp_enabled, cfg->world_size);
+                local_agree.binary_digest_u64 = ds41::vision_vit_mma::fold_startup_agreement(
+                    local_agree.binary_digest_u64, eng->vision_enabled && eng->vision_vit_mma);
+                local_agree.binary_digest_u64 = ds41::vision_job::fold_startup_agreement(
+                    local_agree.binary_digest_u64, eng->vision_async_enabled, eng->vision_async_quantum_ms);
+                local_agree.binary_digest_u64 = ds41::sync_opt::fold_batch_prefix_sample_startup_agreement(
+                    local_agree.binary_digest_u64, eng->batch_prefix_sample);
                 local_agree.binary_digest_u64 = ds41::sync_opt::fold_async_ckpt_startup_agreement(
                     local_agree.binary_digest_u64,
                     eng->tp4_runtime.a7_async_ckpt_enabled());
+                local_agree.binary_digest_u64 = ds41::sync_opt::fold_overlap_autoseed_startup_agreement(
+                    local_agree.binary_digest_u64,
+                    eng->tp4_runtime.a6_overlap_autoseed_enabled());
                 local_agree.engram_digest_u64 = eng->engram_store.config_digest_u64();
 
                 std::string agree_err;
@@ -1191,7 +1776,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 eng->startup_digest = fnv1a_update(eng->startup_digest, &agree_digest, sizeof(agree_digest));
                 if (eng->tp4_runtime.paired_32k_enabled() &&
                     eng->max_prefill_chunk == ds41::paired_32k::kFullChunkTokens &&
-                    cfg->world_size == ds41::kWorldSize) {
+                    tp_policy.sp_prefill) {
                     std::string p32k_err;
                     bool p32k_fatal = false;
                     eng->paired_32k_ready = eng->tp4_runtime.init_paired_32k_cluster_agreed(&p32k_err, &p32k_fatal);
@@ -1200,6 +1785,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                             "[ds41_engine] rank=%u FATAL: paired_32k post-admission commit failed: %s\n",
                             cfg->rank, p32k_err.c_str());
                         eng->engram_store.close();
+                        eng->tp4_runtime.release_tp2_ring_borrows(eng->tp4_runtime.teardown_quarantined());
                         eng->cluster.shutdown_and_close(cfg->rank == 0);
                         return DS41_ERR_INTERNAL;
                     }
@@ -1427,7 +2013,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 start_layer, end_layer, eng->num_bound_layers,
                 fcfg.kv_pool_tokens, cfg->max_slots, kv_mib, kv_pool.packed_only() ? 1 : 0,
                 eng->engram_store.any_active() ? "nvme-uring-7ms" : "skipped",
-                eng->tp4_weights.has_cert_int8_head() ? "0ulp-on" : "bf16",
+                eng->tp4_runtime.lmhead_g16_enabled() ? "0ulp-g16" : eng->tp4_weights.has_cert_int8_head() ? "0ulp-on" : "bf16",
                 dspark_head_str,
                 spec_mode_str,
                 eng->spec_k,
@@ -1452,6 +2038,25 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 eng->batch_prefill_enabled ? 1 : 0,
                 eng->pin_cpu_core,
                 static_cast<unsigned long long>(eng->startup_digest));
+            if (tp_policy.nvme_offload && eng->tp4_runtime.is_nvme_offload()) {
+                std::fprintf(stderr,
+                    "[ds41_engine] rank=%u/%u NVMe offload ACTIVE (avg_cap=%u, min_layer_cap=%u, split_rows=%u, dynamic_k=%d, c1_planner_depth=%d, knapsack_k=%d, dead_rows_tau=%.2f+%.2f*pc, dual_regime=%d, packed_short=%d, suffix_replay=%d, tree_v2_m1=%.1fms, base_k=%d, residency_digest=0x%016llx)\n",
+                    cfg->rank, cfg->world_size,
+                    eng->tp2_dynamic_k.avg_resident_cap(),
+                    eng->tp4_runtime.tp2_min_layer_cap(),
+                    eng->tp4_runtime.tp2_split_decode_row_limit(),
+                    eng->tp2_dynamic_k_active ? 1 : 0,
+                    eng->tp2_dynamic_k.c1_planner_depth() ? 1 : 0,
+                    eng->tp2_dynamic_k.knapsack_enabled() ? 1 : 0,
+                    eng->tp2_dynamic_k.dead_rows_cfg().tau,
+                    eng->tp2_dynamic_k.dead_rows_cfg().nvme_slope_boost,
+                    eng->slice.cfg.dual_regime.enabled ? 1 : 0,
+                    eng->slice.cfg.packed_short.enabled ? 1 : 0,
+                    eng->slice.cfg.suffix_replay.enabled ? 1 : 0,
+                    eng->c1_tree_cost_v2.step_ms[1],
+                    eng->spec_k,
+                    static_cast<unsigned long long>(eng->tp4_runtime.tp2_residency_digest_u64()));
+            }
             if (eng->wpr_no_stale_promo || eng->c1_dual_conf_cfg.enabled ||
                 eng->c1_c2t_calib_cfg.enabled || eng->w4_prune_stats) {
                 std::fprintf(stderr,
@@ -1465,6 +2070,16 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     eng->c1_c2t_calib_cfg.enabled ? 1 : 0,
                     eng->c1_c2t_calib_cfg.max_temp,
                     eng->w4_prune_stats ? 1 : 0);
+            }
+            if (eng->c1_opt_tree_cfg.enabled) {
+                std::fprintf(stderr, "[ds41_engine] rank=%u/%u c1_opt_tree=1 (T=0 joint depth + sibling plan)\n",
+                    cfg->rank, cfg->world_size);
+            }
+            if (eng->tp4_runtime.gumbel_1ag_ready() || eng->tp4_runtime.dspark_k7_protect_mask_enabled()) {
+                std::fprintf(stderr, "[ds41_engine] rank=%u/%u dspark_draft gumbel_1ag=%d k7_protect_mask=%d\n",
+                    cfg->rank, cfg->world_size,
+                    eng->tp4_runtime.gumbel_1ag_ready() ? 1 : 0,
+                    eng->tp4_runtime.dspark_k7_protect_mask_enabled() ? 1 : 0);
             }
         } else {
             // No-pack bringup fallback (keeps test_so_gpu_e2e 100% compatible!)
@@ -1506,8 +2121,21 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
 
 void ds41_engine_destroy(ds41_engine_t* engine) {
     if (!engine) return;
+    // Stop and join lazy vision idle-unload watcher FIRST (before any teardown or quarantine return).
+    try {
+        {
+            std::lock_guard<std::mutex> ilk(engine->vision_idle_mu);
+            engine->vision_idle_stop = true;
+        }
+        engine->vision_idle_cv.notify_all();
+        if (engine->vision_idle_thread.joinable()) {
+            engine->vision_idle_thread.join();
+        }
+    } catch (...) {
+    }
     engine->log_w4_prune_stats("shutdown");
     engine->log_c1_spec_stats("shutdown");
+    engine->log_cold_shield_stats();
     // Pass 16B: Best-effort atomic SpecMemory persistence on rank 0; exceptions MUST NEVER
     // escape the C ABI or bypass mandatory worker shutdown and GPU quarantine logic!
     if (engine->startup_complete && engine->cfg.rank == 0 && engine->spec_mem_enabled &&
@@ -1564,6 +2192,12 @@ void ds41_engine_destroy(ds41_engine_t* engine) {
     } catch (...) {
         gpu_quarantined = true;
     }
+    engine->engram_store.attach_tp2_nvme_arbiter(nullptr);
+    if (ExternalEngramStore::global_tp2_nvme_arbiter() == engine->tp4_runtime.tp2_nvme_arbiter()) {
+        ExternalEngramStore::set_global_tp2_nvme_arbiter(nullptr);
+    }
+    // The NVMe proxy thread reports faults into the ring slab, which the cluster frees next.
+    engine->tp4_runtime.release_tp2_ring_borrows(gpu_quarantined);
     try {
         if (!engine->cluster.shutdown_and_close(engine->cfg.rank == 0 && !gpu_quarantined, gpu_quarantined)) {
             gpu_quarantined = true;
@@ -1611,7 +2245,12 @@ void ds41_engine_destroy(ds41_engine_t* engine) {
     }
     try {
         engine->reqs.clear();
+        engine->vision_jobs.clear();
         engine->vision_encoder.release();
+        if (const auto* vhooks = ::ds41::vision_offload::get_engine_hooks();
+            vhooks && vhooks->detach_owner) {
+            vhooks->detach_owner(engine);
+        }
         engine->worker_vis_slab.reset();
         engine->worker_vis_rx_comp.reset();
         engine->tp4_weights.release();
@@ -1626,14 +2265,20 @@ ds41_status_t ds41_engine_info(const ds41_engine_t* engine, ds41_engine_info_t* 
     if (!engine || !out_info) return DS41_ERR_INVALID_ARG;
     std::memset(out_info, 0, sizeof(*out_info));
     out_info->abi_version = DS41_ABI_VERSION;
+    // Lazy first: the idle thread may be unloading that encoder just now, and this function has no lock.
+    const bool vis_ready_or_lazy = engine->vision_offload_lazy || engine->vision_encoder.is_ready();
     const bool vis_cap = engine->vision_enabled &&
-                         (!engine->use_tp4_runtime || engine->cfg.rank != 0 || engine->vision_encoder.is_ready());
+                         (!engine->use_tp4_runtime ||
+                          (engine->cfg.rank != 0 && !engine->vision_tp_enabled) ||
+                          vis_ready_or_lazy);
     out_info->capabilities = DS41_CAP_LOSSLESS_0ULP | DS41_CAP_REUSE_EXACT |
                              DS41_CAP_DSPARK_NATIVE | DS41_CAP_SKELETON_SAM |
                              DS41_CAP_CONF_ROW_ALLOC | DS41_CAP_SHORT_PF_INTERLV |
                              DS41_CAP_ENGRAM_DRAFT_PF | DS41_CAP_WEIGHTLESS_GLP |
+                             DS41_CAP_PER_REQ_GLP | DS41_CAP_REQ_FLAG_GRAMMAR |
                              (engine->use_tp4_runtime ? DS41_CAP_GRAMMAR_MASK : 0ULL) |
-                             (vis_cap ? DS41_CAP_VISION_PACK_1214 : 0ULL);
+                             (vis_cap ? DS41_CAP_VISION_PACK_1214 : 0ULL) |
+                             (vis_cap && engine->vision_async_enabled && engine->cfg.rank == 0 ? DS41_CAP_VISION_ASYNC : 0ULL);
     out_info->startup_digest = engine->startup_digest;
     out_info->cache_namespace_id = engine->cache_namespace_id;
     out_info->max_model_len = engine->cfg.max_model_len ? engine->cfg.max_model_len : ds41::kMaxCtx;
@@ -1652,11 +2297,57 @@ ds41_status_t ds41_engine_info(const ds41_engine_t* engine, ds41_engine_info_t* 
                : DS41_GLP_HOOK_POST_LAYER_RESIDUAL);
     out_info->vision_active = vis_cap ? 1u : 0u;
     out_info->vision_weights_zero_copy =
-        (vis_cap && engine->use_tp4_runtime && engine->cfg.rank == 0 && engine->vision_encoder.weights().zero_copy)
+        (vis_cap && engine->use_tp4_runtime && !engine->vision_offload_lazy &&
+         (engine->cfg.rank == 0 || engine->vision_tp_enabled || engine->vision_dp_enabled) &&
+         engine->vision_encoder.weights().zero_copy)
             ? 1u
             : 0u;
     std::snprintf(out_info->engine_name, sizeof(out_info->engine_name), "%s", engine->engine_name.c_str());
     return DS41_OK;
+}
+
+// DS41_REQ_FLAG_GRAMMAR: ds41_engine_set_request_grammar() comes right after this submit.
+static bool grammar_follows(const ds41_submit_opts_t* opts) noexcept {
+    return opts != nullptr && (opts->flags & static_cast<uint8_t>(DS41_REQ_FLAG_GRAMMAR)) != 0u;
+}
+
+// Sampling settings and lengths that this engine can serve.
+static bool request_in_bounds(const ds41_engine_t* engine, const ds41_req_params_t* params, size_t prompt_len, bool log) {
+    // Step 0 Fix A: Enforce exact TP4 lossless sampling contract (fail-closed on unsupported top_p/top_k at T>0)
+    const char* sample_err = nullptr;
+    if (!ds41::validate_tp4_sampling_contract(params->temperature, params->top_p, params->top_k, &sample_err)) {
+        if (log) std::fprintf(stderr,
+            "[ds41_engine] submit rejected req=%llu: %s (temp=%.4f top_p=%.4f top_k=%d)\n",
+            static_cast<unsigned long long>(params->request_id),
+            sample_err ? sample_err : "invalid sampling params",
+            params->temperature, params->top_p, params->top_k);
+        return false;
+    }
+    if (params->max_tokens <= 0) {
+        if (log) std::fprintf(stderr,
+            "[ds41_engine] submit rejected req=%llu: max_tokens=%d must be > 0\n",
+            static_cast<unsigned long long>(params->request_id), params->max_tokens);
+        return false;
+    }
+
+    const uint64_t max_model_len = engine->cfg.max_model_len
+        ? static_cast<uint64_t>(engine->cfg.max_model_len)
+        : static_cast<uint64_t>(ds41::kMaxCtx);
+    // Empty TP4 prompts acquire a BOS token below.
+    const uint64_t req_prompt = (engine->use_tp4_runtime && !prompt_len) ? 1u : prompt_len;
+    const uint64_t req_max_tok = static_cast<uint64_t>(params->max_tokens);
+    if (req_prompt > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) ||
+        req_prompt >= max_model_len ||
+        req_max_tok > (max_model_len - req_prompt)) {
+        if (log) std::fprintf(stderr,
+            "[ds41_engine] submit rejected req=%llu: prompt_len=%llu + max_tokens=%llu exceeds max_model_len=%llu\n",
+            static_cast<unsigned long long>(params->request_id),
+            static_cast<unsigned long long>(req_prompt),
+            static_cast<unsigned long long>(req_max_tok),
+            static_cast<unsigned long long>(max_model_len));
+        return false;
+    }
+    return true;
 }
 
 static ds41_status_t ds41_engine_submit_internal(
@@ -1681,6 +2372,20 @@ static ds41_status_t ds41_engine_submit_internal(
             if (opts->reserved[i] != 0u) return DS41_ERR_INVALID_ARG;
         }
     }
+    const bool engine_glp_active =
+        engine->glp_file.enabled && !engine->glp_file.is_noop() && engine->glp_steered_layers > 0u;
+    const ds41::dual_glp::ResolvedRequestGlp req_glp = ds41::dual_glp::resolve_request_glp(
+        opts ? opts->flags : 0u, engine->glp_file.enabled, engine_glp_active, engine->cache_namespace_id);
+    if (!req_glp.valid) {
+        std::fprintf(stderr,
+            "[ds41_engine] submit rejected req=%llu: invalid per-request GLP flags=0x%02x (engine glp_enabled=%d)\n",
+            static_cast<unsigned long long>(params->request_id),
+            opts ? static_cast<unsigned>(opts->flags) : 0u,
+            engine->glp_file.enabled ? 1 : 0);
+        return DS41_ERR_INVALID_ARG;
+    }
+    const bool req_glp_active = req_glp.glp_active;
+    const uint64_t req_ns_id = req_glp.cache_namespace_id;
     if (has_vision && (!prompt_tokens || !images || prompt_len == 0u)) {
         return DS41_ERR_INVALID_ARG;
     }
@@ -1689,51 +2394,21 @@ static ds41_status_t ds41_engine_submit_internal(
         return DS41_ERR_INVALID_ARG;
     }
     if (has_vision) {
-        if (!engine->vision_enabled || (engine->use_tp4_runtime && !engine->vision_encoder.is_ready())) {
+        if (!engine->vision_enabled || // no lock yet, so the flag before the encoder (see ds41_engine_info)
+            (engine->use_tp4_runtime && !engine->vision_offload_lazy && !engine->vision_encoder.is_ready())) {
             std::fprintf(stderr, "[ds41_engine] submit_vl rejected req=%llu: vision is disabled or not ready (start with --vision)\n",
                          static_cast<unsigned long long>(params->request_id));
             return DS41_ERR_INVALID_ARG;
         }
     }
 
-    // Step 0 Fix A: Enforce exact TP4 lossless sampling contract (fail-closed on unsupported top_p/top_k at T>0)
-    const char* sample_err = nullptr;
-    if (!ds41::validate_tp4_sampling_contract(params->temperature, params->top_p, params->top_k, &sample_err)) {
-        std::fprintf(stderr,
-            "[ds41_engine] submit rejected req=%llu: %s (temp=%.4f top_p=%.4f top_k=%d)\n",
-            static_cast<unsigned long long>(params->request_id),
-            sample_err ? sample_err : "invalid sampling params",
-            params->temperature, params->top_p, params->top_k);
-        return DS41_ERR_INVALID_ARG;
-    }
-    if (params->max_tokens <= 0) {
-        std::fprintf(stderr,
-            "[ds41_engine] submit rejected req=%llu: max_tokens=%d must be > 0\n",
-            static_cast<unsigned long long>(params->request_id), params->max_tokens);
-        return DS41_ERR_INVALID_ARG;
-    }
-
-    const uint64_t max_model_len = engine->cfg.max_model_len
-        ? static_cast<uint64_t>(engine->cfg.max_model_len)
-        : static_cast<uint64_t>(ds41::kMaxCtx);
+    if (!request_in_bounds(engine, params, prompt_len, /*log=*/true)) return DS41_ERR_INVALID_ARG;
     const uint64_t kv_pool_tokens = (engine->use_tp4_runtime && engine->tp4_runtime.is_initialized())
         ? static_cast<uint64_t>(engine->tp4_runtime.kv_pool().kv_pool_tokens())
         : (engine->cfg.kv_pool_tokens ? static_cast<uint64_t>(engine->cfg.kv_pool_tokens) : 524288ULL);
     // Empty TP4 prompts acquire a BOS token below.
     const uint64_t req_prompt = (engine->use_tp4_runtime && !prompt_len) ? 1u : prompt_len;
     const uint64_t req_max_tok = static_cast<uint64_t>(params->max_tokens);
-
-    if (req_prompt > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) ||
-        req_prompt >= max_model_len ||
-        req_max_tok > (max_model_len - req_prompt)) {
-        std::fprintf(stderr,
-            "[ds41_engine] submit rejected req=%llu: prompt_len=%llu + max_tokens=%llu exceeds max_model_len=%llu\n",
-            static_cast<unsigned long long>(params->request_id),
-            static_cast<unsigned long long>(req_prompt),
-            static_cast<unsigned long long>(req_max_tok),
-            static_cast<unsigned long long>(max_model_len));
-        return DS41_ERR_INVALID_ARG;
-    }
 
     try {
         std::vector<uint32_t> vis_positions;
@@ -1821,6 +2496,18 @@ static ds41_status_t ds41_engine_submit_internal(
                 }
             }
             if (!have_data) return DS41_ERR_IMAGE_DATA;
+            // DS41_VISION_ASYNC: the encoder workspace holds a half-encoded image that this one would overwrite.
+            if (engine->vision_encoder.open_job() != 0u) {
+                for (size_t i = 0u; i < num_images; ++i) {
+                    const auto& im = images[i];
+                    if (image_needed(i, start) && im.patches_f32 && (!im.features_bf16 || (im.flags & DS41_IMAGE_FLAG_VERIFY))) {
+                        std::fprintf(stderr, "[ds41_engine] submit_vl rejected req=%llu: image[%zu] needs the encoder, which "
+                                     "is busy with vision job %llu\n", static_cast<unsigned long long>(params->request_id), i,
+                                     static_cast<unsigned long long>(engine->vision_encoder.open_job()));
+                        return DS41_ERR_ADMISSION;
+                    }
+                }
+            }
             const size_t vis_slab_bytes = needed_vis_bytes(start);
             if (vis_slab_bytes == 0u || !engine->use_tp4_runtime) return DS41_OK;
             uint64_t outstanding_vis_bytes = 0ULL;
@@ -1842,8 +2529,29 @@ static ds41_status_t ds41_engine_submit_internal(
                 const uint64_t floor_mib = ds41::resolve_min_free_ram_mib(engine->cfg.min_free_ram_mib);
                 // Budget GPU slab + 2x host staging + TCP sync buffer + 64 MiB headroom
                 const size_t total_staging_bytes = vis_slab_bytes * 4u;
-                const size_t need_mib = (total_staging_bytes + 1048575u) / 1048576u + 64u;
+                size_t need_mib = (total_staging_bytes + 1048575u) / 1048576u + 64u;
+                if (engine->vision_offload_lazy) {
+                    bool needs_encode = false;
+                    ds41::vision::VisionGrid1214 max_enc_grid{};
+                    uint64_t max_enc_patches = 0u;
+                    for (size_t i = 0u; i < num_images; ++i) {
+                        const auto& im = images[i];
+                        const bool verify = im.features_bf16 && im.patches_f32 && (im.flags & DS41_IMAGE_FLAG_VERIFY);
+                        if (image_needed(i, start) && (!im.features_bf16 || verify)) {
+                            needs_encode = true;
+                            const ds41::vision::VisionGrid1214 g{im.n_vit_h, im.n_vit_w};
+                            if (g.valid() && g.num_patches() > max_enc_patches) {
+                                max_enc_patches = g.num_patches();
+                                max_enc_grid = g;
+                            }
+                        }
+                    }
+                    if (needs_encode) {
+                        need_mib += vision_encoder_need_mib(engine, max_enc_grid);
+                    }
+                }
                 if (avail_mib < floor_mib + need_mib) {
+                    engine->vision_refused_need_mib = floor_mib + need_mib;
                     std::fprintf(stderr,
                         "[ds41_engine] submit_vl rejected req=%llu: MemAvailable=%zu MiB < floor(%llu)+need(%zu) MiB\n",
                         static_cast<unsigned long long>(params->request_id),
@@ -1860,7 +2568,8 @@ static ds41_status_t ds41_engine_submit_internal(
         // in memory. Salted namespaces never restore unsalted persistent NVMe records.
         if (engine->nvme_kv && !has_vision && prompt_len > 0 &&
             req_salt_id == 0ULL &&
-            !nvme_kv_maybe_restore_locked(engine, prompt_tokens, prompt_len, req_prompt, req_max_tok, kv_pool_tokens)) {
+            !nvme_kv_maybe_restore_locked(
+                engine, prompt_tokens, prompt_len, req_ns_id, req_glp_active, req_prompt, req_max_tok, kv_pool_tokens)) {
             if (engine->cluster.is_active()) abort_cluster_fatal_locked(engine);
             return DS41_ERR_INTERNAL;
         }
@@ -1869,7 +2578,8 @@ static ds41_status_t ds41_engine_submit_internal(
         // DS41_PREFIX_XMODAL: text and image prompts may reuse each other's prefix, up to the first
         // differing image or vision-chunk boundary (include/ds41_prefix_image.hpp reuse_cap).
         const bool vis_class_matters =
-            engine->use_tp4_runtime && engine->vision_enabled && engine->tp4_runtime.vision_chunk_changes_dispatch();
+            engine->use_tp4_runtime && engine->vision_enabled &&
+            engine->tp4_runtime.vision_chunk_changes_dispatch_for_glp(req_glp_active);
         const int32_t cold_chunk = ds41::prefix_resume::long_lane_chunk(engine->max_prefill_chunk);
         ds41::prefix_image::ReuseCap image_cap{};  // strictest cap met by the search, for the log
         int32_t image_cap_lcp = 0;
@@ -1892,11 +2602,11 @@ static ds41_status_t ds41_engine_submit_internal(
         if (prefix_ok && engine->use_tp4_runtime && engine->prefix_park_enabled && prompt_len > 0 &&
             prompt_len <= static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
             const ds41::prefix_resume::DispatchThresholds gate_disp =
-                prefix_dispatch_thresholds(engine);
+                prefix_dispatch_thresholds(engine, req_glp_active);
             ds41::ParkedSlotPrefixManager::MatchResult gated{};
             ds41::prefix_resume::CkptGate gated_reason = ds41::prefix_resume::CkptGate::kAllow;
             park_match = engine->parked_mgr.find_longest_match_if_in_namespace(
-                prompt_tokens, prompt_len, engine->cache_namespace_id, req_salt_id,
+                prompt_tokens, prompt_len, req_ns_id, req_salt_id,
                 [&](const ds41::ParkedSlotPrefixManager::MatchResult& m) {
                     const auto cap = image_reuse_cap(m.slot_id, m.hit_len);
                     if (cap.cap < m.hit_len) {
@@ -1913,7 +2623,7 @@ static ds41_status_t ds41_engine_submit_internal(
                             : ds41::prefix_resume::Provenance{};
                     const auto g = ds41::prefix_image::checkpoint_gate(
                         m.ckpt_id, m.hit_len, static_cast<int32_t>(prompt_len), engine->max_prefill_chunk,
-                        prov, gate_disp, img_marks);
+                        prov, gate_disp, img_marks, engine->prefix_micro_cont_enabled);
                     if (g.allowed()) {
                         park_gate = g;
                         return true;
@@ -1940,6 +2650,19 @@ static ds41_status_t ds41_engine_submit_internal(
             }
         }
 
+        // DS41_PREFIX_PASS_COST: a cached part that saves rows but costs another pass over the experts is left alone.
+        const bool internal = ds41::prefix_split::is_internal(params->request_id);
+        const auto passes = prompt_len > 0 && !has_vision && img_marks.empty()
+            ? ds41::reuse_cost::for_request(expert_passes_locked(engine), grammar_follows(opts))
+            : ds41::reuse_cost::Passes{};
+        const auto pays = [&](const char* what, int32_t start, int32_t first_chunk, int64_t margin = ds41::reuse_cost::kMargin) {
+            return reuse_pays(params->request_id, static_cast<int32_t>(prompt_len), what, start, first_chunk, passes, margin);
+        };
+        if (park_match.found && !park_match.exact_full_prompt && !park_gate.micro &&
+            !pays("checkpoint", park_match.hit_len, park_gate.first_chunk, /*margin=*/0)) {
+            park_match = ds41::ParkedSlotPrefixManager::MatchResult{};
+        }
+
         // DS41_PREFIX_RESUME: if the prompt diverges from a parked slot before its checkpoints,
         // plan an exact cone resume into a FRESH slot that shares the donor's compressed pages
         // (rank 0 decides; the plan travels inside CMD_ADOPT_PARKED). The donor stays parked, so
@@ -1956,9 +2679,9 @@ static ds41_status_t ds41_engine_submit_internal(
             namespace pr = ds41::prefix_resume;
             const auto cands = engine->parked_mgr.lcp_candidates_in_namespace(
                 prompt_tokens, prompt_len, pr::kEncoderCone + pr::kGranule,
-                engine->cache_namespace_id, req_salt_id);
+                req_ns_id, req_salt_id);
             uint64_t best_lru = 0u;
-            const pr::DispatchThresholds disp = prefix_dispatch_thresholds(engine);
+            const pr::DispatchThresholds disp = prefix_dispatch_thresholds(engine, req_glp_active);
             for (const auto& c : cands) {
                 if (c.slot_id < 0 || static_cast<size_t>(c.slot_id) >= engine->slot_resume_prov.size()) continue;
                 pr::Inputs in{};
@@ -1996,7 +2719,83 @@ static ds41_status_t ds41_engine_submit_internal(
                 }
             }
 #endif
+            if (resume_plan.found && !pays("resume", resume_plan.replay_start, resume_plan.first_chunk)) {
+                resume_plan = pr::Plan{};
+                resume_donor = -1;
+                resume_unsafe = false;
+            }
             if (resume_plan.found) park_match = ds41::ParkedSlotPrefixManager::MatchResult{};
+        }
+        // DS41_L20_CKPT: a prompt that leaves a cached one shortly before its end. From here on the plan
+        // is an ordinary resume: same child slot, donor pin, KV budget and vote. If it is given up, the
+        // replay plan it displaced is next.
+        ds41::prefix_resume::ResumeFallbacks resume_fallbacks;
+        if (prefix_ok && img_marks.empty() && engine->l20_ckpt_enabled && prompt_len > 0 &&
+            prompt_len <= static_cast<size_t>(std::numeric_limits<int32_t>::max()) &&
+            !(park_match.found && park_match.exact_full_prompt)) {
+            const int32_t P = static_cast<int32_t>(prompt_len);
+            int32_t donor = -1;
+            const auto p = plan_l20_resume_locked(
+                engine, prompt_tokens, prompt_len, req_ns_id, req_glp_active, req_salt_id,
+                resume_plan.found ? resume_plan.replay_rows() : (park_match.found ? P - park_match.hit_len : P), &donor);
+            if (p.found) {
+                resume_fallbacks.displace({resume_plan, resume_donor, resume_unsafe});
+                resume_plan = p;
+                resume_donor = donor;
+                resume_unsafe = false;
+                park_match = ds41::ParkedSlotPrefixManager::MatchResult{};
+            }
+        }
+        // DS41_PREFIX_INFLIGHT_SHARE: running requests are donors too (choose_live_donor). One that
+        // already holds the shared prefix is resumed from right below, like a parked slot. One that
+        // still prefills it makes this request wait: it is admitted with a slot and a full cold KV
+        // budget, but resolve_inflight_holds_locked keeps it out of the prefill queue. Either choice
+        // first displaces the parked plan and gives it back if it cannot be admitted.
+        ds41::prefix_resume::InflightChoice inflight{};
+        if (prefix_ok && prefix_inflight_active(engine) && !engine->reqs.empty() && prompt_len > 0 &&
+            prompt_len <= static_cast<size_t>(std::numeric_limits<int32_t>::max()) &&
+            !(park_match.found && park_match.exact_full_prompt)) {
+            namespace pr = ds41::prefix_resume;
+            pr::InflightRequest rq{};
+            rq.prompt = prompt_tokens;
+            rq.prompt_len = static_cast<int32_t>(prompt_len);
+            rq.namespace_id = req_ns_id;
+            rq.salt_id = req_salt_id;
+            rq.level = engine->prefix_resume_level;
+            rq.chunk = engine->max_prefill_chunk;
+            rq.disp = prefix_dispatch_thresholds(engine, req_glp_active);
+            rq.parked_tokens = resume_plan.found ? resume_plan.keep_len : (park_match.found ? park_match.hit_len : 0);
+            rq.parked_start = resume_plan.found ? resume_plan.replay_start : (park_match.found ? park_match.hit_len : 0);
+            inflight = pr::choose_live_donor(rq, live_prefix_donors_locked(engine, internal),
+                [&](const pr::LiveDonor& d, int32_t common) { return image_reuse_cap(d.slot_id, common).cap; });
+            if (inflight.action == pr::InflightAction::kAttach &&
+                !donor_history_matches_locked(engine, inflight.slot_id, prompt_tokens, inflight.plan.keep_len)) {
+                inflight = pr::InflightChoice{};
+            }
+            if (inflight.action != pr::InflightAction::kNone &&
+                !pays("running prefix", inflight.plan.replay_start, inflight.plan.first_chunk)) {
+                inflight = pr::InflightChoice{};
+            }
+        }
+        // DS41_PREFIX_SPLIT: an internal request prefills a beginning of this prompt. Its checkpoint is better than any
+        // replay, so this request waits for it. No image: short continuations are for text.
+        if (engine->prefix_split_enabled && !has_vision && prompt_len > 0 && !internal &&
+            !(park_match.found && park_match.exact_full_prompt)) {
+            const int32_t P = static_cast<int32_t>(prompt_len);
+            const auto leaders = split_leaders_locked(engine, req_ns_id, req_salt_id);
+            const int best = ds41::prefix_split::pick_leader(
+                leaders, prompt_tokens, P, resume_plan.found ? resume_plan.replay_start : (park_match.found ? park_match.hit_len : 0),
+                ds41::prefix_split::kCheckpointMinTokens, split_short_only_locked(engine, grammar_follows(opts)));
+            if (best >= 0) inflight = split_hold_choice(leaders[static_cast<size_t>(best)]);
+        }
+        bool resume_live = inflight.action == ds41::prefix_resume::InflightAction::kAttach;
+        bool inflight_hold = inflight.action == ds41::prefix_resume::InflightAction::kHold;
+        if (resume_live || inflight_hold) {
+            resume_fallbacks.displace({resume_plan, resume_donor, resume_unsafe});
+            resume_plan = resume_live ? inflight.plan : ds41::prefix_resume::Plan{};
+            resume_donor = resume_live ? inflight.slot_id : -1;
+            resume_unsafe = false;
+            park_match = ds41::ParkedSlotPrefixManager::MatchResult{};
         }
         // A7: Ensure any deferred prompt-end async checkpoint is finalized before reading slot_checkpoints.
         if (!flush_pending_async_checkpoint_locked(engine)) return DS41_ERR_INTERNAL;
@@ -2030,11 +2829,17 @@ static ds41_status_t ds41_engine_submit_internal(
         };
         compute_share_plan();
         drop_unsafe_consuming();
-        // Drop the resume and restore the checkpoint match (if its slot is still parked); the
-        // restored match is served by a share when possible, else by a safe consuming adoption.
+        // Drop the resume. A live donor, a hold or a Layer-20 plan gives way to the parked resume plan it
+        // displaced, if that donor is still parked. Otherwise restore the checkpoint match (if its slot is
+        // still parked); it is served by a share when possible, else by a safe consuming adoption.
         auto abandon_resume = [&]() {
-            resume_plan = ds41::prefix_resume::Plan{};
-            resume_donor = -1;
+            resume_live = false;
+            inflight_hold = false;
+            const auto next = resume_fallbacks.take([&](int32_t s) { return engine->parked_mgr.is_parked(s); });
+            resume_plan = next.plan;
+            resume_donor = next.donor;
+            resume_unsafe = next.unsafe;
+            if (resume_plan.found) return;
             park_match = (park_match_ckpt.found && engine->parked_mgr.is_parked(park_match_ckpt.slot_id))
                 ? park_match_ckpt : ds41::ParkedSlotPrefixManager::MatchResult{};
             compute_share_plan();
@@ -2092,6 +2897,12 @@ static ds41_status_t ds41_engine_submit_internal(
         // eviction (budget, VMM, OR slot-pressure) re-evaluates `other_parked_kv()`, `budget.fits()`,
         // and donor eligibility, and every fallback transition recomputes the donor pin cleanly.
         auto current_keep_slot = [&]() -> int32_t {
+            // A live donor is not in the parked pool, and a hold has none yet: neither may cost the
+            // parked slot that abandon_resume() falls back to.
+            if (resume_live || inflight_hold) {
+                if (resume_fallbacks.donor() >= 0) return resume_fallbacks.donor();
+                return park_match_ckpt.found ? park_match_ckpt.slot_id : -1;
+            }
             if (resume_plan.found) return resume_donor;
             if (park_match.found) return park_match.slot_id;
             return -1;
@@ -2105,7 +2916,7 @@ static ds41_status_t ds41_engine_submit_internal(
                 if (!budget.fits(pool, kv_pool_tokens, other_parked_kv())) {
                     const int32_t victim = engine->parked_mgr.select_lru_evict_slot(keep);
                     if (victim < 0) {
-                        if (resume_plan.found) {
+                        if (resume_plan.found || inflight_hold) {
                             abandon_resume();
                             budget = make_budget();
                             continue;
@@ -2135,7 +2946,7 @@ static ds41_status_t ds41_engine_submit_internal(
                             // Re-enter outer loop so logical budget.fits() is ALWAYS re-verified!
                             continue;
                         }
-                        if (resume_plan.found) {
+                        if (resume_plan.found || inflight_hold) {
                             abandon_resume();
                             budget = make_budget();
                             continue;
@@ -2168,7 +2979,7 @@ static ds41_status_t ds41_engine_submit_internal(
                         if (!evict_parked_slot_lockstep_locked(engine, victim)) return DS41_ERR_INTERNAL;
                         continue;
                     }
-                    if (resume_plan.found) {
+                    if (resume_plan.found || inflight_hold) {
                         abandon_resume();
                         budget = make_budget();
                         continue;
@@ -2220,7 +3031,8 @@ static ds41_status_t ds41_engine_submit_internal(
             }
             void release() noexcept { slot = -1; }
         } resume_child_guard{engine, -1};
-        if (resume_plan.found) {
+        // Runs again only for the replay plan behind a Layer-20 plan that was voted down.
+        while (resume_plan.found && !resumed_parked) {
             const int32_t child = alloc_slot_locked(engine);
             bool committed = false;
             if (child >= 0) {
@@ -2249,12 +3061,23 @@ static ds41_status_t ds41_engine_submit_internal(
 #endif
                 std::fprintf(stderr,
                     "[ds41_engine] prefix_resume req=%llu slot=%d donor=%d level=%d P=%d lcp=%d keep=%d "
-                    "replay_from=%d rows=%d first_chunk=%d\n",
+                    "replay_from=%d rows=%d first_chunk=%d live=%d\n",
                     static_cast<unsigned long long>(params->request_id), child, resume_donor, resume_plan.level,
                     resume_plan.prompt_len, resume_plan.lcp, resume_plan.keep_len, resume_plan.replay_start,
-                    resume_plan.replay_rows(), resume_plan.first_chunk);
+                    resume_plan.replay_rows(), resume_plan.first_chunk, resume_live ? 1 : 0);
             } else {
-                // Fallback through the unified state machine (share -> consuming adoption -> cold).
+                // Fallback through the unified state machine (share -> consuming adoption -> cold), after
+                // a Layer-20 plan through the replay it displaced. Otherwise one resume is tried per
+                // submit: a voted-down live donor (which is not asked again) must not bring the displaced
+                // parked plan back, only its checkpoint match.
+                if (resume_live) {
+                    const auto donor = engine->reqs.find(inflight.request_id);
+                    if (donor != engine->reqs.end() && donor->second.admit_serial == inflight.serial) {
+                        donor->second.live_donor_refused = true;
+                    }
+                    resume_live = false;
+                }
+                resume_fallbacks.voted_down(resume_plan);
                 abandon_resume();
                 const ds41_status_t bst = ensure_admission_budget();
                 if (bst != DS41_OK) return bst;
@@ -2381,9 +3204,9 @@ static ds41_status_t ds41_engine_submit_internal(
         };
         resume_child_guard.release(); // slot_guard owns the resumed child from here on
         // Arm slot_guard BEFORE nvme_kv_note_hit_locked (which may allocate) so host OOM cannot orphan slot_id!
-        if (engine->nvme_kv && adopted_parked && req_salt_id == 0ULL) {
+        if (engine->nvme_kv && adopted_parked && !resume_live && req_salt_id == 0ULL) {
             try {
-                nvme_kv_note_hit_locked(engine, resumed_parked ? resume_donor : park_match.slot_id);
+                nvme_kv_note_hit_locked(engine, resumed_parked ? resume_donor : park_match.slot_id, req_ns_id);
             } catch (...) {
                 // Telemetry touch must never abort or leak an already-adopted slot.
             }
@@ -2413,9 +3236,10 @@ static ds41_status_t ds41_engine_submit_internal(
                 }
                 cudaStream_t vs = engine->tp4_runtime.stream();
                 const bool async_vis_admit = ds41::vision_roce::effective_local_vision_staging(
-                    ds41::vision_roce::env_vision_roce_bcast(),
+                    ds41::vision_roce::env_vision_local_staging(static_cast<int>(engine->cfg.world_size)),
                     engine->cluster.is_active(),
-                    engine->cluster.vision_roce_bcast_active());
+                    engine->cluster.vision_roce_bcast_active(),
+                    engine->cluster.sparknet_ring4());
                 const size_t row_elems = static_cast<size_t>(ds41::kHiddenSize);
                 // Stage ALL host buffers participating in asynchronous GPU DMA (H2D cached features,
                 // H2D FP32 patches, and D2H output/verify features) in engine-owned allocations
@@ -2436,12 +3260,31 @@ static ds41_status_t ds41_engine_submit_internal(
                     std::unique_ptr<uint16_t[]> cached_bf16;
                     std::unique_ptr<float[]> patches_f32;
                 };
+                // DS41_VISION_DP: rank k % world encodes image k of `dp_images`. Rank 0 encodes its own
+                // images in the loop below and collects the others after it.
+                auto log_vis_verify = [&](size_t i, bool same) {
+                    std::fprintf(stderr, "[ds41_engine] vision_feature_verify req=%llu image=%zu rows=%u %s\n",
+                                 static_cast<unsigned long long>(params->request_id), i, images[i].span_len,
+                                 same ? "match" : "MISMATCH");
+                };
+                std::vector<size_t> dp_images;
+                if (engine->vision_dp_enabled && engine->cluster.is_active()) {
+                    for (size_t i = 0u; i < num_images; ++i) {
+                        const auto& im = images[i];
+                        const bool verify = im.patches_f32 && (im.flags & DS41_IMAGE_FLAG_VERIFY);
+                        if (image_needed(i, start) && (!im.features_bf16 || verify)) dp_images.push_back(i);
+                    }
+                }
+                const ds41::vision_dp::Plan dp_plan{engine->cfg.world_size, static_cast<uint32_t>(dp_images.size())};
+                std::vector<uint8_t> dp_remote(num_images, 0u);
+                std::vector<__nv_bfloat16*> dp_dst(num_images, nullptr);
+                for (uint32_t k = 0u; k < dp_plan.count; ++k) dp_remote[dp_images[k]] = dp_plan.owner(k) != 0u;
                 std::vector<VisH2dStage> h2d_stages(num_images);
                 std::vector<VisD2hJob> d2h_jobs;
                 std::vector<size_t> d2h_slot_for_image(num_images, static_cast<size_t>(-1));
                 d2h_jobs.reserve(num_images);
                 for (size_t i = 0u; i < num_images; ++i) {
-                    if (!image_needed(i, start)) continue;
+                    if (!image_needed(i, start) || dp_remote[i]) continue;
                     const auto& im = images[i];
                     const size_t nbytes = static_cast<size_t>(im.span_len) * row_elems * sizeof(uint16_t);
                     const bool verify = im.features_bf16 && im.patches_f32 && (im.flags & DS41_IMAGE_FLAG_VERIFY);
@@ -2478,8 +3321,10 @@ static ds41_status_t ds41_engine_submit_internal(
                         d2h_jobs.push_back(std::move(dj));
                     }
                 }
+                VisionOffloadPinGuard vis_offload_pin;
                 auto quarantine_vis_sync_loss = [&]() noexcept {
                     vis_sync_lost = true;
+                    vis_offload_pin.disarm_for_quarantine();
                     engine->fatal_faulted = true;
                     engine->terminal_fault = true;
                     engine->tp4_runtime.mark_teardown_quarantined();
@@ -2507,7 +3352,18 @@ static ds41_status_t ds41_engine_submit_internal(
                         }
                     }
                 } vs_guard{vs, false, &quarantine_vis_sync_loss};
+                // Set while workers still owe features. Leaving then must close the control sockets before any
+                // rollback command goes out, also when an exception unwinds.
+                struct VisDpPending {
+                    ClusterMesh* mesh = nullptr;
+                    void abort() noexcept {
+                        if (mesh) mesh->abort_after_vision_fault();
+                        mesh = nullptr;
+                    }
+                    ~VisDpPending() noexcept { abort(); }
+                } dp_pending;
                 auto sync_vis_before_fail = [&](ds41_status_t st) noexcept -> ds41_status_t {
+                    dp_pending.abort();
                     if (vs_guard.armed) {
                         vs_guard.armed = false;
                         if (cudaStreamSynchronize(vs) != cudaSuccess) {
@@ -2517,6 +3373,25 @@ static ds41_status_t ds41_engine_submit_internal(
                     }
                     return fail_with_rollback(st);
                 };
+                const auto dp_t0 = std::chrono::steady_clock::now();
+                std::vector<ds41::vision_dp::WireVisionEncodeHeader> dp_batch;
+                if (dp_plan.active()) {
+                    for (const size_t i : dp_images) {
+                        dp_batch.push_back(ds41::vision_dp::make_header(
+                            images[i].n_vit_h, images[i].n_vit_w, engine->alloc_vision_chunk_seq()));
+                    }
+                    dp_pending.mesh = &engine->cluster;
+                    if (!engine->cluster.scatter_vision_dp(dp_batch, [&](uint32_t k) -> const void* {
+                            auto& host = engine->rank0_vis_patch_bf16_host;
+                            const float* src = images[dp_images[k]].patches_f32;
+                            host.resize(dp_batch[k].patch_bytes / sizeof(uint16_t));
+                            for (size_t pi = 0u; pi < host.size(); ++pi) host[pi] = ds41::vision::cpu_ref::f32_to_bf16_rn(src[pi]);
+                            return host.data();
+                        })) {
+                        std::fprintf(stderr, "[ds41_engine] submit_vl data-parallel patch scatter failed\n");
+                        return sync_vis_before_fail(DS41_ERR_INTERNAL);
+                    }
+                }
                 size_t row_off = 0u;
                 for (size_t i = 0u; i < num_images; ++i) {
                     if (!image_needed(i, start)) continue;
@@ -2524,6 +3399,10 @@ static ds41_status_t ds41_engine_submit_internal(
                     auto* dst = static_cast<__nv_bfloat16*>(vis_slab.ptr) + row_off * row_elems;
                     const size_t nbytes = static_cast<size_t>(im.span_len) * row_elems * sizeof(uint16_t);
                     row_off += im.span_len;
+                    if (dp_remote[i]) {
+                        dp_dst[i] = dst;
+                        continue;
+                    }
                     const bool verify = im.features_bf16 && im.patches_f32 && (im.flags & DS41_IMAGE_FLAG_VERIFY);
                     if (im.features_bf16 && !verify) {
                         if (async_vis_admit) vs_guard.armed = true;
@@ -2544,12 +3423,113 @@ static ds41_status_t ds41_engine_submit_internal(
                     vs_guard.armed = true;
                     const float* staged_patches = h2d_stages[i].patches_f32
                         ? h2d_stages[i].patches_f32.get() : im.patches_f32;
-                    if (!engine->vision_encoder.encode_span_from_host_patches(
-                            staged_patches, grid, dst, vs, ds41::vision::VisionConfig1214{}, &enc_err)) {
-                        std::fprintf(stderr, "[ds41_engine] submit_vl encode image[%zu] failed: %s\n", i, enc_err.c_str());
-                        const ds41_status_t vst = engine->vision_encoder.last_alloc_oom()
-                            ? DS41_ERR_OOM_FLOOR : DS41_ERR_INTERNAL;
-                        return sync_vis_before_fail(vst);
+                    if (engine->vision_tp_enabled) {
+                        // The bound weights are this rank's TP4 slice, so there is no single-rank fallback.
+                        if (!engine->cluster.is_active()) {
+                            std::fprintf(stderr,
+                                "[ds41_engine] submit_vl TP4 encode image[%zu] failed: cluster is not connected\n", i);
+                            return sync_vis_before_fail(DS41_ERR_INTERNAL);
+                        }
+                        const size_t patch_elems =
+                            static_cast<size_t>(grid.num_patches()) * ds41::vision::VisionConfig1214::kPatchDim;
+                        const uint32_t patch_bytes = static_cast<uint32_t>(patch_elems * sizeof(uint16_t));
+                        engine->rank0_vis_patch_bf16_host.resize(patch_elems);
+                        for (size_t pi = 0u; pi < patch_elems; ++pi) {
+                            engine->rank0_vis_patch_bf16_host[pi] =
+                                ds41::vision::cpu_ref::f32_to_bf16_rn(staged_patches[pi]);
+                        }
+                        __nv_bfloat16* d_patches = engine->vision_encoder.ensure_bf16_patch_stage(grid, &enc_err);
+                        if (!d_patches) {
+                            std::fprintf(stderr, "[ds41_engine] submit_vl TP4 patch stage image[%zu] failed: %s\n",
+                                         i, enc_err.c_str());
+                            const ds41_status_t vst = engine->vision_encoder.last_alloc_oom()
+                                ? DS41_ERR_OOM_FLOOR : DS41_ERR_INTERNAL;
+                            return sync_vis_before_fail(vst);
+                        }
+                        const ds41::vision_roce::VisionBcastPlan vplan =
+                            ds41::vision_roce::plan_vision_roce_bcast_bytes_state(
+                                patch_bytes,
+                                engine->cluster.vision_roce_chunk_cap_bytes(),
+                                engine->cluster.vision_roce_transport_state());
+                        if (vplan.is_fatal()) {
+                            std::fprintf(stderr, "[ds41_engine] submit_vl TP4 vision transport faulted\n");
+                            engine->cluster.abort_after_vision_fault();
+                            return sync_vis_before_fail(DS41_ERR_INTERNAL);
+                        }
+                        if (cudaMemcpyAsync(d_patches, engine->rank0_vis_patch_bf16_host.data(),
+                                            patch_bytes, cudaMemcpyHostToDevice, vs) != cudaSuccess) {
+                            return sync_vis_before_fail(DS41_ERR_INTERNAL);
+                        }
+                        const uint32_t enc_seq = engine->alloc_vision_chunk_seq();
+                        bool tx_ok = false;
+                        if (vplan.use_roce()) {
+                            tx_ok = engine->cluster.broadcast_vision_encode_roce_meta(
+                                        grid.n_vit_h, grid.n_vit_w, enc_seq, patch_bytes, vplan) &&
+                                    engine->cluster.ring_bcast_root0_bytes(
+                                        d_patches, nullptr, vplan.total_bytes, vplan.chunk_cap_bytes,
+                                        vs, enc_seq, nullptr);
+                        } else {
+                            tx_ok = engine->cluster.broadcast_vision_encode(
+                                grid.n_vit_h, grid.n_vit_w, enc_seq,
+                                engine->rank0_vis_patch_bf16_host.data(), patch_bytes);
+                        }
+                        if (!tx_ok) {
+                            std::fprintf(stderr, "[ds41_engine] submit_vl TP4 broadcast_vision_encode image[%zu] failed\n", i);
+                            engine->cluster.abort_after_vision_fault();
+                            return sync_vis_before_fail(DS41_ERR_INTERNAL);
+                        }
+                        const ds41::vision::VisionAllReduceF32Fn ar_cb =
+                            [engine](float* d_buf, size_t num_elems, cudaStream_t stream, uint32_t seq) -> bool {
+                                return engine->cluster.vision_allreduce_f32(d_buf, num_elems, stream, seq);
+                            };
+                        const uint32_t seq_base = enc_seq * 128u;
+                        if (!engine->vision_encoder.encode_and_assemble_span_tp(
+                                d_patches, grid, dst, ar_cb, seq_base, vs,
+                                ds41::vision::VisionConfig1214{}, &enc_err)) {
+                            std::fprintf(stderr, "[ds41_engine] submit_vl TP4 encode image[%zu] failed: %s\n",
+                                         i, enc_err.c_str());
+                            engine->cluster.abort_after_vision_fault();
+                            return sync_vis_before_fail(DS41_ERR_INTERNAL);
+                        }
+                        if (cudaStreamSynchronize(vs) != cudaSuccess) {
+                            vs_guard.armed = false;
+                            engine->cluster.abort_after_vision_fault();
+                            quarantine_vis_sync_loss();
+                            return DS41_ERR_INTERNAL;
+                        }
+                        vs_guard.armed = false;
+                        // Ring collectives run on the stream: a GPU wait that times out sets the ring fault
+                        // and lets the stream finish, so a clean sync alone does not prove the features.
+                        if (!engine->cluster.probe_ring_pending_nonpoisoning()) {
+                            std::fprintf(stderr,
+                                "[ds41_engine] submit_vl TP4 encode image[%zu] failed: ring fault during encode\n", i);
+                            engine->cluster.abort_after_vision_fault();
+                            return sync_vis_before_fail(DS41_ERR_INTERNAL);
+                        }
+                        // Both checks above are local. A worker can still fail after its last AllReduce send.
+                        if (!engine->cluster.wait_vision_encode_acks(
+                                grid.n_vit_h, grid.n_vit_w, enc_seq, &enc_err)) {
+                            std::fprintf(stderr,
+                                "[ds41_engine] submit_vl TP4 encode image[%zu] failed: %s\n", i, enc_err.c_str());
+                            engine->cluster.abort_after_vision_fault();
+                            return sync_vis_before_fail(DS41_ERR_INTERNAL);
+                        }
+                        engine->cluster.note_collective_sync();
+                    } else {
+                        ds41_status_t vst = DS41_OK;
+                        if (!acquire_vision_offload_locked(
+                                engine, vis_offload_pin, vision_grid_extra_need_mib(grid), &vst, &enc_err)) {
+                            std::fprintf(stderr, "[ds41_engine] submit_vl lazy vision reload image[%zu] failed: %s\n",
+                                         i, enc_err.c_str());
+                            return sync_vis_before_fail(vst);
+                        }
+                        if (!engine->vision_encoder.encode_span_from_host_patches(
+                                staged_patches, grid, dst, vs, ds41::vision::VisionConfig1214{}, &enc_err)) {
+                            std::fprintf(stderr, "[ds41_engine] submit_vl encode image[%zu] failed: %s\n", i, enc_err.c_str());
+                            const ds41_status_t est = engine->vision_encoder.last_alloc_oom()
+                                ? DS41_ERR_OOM_FLOOR : DS41_ERR_INTERNAL;
+                            return sync_vis_before_fail(est);
+                        }
                     }
                     im.result = DS41_IMAGE_ENCODED;
                     if (im.features_out || verify) {
@@ -2568,16 +3548,41 @@ static ds41_status_t ds41_engine_submit_internal(
                             }
                             vs_guard.armed = false;
                             if (cudaMemcpy(host, dst, nbytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
-                                return fail_with_rollback(DS41_ERR_INTERNAL);
+                                return sync_vis_before_fail(DS41_ERR_INTERNAL);
                             }
-                            if (verify) {
-                                const bool same = std::memcmp(host, im.features_bf16, nbytes) == 0;
-                                std::fprintf(stderr, "[ds41_engine] vision_feature_verify req=%llu image=%zu rows=%u %s\n",
-                                             static_cast<unsigned long long>(params->request_id), i, im.span_len,
-                                             same ? "match" : "MISMATCH");
-                            }
+                            if (verify) log_vis_verify(i, std::memcmp(host, im.features_bf16, nbytes) == 0);
                         }
                     }
+                }
+                if (dp_plan.active()) {
+                    // The workers started before rank 0 did, so what is left to wait for is mostly transfer time.
+                    const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(ds41::vision_roce::kVisionLegacyStagedForwardDeadlineMs);
+                    std::vector<uint16_t> span;
+                    for (uint32_t k = 0u; k < dp_plan.count; ++k) {
+                        if (dp_plan.owner(k) == 0u) continue;
+                        const size_t i = dp_images[k];
+                        auto& im = images[i];
+                        const size_t nbytes = static_cast<size_t>(im.span_len) * row_elems * sizeof(uint16_t);
+                        span.resize(nbytes / sizeof(uint16_t));
+                        std::string rx_err;
+                        if (!engine->cluster.recv_vision_dp_report(dp_batch[k], dp_plan.owner(k), span.data(), deadline, &rx_err)) {
+                            std::fprintf(stderr, "[ds41_engine] submit_vl data-parallel image[%zu] failed: %s\n", i, rx_err.c_str());
+                            return sync_vis_before_fail(DS41_ERR_INTERNAL);
+                        }
+                        if (cudaMemcpy(dp_dst[i], span.data(), nbytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                            return sync_vis_before_fail(DS41_ERR_INTERNAL);
+                        }
+                        im.result = DS41_IMAGE_ENCODED;
+                        if (im.features_out) std::memcpy(im.features_out, span.data(), nbytes);
+                        if (im.features_bf16) log_vis_verify(i, std::memcmp(span.data(), im.features_bf16, nbytes) == 0);
+                    }
+                    dp_pending.mesh = nullptr;
+                    if (dp_plan.all_workers_report()) engine->cluster.note_collective_sync();
+                    std::fprintf(stderr, "[ds41_engine] data-parallel vision req=%llu: %u images on %u ranks in %.1f ms\n",
+                                 static_cast<unsigned long long>(params->request_id), dp_plan.count,
+                                 std::min(dp_plan.count, dp_plan.world),
+                                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dp_t0).count());
                 }
                 if (cudaStreamSynchronize(vs) != cudaSuccess) {
                     vs_guard.armed = false;
@@ -2585,18 +3590,14 @@ static ds41_status_t ds41_engine_submit_internal(
                     return DS41_ERR_INTERNAL;
                 }
                 vs_guard.armed = false;
+                vis_offload_pin.release();
                 if (async_vis_admit) {
                     for (const auto& dj : d2h_jobs) {
                         const uint16_t* actual = dj.d2h_stage.get();
                         if (dj.caller_out) {
                             std::memcpy(dj.caller_out, actual, dj.nbytes);
                         }
-                        if (dj.verify) {
-                            const bool same = std::memcmp(actual, dj.expected, dj.nbytes) == 0;
-                            std::fprintf(stderr, "[ds41_engine] vision_feature_verify req=%llu image=%zu rows=%u %s\n",
-                                         static_cast<unsigned long long>(params->request_id), dj.image_idx, dj.span_len,
-                                         same ? "match" : "MISMATCH");
-                        }
+                        if (dj.verify) log_vis_verify(dj.image_idx, std::memcmp(actual, dj.expected, dj.nbytes) == 0);
                     }
                 }
             }
@@ -2606,6 +3607,12 @@ static ds41_status_t ds41_engine_submit_internal(
         r.params = *params;
         r.ignore_eos = (opts != nullptr && opts->ignore_eos != 0u);
         r.cache_salt_id = req_salt_id;
+        r.cache_ns_id = req_ns_id;
+        r.glp_active = req_glp_active;
+        r.admit_serial = ++engine->admit_serial_clock;
+        if (engine->prefix_split_enabled && ds41::prefix_split::is_internal(params->request_id)) {
+            r.split_key = ds41::prefix_split::key_of(prompt_tokens, static_cast<int32_t>(prompt_len), req_ns_id, req_salt_id);
+        }
         if (engine->c1_routing_tree && engine->moe_tetris_cfg.enabled)
             r.route_history = std::make_unique<ds41::routing::History>();
         if (r.params.top_k < 0) r.params.top_k = 0;
@@ -2614,7 +3621,9 @@ static ds41_status_t ds41_engine_submit_internal(
             r.prompt.assign(prompt_tokens, prompt_tokens + prompt_len);
             const size_t tail_len = std::min<size_t>(prompt_len, 65536u);
             const int32_t* tail_ptr = prompt_tokens + (prompt_len - tail_len);
-            r.sam.append_tokens(tail_ptr, tail_len);
+            // Up to three hash-map inserts per token: with the first token, not before it.
+            r.sam_prompt.armed = engine->first_token_first && engine->use_tp4_runtime;
+            if (!r.sam_prompt.armed) r.sam.append_tokens(tail_ptr, tail_len);
             if (engine->c1_adapt_cfg.pld_enabled) {
                 r.pld_index = std::make_unique<ds41::pld::PromptLookup>();
                 r.pld_index->append_batch(tail_ptr, tail_len);
@@ -2641,20 +3650,28 @@ static ds41_status_t ds41_engine_submit_internal(
             engine->oco_gumbel_cfg,
             engine->hfd_think_guard_cfg,
             engine->static_spec_cost,
-            engine->c1_tree_cost_v2);
+            engine->c1_tree_cost_v2.for_step(-1.0, 1, 1, r.params.temperature <= 0.0f));
         r.propcal_p19c.reset(engine->propcal_p19c_cfg);
         r.sam_cal_p19c.reset();
         if (resumed_parked) {
             r.prefill_done = resume_plan.replay_start;
             r.next_pos = resume_plan.replay_start;
             r.resume_first_chunk = resume_plan.first_chunk;
+            r.resume_force_class = resume_plan.force_prefill_class;
+            r.micro_cont = resume_plan.micro;
             r.resume_no_park = resume_unsafe;
             r.exact_prefix_hit_pending_sample = false;
             r.prompt_ckpt_len = 0;
             r.prefix_kind = DS41_PREFIX_KIND_RESUME;
             r.prefix_reused = resume_plan.replay_start;
-            r.share_link = {resume_donor, engine->parked_mgr.parked_serial(resume_donor),
-                            ds41::prefix_resume::shared_prefix_tokens(resume_plan.keep_len)};
+            if (resume_live) {
+                // No share link: concurrent requests are not one conversation, and as one lineage
+                // DS41_PREFIX_CHAIN_MAX would evict them once they park.
+                r.live_donor_serial = inflight.serial;
+            } else {
+                r.share_link = {resume_donor, engine->parked_mgr.parked_serial(resume_donor),
+                                ds41::prefix_resume::shared_prefix_tokens(resume_plan.keep_len)};
+            }
         } else if (adopted_parked) {
             r.prefill_done = park_match.hit_len;
             r.next_pos = park_match.hit_len;
@@ -2663,13 +3680,12 @@ static ds41_status_t ds41_engine_submit_internal(
             // full-chunk dispatch class (same mechanism as a resume's lead-in chunk).
             if (!park_match.exact_full_prompt && park_gate.allowed() && park_gate.first_chunk > 0) {
                 r.resume_first_chunk = park_gate.first_chunk;
+                r.resume_force_class = park_gate.force_prefill_class;
+                r.micro_cont = park_gate.micro;
             }
             // A shared child holds no snapshot of its own: the donor keeps the checkpoint.
             r.prompt_ckpt_len = (!shared_parked && park_match.ckpt_id == 0) ? park_match.hit_len : 0;
-            if (shared_parked) {
-                r.share_link = {park_match.slot_id, engine->parked_mgr.parked_serial(park_match.slot_id),
-                                ds41::prefix_resume::shared_prefix_tokens(park_match.hit_len)};
-            }
+            if (shared_parked) r.share_link = share_link_of_locked(engine, park_match.slot_id, park_match.hit_len);
             r.prefix_kind = park_match.exact_full_prompt ? DS41_PREFIX_KIND_EXACT : DS41_PREFIX_KIND_CKPT;
             r.prefix_reused = park_match.hit_len;
             // DS41_PREFIX_CANCEL_PARK: copied snapshots the adoption kept (status quo before this
@@ -2713,22 +3729,9 @@ static ds41_status_t ds41_engine_submit_internal(
                 image_cap_lcp, image_cap.reason != ds41::prefix_image::Cap::kNone ? image_cap.cap : 0,
                 vis_class_matters ? 1 : 0);
         }
-        {
-            auto& ps = engine->prefix_stats;
-            switch (r.prefix_kind) {
-                case DS41_PREFIX_KIND_EXACT:  ps.exact_hits++; break;
-                case DS41_PREFIX_KIND_CKPT:   ps.ckpt_hits++; break;
-                case DS41_PREFIX_KIND_RESUME: ps.resume_hits++; break;
-                default:                      ps.misses++; break;
-            }
-            const uint64_t reused = static_cast<uint64_t>(std::max(0, r.prefix_reused));
-            const uint64_t total = static_cast<uint64_t>(r.prompt.size());
-            ps.reused_tokens_total += reused;
-            ps.prefilled_tokens_total += (total > reused) ? (total - reused) : 0u;
-            // Fork telemetry (ABI v4): prompt tokens served from a parked prefix without recompute.
-            // Counted once per admitted request, for every outcome (exact, checkpoint, shared, resume).
-            engine->metrics.cached_tokens_total += reused;
-        }
+        // A held request is counted when it leaves the hold: only then is its reuse known.
+        if (inflight_hold) hold_for_leader_locked(r, params->request_id, inflight);
+        else if (!engine->prefix_split_enabled || r.prefix_kind != DS41_PREFIX_KIND_MISS) note_prefix_outcome_locked(engine, r);
         if (out_cached_tokens) {
             *out_cached_tokens = static_cast<uint32_t>(std::max(0, r.prefix_reused));
         }
@@ -2769,6 +3772,224 @@ static ds41_status_t ds41_engine_submit_internal(
     }
 }
 
+// ============================================================================
+// DS41_PREFIX_SPLIT at admission (include/ds41_prefix_split.hpp)
+// ============================================================================
+// Before a text prompt is submitted: submit its shared beginning as an internal request if that is worth it. The real
+// request then finds it as a running leader and holds. Whatever fails here leaves the real request as it is without the
+// switch. Returns the id of the internal request, 0 if there is none.
+static bool withdraw_shared_beginning(ds41_engine_t* engine, uint64_t id, bool idle);
+static uint64_t submit_shared_beginning(
+    ds41_engine_t* engine,
+    const ds41_req_params_t* params,
+    const int32_t* prompt,
+    size_t prompt_len,
+    const ds41_submit_opts_t* opts
+) {
+    namespace ps = ds41::prefix_split;
+    if (!params || !prompt || prompt_len > static_cast<size_t>(ds41::kMaxCtx) ||
+        !request_in_bounds(engine, params, prompt_len, /*log=*/false)) { // the submit of the client reports it
+        return 0u;
+    }
+    const int32_t P = static_cast<int32_t>(prompt_len);
+    const int32_t min_len = ps::kCheckpointMinTokens;
+    if (P <= min_len) return 0u;
+    const bool engine_glp = engine->glp_file.enabled && !engine->glp_file.is_noop() && engine->glp_steered_layers > 0u;
+    const auto glp = ds41::dual_glp::resolve_request_glp(opts ? opts->flags : 0u, engine->glp_file.enabled, engine_glp,
+                                                          engine->cache_namespace_id);
+    if (!glp.valid) return 0u;
+    const uint64_t ns = glp.cache_namespace_id, salt = opts ? opts->cache_salt_hash : 0ULL;
+    int32_t cut = 0;
+    std::vector<uint64_t> drop; // internal requests that this prompt makes a loss
+    ds41_req_params_t p = *params;
+    {
+        std::lock_guard<std::mutex> lk(engine->mu);
+        if (engine_has_terminal_fault(engine) || engine->cfg.rank != 0) return 0u;
+        if (engine->reqs.count(params->request_id) != 0u || engine->pending_out.count(params->request_id) != 0u) return 0u;
+        // The longest beginning shared with a cached or running prompt, and what this request can reuse without us.
+        int32_t common = 0, reuse = 0;
+        const auto disp = prefix_dispatch_thresholds(engine, glp.glp_active);
+        for (const auto& c : engine->parked_mgr.lcp_candidates_in_namespace(prompt, prompt_len, min_len, ns, salt)) {
+            const size_t s = static_cast<size_t>(c.slot_id);
+            if (c.slot_id < 0 || s >= engine->slot_resume_prov.size()) continue;
+            common = std::max(common, c.lcp);
+            const auto& prov = engine->slot_resume_prov[s];
+            for (const auto& e : engine->parked_mgr.parked(c.slot_id)->checkpoints) {
+                if (e.seq_len <= c.lcp &&
+                    ds41::prefix_resume::checkpoint_gate(e.ckpt_id, e.seq_len, P, engine->max_prefill_chunk, prov, disp,
+                                                         engine->prefix_micro_cont_enabled).allowed()) {
+                    reuse = std::max(reuse, e.seq_len);
+                }
+            }
+            ds41::prefix_resume::Inputs in{};
+            in.lcp = c.lcp;
+            in.prompt_len = P;
+            in.donor_len = std::min<int32_t>(c.kv_tokens, engine->tp4_runtime.kv_pool().slot_seq_len(c.slot_id));
+            in.chunk = engine->max_prefill_chunk;
+            in.disp = disp;
+            in.prov = prov;
+            const auto plan = ds41::prefix_resume::plan_best(engine->prefix_resume_level, in);
+            if (plan.found) reuse = std::max(reuse, plan.replay_start);
+        }
+        std::vector<uint64_t> donors; // prompts in prefill whose rows this one will be able to use
+        for (const auto& [id, q] : engine->reqs) {
+            if (q.cache_ns_id != ns || q.cache_salt_id != salt || q.cancelled || q.faulted()) continue;
+            const int32_t n = ds41::prefix_resume::common_prefix_len(q.prompt.data(), q.prompt.size(), prompt, prompt_len);
+            common = std::max(common, n);
+            if (q.split_key == 0ULL && q.prefill_done < static_cast<int32_t>(q.prompt.size()) && ps::shares_running(n)) donors.push_back(id);
+        }
+        cut = ps::cut_point(prompt, P, common, min_len);
+        const bool grammar = grammar_follows(opts), short_only = split_short_only_locked(engine, grammar);
+        const auto leaders = split_leaders_locked(engine, ns, salt);
+        const int lead = ps::pick_leader(leaders, prompt, P, reuse, min_len, short_only);
+        // With this prompt in the queue the internal requests that have not begun may cost more than they save.
+        ps::Line line = split_line_locked(engine, drop);
+        ps::Line::Prompt mine;
+        mine.cold.item = {params->request_id, P - reuse, P, 0, 0, UINT64_MAX, text_even_rows(engine)};
+        mine.cold.alone = reuse > 0 || grammar;
+        if (lead >= 0) {
+            const auto& l = leaders[static_cast<size_t>(lead)];
+            const auto at = std::find(drop.begin(), drop.end(), l.request_id);
+            if (at != drop.end()) mine.beginning = static_cast<int>(at - drop.begin());
+            else mine.cold.item.remaining_tokens = P - l.len;
+        }
+        line.prompts.push_back(mine);
+        size_t keep = drop.size();
+        for (; keep > 0u && !split_pays_locked(engine, line); --keep) line.drop_last_beginning();
+        drop.erase(drop.begin(), drop.begin() + static_cast<std::ptrdiff_t>(keep));
+        if (drop.empty()) {
+            // With a leader, another internal request prefills such a beginning already: this one holds for it. A new one needs a
+            // second slot, and other requests arrive while it runs.
+            if (lead >= 0 || line.others_share || 2u * engine->reqs.size() + 2u > engine->cfg.max_slots || !ps::worth(cut, P, reuse, min_len, short_only) ||
+                !ps::continuation_allowed(cut, P, engine->max_prefill_chunk, disp)) {
+                return 0u;
+            }
+            const auto waits = [&](uint64_t id) {
+                if (id == params->request_id) return true;
+                const ActiveReq& q = engine->reqs.at(id);
+                return q.cache_ns_id == ns && q.cache_salt_id == salt && q.prompt.size() > static_cast<size_t>(cut) &&
+                       std::equal(prompt, prompt + cut, q.prompt.begin()) && may_wait_for_beginning_locked(engine, id, q, cut);
+            };
+            if (prefix_inflight_active(engine) && !std::all_of(donors.begin(), donors.end(), waits)) return 0u;
+            line.add_beginning(cut, reuse, waits);
+            if (!split_pays_locked(engine, line)) return 0u;
+            ds41::KvAdmissionBudget b;
+            const auto* pool = &engine->tp4_runtime.kv_pool();
+            reserve_active_kv_budget_locked(engine, pool, b);
+            b.reserve(pool, -1, static_cast<uint64_t>(P), static_cast<uint64_t>(params->max_tokens));
+            b.reserve(pool, -1, static_cast<uint64_t>(cut), 1ULL);
+            if (b.tokens > static_cast<uint64_t>(pool->kv_pool_tokens())) return 0u;
+            const uint64_t key = ps::key_of(prompt, cut, ns, salt);
+            if (!engine->split_ledger.ask(key)) return 0u;
+            engine->split_ledger.created(key);
+            p.request_id = ps::kInternalIdBase | (++engine->split_id_clock & 0xFFFFFFFFFFFFULL);
+        }
+    }
+    if (!drop.empty()) { // the prompts that wait for them run cold, and together where they can
+        for (const uint64_t id : drop) withdraw_shared_beginning(engine, id, /*idle=*/false);
+        std::fprintf(stderr, "[ds41_engine] prefix_split req=%llu P=%d: %zu shared beginnings given up, cold is faster\n",
+                     static_cast<unsigned long long>(params->request_id), P, drop.size());
+        return 0u;
+    }
+    p.max_tokens = 1;
+    p.temperature = 0.0f;
+    p.top_p = 1.0f;
+    p.top_k = 0;
+    ds41_submit_opts_t o{};
+    o.cache_salt_hash = salt;
+    o.flags = opts ? static_cast<uint8_t>(opts->flags & ~DS41_REQ_FLAG_GRAMMAR) : 0u;
+    const ds41_status_t st = ds41_engine_submit_internal(engine, &p, prompt, static_cast<size_t>(cut), nullptr, 0u, &o, nullptr);
+    std::fprintf(stderr, "[ds41_engine] prefix_split req=%llu P=%d: shared beginning of %d tokens, rc=%d\n",
+                 static_cast<unsigned long long>(params->request_id), P, cut, static_cast<int>(st));
+    if (st != DS41_OK) return 0u;
+    try {
+        std::lock_guard<std::mutex> lk(engine->mu);
+        hold_queued_prompts_locked(engine, p.request_id);
+    } catch (...) {} // they run cold, as they would have
+    return p.request_id;
+}
+
+// An internal request must not cost a client its place. Takes one out of the engine, like a cancel does; requests that waited
+// for it prefill cold. `idle`: only if nobody waits for it. Returns true if a second submit can have another result.
+static bool withdraw_shared_beginning(ds41_engine_t* engine, uint64_t id, bool idle) {
+    std::lock_guard<std::mutex> lk(engine->mu);
+    if (engine_has_terminal_fault(engine)) return false;
+    const auto it = engine->reqs.find(id);
+    if (it == engine->reqs.end() || it->second.split_key == 0ULL || engine->slice.suspended_part(id) != nullptr) return false;
+    if (idle && split_awaited_locked(engine, it->second.admit_serial)) return false;
+    const uint64_t serial = it->second.admit_serial;
+    engine->split_ledger.forget(it->second.split_key);
+    it->second.cancelled = true;
+    bool ok = false; // an exception may leave the ranks apart, so it ends like any other failure
+    try {
+        ok = (!engine->cluster.has_pending_truncate() || engine->cluster.flush_pending_truncate()) &&
+             finish_request_tp4_locked(engine, id) == DS41_OK;
+        if (ok) release_split_holds_locked(engine, serial);
+    } catch (...) {}
+    if (!ok) {
+        if (engine->kv_vmm_enabled) latch_kv_vmm_fatal_locked(engine, "prefix_split withdraw failed");
+        abort_cluster_fatal_locked(engine);
+        return true; // the second submit reports it
+    }
+    refresh_slot_metrics_locked(engine);
+    return true;
+}
+
+// The internal request that a refused client can do without first: one that nobody waits for, then the newest. 0 if there is
+// none, or if the client would not fit without them either. A suspended chunk still owns its slot, so that one stays.
+static uint64_t shared_beginning_to_withdraw(ds41_engine_t* engine, const ds41_req_params_t* params, size_t prompt_len, bool images) {
+    std::lock_guard<std::mutex> lk(engine->mu);
+    if (engine_has_terminal_fault(engine) || !params) return 0u;
+    if (prompt_len + static_cast<uint64_t>(std::max(0, params->max_tokens)) >
+        static_cast<uint64_t>(engine->tp4_runtime.kv_pool().kv_pool_tokens())) return 0u;
+    // It is the image encoder that is busy.
+    if (images && engine->reqs.size() < engine->cfg.max_slots && engine->vision_encoder.open_job() != 0u) return 0u;
+    uint64_t best = 0u, best_serial = 0u;
+    bool best_awaited = false;
+    for (const auto& [id, q] : engine->reqs) {
+        if (q.split_key == 0ULL || engine->slice.suspended_part(id) != nullptr) continue;
+        const bool awaited = split_awaited_locked(engine, q.admit_serial);
+        if (best == 0u || (best_awaited && !awaited) || (best_awaited == awaited && q.admit_serial > best_serial)) {
+            best = id;
+            best_serial = q.admit_serial;
+            best_awaited = awaited;
+        }
+    }
+    return best;
+}
+
+// Every submit of a client goes through here. With the switch off it is the plain call. `make_helper` submits the internal
+// request that the client asks for, if any, and returns its id or 0. Nothing happens to it outside of submit_beside().
+static ds41_status_t submit_for_client(
+    ds41_engine_t* engine,
+    const ds41_req_params_t* params,
+    size_t prompt_len,
+    bool images,
+    const std::function<uint64_t()>& make_helper,
+    const std::function<ds41_status_t()>& submit
+) {
+    if (!engine || !engine->prefix_split_enabled) return submit();
+    if (params && ds41::prefix_split::is_internal(params->request_id)) return DS41_ERR_INVALID_ARG;
+    return ds41::prefix_split::submit_beside(
+        make_helper, DS41_OK, DS41_ERR_ADMISSION, DS41_ERR_OOM_FLOOR, submit,
+        [&](uint64_t id, bool idle) { return withdraw_shared_beginning(engine, id, idle); },
+        [&] { return shared_beginning_to_withdraw(engine, params, prompt_len, images); });
+}
+
+static ds41_status_t submit_text(
+    ds41_engine_t* engine,
+    const ds41_req_params_t* params,
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    const ds41_submit_opts_t* opts,
+    uint32_t* out_cached_tokens
+) {
+    const auto make_helper = [&] { return submit_shared_beginning(engine, params, prompt_tokens, prompt_len, opts); };
+    return submit_for_client(engine, params, prompt_len, /*images=*/false, make_helper, [&] {
+        return ds41_engine_submit_internal(engine, params, prompt_tokens, prompt_len, nullptr, 0u, opts, out_cached_tokens);
+    });
+}
+
 ds41_status_t ds41_engine_submit(
     ds41_engine_t* engine,
     const ds41_req_params_t* params,
@@ -2776,7 +3997,7 @@ ds41_status_t ds41_engine_submit(
     size_t prompt_len
 ) {
     try {
-        return ds41_engine_submit_internal(engine, params, prompt_tokens, prompt_len, nullptr, 0u, nullptr, nullptr);
+        return submit_text(engine, params, prompt_tokens, prompt_len, nullptr, nullptr);
     } catch (const std::bad_alloc&) {
         return DS41_ERR_OOM_FLOOR;
     } catch (...) {
@@ -2793,7 +4014,7 @@ ds41_status_t ds41_engine_submit_ex(
     uint32_t* out_cached_tokens
 ) {
     try {
-        return ds41_engine_submit_internal(engine, params, prompt_tokens, prompt_len, nullptr, 0u, opts, out_cached_tokens);
+        return submit_text(engine, params, prompt_tokens, prompt_len, opts, out_cached_tokens);
     } catch (const std::bad_alloc&) {
         return DS41_ERR_OOM_FLOOR;
     } catch (...) {
@@ -2833,8 +4054,8 @@ ds41_status_t ds41_engine_prompt_logprobs(
     int32_t* out_next_token_id,
     float* out_next_logprob
 ) {
-    return ds41_engine_prompt_logprobs_cancellable(
-        engine, prompt_tokens, prompt_len, out_logprobs,
+    return ds41_engine_prompt_logprobs_ex(
+        engine, prompt_tokens, prompt_len, nullptr, out_logprobs,
         out_next_token_id, out_next_logprob, nullptr, nullptr);
 }
 
@@ -2848,9 +4069,39 @@ ds41_status_t ds41_engine_prompt_logprobs_cancellable(
     ds41_cancel_check_fn should_cancel,
     void* cancel_user
 ) {
+    return ds41_engine_prompt_logprobs_ex(
+        engine, prompt_tokens, prompt_len, nullptr, out_logprobs,
+        out_next_token_id, out_next_logprob, should_cancel, cancel_user);
+}
+
+ds41_status_t ds41_engine_prompt_logprobs_ex(
+    ds41_engine_t* engine,
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    const ds41_submit_opts_t* opts,
+    float* out_logprobs,
+    int32_t* out_next_token_id,
+    float* out_next_logprob,
+    ds41_cancel_check_fn should_cancel,
+    void* cancel_user
+) {
     if (!engine || !prompt_tokens || prompt_len == 0u || !out_logprobs) {
         return DS41_ERR_INVALID_ARG;
     }
+    if (opts) {
+        if (opts->ignore_eos > 1u) return DS41_ERR_INVALID_ARG;
+        for (size_t i = 0; i < sizeof(opts->reserved); ++i) {
+            if (opts->reserved[i] != 0u) return DS41_ERR_INVALID_ARG;
+        }
+    }
+    const bool engine_glp_active =
+        engine->glp_file.enabled && !engine->glp_file.is_noop() && engine->glp_steered_layers > 0u;
+    const ds41::dual_glp::ResolvedRequestGlp req_glp = ds41::dual_glp::resolve_request_glp(
+        opts ? opts->flags : 0u, engine->glp_file.enabled, engine_glp_active, engine->cache_namespace_id);
+    if (!req_glp.valid) {
+        return DS41_ERR_INVALID_ARG;
+    }
+    const bool lp_glp_active = req_glp.glp_active;
     if (engine->cfg.rank != 0 && engine->cluster.is_active()) {
         return DS41_ERR_INVALID_ARG;
     }
@@ -3005,6 +4256,9 @@ ds41_status_t ds41_engine_prompt_logprobs_cancellable(
             bool numerical_fault = false;
             bool cancelled = false;
 
+            ds41::runtime::Ds41Tp4Runtime::StepGlpGuard lp_glp_guard(&engine->tp4_runtime, lp_glp_active);
+            const uint32_t lp_glp_fwd_flag =
+                (engine->tp4_runtime.glp_loaded_active() && !lp_glp_active) ? kFwdFlagGlpDisable : 0u;
             for (size_t pos = 0u; pos < prompt_len; ) {
                 if (should_cancel && should_cancel(cancel_user) != 0) {
                     cancelled = true;
@@ -3022,10 +4276,11 @@ ds41_status_t ds41_engine_prompt_logprobs_cancellable(
                 }
 
                 record_slot_history_locked(engine, slot_ids.data(), token_ids.data(), positions.data(), chunk);
-                const int pf_pp_ma = (engine->cfg.world_size == 4 && engine->cluster.is_active() &&
+                const int pf_pp_ma = (engine->tp4_runtime.split_prefill_ok() && engine->cluster.is_active() &&
                     engine->cluster.sp_prefill_enabled() && chunk >= 64)
                     ? ExternalEngramStore::prefetch_split(
-                        chunk, chunk < engine->tp4_runtime.pingpong_min_rows_noced()) : 0;
+                        chunk, chunk < engine->tp4_runtime.pingpong_min_rows_noced(),
+                        static_cast<int>(engine->cfg.world_size)) : 0;
                 if (!engine->engram_store.resume_parked_lookahead(slot_ids[0], positions[0], chunk)) {
                     return fail_fatal();
                 }
@@ -3034,6 +4289,7 @@ ds41_status_t ds41_engine_prompt_logprobs_cancellable(
                 // fail_fatal() immediately poisons transport and returns DS41_ERR_INTERNAL to Rust
                 // BEFORE any background Engram thread drain (deferred to ordered destroy()).
                 bool forward_ok = true;
+                bool workers_entered_forward = false;
                 {
                     engine->engram_store.start_prefetch_for_batch(
                         slot_ids.data(), token_ids.data(), positions.data(), chunk, pf_pp_ma > 0, pf_pp_ma);
@@ -3045,11 +4301,14 @@ ds41_status_t ds41_engine_prompt_logprobs_cancellable(
                     if (engine->cluster.is_active()) {
                         if (!engine->cluster.broadcast_forward(
                                 slot_ids.data(), token_ids.data(), positions.data(), nullptr, chunk,
-                                /*flags=*/4u, /*prompt_total_len=*/0u)) {
+                                /*flags=*/4u | lp_glp_fwd_flag, /*prompt_total_len=*/0u)) {
                             forward_ok = false;
+                        } else {
+                            workers_entered_forward = true;
                         }
                     }
                     if (forward_ok) {
+                        nvme_kv_sync_offload_decode_pause_locked(engine, /*in_decode_step=*/false);
                         ds41::runtime::ForwardOutput fout{};
                         fout.skip_lm_head = true;
                         std::string ferr;
@@ -3059,6 +4318,10 @@ ds41_status_t ds41_engine_prompt_logprobs_cancellable(
                             std::fprintf(stderr, "[ds41_engine] prompt_logprobs forward_tokens failed: %s\n", ferr.c_str());
                             forward_ok = false;
                         }
+                    }
+                    if (!engine->cluster.is_active() || workers_entered_forward) {
+                        const bool tp2_vote_ok = nvme_offload_fault_vote_locked(engine, forward_ok);
+                        forward_ok = forward_ok && tp2_vote_ok;
                     }
                     if (forward_ok) {
                         pf_guard.mark_success_preserve_lookahead();
@@ -3165,7 +4428,9 @@ ds41_status_t ds41_engine_submit_vl(
             refs[i].span_start = images[i].span_start;
             refs[i].span_len = images[i].span_len;
         }
-        return ds41_engine_submit_internal(engine, params, prompt_tokens, prompt_len, refs.data(), num_images);
+        return submit_for_client(engine, params, prompt_len, /*images=*/true, [] { return uint64_t{0}; }, [&] {
+            return ds41_engine_submit_internal(engine, params, prompt_tokens, prompt_len, refs.data(), num_images);
+        });
     } catch (const std::bad_alloc&) {
         return DS41_ERR_OOM_FLOOR;
     } catch (...) {
@@ -3181,12 +4446,158 @@ ds41_status_t ds41_engine_submit_images(
     ds41_image_ref_t* images,
     size_t num_images
 ) {
+    return ds41_engine_submit_images_ex(
+        engine, params, prompt_tokens, prompt_len, images, num_images, nullptr, nullptr);
+}
+
+// One and two ranks load the vision encoder on demand. If it did not fit next to parked prompts and nothing is running,
+// drop as many of them as it takes and try once more.
+static ds41_status_t submit_images_make_room(
+    ds41_engine_t* engine,
+    const ds41_req_params_t* params,
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    ds41_image_ref_t* images,
+    size_t num_images,
+    const ds41_submit_opts_t* opts,
+    uint32_t* out_cached_tokens
+) {
+    const auto submit = [&] {
+        return ds41_engine_submit_internal(
+            engine, params, prompt_tokens, prompt_len, images, num_images, opts, out_cached_tokens);
+    };
+    const ds41_status_t st = submit();
+    if (st != DS41_ERR_OOM_FLOOR || !engine->vision_offload_lazy) return st;
+    {
+        std::lock_guard<std::mutex> lk(engine->mu);
+        const uint64_t need_mib = engine->vision_refused_need_mib;
+        engine->vision_refused_need_mib = 0u;
+        if (need_mib == 0u || engine_has_terminal_fault(engine)) return st;
+        const auto room = make_room_for_vision_locked(engine, need_mib);
+        if (room == ds41::kv_vmm::MakeRoom::kFatal) {
+            if (engine->cluster.is_active()) abort_cluster_fatal_locked(engine);
+            return DS41_ERR_INTERNAL;
+        }
+        if (room != ds41::kv_vmm::MakeRoom::kEnough) return st;
+    }
+    return submit();
+}
+
+ds41_status_t ds41_engine_submit_images_ex(
+    ds41_engine_t* engine,
+    const ds41_req_params_t* params,
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    ds41_image_ref_t* images,
+    size_t num_images,
+    const ds41_submit_opts_t* opts,
+    uint32_t* out_cached_tokens
+) {
     try {
-        if (num_images == 0u) return ds41_engine_submit(engine, params, prompt_tokens, prompt_len);
+        if (num_images == 0u) {
+            return ds41_engine_submit_ex(engine, params, prompt_tokens, prompt_len, opts, out_cached_tokens);
+        }
         if (!images) return DS41_ERR_INVALID_ARG;
-        return ds41_engine_submit_internal(engine, params, prompt_tokens, prompt_len, images, num_images);
+        return submit_for_client(engine, params, prompt_len, /*images=*/true, [] { return uint64_t{0}; }, [&] {
+            return submit_images_make_room(
+                engine, params, prompt_tokens, prompt_len, images, num_images, opts, out_cached_tokens);
+        });
     } catch (const std::bad_alloc&) {
         return DS41_ERR_OOM_FLOOR;
+    } catch (...) {
+        return DS41_ERR_INTERNAL;
+    }
+}
+
+ds41_status_t ds41_engine_vision_begin(ds41_engine_t* engine, const ds41_vision_job_req_t* req, uint64_t* out_job) {
+    if (!engine || !req || !out_job) return DS41_ERR_INVALID_ARG;
+    *out_job = 0u;
+    if (!req->patches_f32 || req->reserved != 0u) return DS41_ERR_INVALID_ARG;
+    try {
+        std::lock_guard<std::mutex> lk(engine->mu);
+        if (engine_has_terminal_fault(engine)) return DS41_ERR_INTERNAL;
+        if (!engine->vision_async_enabled || engine->cfg.rank != 0 ||
+            (!engine->vision_encoder.is_ready() && !engine->vision_offload_lazy)) {
+            return DS41_ERR_INVALID_ARG;
+        }
+        ds41::vision_job::Request q{};
+        std::memcpy(q.source.data(), req->source_id, q.source.size());
+        q.n_vit_h = req->n_vit_h;
+        q.n_vit_w = req->n_vit_w;
+        q.deadline_ms = req->deadline_ms;
+        const ds41::vision_job::MemoryView mem = vision_memory_view(engine);
+        const ds41::vision::VisionGrid1214 vgrid{q.n_vit_h, q.n_vit_w};
+        const size_t encoder_mib = vgrid.valid() && engine->vision_jobs.same_picture(q) == nullptr
+                                       ? vision_encoder_need_mib(engine, vgrid) : 0u;
+        if (encoder_mib > 0u && mem.known) {
+            const size_t job_mib = (ds41::vision_job::job_bytes(q.n_vit_h, q.n_vit_w) + 1048575u) / 1048576u;
+            if (mem.avail_mib < mem.floor_mib + job_mib + encoder_mib) {
+                std::fprintf(stderr,
+                    "[ds41_engine] vision job rejected: grid=%ux%u needs %zu MiB and %zu MiB for the encoder, MemAvailable=%llu MiB, floor=%llu MiB\n",
+                    q.n_vit_h, q.n_vit_w, job_mib, encoder_mib,
+                    static_cast<unsigned long long>(mem.avail_mib), static_cast<unsigned long long>(mem.floor_mib));
+                return DS41_ERR_OOM_FLOOR;
+            }
+        }
+        const ds41_status_t st = engine->vision_jobs.begin(
+            q, mem, ds41::vision_job::Clock::now(),
+            [&](uint16_t* dst, size_t n) { // as the first step of the encoder, see DS41_VISION_DP
+                for (size_t i = 0u; i < n; ++i) dst[i] = ds41::vision::cpu_ref::f32_to_bf16_rn(req->patches_f32[i]);
+            },
+            *out_job);
+        if (st == DS41_ERR_OOM_FLOOR) {
+            std::fprintf(stderr, "[ds41_engine] vision job rejected: grid=%ux%u needs %zu MiB, MemAvailable=%llu MiB, floor=%llu MiB\n",
+                         q.n_vit_h, q.n_vit_w, ds41::vision_job::job_bytes(q.n_vit_h, q.n_vit_w) >> 20,
+                         static_cast<unsigned long long>(mem.avail_mib), static_cast<unsigned long long>(mem.floor_mib));
+        }
+        return st;
+    } catch (const std::bad_alloc&) {
+        return DS41_ERR_OOM_FLOOR;
+    } catch (...) {
+        return DS41_ERR_INTERNAL;
+    }
+}
+
+ds41_status_t ds41_engine_vision_poll(
+    ds41_engine_t* engine,
+    uint64_t job,
+    uint16_t* features_out,
+    size_t features_elems,
+    ds41_vision_job_status_t* out_status
+) {
+    if (!engine || !out_status) return DS41_ERR_INVALID_ARG;
+    *out_status = ds41_vision_job_status_t{};
+    try {
+        std::lock_guard<std::mutex> lk(engine->mu);
+        if (engine_has_terminal_fault(engine)) return DS41_ERR_INTERNAL;
+        const ds41::vision_job::Job* j = engine->vision_jobs.find(job);
+        if (!j) return DS41_ERR_NOT_FOUND;
+        return ds41::vision_job::read_job(*j, features_out, features_elems, *out_status);
+    } catch (...) {
+        return DS41_ERR_INTERNAL;
+    }
+}
+
+ds41_status_t ds41_engine_vision_cancel(ds41_engine_t* engine, uint64_t job) {
+    if (!engine) return DS41_ERR_INVALID_ARG;
+    try {
+        std::lock_guard<std::mutex> lk(engine->mu);
+        if (engine_has_terminal_fault(engine)) return DS41_ERR_INTERNAL;
+        ds41::vision_job::Job* j = engine->vision_jobs.find(job);
+        if (!j) return DS41_ERR_NOT_FOUND;
+        // Every slice ends with a stream sync, so nothing of the job runs between two engine calls. If that ever
+        // changes, wait here: the buffers go away below.
+        if (j->gpu_busy) {
+            if (cudaStreamSynchronize(engine->tp4_runtime.stream()) != cudaSuccess) {
+                quarantine_vision_jobs_locked(engine, "vision_cancel stream synchronization failed");
+                abort_cluster_fatal_locked(engine);
+                return DS41_ERR_INTERNAL;
+            }
+            j->gpu_busy = false;
+        }
+        (void)engine->vision_jobs.release(job);
+        if (engine->vision_encoder.open_job() == job && !engine->vision_jobs.find(job)) engine->vision_encoder.drop_units();
+        return DS41_OK;
     } catch (...) {
         return DS41_ERR_INTERNAL;
     }
@@ -3314,6 +4725,8 @@ ds41_status_t ds41_engine_abort_all(ds41_engine_t* engine) {
             for (auto& [_, req] : engine->reqs) {
                 req.grammar.reset();
             }
+            engine->vision_jobs.mark_gpu_lost(); // so that clear() keeps what the GPU may still use
+            engine->vision_jobs.clear();
             engine->tp4_runtime.mark_teardown_quarantined();
             latch_kv_vmm_fatal_locked(engine, "abort_all quarantined unresolved GPU fence");
             return DS41_ERR_INTERNAL;
@@ -3322,10 +4735,13 @@ ds41_status_t ds41_engine_abort_all(ds41_engine_t* engine) {
         engine->worker_staged_vis_is_roce = false;
         engine->reqs.clear();
         engine->pending_out.clear();
+        engine->vision_jobs.clear();
+        engine->vision_encoder.drop_units();
         engine->worker_vis_slab.reset();
         engine->worker_vis_rx_comp.reset();
         engine->worker_vis_positions.clear();
         engine->rank0_vis_bcast_host.clear();
+        engine->rank0_vis_patch_bf16_host.clear();
         std::fill(engine->slot_in_use.begin(), engine->slot_in_use.end(), 0u);
         engine->metrics.active_slots = 0u;
         engine->metrics.kv_used_tokens = 0u;
@@ -3377,6 +4793,12 @@ ds41_status_t ds41_engine_step_early(
         if (engine->fatal_faulted || engine->terminal_fault || kv_vmm_is_faulted(engine) ||
             (engine->kv_vmm_enabled && engine->cluster.is_active() && !engine->cluster.is_healthy())) {
             latch_kv_vmm_fatal_locked(engine, "step on faulted engine/mesh");
+            return DS41_ERR_INTERNAL;
+        }
+        if (nvme_offload_active_locked(engine) && engine->tp4_runtime.nvme_offload_is_faulted()) {
+            engine->fatal_faulted = true;
+            engine->terminal_fault = true;
+            abort_cluster_fatal_locked(engine);
             return DS41_ERR_INTERNAL;
         }
         UnwindClusterAbortGuard unwind_abort_guard(engine);
@@ -3458,6 +4880,11 @@ ds41_status_t ds41_engine_step_early(
             invocation_committed = true;
         }
         if (engine->reqs.empty()) {
+            if (nvme_offload_active_locked(engine)) {
+                engine->tp2_decode_active = false;
+                engine->tp4_runtime.tp2_set_decode_active(false);
+                nvme_kv_sync_offload_decode_pause_locked(engine, /*in_decode_step=*/false);
+            }
             // Pass 27D: Fail-closed explicit flush before returning idle!
             if (engine->cluster.is_active() && engine->cfg.rank == 0 && engine->cluster.has_pending_truncate()) {
                 if (!engine->cluster.flush_pending_truncate()) {
@@ -3470,6 +4897,16 @@ ds41_status_t ds41_engine_step_early(
             }
             if (engine->kv_vmm_enabled && !kv_vmm_shrink_tick_locked(engine, /*force_now=*/false)) {
                 latch_kv_vmm_fatal_locked(engine, "idle step kv_vmm_shrink_tick failed");
+                abort_cluster_fatal_locked(engine);
+                return DS41_ERR_INTERNAL;
+            }
+            // DS41_VISION_ASYNC without a stream to protect: slice after slice, so that a submit still gets in.
+            if (engine->vision_jobs.waits() && !run_vision_quantum_locked(engine)) {
+                abort_cluster_fatal_locked(engine);
+                return DS41_ERR_INTERNAL;
+            }
+            (void)maybe_service_vision_offload_idle_locked(engine);
+            if (engine_has_terminal_fault(engine)) { // its wait for the GPU failed
                 abort_cluster_fatal_locked(engine);
                 return DS41_ERR_INTERNAL;
             }
@@ -3538,7 +4975,8 @@ ds41_status_t ds41_engine_step_early(
             if (engine->cluster.is_active()) abort_cluster_fatal_locked(engine);
             return (engine->terminal_fault) ? DS41_ERR_INTERNAL : st;
         }
-        if (engine->nvme_kv && !nvme_kv_tick_locked(engine)) {
+        const bool defer_maint = defer_step_maintenance_locked(engine, produced);
+        if (!defer_maint && engine->nvme_kv && !nvme_kv_tick_locked(engine)) {
             if (engine->step_committed_mutation || !produced.empty()) {
                 engine->fatal_faulted = true;
                 engine->terminal_fault = true;
@@ -3549,7 +4987,7 @@ ds41_status_t ds41_engine_step_early(
             if (engine->cluster.is_active()) abort_cluster_fatal_locked(engine);
             return DS41_ERR_INTERNAL;
         }
-        if (engine->kv_vmm_enabled && !kv_vmm_shrink_tick_locked(engine, /*force_now=*/false)) {
+        if (!defer_maint && engine->kv_vmm_enabled && !kv_vmm_shrink_tick_locked(engine, /*force_now=*/false)) {
             if (engine->step_committed_mutation || !produced.empty()) {
                 engine->fatal_faulted = true;
                 engine->terminal_fault = true;
@@ -3572,6 +5010,11 @@ ds41_status_t ds41_engine_step_early(
             } else {
                 engine->pending_out[tok.request_id].push_back(tok);
             }
+        }
+        (void)maybe_service_vision_offload_idle_locked(engine);
+        if (engine_has_terminal_fault(engine)) {
+            abort_cluster_fatal_locked(engine);
+            return DS41_ERR_INTERNAL;
         }
         engine->step_committed_mutation = false;
         pub_fail_guard.ok = true;
@@ -3608,8 +5051,38 @@ ds41_status_t ds41_engine_idle_tick(ds41_engine_t* engine, uint32_t* next_ms) {
             latch_kv_vmm_fatal_locked(engine, "idle_tick on faulted engine/mesh");
             return DS41_ERR_INTERNAL;
         }
+        if (nvme_offload_active_locked(engine) && engine->tp4_runtime.nvme_offload_is_faulted()) {
+            engine->fatal_faulted = true;
+            engine->terminal_fault = true;
+            abort_cluster_fatal_locked(engine);
+            return DS41_ERR_INTERNAL;
+        }
         UnwindClusterAbortGuard unwind_abort_guard(engine);
+        if (nvme_offload_active_locked(engine) && engine->reqs.empty()) {
+            engine->tp2_decode_active = false;
+            engine->tp4_runtime.tp2_set_decode_active(false);
+            nvme_kv_sync_offload_decode_pause_locked(engine, /*in_decode_step=*/false);
+        }
         if (engine->cfg.rank != 0) return DS41_OK;
+        uint32_t load_ms = 0u;
+        if (engine->reqs.empty() && nvme_offload_active_locked(engine)) {
+            std::string err;
+            if (!engine->tp4_runtime.tp2_idle_load(&load_ms, &err)) {
+                std::fprintf(stderr, "[ds41_engine] idle_tick: %s\n", err.c_str());
+                engine->fatal_faulted = true;
+                engine->terminal_fault = true;
+                abort_cluster_fatal_locked(engine);
+                return DS41_ERR_INTERNAL;
+            }
+        }
+        // While experts come in piece by piece, the work below keeps its own pace.
+        const auto now = std::chrono::steady_clock::now();
+        if (load_ms == 1u && now < engine->idle_upkeep_due) {
+            *next_ms = load_ms;
+            return DS41_OK;
+        }
+        engine->idle_upkeep_due = now + std::chrono::milliseconds(500);
+        engine->maint_deferred_since = {};
         bool ok = true;
         if (engine->nvme_kv) {
             *next_ms = 500u;
@@ -3629,6 +5102,7 @@ ds41_status_t ds41_engine_idle_tick(ds41_engine_t* engine, uint32_t* next_ms) {
                 if (engine->cluster.is_active()) abort_cluster_fatal_locked(engine);
             }
         }
+        if (load_ms > 0u && (*next_ms == 0u || *next_ms > load_ms)) *next_ms = load_ms;
         return ok ? DS41_OK : DS41_ERR_INTERNAL;
     } catch (const std::bad_alloc&) {
         std::lock_guard<std::mutex> lk(engine->mu);
@@ -3660,6 +5134,7 @@ ds41_status_t ds41_engine_health_generate(ds41_engine_t* engine, uint32_t timeou
             std::lock_guard<std::mutex> lk(engine->mu);
             if (engine_has_terminal_fault(engine)) return DS41_ERR_INTERNAL;
             if (!engine->tp4_runtime.is_initialized()) return DS41_ERR_INTERNAL;
+            if (nvme_offload_active_locked(engine) && engine->tp4_runtime.nvme_offload_is_faulted()) return DS41_ERR_INTERNAL;
             if (engine->cfg.world_size > 1 && !engine->cluster.is_healthy()) return DS41_ERR_INTERNAL;
             return DS41_OK;
         } catch (...) {
@@ -3800,6 +5275,17 @@ ds41_status_t ds41_engine_metrics(const ds41_engine_t* engine, ds41_metrics_t* o
     } catch (...) {
         return DS41_ERR_INTERNAL;
     }
+}
+
+// Stage B W3: Set TCP_NODELAY on HTTP SSE / control sockets to eliminate Nagle latency
+// spikes on streaming token delivery (Credit: MiaAI-Lab patch 0078, Apache-2.0).
+ds41_status_t ds41_socket_set_tcp_nodelay(int fd) {
+    if (fd < 0) return DS41_ERR_INVALID_ARG;
+    const int one = 1;
+    if (::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) != 0) {
+        return DS41_ERR_INTERNAL;
+    }
+    return DS41_OK;
 }
 
 } // extern "C"

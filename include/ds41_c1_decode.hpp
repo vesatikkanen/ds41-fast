@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ds41_config.h"
+#include "ds41_decode_m32_fast.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -54,6 +55,8 @@ inline bool default_on(const char* value) noexcept {
 // C1 verification only. The draft producer retains ownership of available K.
 // Scale the Golden Teacher same-request union increments to the 21.8-expert
 // six-row prose anchor, extending its last marginal to rows seven and eight.
+// Every rank reads its slice of every chosen expert, so the count is the same
+// for any number of nodes.
 // A sibling shares the parent KV and uses the separate 1.46-expert prior.
 struct ExpertTreeCost {
     static constexpr int max_k = 7;
@@ -91,18 +94,31 @@ struct TreeBudget {
 struct Options {
     bool w1w3;
     bool w2;
+    bool tile8 = false; // M = 9..32: these tiles for experts with at most eight rows
+    bool redasync = false; // M = 9..32: overlap the general W1/W3 and W2 tiles per expert
+    bool redasync64 = false; // the same for M = 33..64 (DS41_DECODE_M64_FAST)
+    unsigned redasync_fast_m8 = 0u; // M = 9..64 RedAsync: fast m_cnt <= 8 path (DS41_MOE_REDASYNC_FAST_M8; default 3 via options())
     constexpr bool any() const noexcept { return w1w3 || w2; }
 };
 
 inline Options options() noexcept {
     static const Options flags{default_on(std::getenv("DS41_C1_W1W3")),
-                               default_on(std::getenv("DS41_C1_W2"))};
+                               default_on(std::getenv("DS41_C1_W2")),
+                               (m32_fast::mask() & m32_fast::kMoeTile8) != 0u,
+                               (m32_fast::mask() & m32_fast::kMoeRedAsync) != 0u,
+                               m32_fast::moe_two_wave64_on(m32_fast::mask(), m32_fast::kMinM64),
+                               m32_fast::moe_redasync_fast_m8_mask()};
     return flags;
+}
+
+// Expert widths with these tiles: 576 (four ranks) and 768 (three).
+inline constexpr bool supports_width(int intermediate) noexcept {
+    return intermediate == kMoeInterPerRank || intermediate == kMoeInterSize / 3;
 }
 
 inline constexpr bool supports(int rows, int hidden, int intermediate, bool split,
                                int mode, int sink) noexcept {
-    return rows >= 1 && rows <= 8 && hidden == kHiddenSize && intermediate == kMoeInterPerRank &&
+    return rows >= 1 && rows <= 8 && hidden == kHiddenSize && supports_width(intermediate) &&
            split && mode == 0 && (sink == 0 || sink == 1);
 }
 

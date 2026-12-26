@@ -45,21 +45,73 @@ static __global__ void rt_prefill_slice_page_sum_kernel(
     atomicAdd(out, acc);
 }
 
+bool Ds41Tp4Runtime::ced_cyclic4_on() const noexcept {
+    return ds41::cyclic4_ced::cyclic_tail_on(sp_ranks(), cfg_.max_batch_tokens);
+}
+
 bool Ds41Tp4Runtime::sp_prefill_eligible_for_rows(int rows) const noexcept {
     const char* sp_e = std::getenv("DS41_SP_PREFILL");
     const bool sp_env_on = (!sp_e || sp_e[0] == '\0') ? true : (std::atoi(sp_e) != 0);
-    const int sp_min_m = (env_batch_invariant_exact() > 0)
-        ? std::max(1025, env_sp_min_m())
-        : env_sp_min_m();
-    return sp_env_on && comm_.sp_prefill_enabled &&
-           weights_ != nullptr && weights_->world_size() == kWorldSize &&
+    const int sp_min_m = ds41::prefix_resume::sp_min_rows_from_env(env_batch_invariant_exact() > 0, sp_ranks());
+    return sp_env_on && comm_.sp_prefill_enabled && sp_world_ok() &&
            static_cast<bool>(comm_.reducescatter_f32_to_bf16) &&
            static_cast<bool>(comm_.allgather_bytes) &&
            rows >= sp_min_m;
 }
 
+bool Ds41Tp4Runtime::pp_layer_uses_cqsp64(int L, int ma, int mb) const noexcept {
+    const int W = sp_ranks();
+    const int ma_stride = sp_stride(ma), mb_stride = sp_stride(mb);
+    return sp_world_ok() && env_enc_cqsp64() && enc_cqsp64_layer_ready(L) &&
+           ds41::prefill_cqsp64::cqsp64_scratch_fits(ma_stride, ma_stride, cfg_.max_batch_tokens, W) &&
+           ds41::prefill_cqsp64::cqsp64_scratch_fits(mb_stride, mb_stride, cfg_.max_batch_tokens, W) &&
+           (kv_pool_.d_comp_kv_fp4_pool() != nullptr || compress_ratio_for_layer(L) == 0) &&
+           !(env_batch_invariant_exact() > 0 && (ma <= 1024 || mb <= 1024));
+}
+
+bool Ds41Tp4Runtime::split_prefill_ok() const noexcept {
+    if (!sp_world_ok() || nvme_offload_active_) return false;
+    if (tp_policy_.even_sp_a2a) return true;
+    if (!comm_.sp_prefill_enabled || !env_enc_cqsp64()) return false;
+    for (int L = 0; L < kNumEncoderLayers; ++L) {
+        if (!weights_->has_layer(L) || !enc_cqsp64_layer_ready(L) ||
+            !ds41::prefill_moe::has_tile_kernels(weights_->layer(L).experts.inter_per_rank)) {
+            return false;
+        }
+    }
+    // Expert width 768 has one prefill W2 kernel, P24A, and it writes into a slot of the GPU ring.
+    return comm_.w2_direct_mr_enabled && comm_.w2_direct_mr_ring_ds != nullptr &&
+           static_cast<bool>(comm_.w2_direct_mr_reserve_tx) && static_cast<bool>(comm_.w2_direct_mr_signal_tx) &&
+           static_cast<bool>(comm_.w2_direct_mr_wait_reduce) && d_moe_out_band_ != nullptr &&
+           env_prefill_opt_enabled() && env_prefill_w2_p13e() && !env_prefill_w2_l2pin() &&
+           ds41::prefill_p16b::env_w2_direct_mr_tx() && ds41::prefill_p24a::env_w2_p24a_enabled();
+}
+
+void Ds41Tp4Runtime::init_tile_moe() noexcept {
+    namespace p24d = ds41::prefill_w1w3_p24d;
+    tile_moe_ready_ = false;
+    if (!p24d_smem_ok_ || !p24a_smem_ok_ ||
+        !env_prefill_opt_enabled() || env_prefill_w2_l2pin() || env_prefill_w1w3_m96() || env_w2_zipf_interleave() ||
+        !ds41::prefill_p24a::env_w2_p24a_enabled() || ds41::prefill_moe_tma::env_moe_tma_w1w3_mode() == 0 ||
+        p24d::env_w1w3_p24d_mode() == 0 || cfg_.start_layer >= cfg_.end_layer) {
+        return;
+    }
+    for (int L = cfg_.start_layer; L < cfg_.end_layer; ++L) {
+        if (!weights_->has_layer(L)) return;
+        const auto& experts = weights_->layer(L).experts;
+        if (!ds41::moe_w2::p13c_only(experts.inter_per_rank, kHiddenSize) ||
+            !p24d::can_use_w1w3_p24d(cfg_.max_batch_tokens, kHiddenSize, experts.inter_per_rank, experts.tma_w1w3_valid,
+                                     /*zipf_interleave=*/false, /*env_mode=*/1,
+                                     reinterpret_cast<uintptr_t>(d_act_fp8_), reinterpret_cast<uintptr_t>(d_act_scale_),
+                                     d_p16a_work_items_ != nullptr && d_p16a_num_work_ != nullptr, p16a_work_cap_)) {
+            return;
+        }
+    }
+    tile_moe_ready_ = true;
+}
+
 bool Ds41Tp4Runtime::pp_transport_eligible() const noexcept {
-    return weights_ != nullptr && weights_->world_size() == kWorldSize &&
+    return split_prefill_ok() &&
            comm_stream_ != nullptr && env_sp_wo_a2a() &&
            static_cast<bool>(comm_.alltoall_bytes) &&
            static_cast<bool>(comm_.allgather_bytes) &&
@@ -68,11 +120,13 @@ bool Ds41Tp4Runtime::pp_transport_eligible() const noexcept {
 
 bool Ds41Tp4Runtime::prefill_slice_supported(int rows) const noexcept {
     // The queued C1 pipeline keeps a draft in flight across forwards; it is off by default.
-    if (!initialized_ || weights_ == nullptr || weights_->world_size() != kWorldSize ||
+    if (!initialized_ || !sp_world_ok() ||
         cfg_.start_layer != 0 || cfg_.end_layer != kNumLayers || h_c1_ != nullptr || op_prof_ != nullptr ||
         d_h4_b_ == nullptr || rows > cfg_.max_batch_tokens || !env_prefill_mhc_skip_h4b() ||
         !sp_prefill_eligible_for_rows(rows) ||
-        !ds41::prefill_slice::parking_fits(rows, cfg_.max_batch_tokens)) {
+        !ds41::prefill_slice::parking_fits(
+            rows, cfg_.max_batch_tokens, sp_ranks(),
+            (prefill_slice_test_ & ds41::prefill_slice::kTestPoison) != 0)) {
         return false;
     }
     // If ping-pong can be selected for `rows`, require rank-uniform skip_h4b eligibility so
@@ -81,7 +135,7 @@ bool Ds41Tp4Runtime::prefill_slice_supported(int rows) const noexcept {
         auto pp_cfg = ds41::pingpong::PingPongConfig::from_env();
         if (pp_cfg.requested_mode != ds41::pingpong::PingPongMode::kSingleBatch) {
             pp_cfg.total_tokens = rows;
-            pp_cfg.world_size = kWorldSize;
+            pp_cfg.world_size = weights_->world_size();
             pp_cfg.sp_active = true;
             pp_cfg.worst_rank_free_mib = pp_cfg.hard_ram_floor_mib + (1ULL << 20);
             const auto pp_sel = ds41::pingpong::select_pingpong_mode(pp_cfg);
@@ -89,7 +143,7 @@ bool Ds41Tp4Runtime::prefill_slice_supported(int rows) const noexcept {
                 if (!ds41::prefill_slice::pp_encoder_cuts_supported(
                         env_prefill_mhc_p13e(), env_prefill_mhc64(), env_prefill_mhc_skip_h4b(),
                         d_sub_out_band_bf16_ != nullptr,
-                        pp_sel.split.a_tokens, pp_sel.split.b_tokens)) {
+                        pp_sel.split.a_tokens, pp_sel.split.b_tokens, pp_cfg.world_size)) {
                     return false;
                 }
             }
@@ -136,12 +190,15 @@ ds41::prefill_slice::ExecCapabilities Ds41Tp4Runtime::prefill_slice_exec_caps() 
     caps.enc_cqsp64                = env_enc_cqsp64();
     caps.longctx_opt               = env_longctx_opt();
     caps.longctx_shared_idx        = env_longctx_shared_idx();
+    caps.csa2_shared_bigm          = cfg_.csa2_shared_bigm;
     caps.strided_enc_indexer_mode  = env_strided_enc_indexer_mode();
     caps.strided_enc_indexer_min_clen = env_strided_enc_indexer_min_clen();
-    caps.ced_cyclic4_sp            = ds41::cyclic4_ced::env_ced_cyclic4_sp();
+    caps.ced_cyclic4_sp            = ced_cyclic4_on();
     caps.ced_c4_fused_idx_ag       = ds41::cyclic4_ced::env_ced_c4_fused_idx_ag();
     caps.ced_c4_cont_min_m         = ds41::cyclic4_ced::env_ced_c4_cont_min_m();
-    caps.ced_c4_exit_layer         = ds41::cyclic4_ced::env_ced_c4_exit_layer();
+    caps.ced_c4_exit_layer         = caps.ced_cyclic4_sp
+        ? ds41::cyclic4_ced::ced_c4_exit_layer(sp_ranks())
+        : ds41::cyclic4_ced::env_ced_c4_exit_layer();
     caps.raw_sp_min_m              = env_sp_min_m();
     caps.ced_w2_stream_p18b        = ds41::ced_w2_p18b::env_ced_w2_stream_p18b();
     caps.ced_w2_stream_min_m       = ds41::ced_w2_p18b::env_ced_w2_stream_min_m();
@@ -173,7 +230,7 @@ ds41::prefill_slice::ExecCapabilities Ds41Tp4Runtime::prefill_slice_exec_caps() 
     caps.decode_moe_lpt_mode        = static_cast<int32_t>(ds41::decode_moe_lpt::decode_moe_lpt_env_mode());
     caps.prefill_moe_tma_w2_mode    = static_cast<int32_t>(ds41::prefill_moe_tma::env_moe_tma_w2_mode());
     caps.early_work_collective_mask = static_cast<int32_t>(
-        early_mask_ & static_cast<unsigned>(ds41::early_work::kEngramL14 | ds41::early_work::kDsparkSeed));
+        early_mask_ & ds41::early_work::kCollectiveBits);
     const float base_scale = env_dspark_base_scale();
     const float mk_scale   = env_dspark_mk_scale();
     std::memcpy(&caps.dspark_base_scale_bits, &base_scale, sizeof(caps.dspark_base_scale_bits));
@@ -259,12 +316,12 @@ bool Ds41Tp4Runtime::prefill_join_streams_to_main(std::string* err_out) {
         return false;
     }
     aux_stream_used_ = false;
-    return true;
+    return join_tp2_promo(err_out);
 }
 
 bool Ds41Tp4Runtime::prefill_drain_streams(std::string* err_out) {
     if (!rejoin_aux_stream_checked(err_out, "prefill_drain_streams")) return false;
-    for (cudaStream_t s : {stream_, comm_stream_, s_aux_, s_mhc_}) {
+    for (cudaStream_t s : {stream_, comm_stream_, s_aux_, s_promo_, s_mhc_}) {
         if (s != nullptr && !check_cuda(cudaStreamSynchronize(s), "drain prefill slice", err_out)) return false;
     }
     if (comm_.check_fault && !comm_.check_fault()) {
@@ -286,7 +343,7 @@ void Ds41Tp4Runtime::append_prefill_common_live(int M, std::vector<PrefillLiveRe
         // verify batches with M > 128 (e.g. 16 decoders at K=8 -> 144 rows, bounded by kForeignRows)
         // also resolve into d_cqsp64_topk_phys_, so park its overlapping prefix like other shared
         // row buffers.
-        const size_t rows = std::min(static_cast<size_t>(cqsp64_topk_phys_cap_), (m + 3u) / 4u + 1u);
+        const size_t rows = std::min(static_cast<size_t>(cqsp64_topk_phys_cap_), static_cast<size_t>(sp_stride(M)) + 1u);
         live.push_back({d_cqsp64_topk_phys_, rows * ds41::prefill_slice::kCqsp64TopkPhysRowBytes,
                         d_cqsp64_topk_phys_, ds41::prefill_slice::kCqsp64TopkPhysRowBytes});
     }
@@ -299,8 +356,8 @@ void Ds41Tp4Runtime::append_prefill_common_live(int M, std::vector<PrefillLiveRe
 // keep their idle value and are left alone; integer work lists become zero, never a wild index.
 bool Ds41Tp4Runtime::poison_prefill_dead_scratch(int M, std::string* err_out) noexcept {
     const size_t m = static_cast<size_t>(M), h = kHiddenSize;
-    const size_t hl = static_cast<size_t>(kNumHeads / kWorldSize) * kHeadDim;
-    const size_t sub_sp_rows = std::min((m + 3u) / 4u + 1u, static_cast<size_t>((cfg_.max_batch_tokens + 3) / 4));
+    const size_t hl = static_cast<size_t>(ds41::tp::max_heads(weights_->world_size())) * kHeadDim;
+    const size_t sub_sp_rows = static_cast<size_t>(std::min(sp_stride(M) + 1, sp_stride(cfg_.max_batch_tokens)));
     auto junk = [&](void* p, size_t bytes) -> bool {
         if (!p || bytes == 0u) return true;
         return check_cuda(cudaMemsetAsync(p, 0x7F, bytes, stream_), "poison prefill scratch", err_out);
@@ -322,12 +379,12 @@ bool Ds41Tp4Runtime::poison_prefill_dead_scratch(int M, std::string* err_out) no
            junk(d_sub_out_, m * h * 4u) &&
            junk(d_sub_out_bf16_, sub_sp_rows * h * 2u) &&
            junk(d_sub_out_band_bf16_, sub_sp_rows * h * 2u) &&
-           junk(d_act_fp8_, m * 8192u) &&
-           junk(d_act_scale_, m * 256u) &&
+           junk(d_act_fp8_, m * act_row_bytes()) &&
+           junk(d_act_scale_, m * (act_row_bytes() / 32u)) &&
            junk(d_qr_, m * kQLoraRank * 2u) &&
            junk(d_q_local_, m * hl * 2u) &&
            junk(d_kv_win_cur_, m * kHeadDim * 2u) &&
-           junk(d_o_local_, m * hl * 2u) &&
+           junk(d_o_local_, std::min(m * hl * 2u, o_local_bytes_)) &&
            junk(d_comp_ckv_, m * kHeadDim * 4u) &&
            junk(d_comp_cscore_, m * kHeadDim * 4u) &&
            junk(d_comp_latent_, m * kHeadDim * 2u) &&
@@ -351,7 +408,7 @@ bool Ds41Tp4Runtime::prefill_slice_point(
 ) {
     namespace ps = ds41::prefill_slice;
     // Conservative boundary retirement: if any post-submission CUDA or transport call fails
-    // before the slice boundary completes, synchronize all four streams and retire Direct-MR CQEs
+    // before the slice boundary completes, synchronize all streams and retire Direct-MR CQEs
     // so no prefill work remains in flight during error teardown.
     struct SliceFailDrainGuard {
         Ds41Tp4Runtime* rt = nullptr;
@@ -369,7 +426,7 @@ bool Ds41Tp4Runtime::prefill_slice_point(
                 if (rt->comm_.abort_transport) rt->comm_.abort_transport();
                 else if (rt->comm_.poison_ring) rt->comm_.poison_ring();
             }
-            for (cudaStream_t s : {rt->stream_, rt->comm_stream_, rt->s_aux_, rt->s_mhc_}) {
+            for (cudaStream_t s : {rt->stream_, rt->comm_stream_, rt->s_aux_, rt->s_promo_, rt->s_mhc_}) {
                 if (s != nullptr && cudaStreamSynchronize(s) != cudaSuccess) {
                     rt->mark_teardown_quarantined();
                 }
@@ -377,6 +434,11 @@ bool Ds41Tp4Runtime::prefill_slice_point(
             if (!rt->prefill_slice_abandoning_ && rt->comm_.check_fault) (void)rt->comm_.check_fault();
         }
     } fail_guard{this, true};
+    // The parking area and the rows that stay in place must not hold experts (DS41_TP2_WS_LOAN).
+    if (tp2_ws_owner_.lent) {
+        if (err_out) *err_out = "a prefill slice of " + std::to_string(M) + " rows found the workspace lent";
+        return false;
+    }
     if (!ensure_prefill_slice_events(err_out)) return false;
     if (!prefill_join_streams_to_main(err_out)) return false;
 
@@ -454,6 +516,7 @@ bool Ds41Tp4Runtime::prefill_slice_point(
     // Members that other work overwrites and the remaining encoder layers read.
     const int   s_inline_p0    = inline_win_p0_;
     const bool  s_vis_active   = vis_chunk_active_;
+    const bool  s_force_class  = force_prefill_class_active_;
     const int   s_topk_src     = topk_phys_resolved_src_;
     const int   s_cq_src       = cqsp64_phys_resolved_src_;
     const int   s_cq_rows      = cqsp64_phys_resolved_m_sp_;
@@ -462,6 +525,7 @@ bool Ds41Tp4Runtime::prefill_slice_point(
     const int   s_p15k_src     = p15k_phys_resolved_src_;
     const auto  s_diag         = last_prefill_diag_;
     const auto  s_agreed_w2    = pp_agreed_w2_plan_;
+    const int   s_pf_end       = tp2_pf_end_layer_; // with 40 from a decode step, layer 19 would read ahead for nothing
     const size_t s_l2_pin      = l2_persist_cur_bytes_;
     const bool  s_snapshot     = kv_pool_.has_any_spec_snapshot();
     const bool  s_fork         = kv_pool_.has_active_fork();
@@ -484,6 +548,7 @@ bool Ds41Tp4Runtime::prefill_slice_point(
 
     inline_win_p0_             = s_inline_p0;
     vis_chunk_active_          = s_vis_active;
+    force_prefill_class_active_ = s_force_class; // decode steps in between clear it
     topk_phys_resolved_src_    = s_topk_src;
     cqsp64_phys_resolved_src_  = s_cq_src;
     cqsp64_phys_resolved_m_sp_ = s_cq_rows;
@@ -492,6 +557,7 @@ bool Ds41Tp4Runtime::prefill_slice_point(
     p15k_phys_resolved_src_    = s_p15k_src;
     last_prefill_diag_         = s_diag;
     pp_agreed_w2_plan_         = s_agreed_w2;
+    tp2_pf_end_layer_          = s_pf_end;
     if (!go) {
         if (err_out) *err_out = "prefill chunk abandoned while suspended";
         return false;

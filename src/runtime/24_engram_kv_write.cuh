@@ -12,7 +12,8 @@ bool Ds41Tp4Runtime::run_engram_layer(
     std::string* err_out,
     bool sp_active,
     int sp_row_off,
-    int sp_rows
+    int sp_rows,
+    int sp_batch_row_off
 ) {
     const LayerWeights& lw = weights_->layer(layer_id);
     if (!lw.engram.valid() || !engram_.fetch_rows) return true; // clean skip when external Engram absent
@@ -56,16 +57,23 @@ bool Ds41Tp4Runtime::run_engram_layer(
         return check_cuda(cudaGetLastError(), "run_engram_layer_prestaged", err_out);
     }
 
-    // Match the allocated rows, KV and dedup scratch even for a short odd-M tail.
-    const int chunk_max = std::min(cfg_.max_batch_tokens, ds41::engram_dedup_p24d::kMaxEngramDedupChunk);
+    // Rows, KV and dedup scratch hold block_cap rows.
+    const int block_cap = std::min(cfg_.max_batch_tokens, ds41::engram_dedup_p24d::kMaxEngramDedupChunk);
+    const bool rank_aligned = sp_active && env_engram_sp_grid();
 
-    for (int m0 = 0; m0 < M; m0 += chunk_max) {
-        const int mc = std::min(chunk_max, M - m0);
+    for (int m0 = 0, mc = 0; m0 < M; m0 += mc) {
+        mc = engram_block_rows(m0, M, block_cap, rank_aligned, sp_ranks());
         // Always call fetch_rows in full-batch lockstep so TP4 prefetch + RoCE gather stay synchronized!
         // Pass 6A P1-2: Distinguish ABSENT (clean skip) vs READY vs ERROR (fail-closed abort!).
-        const EngramFetchStatus est = engram_.fetch_rows(
-            layer_id, h_slot_ids + m0, h_token_ids + m0, h_positions + m0,
-            mc, d_engram_rows_, stream_);
+        const int caller_sp_off  = sp_active ? (sp_batch_row_off + sp_row_off) : -1;
+        const int caller_sp_rows = sp_active ? sp_rows : -1;
+        const EngramFetchStatus est = engram_.fetch_rows_sp
+            ? engram_.fetch_rows_sp(
+                  layer_id, h_slot_ids + m0, h_token_ids + m0, h_positions + m0,
+                  mc, d_engram_rows_, stream_, caller_sp_off, caller_sp_rows)
+            : engram_.fetch_rows(
+                  layer_id, h_slot_ids + m0, h_token_ids + m0, h_positions + m0,
+                  mc, d_engram_rows_, stream_);
         if (est == EngramFetchStatus::ABSENT) {
             return true;
         }
@@ -84,7 +92,7 @@ bool Ds41Tp4Runtime::run_engram_layer(
         ds41::engram_dedup_p24d::EngramDedupPlan dedup;
         if (plan.dedup_sources_owned() && d_engram_dedup_src_ != nullptr && d_engram_dedup_map_ != nullptr) {
             const bool preserve_binv_cublas =
-                (env_batch_invariant_exact() == 1) && env_prefill_cublaslt_enabled();
+                (env_batch_invariant_exact() == 1) && prefill_cublaslt_allowed();
             ds41::engram_dedup_p24d::build_exact_4gram_dedup_plan(
                 h_slot_ids, h_token_ids, h_positions, M,
                 m0 + plan.proj_row_off, plan.proj_m,
@@ -237,22 +245,34 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
             const int c_need = (h_positions[m] + 1) / ratio;
             auto& mx = max_c_per_slot[h_slot_ids[m]];
             if (c_need > mx) mx = c_need;
+            kv_pool_.csa2_certs().note_write(h_slot_ids[m], src_idx, h_positions[m] / ratio);
         }
+        struct KvCapUndo { int slot; int old_pages; int old_comp_len; int new_comp_len; };
+        std::vector<KvCapUndo> kv_undos;
+        kv_undos.reserve(max_c_per_slot.size());
         for (const auto& [slot, c_need] : max_c_per_slot) {
             if (c_need > 0) {
+                const int old_pages = kv_pool_.slot_page_count(slot, src_idx);
+                const int old_comp  = kv_pool_.slot_comp_len(slot, src_idx);
                 if (!kv_pool_.ensure_compressed_capacity(slot, src_idx, c_need, s)) {
+                    for (auto it = kv_undos.rbegin(); it != kv_undos.rend(); ++it) {
+                        kv_pool_.rollback_compressed_capacity(it->slot, src_idx, it->old_pages, it->old_comp_len, s);
+                    }
                     if (err_out) *err_out = "Ds41KvPool compressed page pool exhausted";
                     return false;
                 }
-                if (c_need > kv_pool_.slot_comp_len(slot, src_idx)) {
-                    kv_pool_.set_slot_comp_len(slot, src_idx, c_need);
-                }
+                kv_undos.push_back(KvCapUndo{slot, old_pages, old_comp, c_need});
+            }
+        }
+        for (const auto& u : kv_undos) {
+            if (u.new_comp_len > kv_pool_.slot_comp_len(u.slot, src_idx)) {
+                kv_pool_.set_slot_comp_len(u.slot, src_idx, u.new_comp_len);
             }
         }
     }
 
-    const bool shard_kv = sp_active && static_cast<bool>(comm_.allgather_bytes) && (weights_->world_size() == 4);
-    const int M_sp_stride = shard_kv ? ((M + 3) / 4) : M;
+    const bool shard_kv = sp_active && static_cast<bool>(comm_.allgather_bytes) && sp_world_ok();
+    const int M_sp_stride = shard_kv ? sp_stride(M) : M;
     const int R = weights_->rank();
     const int M_sp = shard_kv ? std::max(0, std::min(M_sp_stride, M - R * M_sp_stride)) : M;
     const size_t sp_ro = shard_kv ? (static_cast<size_t>(R) * static_cast<size_t>(M_sp_stride)) : 0u;
@@ -391,7 +411,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
         } else {
             if (!check_cuda(launch_linear_dense<true, 0>(
                                 d_x_in, lw.comp_wkv.data, lw.comp_wkv.dtype, d_comp_latent_,
-                                M, kHeadDim, kHiddenSize, 1.0f, nullptr, s),
+                                M, kHeadDim, kHiddenSize, 1.0f, nullptr, s, force_prefill_class_active_),
                             "kv_source r1 comp_wkv", err_out)) {
                 return false;
             }
@@ -403,6 +423,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
         // L in {2, 8, 14}: 2:1 softmax-pooled compression with exact odd-token carry!
         const int wg_rows = lw.comp_wgate.rows;
         const bool use_local_pair_356b =
+            enc_cqsp64_enabled_ &&
             env_enc_cqsp64() &&
             lw.comp_wgate.valid() && wg_rows > 0 &&
             (lw.idx_wk.dtype == ds41::pack::DTYPE_BF16) &&
@@ -705,11 +726,11 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
         } else {
             if (!check_cuda(launch_linear_dense<false, 0>(
                                 d_x_in, lw.comp_wkv.data, lw.comp_wkv.dtype, d_comp_ckv_,
-                                M, kHeadDim, kHiddenSize, 1.0f, nullptr, s),
+                                M, kHeadDim, kHiddenSize, 1.0f, nullptr, s, force_prefill_class_active_),
                             "kv_source comp_wkv", err_out) ||
                 !check_cuda(launch_linear_dense<false, 0>(
                                 d_x_in, lw.comp_wgate.data, lw.comp_wgate.dtype, d_comp_cscore_,
-                                M, wg_rows, kHiddenSize, 1.0f, nullptr, s),
+                                M, wg_rows, kHiddenSize, 1.0f, nullptr, s, force_prefill_class_active_),
                             "kv_source comp_wgate", err_out)) {
                 return false;
             }
@@ -752,7 +773,21 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
     }
 
     // Write packed MLA and index keys, plus optional BF16 shadows.
-    bool comp_contig = (M >= 129) && env_prefill_opt_enabled() &&
+    // Three writers store equal values in different bytes:
+    //   - rt_prefill_csa2_pack_356b_local_kernel (sharded chunk, above): keeps nibble 8 (-0) in the
+    //     comp entry and encodes the index key once;
+    //   - rt_csa2_write_compressed_pool_kernel: nibble 8 becomes 0, index key encoded once;
+    //   - rt_prefill_csa2_write_compressed_pool_opt_kernel (M >= 129): nibble 8 becomes 0, and the
+    //     index key is encoded a second time with a new scale. It also re-encodes the rows of the
+    //     first page that earlier chunks wrote.
+    // kv_write_form picks the bytes. On two to four nodes, chunks of the prefill class (BINV=1 prefill of
+    // up to 2,048 rows, or DS41_PREFIX_MICRO_CONT) must write the bytes of the first writer and leave the
+    // kept rows alone, at every M: a batch of short prompts and a continuation equal the sharded chunk or
+    // the single prompt they stand for. One node has no sharded chunk: there all rows, those of decode
+    // steps too, get the bytes of the third writer.
+    const auto form = kv_layout::kv_write_form(weights_->world_size(), M, force_prefill_class_active_,
+                                               kv_pool_.has_active_fork());
+    bool comp_contig = form.eight_rows && env_prefill_opt_enabled() &&
                        (lw.idx_wk.dtype == ds41::pack::DTYPE_BF16) &&
                        (ratio == 1 || ratio == 2);
     if (comp_contig) {
@@ -773,10 +808,10 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
             if (prefix) {
                 const size_t table = (static_cast<size_t>(h_slot_ids[0]) * kNumKvSources + src_idx) *
                                      kv_pool_.max_pages_per_slot();
-                rt_repack_index_prefix_kernel<<<prefix, kIndexHeadDim, 0, stream_>>>(
+                rt_repack_index_prefix_kernel<<<prefix, kIndexHeadDim, 0, s>>>(
                     kv_pool_.d_page_tables() + table + first / kKvPageTokens, writer);
             }
-            rt_prefill_csa2_write_compressed_pool_opt_kernel<<<(n_emit + 7) / 8, 128, 0, stream_>>>(
+            rt_prefill_csa2_write_compressed_pool_opt_kernel<<<(n_emit + 7) / 8, 128, 0, s>>>(
                 d_comp_latent_,
                 static_cast<const __nv_bfloat16*>(lw.idx_wk.data),
                 lw.idx_k_norm.data, lw.idx_k_norm.dtype,
@@ -786,7 +821,9 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
                 M, src_idx, ratio, kv_pool_.max_pages_per_slot(), kRmsNormEps);
         }
     } else {
-        rt_csa2_write_compressed_pool_kernel<<<M, 256, 0, s>>>(
+        const auto write_rows = form.rescale_index ? rt_csa2_write_compressed_pool_kernel<true>
+                                                   : rt_csa2_write_compressed_pool_kernel<false>;
+        write_rows<<<M, 256, 0, s>>>(
             d_comp_latent_,
             lw.idx_wk.data, lw.idx_wk.dtype,
             lw.idx_k_norm.data, lw.idx_k_norm.dtype,
@@ -794,7 +831,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
             kv_pool_.d_page_tables(), freqs32,
             kv_pool_.d_comp_kv_pool(), kv_pool_.d_comp_kv_fp4_pool(), kv_pool_.d_idx_k_pool(),
             M, src_idx, ratio, kv_pool_.max_pages_per_slot(), kRmsNormEps,
-            kv_pool_.d_idx_k_packed_pool());
+            kv_pool_.d_idx_k_packed_pool(), form.keep_neg_zero);
         if (kv_pool_.has_active_fork() && d_fork_meta_ != nullptr) {
             rt_fork_sync_prefix_comp_kv_kernel<<<8, 256, 0, s>>>(
                 static_cast<const ForkMetaDev*>(d_fork_meta_),

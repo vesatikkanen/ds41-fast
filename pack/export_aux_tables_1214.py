@@ -35,6 +35,9 @@ import sys
 import time
 from typing import Dict, List, Optional, Sequence, Tuple
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ds41_pack as dp
+
 try:
     import numpy as np  # type: ignore
 
@@ -60,6 +63,7 @@ SVD256_HDR_SIZE = struct.calcsize(SVD256_HDR_FMT)
 assert SVD256_HDR_SIZE == 128
 
 ENGRAM_PAGE_BYTES = 4096
+DEFAULT_CERT_WORLDS = (4, 3, 2)
 DEFAULT_ENGRAM_SHARDS = {
     1: "model-00047-of-00048.safetensors",
     14: "model-00048-of-00048.safetensors",
@@ -274,23 +278,21 @@ def export_cert_int8_heads(
     if len(shape) != 2:
         raise ValueError(f"Expected 2D tensor for '{tensor_name}', got shape {shape}")
     V, D = shape
-    if V % world_size != 0:
-        raise ValueError(f"Vocab size {V} not divisible by world_size={world_size}")
-    V_local = V // world_size
+    # Same rows as head.weight in rank{r}.ds41 (uneven at world_size 3).
+    vocab_ranges = [dp.tp_shard_range(V, r, world_size, dp.VOCAB_SHARD_BLOCK) for r in range(world_size)]
     b0, b1 = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
     if (b1 - b0) != V * D * 2:
         raise ValueError(f"Unexpected byte size for '{tensor_name}': {b1 - b0} != {V * D * 2}")
 
-    w_int8_off = align_up(CERT_INT8_HDR_SIZE, TENSOR_ALIGN)
-    scale_off = align_up(w_int8_off + V_local * D, TENSOR_ALIGN)
-    wnorm_off = align_up(scale_off + V_local * 4, TENSOR_ALIGN)
-    bound_off = align_up(wnorm_off + V_local * 4, TENSOR_ALIGN)
-    total_bytes = align_up(bound_off + V_local * 4, PACK_ALIGN)
-
     ranks_info: List[Dict[str, object]] = []
     with open(spath, "rb") as fin:
-        for rank in range(world_size):
-            vocab_offset = rank * V_local
+        for rank, (vocab_offset, vocab_end) in enumerate(vocab_ranges):
+            V_local = vocab_end - vocab_offset
+            w_int8_off = align_up(CERT_INT8_HDR_SIZE, TENSOR_ALIGN)
+            scale_off = align_up(w_int8_off + V_local * D, TENSOR_ALIGN)
+            wnorm_off = align_up(scale_off + V_local * 4, TENSOR_ALIGN)
+            bound_off = align_up(wnorm_off + V_local * 4, TENSOR_ALIGN)
+            total_bytes = align_up(bound_off + V_local * 4, PACK_ALIGN)
             fname = f"ds41_cert_int8_head_rank{rank}.bin"
             out_path = os.path.join(out_dir, fname)
 
@@ -390,7 +392,7 @@ def export_cert_int8_heads(
         "source_shard": os.path.basename(spath),
         "world_size": world_size,
         "vocab_total": V,
-        "vocab_local": V_local,
+        "vocab_local": vocab_ranges[0][1],  # largest shard; see ranks[] for each rank's rows
         "hidden_size": D,
         "ranks": ranks_info,
         "elapsed_sec": round(time.perf_counter() - t0, 2),
@@ -913,10 +915,11 @@ def main() -> None:
     )
     ap.add_argument("--model-dir", required=True, help="Directory containing DeepSeek-V4.1-Flash-1214 safetensors")
     ap.add_argument("--out-dir", required=True, help="Output directory for exported tables and JSON manifests")
-    ap.add_argument("--world-size", type=int, default=4, help="TP world size (default: 4)")
-    ap.add_argument("--cert-int8", action="store_true", help="Export ds41_cert_int8_head_rank{0..3}.bin")
+    ap.add_argument("--world-size", type=int, default=4, help="TP world size: 1, 2, 3, or 4 (default: 4)")
+    ap.add_argument("--cert-worlds", default="", help="Comma-separated TP world sizes for --cert-int8 (e.g. 4,3,2; default: --world-size)")
+    ap.add_argument("--cert-int8", action="store_true", help="Export ds41_cert_int8_head_rank{0..W-1}.bin")
     ap.add_argument("--svd", action="store_true", help="Export ds41_dspark_svd256.bin")
-    ap.add_argument("--split-engram", action="store_true", help="Split L1 & L14 Engram shards into 4 KiB packed TP4 files")
+    ap.add_argument("--split-engram", action="store_true", help="Split L1 & L14 Engram shards into 4 KiB packed TP files")
     ap.add_argument("--all", action="store_true", help="Run --cert-int8, --svd, and --split-engram")
     ap.add_argument("--svd-rank", type=int, default=256, help="SVD rank R (default: 256)")
     ap.add_argument("--svd-oversample", type=int, default=32, help="HMT oversampling p (default: 32)")
@@ -927,7 +930,7 @@ def main() -> None:
     ap.add_argument("--quiet", action="store_true", help="Suppress progress logs on stderr")
     args = ap.parse_args()
 
-    do_cert = args.cert_int8 or args.all
+    do_cert = args.cert_int8 or args.all or bool(args.cert_worlds)
     do_svd = args.svd or args.all
     do_engram = args.split_engram or args.all
     if not (do_cert or do_svd or do_engram):
@@ -937,12 +940,35 @@ def main() -> None:
 
     results: Dict[str, object] = {}
     if do_cert:
-        results["cert_int8"] = export_cert_int8_heads(
-            model_dir=args.model_dir,
-            out_dir=args.out_dir,
-            world_size=args.world_size,
-            verbose=not args.quiet,
-        )
+        if args.cert_worlds:
+            cert_worlds = [int(x) for x in args.cert_worlds.split(",") if x.strip()]
+            for w in cert_worlds:
+                if w not in (1, 2, 3, 4):
+                    ap.error(f"Unsupported world size in --cert-worlds: {w} (expected 1, 2, 3, or 4)")
+            if len(cert_worlds) == 1:
+                results["cert_int8"] = export_cert_int8_heads(
+                    model_dir=args.model_dir,
+                    out_dir=args.out_dir,
+                    world_size=cert_worlds[0],
+                    verbose=not args.quiet,
+                )
+            else:
+                results["cert_int8"] = {
+                    f"tp{w}": export_cert_int8_heads(
+                        model_dir=args.model_dir,
+                        out_dir=os.path.join(args.out_dir, f"tp{w}"),
+                        world_size=w,
+                        verbose=not args.quiet,
+                    )
+                    for w in cert_worlds
+                }
+        else:
+            results["cert_int8"] = export_cert_int8_heads(
+                model_dir=args.model_dir,
+                out_dir=args.out_dir,
+                world_size=args.world_size,
+                verbose=not args.quiet,
+            )
     if do_svd:
         results["svd256"] = export_dspark_svd256(
             model_dir=args.model_dir,

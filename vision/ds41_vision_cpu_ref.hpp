@@ -140,18 +140,19 @@ inline void linear_bf16(
     }
 }
 
+// Query rows [q_begin, q_end) only; the other rows of `out` stay as they are.
 inline void sdpa_noncausal(
     const std::vector<float>& q, // [L, H, D]
     const std::vector<float>& k, // [L, H, D]
     const std::vector<float>& v, // [L, H, D]
     std::vector<float>& out,     // [L, H * D]
-    uint32_t L, uint32_t H, uint32_t D
+    uint32_t L, uint32_t H, uint32_t D,
+    uint32_t q_begin, uint32_t q_end
 ) {
-    out.assign(static_cast<size_t>(L) * H * D, 0.0f);
     const float scale = 1.0f / std::sqrt(static_cast<float>(D));
     std::vector<float> scores(L);
     for (uint32_t h = 0u; h < H; ++h) {
-        for (uint32_t qi = 0u; qi < L; ++qi) {
+        for (uint32_t qi = q_begin; qi < q_end; ++qi) {
             const float* qv = q.data() + (static_cast<size_t>(qi) * H + h) * D;
             float max_s = -1e30f;
             for (uint32_t ki = 0u; ki < L; ++ki) {
@@ -178,6 +179,14 @@ inline void sdpa_noncausal(
             }
         }
     }
+}
+
+inline void sdpa_noncausal(
+    const std::vector<float>& q, const std::vector<float>& k, const std::vector<float>& v,
+    std::vector<float>& out, uint32_t L, uint32_t H, uint32_t D
+) {
+    out.assign(static_cast<size_t>(L) * H * D, 0.0f);
+    sdpa_noncausal(q, k, v, out, L, H, D, 0u, L);
 }
 
 inline void swiglu(
@@ -259,6 +268,48 @@ inline void assemble_image_span(
         put(out_row++, img_newline.data());
     }
     put(out_row++, img_end.data());
+}
+
+// Raw FP32-accumulating matmul without BF16 output rounding (used to model row-parallel
+// TP4 partial GEMMs before canonical ((r0 + r1) + (r2 + r3)) FP32 AllReduce).
+inline void linear_f32_accum(
+    const std::vector<float>& x, // [M, K]
+    const std::vector<float>& w, // [N, K]
+    std::vector<float>& out_f32, // [M, N]
+    uint32_t M, uint32_t N, uint32_t K
+) {
+    out_f32.resize(static_cast<size_t>(M) * N);
+    for (uint32_t m = 0u; m < M; ++m) {
+        const float* xm = x.data() + static_cast<size_t>(m) * K;
+        float* ym = out_f32.data() + static_cast<size_t>(m) * N;
+        for (uint32_t n = 0u; n < N; ++n) {
+            const float* wn = w.data() + static_cast<size_t>(n) * K;
+            float acc = 0.0f;
+            for (uint32_t k = 0u; k < K; ++k) acc += xm[k] * wn[k];
+            ym[n] = acc;
+        }
+    }
+}
+
+// Canonical 4-rank pairwise FP32 AllReduce matching ClusterMesh::hypercube_allreduce_f32:
+// ((r0 + r1) + (r2 + r3)) in FP32, then exact RNE BF16 round + optional bias.
+inline void canonical_tp4_reduce_bf16(
+    const std::vector<float> partials[4],
+    const std::vector<float>* bias,
+    std::vector<float>& out,
+    uint32_t rows, uint32_t cols
+) {
+    out.resize(static_cast<size_t>(rows) * cols);
+    for (uint32_t r = 0u; r < rows; ++r) {
+        for (uint32_t c = 0u; c < cols; ++c) {
+            const size_t idx = static_cast<size_t>(r) * cols + c;
+            const float s01 = partials[0][idx] + partials[1][idx];
+            const float s23 = partials[2][idx] + partials[3][idx];
+            float v = r_bf16(s01 + s23);
+            if (bias) v = r_bf16(v + (*bias)[c]);
+            out[idx] = v;
+        }
+    }
 }
 
 } // namespace ds41::vision::cpu_ref

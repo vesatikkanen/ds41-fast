@@ -582,12 +582,12 @@ static void test_dispatch_class_gate() {
     REQUIRE(regime_ok(q.replay_start, q.keep_len, q.first_chunk, P, C, D, nosp));
     // Fuzz over thresholds: every plan respects the class gate and the cone.
     std::mt19937 rng(4242u);
-    const int32_t sps[] = {1025, 2048, 4096, 8192, INT32_MAX};
+    const int32_t sps[] = {pr::kSpMinRows, 1025, 2048, 4096, 8192, INT32_MAX};
     const int32_t pps[] = {64, 3584, 8193};
     int checked = 0;
     for (int it = 0; it < 200; ++it) {
         pr::DispatchThresholds th;
-        th.sp_min_m = sps[rng() % 5];
+        th.sp_min_m = sps[rng() % 6];
         th.pp_min_m = pps[rng() % 3];
         const int32_t CC = (rng() % 2) ? 16384 : 8192;
         const int32_t donor = 6000 + static_cast<int32_t>(rng() % 40000);
@@ -736,6 +736,20 @@ static void test_rollback_ack() {
     REQUIRE(run_ranks({0, 0, 0, 0}, {0, 0, 0, 0}, /*transport_ok=*/false)[0] == A::kFatal);
 }
 
+static void test_long_continuation_half_split() {
+    // Regression: with many chunks and a small remainder (e.g. 17*16384 + 100), both `rest`
+    // and `ceil(rows/n)` leave a final chunk <= 1024; `(c + rest + 1) / 2` splits evenly.
+    const int32_t chunk = 16384;
+    const int32_t hit = 8192;
+    const int32_t rows = 17 * chunk + 100;
+    const int32_t prompt_len = hit + rows;
+    pr::Provenance prov{};
+    prov.relaxed_end = hit;
+    const auto r = pr::checkpoint_gate(1, hit, prompt_len, chunk, prov);
+    REQUIRE(r.verdict == pr::CkptGate::kAllow);
+    REQUIRE(r.first_chunk == (chunk + 100 + 1) / 2);
+}
+
 int main() {
     test_constants();
     test_cone_boundary();
@@ -750,6 +764,7 @@ int main() {
     test_regime_doc17k_repro();
     test_regime_fuzz();
     test_dispatch_class_gate();
+    test_long_continuation_half_split();
     test_vote_and_protocol();
     test_sentinel_redirect_model();
     test_rollback_ack();

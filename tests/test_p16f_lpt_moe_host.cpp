@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <random>
+#include <type_traits>
 #include <vector>
 
 int main() {
@@ -64,16 +65,36 @@ int main() {
     }
     assert(decode_moe_lpt_fused_mode_env_default() == -1);
     for (int M = 1; M <= 96; ++M) {
-        const int exp_std  = (M <= 12) ? 0 : ((M <= 48) ? 4 : 3);
-        const int exp_wh2w = (M <= 12) ? 0 : ((M <= 32) ? 5 : ((M <= 48) ? 4 : 3));
+        const int exp_std      = (M <= 12) ? 0 : ((M <= 48) ? 4 : 3);
+        const int exp_wh2w_off = (M <= 12) ? 0 : ((M <= 32) ? 5 : ((M <= 48) ? 4 : 3));
+        const int exp_wh2w_def = (M <= 12) ? 0 : ((M <= 64) ? 5 : 3);
         assert(select_decode_moe_lpt_fused_mode(M) == exp_std);
         assert(select_decode_moe_lpt_fused_mode(M, -1, false) == exp_std);
-        assert(select_decode_moe_lpt_fused_mode(M, -1, true)  == exp_wh2w);
+        assert(select_decode_moe_lpt_fused_mode(M, -1, true)  == exp_wh2w_def);
+        assert(select_decode_moe_lpt_fused_mode(M, -1, true, 0u) == exp_wh2w_off);
         for (int ov = 0; ov <= kLptFusedModeMax; ++ov) {
             assert(select_decode_moe_lpt_fused_mode(M, ov, false) == ov);
             assert(select_decode_moe_lpt_fused_mode(M, ov, true)  == ov);
         }
     }
+
+    // Width 768 (three ranks) maps every mode onto 0 or 1. The other widths keep what is above.
+    for (int M = 1; M <= 96; ++M) {
+        for (int ov = -1; ov <= kLptFusedModeMax; ++ov) {
+            for (bool two : {false, true}) {
+                for (int width : {512, 576})
+                    assert(select_decode_moe_lpt_width_mode(M, width, ov, two) == select_decode_moe_lpt_fused_mode(M, ov, two));
+                const int want = ov < 0 ? (M <= 64 ? 0 : 1) : (ov == 1 || ov == 3 || ov == 4) ? 1 : 0;
+                assert(select_decode_moe_lpt_width_mode(M, 768, ov, two) == want);
+            }
+        }
+    }
+    // Shared memory of one CTA: three fit into the 96 KiB of an SM only with the 16-row W2 tile.
+    static_assert(detail::kLptThreeCtaBytes<false, 768> == 28176);
+    static_assert(detail::kLptThreeCtaBytes<true, 768> == 40864);
+    static_assert(detail::LptComputeUnionT<false, false, 768>::W2_STRIDE == 48);
+    static_assert(std::is_same_v<detail::LptComputeUnionT<false, false>, detail::LptComputeUnionT<false, false, detail::kLay<512>>>);
+    static_assert(std::is_same_v<detail::LptMetaSmemT<true>, detail::LptMetaSmemT<true, detail::kLay<576>>>);
 
     // 2. Bucket classification boundaries
     assert(lpt_bucket_for_count(1) == 3);

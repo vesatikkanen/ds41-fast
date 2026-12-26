@@ -358,6 +358,29 @@ static void test_eviction_bound() {
     CHECK(l.spill(y, {1, 3}) && l.store->count() == 2); // supersede drops 1 (3 was evicted as LRU)
     l.down();
     t.down();
+
+    // Space held by records that are still being written: a record that cannot fit evicts nothing.
+    Tier h;
+    CHECK(h.up(cfg_for(fresh_dir(), 60), id_of(1)));
+    Conv done(1, 20000, 900), writing(2, 20000, 900);
+    const uint32_t blocks = static_cast<uint32_t>((done.m.payload_bytes + kBlockBytes - 1u) / kBlockBytes);
+    CHECK(2u * blocks < 60u && 3u * blocks > 60u - blocks);
+    CHECK(h.spill(done));
+    Record held[3], none;
+    size_t n_held = 0;
+    for (uint64_t uid = 2; h.store->free_blocks() >= blocks; ++uid) {
+        writing.m.uid = uid;
+        CHECK(n_held < 3u && h.store->reserve(writing.m, &held[n_held++]));
+    }
+    writing.m.uid = 99;
+    writing.m.payload_bytes = static_cast<uint64_t>(h.store->free_blocks() + blocks + 1u) * kBlockBytes;
+    CHECK(!h.store->reserve(writing.m, &none) && h.store->find(1, nullptr));
+    writing.m.payload_bytes -= kBlockBytes; // with the stored one gone it fits
+    CHECK(h.store->reserve(writing.m, &none) && !h.store->find(1, nullptr));
+    h.store->release(none);
+    while (n_held > 0) h.store->release(held[--n_held]);
+    CHECK(h.store->free_blocks() == 60u);
+    h.down();
 }
 
 // After cancel_slot(slot) returns, the copy callback never touches the slot again.
@@ -397,6 +420,69 @@ static void test_cancel() {
     CHECK(t.store->count() == 0 && t.store->free_blocks() == 60); // no leaked blocks
     Conv other(5000, 3000, 100);
     CHECK(t.spill(other));
+    t.down();
+}
+
+// While a decode step needs the drive, the copy callback reports kBusy. The job waits and is stored later, and neither
+// an eviction nor a shutdown waits for the engine.
+static void test_busy_copy() {
+    const auto sc = cfg_for(fresh_dir(), 60);
+    Tier t;
+    CHECK(t.up(sc, id_of(1)));
+    std::atomic<bool> busy{true}, touched{false};
+    std::atomic<int> asked{0};
+    auto submit = [&](Conv& c, int32_t slot) {
+        SpillJob j;
+        CHECK(t.store->reserve(c.m, &j.rec));
+        j.slot = slot;
+        j.read = [&, s = c.segs()](uint64_t off, size_t n, uint8_t* dst) -> CopyResult {
+            ++asked;
+            if (busy) return CopyResult::kBusy;
+            touched = true;
+            return copy_stream(s, off, n, dst);
+        };
+        t.w.submit(std::move(j));
+    };
+    auto wait_asked = [&](int more) {
+        const int want = asked + more;
+        const auto end = Clock::now() + std::chrono::seconds(20);
+        while (asked < want && Clock::now() < end) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        CHECK(asked >= want);
+    };
+    // Busy for much longer than one decode step: not a failure, and nothing is published meanwhile.
+    Conv a(71, 20000, 900);
+    submit(a, 3);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    wait_asked(2);
+    CHECK(!touched && t.w.pending() == 1u && !t.store->find(71, nullptr));
+    // Writes held back: the callback is not even asked (one call may be under way).
+    t.w.pause(true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    const int held = asked;
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    CHECK(asked == held);
+    t.w.pause(false);
+    busy = false;
+    CHECK(t.w.drain(20000, false) && t.w.stats().spilled == 1u && t.w.stats().failed == 0u);
+    Conv o = a.blank();
+    CHECK(t.restore(71, &o) && o.same(a));
+    // An eviction of the slot ends the wait and gives the blocks back.
+    busy = true;
+    touched = false;
+    const uint32_t free_before = t.store->free_blocks();
+    Conv b(72, 20000, 900);
+    submit(b, 4);
+    wait_asked(2);
+    t.w.cancel_slot(4);
+    busy = false;
+    CHECK(t.w.drain(5000, false) && !touched && !t.store->find(72, nullptr));
+    CHECK(t.store->free_blocks() == free_before && t.w.stats().cancelled == 1u && t.w.stats().failed == 0u);
+    // Shutdown while the engine stays busy: the thread ends by itself and is not left behind.
+    busy = true;
+    Conv d(73, 20000, 900);
+    submit(d, 5);
+    wait_asked(2);
+    CHECK(t.w.stop(2000) && !touched);
     t.down();
 }
 
@@ -697,7 +783,7 @@ static void test_restricted_donor_is_equivalent() {
     int hits = 0, resumes = 0, cut = 0;
     for (int it = 0; it < 300000; ++it) {
         const int32_t C = (it & 1) ? 16384 : 8192;
-        const pr::DispatchThresholds th{1025, 3584};
+        const pr::DispatchThresholds th{pr::kSpMinRows, 3584};
         const int32_t P0 = rnd(300, 120000);              // donor prompt
         pr::Provenance prov;
         int32_t pos = 0;
@@ -742,7 +828,7 @@ static void test_restricted_donor_is_equivalent() {
 }
 
 static void test_index() {
-    const pr::DispatchThresholds th{1025, 3584};
+    const pr::DispatchThresholds th{pr::kSpMinRows, 3584};
     Conv a(91, 60000, 1, 60000), b(92, 90000, 1, 90000);
     std::copy(a.tokens.begin(), a.tokens.end(), b.tokens.begin()); // b continues a
     b.chain = token_chain(b.tokens.data(), b.tokens.size());
@@ -810,6 +896,119 @@ static int emit(const std::string& dir) {
     return ok ? 0 : 1;
 }
 
+// Regression tests for #15 (sweep concurrent drop), #17 (failed sync retains pending clears),
+// #18 (failed wipe preserves in-memory state), #19 (short continuation recall in Index::best / rows_left).
+static void test_rattle_crash_safety_and_micro_cont() {
+    // #17: flush_clears() must keep entries tracked until sync() succeeds, and to_erase(..., &clears_pending)
+    // must refuse to return erase blocks while any dropped entry is unsynced.
+    {
+        const auto sc = cfg_for(fresh_dir(), 30);
+        Tier t;
+        CHECK(t.up(sc, id_of(11)));
+        Conv a(701, 9000, 100);
+        CHECK(t.spill(a));
+        CHECK(t.w.halt_sweep(1000));
+        CHECK(t.store->drop(701));
+        CHECK(t.store->has_pending_clears());
+        size_t cleared1 = 0;
+        CHECK(t.store->flush_clears(&cleared1) && cleared1 == 1);
+        // Simulate failed/missing sync(): pending clears must NOT be forgotten yet!
+        CHECK(t.store->has_pending_clears());
+        bool pending_flag = false;
+        const auto blocked = t.store->to_erase(64, &pending_flag);
+        CHECK(pending_flag && blocked.empty());
+        size_t cleared2 = 0;
+        CHECK(t.store->flush_clears(&cleared2) && cleared2 == 1);
+        CHECK(t.store->sync());
+        CHECK(!t.store->has_pending_clears());
+        const auto ready = t.store->to_erase(64, &pending_flag);
+        CHECK(!pending_flag && !ready.empty());
+        t.down();
+    }
+
+    // #18: A failed wipe (e.g., unreadable/bad superblock) must NOT clear in-memory records or dirty blocks.
+    {
+        const auto sc = cfg_for(fresh_dir(), 30);
+        Tier t;
+        CHECK(t.up(sc, id_of(12)));
+        Conv a(702, 9000, 100), b(703, 9000, 100);
+        CHECK(t.spill(a) && t.spill(b));
+        CHECK(t.w.halt_sweep(1000));
+        CHECK(t.store->drop(703));
+        const size_t count_before = t.store->count();
+        const uint32_t free_before = t.store->free_blocks();
+        const size_t erase_before = t.store->erase_pending();
+        CHECK(count_before == 1 && erase_before > 0);
+        // Corrupt the superblock magic on disk so read_super() inside wipe() fails.
+        const uint8_t bad_magic[8] = {'B', 'A', 'D', 'M', 'A', 'G', 'I', 'C'};
+        patch(t.store->path(), 0, bad_magic, sizeof(bad_magic));
+        CHECK(!t.store->wipe());
+        CHECK(t.store->count() == count_before);
+        CHECK(t.store->find(702, nullptr));
+        CHECK(t.store->free_blocks() == free_before);
+        CHECK(t.store->erase_pending() == erase_before);
+        t.down();
+    }
+
+    // #15: Dropping a second record while sweep() is erasing >64 blocks must clear & sync the second
+    // record's directory entry BEFORE erasing its blocks, so a crash after any erase batch never leaves
+    // a valid on-disk entry pointing to zeroed blocks.
+    {
+        const auto sc = cfg_for(fresh_dir(), 90);
+        Conv big(704, 16000, 3800); // ~70 blocks (> 64-block sweep batch!)
+        Conv victim(705, 9000, 300); // ~6 blocks
+        {
+            Tier t;
+            CHECK(t.up(sc, id_of(13)));
+            CHECK(t.spill(big) && t.spill(victim));
+            t.down();
+        }
+        std::atomic<int> erase_batches{0};
+        Tier t;
+        CHECK(t.up(sc, id_of(13), fast_cfg(), [&](const char* stage, uint32_t) {
+            if (std::strcmp(stage, "erased") == 0) {
+                const int n = ++erase_batches;
+                if (n == 1) {
+                    // Drop victim mid-sweep right between batch 1 (64 blocks) and batch 2!
+                    (void)t.store->drop(705);
+                    return true;
+                }
+                return false; // Simulate crash right after batch 2 erases victim's blocks!
+            }
+            return true;
+        }));
+        CHECK(t.store->drop(704));
+        sweep_now(t);
+        CHECK(erase_batches.load() >= 2);
+        t.down();
+
+        // Reopen after crash: victim's entry MUST already be cleared (never a valid entry with zeroed data!).
+        Tier u;
+        CHECK(u.up(sc, id_of(13)) && u.fresh.empty());
+        CHECK(!u.store->find(704, nullptr));
+        CHECK(!u.store->find(705, nullptr));
+        u.down();
+    }
+
+    // #19: rows_left / Index::best must honor micro_cont_enabled for short continuations (<= 1024 rows).
+    {
+        const pr::DispatchThresholds th{};
+        Conv a(706, 16384, 100, 16384);
+        std::vector<int32_t> short_cont = a.tokens;
+        for (int i = 0; i < 128; ++i) short_cont.push_back(100 + i);
+        const auto sc_chain = token_chain(short_cont.data(), short_cont.size());
+
+        Index ix;
+        ix.put(a.m, a.chain);
+        const auto off = ix.best(short_cont.data(), static_cast<int32_t>(short_cont.size()),
+                                 sc_chain, 0, 2, 16384, th, /*micro_cont_enabled=*/false);
+        const auto on  = ix.best(short_cont.data(), static_cast<int32_t>(short_cont.size()),
+                                 sc_chain, 0, 2, 16384, th, /*micro_cont_enabled=*/true);
+        CHECK(off.rows > 128);
+        CHECK(on.uid == 706 && on.rows == 128);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::strcmp(argv[1], "--emit") == 0) return emit(argv[2]);
     const char* tmp = std::getenv("TMPDIR");
@@ -826,6 +1025,7 @@ int main(int argc, char** argv) {
     test_overlapping_entries();
     test_eviction_bound();
     test_cancel();
+    test_busy_copy();
     test_rate_limit();
     test_deadline();
     test_open_refusals();
@@ -838,6 +1038,7 @@ int main(int argc, char** argv) {
     test_retain_lockstep();
     test_index();
     test_restricted_donor_is_equivalent();
+    test_rattle_crash_safety_and_micro_cont();
     (void)std::system(("rm -rf '" + g_dir + "'").c_str());
     std::printf("PASS: test_nvme_kv_host\n");
     return 0;

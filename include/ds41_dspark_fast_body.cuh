@@ -43,6 +43,7 @@
 #include "ds41_pack.h"
 #include "ds41_gumbel_top8_switch.hpp"
 #include "ds41_engram_draft_prefetch.hpp"
+#include "ds41_tp_policy.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -67,9 +68,28 @@ namespace ds41::dspark_p17f {
 // 1. Host + Device Configuration, Bucket Policy, & Coalesced Metadata Slab
 // ============================================================================
 
-inline constexpr int kMaxMetaBatch   = ds41::kMaxSlots; // 128
-inline constexpr int kMaxMetaDraftM  = 128;             // B * blk <= 128
+inline constexpr int kMaxMetaBatch   = ds41::kMaxSlots;
+inline constexpr int kMaxMetaDraftM  = ds41::kDsparkRouterRows;
+inline constexpr int kMaxMhcRingRows = 128;
+static_assert(kMaxMetaDraftM == 256 && kMaxMetaBatch + 1 <= 256);
 inline constexpr int kMaxMetaCommit  = 128;             // kSwaWindow = 128
+
+// The rollout reads the whole Markov table once per draft token. With one node the INT8 table has 33 MB, more than the
+// 24 MiB L2, so a plain scan finds nothing of the previous one. DS41_DSPARK_MK_L2_KEEP_MIB asks L2 to keep that much of
+// the INT8 table (evict_last) and streams the rest (evict_first). Cache hints only: order, sums and bits do not change.
+inline constexpr int kMkKeepAll = 0x7FFFFFFF;
+inline constexpr int kMkL2FitMib = 22; // a table up to this size (two to four nodes) keeps its old hints
+inline constexpr int kDefaultMkL2KeepMib = 20; // the fastest on one GB10; 0 = the hints of before
+inline int env_mk_l2_keep_mib() noexcept {
+    const char* v = std::getenv("DS41_DSPARK_MK_L2_KEEP_MIB");
+    return v && v[0] ? std::max(0, std::min(1024, std::atoi(v))) : kDefaultMkL2KeepMib;
+}
+inline constexpr int mk_keep_rows(int vocab_local, int row_bytes, int n_ctas, int keep_mib) noexcept {
+    return keep_mib <= 0 || row_bytes <= 0 || n_ctas <= 0 ||
+           static_cast<long long>(vocab_local) * row_bytes <= (static_cast<long long>(kMkL2FitMib) << 20)
+        ? kMkKeepAll
+        : static_cast<int>((static_cast<long long>(keep_mib) << 20) / row_bytes / n_ctas);
+}
 
 inline bool env_dspark_fast_p17f() noexcept {
     const char* v = std::getenv("DS41_DSPARK_FAST_P17F");
@@ -113,11 +133,11 @@ inline bool can_use_p17f_mhc_behind_ar(
     int H
 ) noexcept {
     return p17f_on &&
-           (world_size == ds41::kWorldSize) &&
+           ds41::tp::tp_feature_policy(world_size).mhc_behind_ar &&
            has_aux_stream &&
            has_mhc_events &&
            has_fused_ring_hook &&
-           (M_d >= 1 && M_d <= kMaxMetaDraftM) &&
+           (M_d >= 1 && M_d <= kMaxMhcRingRows) &&
            (H == ds41::kHiddenSize);
 }
 
@@ -139,7 +159,7 @@ inline bool can_use_p17f_prologue_commit(
 // Single contiguous pinned POD slab packing ALL per-draft + prologue commit metadata.
 // Replaces up to 14 separate tiny `cudaMemcpyAsync` H2D calls with ONE transfer (~4.5 KB max)!
 struct alignas(64) DsparkCoalescedMetaSlab {
-    // Draft batch metadata (B <= 128, M_d <= 128, M_ded = B + 1 <= 129)
+    // Draft batch metadata (B <= 64, M_d <= 256, M_ded = B + 1)
     int32_t  slot_ids[kMaxMetaBatch];
     int32_t  win_start[kMaxMetaBatch];
     int32_t  win_count[kMaxMetaBatch];
@@ -267,9 +287,9 @@ __global__ void dspark_unpack_meta_slab_kernel(
         if (out_top_ps)    out_top_ps[tid]    = slab->top_ps[tid];
         if (out_prev_toks) out_prev_toks[tid] = slab->prev_toks[tid];
     }
-    if (tid < M_d) {
-        if (out_token_ids) out_token_ids[tid] = slab->draft_ids[tid];
-        if (out_positions) out_positions[tid] = slab->draft_pos[tid];
+    for (int row = tid; row < M_d; row += blockDim.x) {
+        if (out_token_ids) out_token_ids[row] = slab->draft_ids[row];
+        if (out_positions) out_positions[row] = slab->draft_pos[row];
     }
     if (tid <= B && out_dedup_ids) {
         out_dedup_ids[tid] = slab->dedup_ids[tid];
@@ -445,7 +465,7 @@ __global__ void dspark_kv_norm_rope_qdq_scatter_pred_kernel(
 //    100% 0-ULP bit-exact with `ring_allreduce_f32 + dspark_mhc_post_update_norm_quant_256t`!
 // ============================================================================
 
-template <bool IS_BF16_AG, bool DEDUP_IN, bool WRITE_FP8, bool WRITE_X_PRE>
+template <bool IS_BF16_AG, bool DEDUP_IN, bool WRITE_FP8, bool WRITE_X_PRE, int W = 4>
 __global__ __launch_bounds__(256, 2) void dspark_ring_fused_mhc_epilogue_256t_kernel(
     const ds41::comm::GpuDirectRingControl* __restrict__ ctrl,
     const ds41::comm::GpuRingDevState* __restrict__ ds,
@@ -474,13 +494,13 @@ __global__ __launch_bounds__(256, 2) void dspark_ring_fused_mhc_epilogue_256t_ke
     const uint16_t* q2 = nullptr; const uint16_t* q3 = nullptr;
     size_t q_off1 = 0u, q_off2 = 0u, q_off3 = 0u;
     if constexpr (IS_BF16_AG) {
-        if (!ds41::pdl_epilogue::detail::resolve_ring_bf16ag_ptrs(ctrl, ds, seq_lag, q0, q1, q2, q3)) return;
-        const size_t q_base = (static_cast<size_t>(M) * static_cast<size_t>(H) / 4u) & ~static_cast<size_t>(3u);
+        if (!ds41::pdl_epilogue::detail::resolve_ring_bf16ag_ptrs<W>(ctrl, ds, seq_lag, q0, q1, q2, q3)) return;
+        const size_t q_base = ds41::pdl_epilogue::detail::bf16ag_part_elems<W>(M, H);
         q_off1 = q_base;
         q_off2 = 2u * q_base;
         q_off3 = 3u * q_base;
     } else {
-        if (!ds41::pdl_epilogue::detail::resolve_ring_f32_ptrs(ctrl, ds, seq_lag, self_f32, r0, r1, r2, r3)) return;
+        if (!ds41::pdl_epilogue::detail::resolve_ring_f32_ptrs<W>(ctrl, ds, seq_lag, self_f32, r0, r1, r2, r3)) return;
     }
 
     const int src_m = DEDUP_IN ? detail_p17f_num::dedup_src_row(m, B, blk) : m;
@@ -592,10 +612,10 @@ __global__ __launch_bounds__(256, 2) void dspark_ring_fused_mhc_epilogue_256t_ke
             float2 sub0, sub1, sub2, sub3;
             const size_t elem_off = row_off + static_cast<size_t>(i) * 8u;
             if constexpr (IS_BF16_AG) {
-                ds41::pdl_epilogue::detail::load_bf16ag_quarter_pairs(
+                ds41::pdl_epilogue::detail::load_bf16ag_quarter_pairs<W>(
                     q0, q1, q2, q3, q_off1, q_off2, q_off3, elem_off, sub0, sub1, sub2, sub3);
             } else {
-                ds41::pdl_epilogue::detail::load_reduce4_f32_as_bf16_pairs(
+                ds41::pdl_epilogue::detail::load_reduce4_f32_as_bf16_pairs<W>(
                     r0, r1, r2, r3, elem_off, sub0, sub1, sub2, sub3);
             }
             uint4 o0, o1, o2, o3, ox;
@@ -723,36 +743,39 @@ inline cudaError_t launch_dspark_ring_fused_mhc_epilogue(
     bool dedup_in,
     bool write_fp8,
     bool write_x_pre,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int world = 4
 ) {
-    if (M <= 0 || H != ds41::kHiddenSize) return cudaErrorInvalidValue;
-    auto dispatch_mode = [&](auto bf16_tag) -> cudaError_t {
+    if (M <= 0 || H != ds41::kHiddenSize || !ds41::comm::ring_world_supported(world)) return cudaErrorInvalidValue;
+    auto dispatch_mode = [&](auto bf16_tag, auto world_tag) -> cudaError_t {
         constexpr bool B16 = decltype(bf16_tag)::value;
+        constexpr int W = decltype(world_tag)::value;
         if (dedup_in) {
-            dspark_ring_fused_mhc_epilogue_256t_kernel<B16, true, true, false><<<M, 256, 0, stream>>>(
+            dspark_ring_fused_mhc_epilogue_256t_kernel<B16, true, true, false, W><<<M, 256, 0, stream>>>(
                 ctrl, ds, seq_lag, self_f32, h4_in, hc_post, hc_comb, next_pre_mix,
                 next_norm_w, next_norm_dtype, h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out,
                 nullptr, M, B, blk, H, eps);
         } else if (write_fp8) {
-            dspark_ring_fused_mhc_epilogue_256t_kernel<B16, false, true, false><<<M, 256, 0, stream>>>(
+            dspark_ring_fused_mhc_epilogue_256t_kernel<B16, false, true, false, W><<<M, 256, 0, stream>>>(
                 ctrl, ds, seq_lag, self_f32, h4_in, hc_post, hc_comb, next_pre_mix,
                 next_norm_w, next_norm_dtype, h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out,
                 nullptr, M, B, blk, H, eps);
         } else if (write_x_pre) {
-            dspark_ring_fused_mhc_epilogue_256t_kernel<B16, false, false, true><<<M, 256, 0, stream>>>(
+            dspark_ring_fused_mhc_epilogue_256t_kernel<B16, false, false, true, W><<<M, 256, 0, stream>>>(
                 ctrl, ds, seq_lag, self_f32, h4_in, hc_post, hc_comb, next_pre_mix,
                 next_norm_w, next_norm_dtype, h4_out, out_rsqrt, x_out, nullptr, nullptr,
                 x_pre_out, M, B, blk, H, eps);
         } else {
-            dspark_ring_fused_mhc_epilogue_256t_kernel<B16, false, false, false><<<M, 256, 0, stream>>>(
+            dspark_ring_fused_mhc_epilogue_256t_kernel<B16, false, false, false, W><<<M, 256, 0, stream>>>(
                 ctrl, ds, seq_lag, self_f32, h4_in, hc_post, hc_comb, next_pre_mix,
                 next_norm_w, next_norm_dtype, h4_out, out_rsqrt, x_out, nullptr, nullptr,
                 nullptr, M, B, blk, H, eps);
         }
         return cudaPeekAtLastError();
     };
-    if (is_bf16_ag) return dispatch_mode(std::true_type{});
-    return dispatch_mode(std::false_type{});
+    return ds41::comm::ring_dispatch_world(world, [&](auto w) -> cudaError_t {
+        return is_bf16_ag ? dispatch_mode(std::true_type{}, w) : dispatch_mode(std::false_type{}, w);
+    });
 }
 
 #ifndef DS41_DSPARK_P17F_ENGINE_ONLY
@@ -762,12 +785,15 @@ struct DsparkHostState {
     DsparkCoalescedMetaSlab slab;
     p37d::ProposalHead packed7;
     const float* packed_scale = nullptr;
+    size_t packed7_bytes = 0; // allocations behind packed7.tiles and packed7.draft5
+    size_t draft5_bytes  = 0;
 
     void release_packed7() {
         if (packed7.draft5) cudaFree(const_cast<p37d::Draft5Tile*>(packed7.draft5));
         if (packed7.tiles) cudaFree(const_cast<p37d::Tile*>(packed7.tiles));
         packed7 = {};
         packed_scale = nullptr;
+        packed7_bytes = draft5_bytes = 0;
     }
 };
 static_assert(offsetof(DsparkHostState, slab) == 0);
@@ -785,13 +811,13 @@ __global__ void pack_draft5_kernel(const int8_t* raw, p37d::Draft5Tile* dst, uns
 // Pack the already quantized bytes once. Do not publish a view until the
 // upload is complete, including for runtimes using a nonblocking stream.
 inline cudaError_t prepare_packed7(DsparkHostState& state, const int8_t* raw,
-                                   const float* scale, int n, int k) {
+                                   const float* scale, int n, int k,
+                                   const bool want_draft5 = p37d::env_dspark_head_packed5()) {
     if (state.packed7.tiles || !raw || !scale || (uintptr_t(raw) & 15u) ||
         !p37d::can_launch_packed7(1,n,k,false,false))
         return cudaErrorInvalidValue;
-    // Snapshot once. A captured proposal graph retains this choice for
+    // want_draft5 is a snapshot. A captured proposal graph retains this choice for
     // the lifetime of the allocation. Packed5 needs the exact copy to rescore.
-    const bool want_draft5 = p37d::env_dspark_head_packed5();
     const size_t bytes = size_t(n)*k;
     p37d::PackedHead h;
     try {
@@ -832,6 +858,8 @@ inline cudaError_t prepare_packed7(DsparkHostState& state, const int8_t* raw,
     view.draft5 = draft;
     state.packed7 = {view};
     state.packed_scale = scale;
+    state.packed7_bytes = h.bytes();
+    state.draft5_bytes  = draft ? h.tiles.size()*sizeof(*draft) : 0u;
     return cudaSuccess;
 }
 
@@ -976,7 +1004,7 @@ __device__ __forceinline__ void bitonic_sort_16_desc(
 //   - For B=16  (V_TILE=16, N_WARPS=16): 3 waves per CTA, warp `wid=bi` owns batch item `bi`
 //     100% independently in parallel with ZERO `__syncthreads()` inside the Top-12 extract!
 template <int BC_TILE, int N_WARPS, int V_TILE, int MAX_D_MK, int K_LOCAL, bool MK_INT8 = false,
-          int K_CLEAN_HYB = K_LOCAL, int K_RACE_HYB = 0, bool Fast = kP37dRollout>
+          int K_CLEAN_HYB = K_LOCAL, int K_RACE_HYB = 0, bool Fast = kP37dRollout, bool KEEP = false>
 __global__ __launch_bounds__(N_WARPS * 32, 1)
 void dspark_markov_asym_p17f_part_kernel(
     const float* __restrict__ base_logits,        // [bc * base_stride, V_local]
@@ -1001,7 +1029,8 @@ void dspark_markov_asym_p17f_part_kernel(
     const float* __restrict__ mk_head_sc = nullptr,
     const float* __restrict__ mk_scale_vec = nullptr,
     const uint64_t* __restrict__ seeds = nullptr,
-    const uint64_t* __restrict__ seq_pos_base = nullptr
+    const uint64_t* __restrict__ seq_pos_base = nullptr,
+    int mk_keep_rows = kMkKeepAll                 // KEEP: rows per CTA that stay in L2 for the next depth
 ) {
     static_assert(MAX_D_MK == 256 || MAX_D_MK == 512, "MAX_D_MK must be 256 or 512");
     static_assert(K_LOCAL >= 1 && K_LOCAL <= ds41::gumbel_top8::kAsymMaxRankCands,
@@ -1177,6 +1206,8 @@ void dspark_markov_asym_p17f_part_kernel(
         const bool tile_ok = (tile < t_end);
         const int v_base = tile * V_TILE;
         const int r_lim  = tile_ok ? min(V_TILE, V_local - v_base) : 0;
+        uint64_t wpol = el; // of the weights: a cache hint only
+        if constexpr (KEEP) wpol = (tile - t_start) < mk_keep_rows / V_TILE ? el : ef;
 
         // Phase A: 2-row interleaved coalesced `mk_head` dot products
         if (tile_ok) {
@@ -1200,22 +1231,22 @@ void dspark_markov_asym_p17f_part_kernel(
                     if constexpr (MK_INT8) {
                         const uint2 hv0 = (vrow0 < V_local && lane_ok)
                             ? ds41::runtime::dspark_int8::ld_u2_evict(
-                                  reinterpret_cast<const uint2*>(mk_head_i8 + static_cast<size_t>(vrow0) * D_mk) + d8_g, el)
+                                  reinterpret_cast<const uint2*>(mk_head_i8 + static_cast<size_t>(vrow0) * D_mk) + d8_g, wpol)
                             : make_uint2(0u, 0u);
                         const uint2 hv1 = (vrow1 < V_local && lane_ok)
                             ? ds41::runtime::dspark_int8::ld_u2_evict(
-                                  reinterpret_cast<const uint2*>(mk_head_i8 + static_cast<size_t>(vrow1) * D_mk) + d8_g, el)
+                                  reinterpret_cast<const uint2*>(mk_head_i8 + static_cast<size_t>(vrow1) * D_mk) + d8_g, wpol)
                             : make_uint2(0u, 0u);
                         ds41::runtime::dspark_int8::unpack_i8x8_to_float2x4(hv0, a0, a1, a2, a3);
                         ds41::runtime::dspark_int8::unpack_i8x8_to_float2x4(hv1, b0, b1, b2, b3);
                     } else {
                         const uint4 hv0 = (hrow0 < mk_head_rows && lane_ok)
                             ? ds41::runtime::dspark_int8::ld_u4_evict(
-                                  reinterpret_cast<const uint4*>(mk_head + static_cast<size_t>(hrow0) * D_mk) + d8_g, el)
+                                  reinterpret_cast<const uint4*>(mk_head + static_cast<size_t>(hrow0) * D_mk) + d8_g, wpol)
                             : make_uint4(0u, 0u, 0u, 0u);
                         const uint4 hv1 = (hrow1 < mk_head_rows && lane_ok)
                             ? ds41::runtime::dspark_int8::ld_u4_evict(
-                                  reinterpret_cast<const uint4*>(mk_head + static_cast<size_t>(hrow1) * D_mk) + d8_g, el)
+                                  reinterpret_cast<const uint4*>(mk_head + static_cast<size_t>(hrow1) * D_mk) + d8_g, wpol)
                             : make_uint4(0u, 0u, 0u, 0u);
                         a0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&hv0.x));
                         a1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&hv0.y));
@@ -1264,14 +1295,14 @@ void dspark_markov_asym_p17f_part_kernel(
                 }
                 if constexpr (MK_INT8) {
                     if (vrow0 < V_local) {
-                        const float sc0 = ds41::runtime::dspark_int8::ld_f32_evict(mk_head_sc + vrow0, el);
+                        const float sc0 = ds41::runtime::dspark_int8::ld_f32_evict(mk_head_sc + vrow0, wpol);
                         ds41::runtime::dspark_int8::warp_halving_reduce_to_smem<BC_TILE, V_STRIDE, true>(
                             dot0, sm_mk[wid], r, lane, bc_cur, sc0);
                     } else if (lane < bc_cur) {
                         sm_mk[wid][lane][r] = 0.0f;
                     }
                     if (vrow1 < V_local) {
-                        const float sc1 = ds41::runtime::dspark_int8::ld_f32_evict(mk_head_sc + vrow1, el);
+                        const float sc1 = ds41::runtime::dspark_int8::ld_f32_evict(mk_head_sc + vrow1, wpol);
                         ds41::runtime::dspark_int8::warp_halving_reduce_to_smem<BC_TILE, V_STRIDE, true>(
                             dot1, sm_mk[wid], r + 1, lane, bc_cur, sc1);
                     } else if (lane < bc_cur) {
@@ -1306,13 +1337,13 @@ void dspark_markov_asym_p17f_part_kernel(
                         if constexpr (MK_INT8) {
                             const uint2 hv0 = (d8_g < n8)
                                 ? ds41::runtime::dspark_int8::ld_u2_evict(
-                                      reinterpret_cast<const uint2*>(mk_head_i8 + static_cast<size_t>(vrow0) * D_mk) + d8_g, el)
+                                      reinterpret_cast<const uint2*>(mk_head_i8 + static_cast<size_t>(vrow0) * D_mk) + d8_g, wpol)
                                 : make_uint2(0u, 0u);
                             ds41::runtime::dspark_int8::unpack_i8x8_to_float2x4(hv0, a0, a1, a2, a3);
                         } else {
                             const uint4 hv0 = (d8_g < n8)
                                 ? ds41::runtime::dspark_int8::ld_u4_evict(
-                                      reinterpret_cast<const uint4*>(mk_head + static_cast<size_t>(hrow0) * D_mk) + d8_g, el)
+                                      reinterpret_cast<const uint4*>(mk_head + static_cast<size_t>(hrow0) * D_mk) + d8_g, wpol)
                                 : make_uint4(0u, 0u, 0u, 0u);
                             a0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&hv0.x));
                             a1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&hv0.y));
@@ -1334,7 +1365,7 @@ void dspark_markov_asym_p17f_part_kernel(
                         }
                     }
                     if constexpr (MK_INT8) {
-                        const float sc0 = ds41::runtime::dspark_int8::ld_f32_evict(mk_head_sc + vrow0, el);
+                        const float sc0 = ds41::runtime::dspark_int8::ld_f32_evict(mk_head_sc + vrow0, wpol);
                         ds41::runtime::dspark_int8::warp_halving_reduce_to_smem<BC_TILE, V_STRIDE, true>(
                             dot0, sm_mk[wid], r, lane, bc_cur, sc0);
                     } else {
@@ -3185,47 +3216,49 @@ inline void launch_dspark_markov_asym_p17f_part_k(
     const float* d_mk_head_sc = nullptr,
     const float* d_mk_scale_vec = nullptr,
     const uint64_t* d_seeds = nullptr,
-    const uint64_t* d_seq_pos_base = nullptr
+    const uint64_t* d_seq_pos_base = nullptr,
+    int mk_keep_rows = kMkKeepAll
 ) {
-    auto dispatch_i8 = [&](auto i8_tag) {
+    auto dispatch_i8 = [&](auto i8_tag, auto keep_tag) {
         constexpr bool I8 = decltype(i8_tag)::value;
+        constexpr bool KEEP = decltype(keep_tag)::value;
         if (D_mk <= 256) {
             if (bc == 1) {
-                dspark_markov_asym_p17f_part_kernel<1, 32, 32, 256, K_LOCAL, I8, K_CLEAN_HYB, K_RACE_HYB><<<dim3(n_ctas, 1), 1024, 0, stream>>>(
+                dspark_markov_asym_p17f_part_kernel<1, 32, 32, 256, K_LOCAL, I8, K_CLEAN_HYB, K_RACE_HYB, kP37dRollout, KEEP><<<dim3(n_ctas, 1), 1024, 0, stream>>>(
                     d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
                     d_part_top12, d_draft_logits_out,
                     bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base,
                     d_base_scale_vec, d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc,
-                    d_mk_scale_vec, d_seeds, d_seq_pos_base);
+                    d_mk_scale_vec, d_seeds, d_seq_pos_base, mk_keep_rows);
             } else if (bc == 2 && base_stride == 0) {
-                dspark_markov_asym_p17f_part_kernel<2, 32, 32, 256, K_LOCAL, I8, K_CLEAN_HYB, K_RACE_HYB><<<dim3(n_ctas, 1), 1024, 0, stream>>>(
+                dspark_markov_asym_p17f_part_kernel<2, 32, 32, 256, K_LOCAL, I8, K_CLEAN_HYB, K_RACE_HYB, kP37dRollout, KEEP><<<dim3(n_ctas, 1), 1024, 0, stream>>>(
                     d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
                     d_part_top12, d_draft_logits_out,
                     bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base,
                     d_base_scale_vec, d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc,
-                    d_mk_scale_vec, d_seeds, d_seq_pos_base);
+                    d_mk_scale_vec, d_seeds, d_seq_pos_base, mk_keep_rows);
             } else if (bc <= 4) {
-                dspark_markov_asym_p17f_part_kernel<4, 32, 32, 256, K_LOCAL, I8, K_CLEAN_HYB, K_RACE_HYB><<<dim3(n_ctas, 1), 1024, 0, stream>>>(
+                dspark_markov_asym_p17f_part_kernel<4, 32, 32, 256, K_LOCAL, I8, K_CLEAN_HYB, K_RACE_HYB, kP37dRollout, KEEP><<<dim3(n_ctas, 1), 1024, 0, stream>>>(
                     d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
                     d_part_top12, d_draft_logits_out,
                     bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base,
                     d_base_scale_vec, d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc,
-                    d_mk_scale_vec, d_seeds, d_seq_pos_base);
+                    d_mk_scale_vec, d_seeds, d_seq_pos_base, mk_keep_rows);
             } else if (bc <= 8) {
-                dspark_markov_asym_p17f_part_kernel<8, 24, 32, 256, K_LOCAL, I8, K_CLEAN_HYB, K_RACE_HYB><<<dim3(n_ctas, 1), 768, 0, stream>>>(
+                dspark_markov_asym_p17f_part_kernel<8, 24, 32, 256, K_LOCAL, I8, K_CLEAN_HYB, K_RACE_HYB, kP37dRollout, KEEP><<<dim3(n_ctas, 1), 768, 0, stream>>>(
                     d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
                     d_part_top12, d_draft_logits_out,
                     bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base,
                     d_base_scale_vec, d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc,
-                    d_mk_scale_vec, d_seeds, d_seq_pos_base);
+                    d_mk_scale_vec, d_seeds, d_seq_pos_base, mk_keep_rows);
             } else {
                 const int y_tiles = (bc + 15) / 16;
-                dspark_markov_asym_p17f_part_kernel<16, 16, 16, 256, K_LOCAL, I8, K_CLEAN_HYB, K_RACE_HYB><<<dim3(n_ctas, y_tiles), 512, 0, stream>>>(
+                dspark_markov_asym_p17f_part_kernel<16, 16, 16, 256, K_LOCAL, I8, K_CLEAN_HYB, K_RACE_HYB, kP37dRollout, KEEP><<<dim3(n_ctas, y_tiles), 512, 0, stream>>>(
                     d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
                     d_part_top12, d_draft_logits_out,
                     bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base,
                     d_base_scale_vec, d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc,
-                    d_mk_scale_vec, d_seeds, d_seq_pos_base);
+                    d_mk_scale_vec, d_seeds, d_seq_pos_base, mk_keep_rows);
             }
         } else {
             if (bc == 1) {
@@ -3234,14 +3267,14 @@ inline void launch_dspark_markov_asym_p17f_part_k(
                     d_part_top12, d_draft_logits_out,
                     bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base,
                     d_base_scale_vec, d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc,
-                    d_mk_scale_vec, d_seeds, d_seq_pos_base);
+                    d_mk_scale_vec, d_seeds, d_seq_pos_base, mk_keep_rows);
             } else if (bc <= 4) {
                 dspark_markov_asym_p17f_part_kernel<4, 24, 32, 512, K_LOCAL, I8, K_CLEAN_HYB, K_RACE_HYB><<<dim3(n_ctas, 1), 768, 0, stream>>>(
                     d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
                     d_part_top12, d_draft_logits_out,
                     bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base,
                     d_base_scale_vec, d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc,
-                    d_mk_scale_vec, d_seeds, d_seq_pos_base);
+                    d_mk_scale_vec, d_seeds, d_seq_pos_base, mk_keep_rows);
             } else {
                 const int y_tiles = (bc + 7) / 8;
                 dspark_markov_asym_p17f_part_kernel<8, 16, 32, 512, K_LOCAL, I8, K_CLEAN_HYB, K_RACE_HYB><<<dim3(n_ctas, y_tiles), 512, 0, stream>>>(
@@ -3249,14 +3282,21 @@ inline void launch_dspark_markov_asym_p17f_part_k(
                     d_part_top12, d_draft_logits_out,
                     bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base,
                     d_base_scale_vec, d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc,
-                    d_mk_scale_vec, d_seeds, d_seq_pos_base);
+                    d_mk_scale_vec, d_seeds, d_seq_pos_base, mk_keep_rows);
             }
         }
     };
     if (d_mk_head_i8 != nullptr && d_mk_head_sc != nullptr) {
-        dispatch_i8(std::true_type{});
+        // One node only (12 candidates per rank there). All other launches use the kernel without the split.
+        if constexpr (K_LOCAL == 12) {
+            if (mk_keep_rows != kMkKeepAll && D_mk <= 256) {
+                dispatch_i8(std::true_type{}, std::true_type{});
+                return;
+            }
+        }
+        dispatch_i8(std::true_type{}, std::false_type{});
     } else {
-        dispatch_i8(std::false_type{});
+        dispatch_i8(std::false_type{}, std::false_type{});
     }
 }
 
@@ -3284,7 +3324,8 @@ inline void launch_dspark_markov_asym_p17f_part(
     const float* d_mk_scale_vec = nullptr,
     const uint64_t* d_seeds = nullptr,
     const uint64_t* d_seq_pos_base = nullptr,
-    int k_race_local = 0
+    int k_race_local = 0,
+    int mk_keep_rows = kMkKeepAll
 ) {
     const bool use_hyb = (k_race_local > 0 && d_seeds != nullptr && d_seq_pos_base != nullptr);
     if (use_hyb) {
@@ -3293,25 +3334,25 @@ inline void launch_dspark_markov_asym_p17f_part(
                 d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
                 d_part_top12, bc, K, j, V_local, vocab_off, D_mk, n_ctas, stream,
                 d_draft_logits_out, base_scale, mk_scale, base_stride, j_base, d_base_scale_vec,
-                d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec, d_seeds, d_seq_pos_base);
+                d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec, d_seeds, d_seq_pos_base, mk_keep_rows);
         } else if (k_local == 4) {
             launch_dspark_markov_asym_p17f_part_k<4, 4, 4>(
                 d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
                 d_part_top12, bc, K, j, V_local, vocab_off, D_mk, n_ctas, stream,
                 d_draft_logits_out, base_scale, mk_scale, base_stride, j_base, d_base_scale_vec,
-                d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec, d_seeds, d_seq_pos_base);
+                d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec, d_seeds, d_seq_pos_base, mk_keep_rows);
         } else if (k_local == 2) {
             launch_dspark_markov_asym_p17f_part_k<2, 4, 4>(
                 d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
                 d_part_top12, bc, K, j, V_local, vocab_off, D_mk, n_ctas, stream,
                 d_draft_logits_out, base_scale, mk_scale, base_stride, j_base, d_base_scale_vec,
-                d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec, d_seeds, d_seq_pos_base);
+                d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec, d_seeds, d_seq_pos_base, mk_keep_rows);
         } else {
             launch_dspark_markov_asym_p17f_part_k<1, 4, 4>(
                 d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
                 d_part_top12, bc, K, j, V_local, vocab_off, D_mk, n_ctas, stream,
                 d_draft_logits_out, base_scale, mk_scale, base_stride, j_base, d_base_scale_vec,
-                d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec, d_seeds, d_seq_pos_base);
+                d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec, d_seeds, d_seq_pos_base, mk_keep_rows);
         }
         return;
     }
@@ -3320,25 +3361,25 @@ inline void launch_dspark_markov_asym_p17f_part(
             d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
             d_part_top12, bc, K, j, V_local, vocab_off, D_mk, n_ctas, stream,
             d_draft_logits_out, base_scale, mk_scale, base_stride, j_base, d_base_scale_vec,
-            d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec);
+            d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec, nullptr, nullptr, mk_keep_rows);
     } else if (k_local == 4) {
         launch_dspark_markov_asym_p17f_part_k<4>(
             d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
             d_part_top12, bc, K, j, V_local, vocab_off, D_mk, n_ctas, stream,
             d_draft_logits_out, base_scale, mk_scale, base_stride, j_base, d_base_scale_vec,
-            d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec);
+            d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec, nullptr, nullptr, mk_keep_rows);
     } else if (k_local == 2) {
         launch_dspark_markov_asym_p17f_part_k<2>(
             d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
             d_part_top12, bc, K, j, V_local, vocab_off, D_mk, n_ctas, stream,
             d_draft_logits_out, base_scale, mk_scale, base_stride, j_base, d_base_scale_vec,
-            d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec);
+            d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec, nullptr, nullptr, mk_keep_rows);
     } else {
         launch_dspark_markov_asym_p17f_part_k<1>(
             d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
             d_part_top12, bc, K, j, V_local, vocab_off, D_mk, n_ctas, stream,
             d_draft_logits_out, base_scale, mk_scale, base_stride, j_base, d_base_scale_vec,
-            d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec);
+            d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec, nullptr, nullptr, mk_keep_rows);
     }
 }
 

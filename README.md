@@ -1,194 +1,106 @@
 # ds41-fast ⚡
 
-**Run [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) on four NVIDIA DGX Sparks: original weights, lossless, one tensor-parallel rank per Spark.**
+**Run [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) on one to four NVIDIA DGX Sparks: original weights, lossless, with or without a switch.**
 
-There is no framework underneath. A custom C++/CUDA engine runs the model, the Sparks talk to each other over 200G RoCE, and a small Rust server speaks the OpenAI and Anthropic APIs.
+There is no framework underneath. A custom C++/CUDA engine runs the model, the Sparks talk to each other over 200G RoCE, and a small Rust server speaks the OpenAI and Anthropic APIs. One or two Sparks keep the most used experts in RAM and read the others from the SSD.
 
-Version **v0.11.1** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start) · [Docs](#-docs)
+Version **v0.19.0** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start) · [Docs](#-docs)
+
+## 🧭 Pick your topology
+
+| Topology | You need | Status | SparkIndex 2.3 | Decode, average§ | Decode, prose§ | Prefill, 128K |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: |
+| **[TP=4 Switched](docs/tp4.md)** | 4 Sparks, 200G RoCE switch | ✅ Default | **95.3**\* | 103.1&nbsp;tok/s | 89.7&nbsp;tok/s | 18,143&nbsp;tok/s |
+| **[TP=4 Switchless Ring](docs/switchless-ring.md)** | 4 Sparks, 4 cables | ✅ Qualified (opt-in build) | **95.5**\* | 107.5&nbsp;tok/s | 93.9&nbsp;tok/s | 17,782&nbsp;tok/s |
+| **[TP=3 Switchless Ring](docs/tp3.md)** | 3 Sparks, 3 cables | ✅ Qualified | **85.2** | 87.1&nbsp;tok/s | 73.9&nbsp;tok/s | 14,472&nbsp;tok/s |
+| **[TP=2](docs/tp2.md)** | 2 Sparks, 1 cable | ✅ Qualified | **74.6**‡ | 51.8&nbsp;tok/s | 46.5&nbsp;tok/s | 9,256&nbsp;tok/s |
+| **[TP=1](docs/tp1.md)** | 1 Spark | ✅ Qualified | **62.3**‡ | 19.4&nbsp;tok/s | 19.2&nbsp;tok/s | 5,279&nbsp;tok/s |
+
+\*SparkIndex 2.3 rescales against the fastest entry on the board: `v0.18.0` TP=4 Switchless Ring scores **95.5 (#1 Unchanged / #2 Overall)** uncapped on current anchors (where `v0.15.0` TP=4 Switched scores `93.4`; `95.3` was its score at release). The other columns: GPU clock capped at 2,200&nbsp;MHz.
+
+‡Calculated with the script of the board on 2026-12-25. The scale moves with new entries.
+
+§Geometric mean of 30 prompts: code, prose, structured, agentic, long context and multilingual. The speeds are the ones from [Performance](#-performance).
+
+TP is the number of Sparks that share the model. Build and APIs are the same everywhere, but a pack of the weights only works for the number of Sparks it was made for.
 
 ## ✨ What you get
 
-- **Fast single stream:** 100.8&nbsp;tok/s geomean (102.7&nbsp;tok/s median) on `speedbench` with thinking on, 118.2&nbsp;ms to the first token; up to 150.8&nbsp;tok/s Code / 177.1&nbsp;tok/s JSON at `T=0`
-- **Many users at once:** 407.2&nbsp;tok/s across 32 streams (419&nbsp;ms TTFT), 502.4&nbsp;tok/s across 64
-- **Fast prompt reading:** 17,626&nbsp;tok/s on a cold 64K prompt and 17,234&nbsp;tok/s at 256K (synthetic text, see [sparkDash](#sparkdash))
-- **Prefix caching:** follow-up turns and edited long prompts reuse earlier work. A short new turn on a 64K conversation gets its first token in 628&nbsp;ms instead of 4,229&nbsp;ms
 - **Lossless:** original weights, no lossy quantization, and the same output alone or under load
-- **Long context:** up to 1M tokens per request, 64 request slots
-- **Native Vision:** PNG and JPEG input on by default (zero-copy weights from `rank0.ds41`, 0-ULP match on text-only requests; pass `--no-vision`, or `DS41_VISION=0` in `cluster.conf`, to disable)
+- **Fast:** 108&nbsp;tok/s on average for one stream and up to 553&nbsp;tok/s across 64 streams on four Sparks, with or without a switch. One stream gets 87&nbsp;tok/s on three, 52&nbsp;tok/s on two and 19&nbsp;tok/s on one
+- **Prefix caching:** on four Sparks, a short new turn on a 64K conversation gets its first token in 628&nbsp;ms instead of 4,229&nbsp;ms, and cached prompts replay in 4–14&nbsp;ms
+- **Long context:** up to 1M tokens per request, up to 128K tokens per answer, 64 request slots (one and two Sparks: 16)
+- **Vision:** PNG and JPEG input, up to 32 images (16,384 image tokens) per request, with 3.55× faster tensor-core image attention and nothing extra to download
 - **Three APIs:** OpenAI `/v1/chat/completions` and [`/v1/responses`](docs/running.md#responses-api), Anthropic `/v1/messages` (works with Claude Code), with live streaming of thinking, text and tool calls
 
-Every feature above is on by default in the C++/CUDA engine, Rust server, and cluster launcher, including lossless `C=1` adaptive draft depth (`K=5..7`) + zero-allocation Prompt Lookup Decoding (`PLD`), target LM head PDL, batched speculative KV snapshots, elastic VMM KV (`+18 GiB` free RAM/node), unified concurrent decode (`C=2..64`), adaptive prefill slicing, prefix caching, and Native Vision. There is nothing to tune first. **Use the CUDA 13.5.79 build (`cuda135.so`, recommended)** for full GB10 speed — the CUDA 13.0 compatibility build (`cuda130.so`) runs slower on prefill and decode; see [Performance](#-performance).
-
-| Optional | How | What it does |
-| :--- | :--- | :--- |
-| [Vision off](docs/vision.md) | `--no-vision` (or `DS41_VISION=0` in `cluster.conf`) | Disables native PNG/JPEG vision to save the 211.3&nbsp;MiB encoder workspace |
-| [GLP steering](docs/glp.md) | `--glp FILE`, `--glp-alpha A` | Steers the model with a vector file you supply. This changes the output by design |
-| [Switchless ring](docs/switchless-ring.md) | Build with `SPARKNET_DIR=...` | Runs four Sparks without a switch. The default build needs a 200G RoCE switch |
-| Fast build | [CUDA 13.5.79 build](docs/running.md#optional-side-by-side-cuda-13579-build-ptx-9192) | PTX 9.1/9.2 quantization and reduction kernels |
-| Cache off | `DS41_PREFIX_PARK=0` inside `DS41_ENV` in `cluster.conf` | Use it for multi-tenant serving, because cached state is shared across requests, and for cold-prefill benchmarks |
-
-All other settings are in the [tuning reference](docs/tuning.md).
+Everything above is on by default. Optional: [turn vision off](docs/vision.md#enable-or-disable-vision), [steer with a GLP vector or serve stock + Weightless side by side](docs/glp.md#serving-stock-and-weightless-glp-simultaneously---glp-dual-model), or [change any setting](docs/tuning.md).
 
 ## 📊 Performance
 
-Measured on four DGX Sparks with the [example configuration](scripts/cluster.conf.example) and no GLP vector. Prefix caching is off, so every prompt is cold, except in the prefix caching table. The [changelog](CHANGELOG.md#documentation) lists the build behind each table.
+Default settings, vision on, CUDA 13.5.79 build, GPU clock capped at 2,200&nbsp;MHz except where noted. Speeds are in tok/s.
 
-The `speedbench` quick and `sparkDash` tables were measured on v0.11.0 with the recommended CUDA 13.5.79 build, runtime `libcublasLt` 13.11.0.59, and zero manual performance overrides (pure built-in v0.11.0 defaults: Vision on, `DS41_C1_ADAPT_DEPTH=1`, `DS41_C1_PLD=1`, `DS41_LMHEAD_PDL=1`, `DS41_KV_BATCH_SNAPSHOT=1`, `DS41_KV_VMM=1`, `DS41_CONC_UNIFY=1`, `DS41_PREFILL_SLICE_ADAPTIVE=1`, `DS41_C1_TREE_COST_V2=1`, `DS41_C1_DUAL_CONF_CUTOFF=1`, `DS41_GRAPH_NODE_PRIO=0`, and `DS41_PREFIX_PARK=0` for cold prompts).
+| Test | TP=4 Switched (v0.15.0) | TP=4 Switchless Ring (v0.17.0) | TP=3 Switchless Ring (v0.19.0) | TP=2 (v0.19.0) | TP=1 (v0.19.0) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| One stream, average§ | 103.1† | **107.5** | 87.1 | 51.8 | 19.4 |
+| One stream, prose | 89.7† | **93.9** | 73.9 | 46.5 | 19.2 |
+| One stream, code | 113.1† | **121.1** | 99.8 | 55.8 | 19.8 |
+| One stream, structured | 118.1† | **123.1** | 96.9 | 58.0 | 21.4 |
+| 8 streams, total | 213.7 | **215.3** | 163.6 | 110.1 | 30.4 |
+| 32 streams, total | **409.2** | 403.9 | 324.9 | – | – |
+| 64 streams, total | 547.5 | **553.2** | 450.6 | – | – |
+| Cold prefill, 32K | 16,961 | **17,086** | 13,790 | 8,586 | 4,732 |
+| Cold prefill, 128K | **18,143** | 17,782 | 14,472 | 9,256 | 5,279 |
+| Cold prefill, 256K | 17,728 | **17,730** | 14,503 | 9,194 | 5,122 |
 
-### speedbench
+One stream is [`speedbench`](https://github.com/knapcio/speedbench) quick. The other rows are [`sparkDash`](https://github.com/MiaAI-Lab/sparkDash), and prefill is the length of the prompt divided by the time to the first token ([how](docs/benchmarks.md#how-sparkdash-measures)). †v0.14.0.
 
-Single stream, [`speedbench`](https://github.com/knapcio/speedbench) quick mode: 30 prompts × 3 seeds, `T=1.0`, thinking on.
+Each topology also has a full run of [SparkModelBench](https://github.com/enntity/sparkmodelbench) with other prompts, and all found 24 of 24 needles. Its speeds are on the pages of the topologies.
 
-| Category | Decode |
-| :--- | ---: |
-| **All (geomean)** | **100.8&nbsp;tok/s** |
-| Agentic | 119.3&nbsp;tok/s |
-| Structured | 113.8&nbsp;tok/s |
-| Code | 112.4&nbsp;tok/s |
-| Long context | 101.1&nbsp;tok/s |
-| Multilingual | 86.8&nbsp;tok/s |
-| Prose | 86.4&nbsp;tok/s |
+**More for TP=4 Switchless Ring (v0.18.0):** SparkModelBench `#1 Unchanged` / `#2 Overall`, quality `11/12`, fidelity `20.0/20.0`, `24/24` needles in `47.32 s`, staggered C4 `13.41 s`, C8 `311.9 tok/s` and structured decode `194.8 tok/s` (`#1 Overall`), all uncapped. RealMark `1,779.0 · 98.1% (A)` is from v0.17.0.
 
-Median decode 102.7&nbsp;tok/s, median time to first token 118.2&nbsp;ms. 90 of 90 runs valid, 2 of 2 sentinels identical (0.34% drift).
+**More for TP=3 (v0.16.0, like its SparkIndex):** SparkModelBench quality 11/12 and fidelity 20.0/20.0, RealMark quick 1,641.3 · 98.5% (A).
 
-Long prompts, `speedbench longctx`, geometric mean of 3 documents per size:
+**TP=2 and TP=1** take up to 16 streams at once.
 
-| Context | Decode | TTFT | Tokens |
-| :--- | ---: | ---: | ---: |
-| 16K | 85.4&nbsp;tok/s | 1.50&nbsp;s | 18,670 |
-| 64K | 92.9&nbsp;tok/s | 5.15&nbsp;s | 74,654 |
-
-### sparkDash
-
-Concurrent decode, [`sparkDash`](https://github.com/MiaAI-Lab/sparkDash): distinct prompts, 400 tokens per request.
-
-| Streams | Total | Per stream | TTFT |
-| ---: | ---: | ---: | ---: |
-| 1 | 80.5&nbsp;tok/s | 82.6&nbsp;tok/s | 140&nbsp;ms |
-| 4 | 157.2&nbsp;tok/s | 41.8&nbsp;tok/s | 263&nbsp;ms |
-| 8 | 209.3&nbsp;tok/s | 28.2&nbsp;tok/s | 396&nbsp;ms |
-| 16 | 283.4&nbsp;tok/s | 18.9&nbsp;tok/s | 785&nbsp;ms |
-| 32 | 407.2&nbsp;tok/s | 13.2&nbsp;tok/s | 419&nbsp;ms |
-| 64 | 502.4&nbsp;tok/s | 8.0&nbsp;tok/s | 916&nbsp;ms |
-
-Cold prefill of `sparkDash`'s synthetic, unique prompts. Real text uses the model's experts differently, so its rate can differ. The rate leaves out about 0.1&nbsp;s of fixed overhead; TTFT is the full measured time. With a GLP vector loaded, prefill rates differ.
-
-| Context | Prefill | TTFT |
-| :--- | ---: | ---: |
-| 4K | 12,699&nbsp;tok/s | 425&nbsp;ms |
-| 8K | 15,529&nbsp;tok/s | 630&nbsp;ms |
-| 16K | 16,176&nbsp;tok/s | 1.12&nbsp;s |
-| 32K | 17,249&nbsp;tok/s | 2.00&nbsp;s |
-| 64K | 17,626&nbsp;tok/s | 3.82&nbsp;s |
-| 128K | 17,588&nbsp;tok/s | 7.55&nbsp;s |
-| 256K | 17,234&nbsp;tok/s | 15.31&nbsp;s |
-
-### Multi-turn prefix caching
-
-Time to first token, against a cold prefill of the same prompt. The first two rows are the median of 3 runs, the others one run.
-
-| Prompt | Cold | Cached |
-| :--- | ---: | ---: |
-| 57.5K, same prompt again | 3,824&nbsp;ms | 18.7&nbsp;ms |
-| 64K + 286 new tokens | 4,229&nbsp;ms | 628&nbsp;ms |
-| 128K document, last 200 tokens edited | 8.79&nbsp;s | 0.64&nbsp;s |
-| 128K document, edit at 64.5K | 5.77&nbsp;s | 2.13&nbsp;s |
-| 40K document, new question | 2.78&nbsp;s | 0.58&nbsp;s |
-
-A cached prefix is only reused where the result equals a cold prefill, so a short follow-up still recomputes at least about 5.1K tokens. Details: [prefix caching](docs/running.md#multi-turn-prefix-caching).
-
-### Quality
-
-| Check | Result |
-| :--- | :--- |
-| [RealMark](https://github.com/kindlingai/realmark) quick | 1,806.3 · 98.5% (Grade A) |
-| `qeval`, 75 tasks | 72/75 |
-| Same output alone and with 8 concurrent requests | Pass, byte-identical at `T=0` and `T=1.0` |
-| Needle retrieval at 118,752 and 459,951 tokens | Pass |
-
-Honest limits:
-
-- Lossless means original weights and no lossy quantization. It does not mean bit-identical to DeepSeek's reference code. [Quality](docs/quality.md) explains what was checked and the one known difference.
-- Prompts that are prefilled together can round differently from a single cold prefill. Both results are valid. See the [exactness rule](docs/running.md#exactness-rule).
-
-## 🧱 Verified stack
-
-| Component | Version |
-| :--- | :--- |
-| Hardware | 4 × NVIDIA DGX Spark, 200G RoCE switch |
-| OS | NVIDIA DGX OS 7.5.0 (Ubuntu 24.04.3 LTS, ARM64) |
-| Kernel | `6.17.0-1032-nvidia` |
-| GPU driver | 595.91.07 |
-| CUDA Toolkit | 13.0.88 (default); 13.5.79 as an [optional build](docs/running.md#optional-side-by-side-cuda-13579-build-ptx-9192) |
-| cuBLASLt runtime | 13.1.1.3 (CUDA 13.0) or 13.11.0.59 (CUDA 13.5), detected at startup |
-| RDMA | rdma-core 50.0, ConnectX-7 200G RoCEv2 |
-| Compilers and Python | g++ 13.3.0, rustc 1.100.0, Python 3.12.3 |
+All results: [TP=4 Switched](docs/tp4.md#results) · [TP=4 Ring](docs/switchless-ring.md#benchmarks) · [TP=3](docs/tp3.md#benchmarks) · [TP=2](docs/tp2.md#results) · [TP=1](docs/tp1.md#results) · [benchmarks and methods](docs/benchmarks.md) · [what "lossless" covers](docs/quality.md)
 
 ## 🚀 Quick start
 
-Four steps, all run from **rank 0**. The [operations guide](docs/running.md#from-hugging-face-to-the-first-request) has the commands for steps 1–3, ready to copy.
+Run everything from **rank 0**, the first Spark. It needs SSH without a password to every Spark, including itself, and about 1.1&nbsp;TB of free disk space. One Spark needs no SSH.
 
-Before you start:
-
-- Use the same software stack on all four Sparks.
-- Set up passwordless SSH from rank 0 to all four Sparks, including itself. The examples use `spark-01` to `spark-04` in rank order.
-- Free disk space: 510&nbsp;GB for the download and 600&nbsp;GB for the packs on rank 0, and 150&nbsp;GB on each other Spark.
-- [Upgrading from an earlier version?](docs/running.md#upgrading-from-an-earlier-version) Keep your packs.
-
-1. **[Build](docs/running.md#1-build-on-gb10)** the engine and the server. For the README numbers, also make the optional [CUDA 13.5.79 build](docs/running.md#optional-side-by-side-cuda-13579-build-ptx-9192) (switchless ring: append `SPARKNET_DIR=...` to its `make` line).
-2. **[Download and pack](docs/running.md#2-pin-the-checkpoint-and-pack-all-four-ranks)** the model for all four Sparks.
-3. **[Copy](docs/running.md#3-distribute-and-verify-each-rank)** each Spark its share, checked by SHA-256.
-4. **Configure and launch**, as below.
-
-Copy the example configuration and set three things in it:
-
-- `DS41_HOSTS`: your SSH aliases, in rank order
-- `DS41_PEERS`: your RoCE addresses, in place of `198.51.100.11` to `.14` ([switchless ring](docs/switchless-ring.md#configure-and-launch): management-LAN addresses)
-- `DS41_VERBS`: your RDMA device names and GID index (`ibv_devinfo` lists them)
+1. **Pick a topology** in the table above and cable the Sparks as its page shows.
+2. **[Build](docs/running.md#1-build-on-gb10)** the engine and the server. For the numbers above, use the [CUDA 13.5.79 build](docs/running.md#optional-side-by-side-cuda-13579-build-ptx-9192).
+3. **[Download and pack](docs/running.md#2-pin-the-checkpoint-and-pack-all-ranks)** the model for your number of Sparks.
+4. **[Copy](docs/running.md#3-distribute-and-verify-each-rank)** each Spark its share. For steps 3 and 4 with one or two Sparks, see [TP=1](docs/tp1.md#pack-the-model) or [TP=2](docs/tp2.md#pack-the-model).
+5. **Configure and launch:**
 
 ```bash
-cp -n scripts/cluster.conf.example cluster.conf   # then edit it
-scripts/cluster_4x_start.sh --config cluster.conf --dry-run
-scripts/cluster_4x_start.sh --config cluster.conf
+cp -n scripts/cluster.conf.example cluster.conf    # or cluster1, cluster2, cluster3.conf.example
+"${EDITOR:-vi}" cluster.conf                       # hosts, addresses, RDMA devices
+scripts/cluster_start.sh --config cluster.conf --dry-run
+scripts/cluster_start.sh --config cluster.conf
+
 curl -fsS http://127.0.0.1:8199/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"Say hello."}],"temperature":0,"max_tokens":64}'
+  -d '{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"Say hello."}],"max_tokens":64}'
 ```
 
-**Fast profile (CUDA 13.5.79 build).** All fast decode, prefill, elastic KV VMM, concurrent decode, adaptive prefill slicing and Vision settings are enabled by default in `scripts/cluster_4x_start.sh` (override any of them with `=0` in `DS41_ENV`). To use the optional CUDA 13.5.79 build, add these two lines to `cluster.conf`:
+The number of hosts in the file selects the topology. To stop, run `scripts/cluster_stop.sh --config cluster.conf`.
 
-```bash
-# Same paths on all four Sparks. DS41_CUDA_LIB_DIR holds libcublasLt 13.11.0.59 (or 13.1.1.3).
-DS41_CUDA_LIB_DIR=/path/to/cuda-13.5/lib64
-DS41_LIB=/path/to/ds41-fast/build-135/libds41_fast.so
-# Benchmarks only: add DS41_PREFIX_PARK=0 inside DS41_ENV=(...) so every prompt is cold.
-```
+The server listens on `127.0.0.1:8199` on rank 0 only and has no authentication. Cached prefixes are shared between requests, so [turn caching off](docs/running.md#multi-turn-prefix-caching) if your users must be kept apart.
 
-The server listens on `127.0.0.1:8199` on rank 0 only. To stop it, run `scripts/cluster_4x_stop.sh --config cluster.conf`. Native Vision is enabled by default (pass `--no-vision` to disable it); add `--glp` if you need steering.
-
-The [Responses API](docs/running.md#responses-api) keeps the conversation on the server, so a follow-up sends only the new input and the previous response's `id`:
-
-```bash
-id=$(curl -fsS http://127.0.0.1:8199/v1/responses -H 'Content-Type: application/json' \
-  -d '{"input":"Pick a number from 1 to 10."}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
-curl -fsS http://127.0.0.1:8199/v1/responses -H 'Content-Type: application/json' \
-  -d "{\"previous_response_id\":\"$id\",\"input\":\"Double it.\"}"
-```
-
-Stored conversations live in rank 0's memory for an hour after last use, and any client that has an ID can read them: the server has no authentication. Send `"store":false` or set `DS41_RESPONSES_STORE_MAX=0` to keep nothing.
-
-To check your install and run the benchmarks yourself, see [Qualify and measure](docs/running.md#qualify-and-measure).
+**Upgrading?** [Keep your packs](docs/running.md#upgrading-from-an-earlier-version). The old script names (`cluster_4x_start.sh` and so on) still work.
 
 ## 📚 Docs
 
-- [Operations](docs/running.md): upgrading, prefix caching, configuration, benchmarks
-- [Tuning](docs/tuning.md): every `DS41_*` setting and its default
-- [Quality](docs/quality.md): what "lossless" covers and how it is checked
-- [Vision](docs/vision.md) · [GLP steering](docs/glp.md) · [Switchless ring](docs/switchless-ring.md)
-- [Architecture](docs/architecture.md) · [Design notes](docs/design-notes.md) · [Kernel benchmarks](docs/benchmarks.md) · [Reference tools](tools/README.md)
+| Your topology | Every topology | Background |
+| :--- | :--- | :--- |
+| [TP=4 Switched](docs/tp4.md) | [Operations](docs/running.md) | [Architecture](docs/architecture.md) |
+| [TP=4 Switchless Ring](docs/switchless-ring.md) | [Tuning](docs/tuning.md) | [Design notes](docs/design-notes.md) |
+| [TP=3 Switchless Ring](docs/tp3.md) · [TP=2](docs/tp2.md) · [TP=1](docs/tp1.md) | [Vision](docs/vision.md) · [GLP steering](docs/glp.md) | [Benchmarks](docs/benchmarks.md) · [Quality](docs/quality.md) · [Tools](tools/README.md) |
 
 ## 🙏 Credits and license
 
-ds41-fast builds on the work of others: DeepSeek AI (model), NVIDIA (DGX Spark), Andy Shu (`dsgb10`), Patrick Moorhead (`pico-dgx-ds4`), MiaAI-Lab (recipes and `sparkDash`), Christopher Owen (`dgx-spark-networking`, switchless ring), `@nickharris808` (`certhead`), Matt Suiche (GLP and Weightless) and Kindling AI (RealMark). [Credits](CREDITS.md) has the full list with links.
+ds41-fast builds on the work of others: DeepSeek AI (model), NVIDIA (DGX Spark), Andy Shu (`dsgb10`), Patrick Moorhead (`pico-dgx-ds4`), MiaAI-Lab and contributors (recipes, `sparkDash`, two-Spark work), Carsen Klock (RAD), Christopher Owen (`dgx-spark-networking`, switchless ring, `spark-ds41f`, formal-verification audit, display memory and SSD offload ideas), Jason McCartney (`SparkModelBench`), Alex Ellis (`RigMark`), `@nickharris808` (`certhead`), Matt Suiche (GLP and Weightless), `@pedrib` (dual-model GLP request) and Kindling AI (RealMark). [Credits](CREDITS.md) has the full list with links.
 
 The code uses the [MIT License](LICENSE). Model weights are a separate download under their upstream terms.

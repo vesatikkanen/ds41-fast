@@ -1,12 +1,16 @@
 #pragma once
 
 #include "ds41_config.h"
+#include "ds41_ptx_l2_hints.cuh"
+#include "ds41_tp_layout.hpp"
+#include "ds41_tp_policy.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <iterator>
 #include <limits>
 #include <unordered_map>
 #include <unordered_set>
@@ -14,6 +18,9 @@
 
 #ifdef __CUDACC__
 #include <cuda_runtime.h>
+#define DS41_GRAPH_HD __host__ __device__
+#else
+#define DS41_GRAPH_HD
 #endif
 
 namespace ds41::runtime {
@@ -26,16 +33,16 @@ namespace ds41::runtime {
 // generation invalidation, and capture-failure fallback without CUDA!
 // ============================================================================
 
-inline constexpr int kDecodeGraphMaxM = 96;
+inline constexpr int kDecodeGraphMaxM = kMaxVerifyRows;
 
-// Pass 17I / 20C: 100%-Graphed Multi-User C2..C16 Canonical Decode Buckets (21 entries):
+// Pass 17I / 20C: 100%-Graphed Multi-User C2..C16 Canonical Decode Buckets (24 entries):
 //   - Single-user / small batches: 1..8
 //   - Multi-user C2..C16 (`M = 9..64`): 11 buckets `{12,16,20,24,28,32,36,40,48,56,64}`
 //     (Pass 20C added M=36 to eliminate the 32->40 forced +7-row snap-up jump at C16!
 //      11 x 3 Engram-split segments = 33 entries, comfortably inside 192-entry LRU -> 1st-hit capture!)
-//   - Wide copy / Graph-96 tail: 80, 96
-inline constexpr std::array<int, 21> kCanonicalDecodeBuckets = {
-    1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 80, 96
+//   - Wide decode tail through 192
+inline constexpr std::array<int, 24> kCanonicalDecodeBuckets = {
+    1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 80, 96, 128, 160, 192
 };
 
 inline constexpr bool is_canonical_decode_bucket(int M) noexcept {
@@ -65,10 +72,11 @@ inline constexpr int prev_or_eq_canonical_decode_bucket(int M) noexcept {
 
 // Complete bit-exactness key for a captured 40-layer (or 3-segment Engram-split) TP4 decode
 // (+ optional LM head) graph.
-// Every single host-branch inside `forward_tokens` for `M <= 96` is captured in this key:
-//   - `M`: exact batch token count (`1..96`)
+// Every single host-branch inside `forward_tokens` for `M <= 192` is captured in this key:
+//   - `M`: exact batch token count (`1..192`)
 //   - `short_ctx`: `(max_pos_batch < 32)` -> controls `flash_splits` (1 vs 16/8/4/2) in attention
-//   - `all_same_slot`: `(M >= 64 && all rows share one slot)` -> controls `q4_tc` vs `tc` indexer
+//   - `all_same_slot`: `DecodeSlotLayout::one_slot` -> `q4_tc` vs `tc` indexer, contiguous KV writers
+//   - `mixed_slots`: `DecodeSlotLayout::mixed_slots` -> long-context tiles without shared page reads
 //   - `has_spec_snapshot`: `kv_pool_.has_any_spec_snapshot()` -> controls `rt_csa2_record_spec_even_kernel`
 //   - `do_head`: whether final norm + LM head (+ optional local argmax) is included inside the graph
 //   - `engram_mask`: bit 0 = L1 pre-staged active, bit 1 = L14 pre-staged active
@@ -91,10 +99,133 @@ inline constexpr uint8_t kDecodeGraphSegmentC    = 3u;
 inline constexpr uint8_t decode_short_idx_skip_mask(int max_pos_batch, bool enabled) noexcept {
     if (!enabled) return 0u;
     uint8_t mask = 0u;
-    if ((max_pos_batch + 1) / 2 <= 512) mask |= 0x01u; // ratio-2 layers: L2, L8, L14 (pos <= 1024)
-    if ((max_pos_batch + 1)     <= 512) mask |= 0x02u; // ratio-1 layers: L20, L24, L28, L32, L36 (pos <= 511)
+    if ((max_pos_batch + 1) / 2 <= kIndexTopK) mask |= 0x01u; // ratio-2 layers: L2, L8, L14 (pos <= 1024)
+    if ((max_pos_batch + 1)     <= kIndexTopK) mask |= 0x02u; // ratio-1 layers: L20, L24, L28, L32, L36 (pos <= 511)
     return mask;
 }
+
+// ============================================================================
+// Stage B W4: Exact 0-ULP Short-Context DSA Indexer Skip (`dsv41_iota_vis`),
+//             Conditional `ix_wq_b` L2PF Omission, DSA `8q/CTA` & `HB=4` MQA
+//
+// Credits & Attribution:
+//   - MiaAI-Lab (`MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks`,
+//     `patches-upstream/0050` & `0112`, Apache-2.0): exact `n_vis <= top_k`
+//     DSA indexer bypass (`dsv41_iota_vis`) and `ix_wq_b` L2PF omission.
+//   - Carsen Klock (`metaspartan/RAD`, `rad_dsv41_dsa.cu` &
+//     `rad_dsv41_mqa_multi.cu`, MIT): `8q/CTA` DSA indexer widening, modulo
+//     removal, and `HB=4` low-CTA multi-user MQA dispatch for 32 heads (W=2).
+// ============================================================================
+namespace dsa_w4 {
+
+// Exact visible compressed-KV count for token position `pos` at compression `ratio`.
+DS41_GRAPH_HD inline constexpr int dsa_visible_keys(int pos, int ratio) noexcept {
+    return (pos >= 0 && ratio > 0) ? ((pos + 1) / ratio) : 0;
+}
+
+// 100% 0-ULP exact: when `n_vis <= top_k`, Top-K selects every visible key `{0..n_vis-1}`.
+DS41_GRAPH_HD inline constexpr bool dsa_short_ctx_skip_eligible(
+    int max_n_vis, int top_k = kIndexTopK
+) noexcept {
+    return max_n_vis >= 0 && top_k > 0 && max_n_vis <= top_k;
+}
+
+// Returns true iff every active query in `[0, M)` satisfies `n_vis <= top_k`.
+inline bool dsa_batch_all_short_ctx(
+    const int32_t* positions, int M, int ratio, int top_k = kIndexTopK
+) noexcept {
+    if (!positions || M <= 0 || ratio <= 0 || top_k <= 0) return false;
+    int max_vis = 0;
+    for (int m = 0; m < M; ++m) {
+        const int vis = dsa_visible_keys(positions[m], ratio);
+        if (vis > max_vis) max_vis = vis;
+    }
+    return dsa_short_ctx_skip_eligible(max_vis, top_k);
+}
+
+// MiaAI-Lab 0112: omit `idx_wq_b` (`ix_wq_b`) from decode L2 prefetch whenever
+// the short-context indexer bypass is active for the layer (`max_n_vis <= top_k`).
+DS41_GRAPH_HD inline constexpr bool dsa_should_omit_idx_wqb_l2pf(
+    bool is_idx_layer, bool skip_enabled, int max_n_vis, int top_k = kIndexTopK
+) noexcept {
+    return is_idx_layer && skip_enabled && dsa_short_ctx_skip_eligible(max_n_vis, top_k);
+}
+
+DS41_GRAPH_HD inline constexpr bool dsa_should_prefetch_idx_wqb_l2pf(
+    bool is_idx_layer, bool skip_enabled, int max_n_vis, int top_k = kIndexTopK
+) noexcept {
+    return is_idx_layer && !dsa_should_omit_idx_wqb_l2pf(is_idx_layer, skip_enabled, max_n_vis, top_k);
+}
+
+// Host twin of `rt_dsv41_iota_vis_kernel`: writes `sel[j] = (j < n_vis) ? j : -1`
+// for all `j in [0, top_k)`, `out_topk_n[m] = n_vis`, and zeros `cand_count[m]`
+// on `kCandidateSourceLayer`.
+inline void dsa_iota_vis_host(
+    const int32_t* positions,
+    int M,
+    int ratio,
+    int top_k,
+    int layer_id,
+    int32_t* out_topk,
+    int32_t* out_topk_n,
+    int32_t* cand_count = nullptr
+) noexcept {
+    if (!positions || !out_topk || !out_topk_n || M <= 0 || ratio <= 0 || top_k <= 0) return;
+    for (int m = 0; m < M; ++m) {
+        const int n_vis = std::min(dsa_visible_keys(positions[m], ratio), top_k);
+        out_topk_n[m] = n_vis;
+        if (cand_count != nullptr && layer_id == kCandidateSourceLayer) {
+            cand_count[m] = 0;
+        }
+        int32_t* row = out_topk + static_cast<size_t>(m) * static_cast<size_t>(top_k);
+        for (int j = 0; j < top_k; ++j) {
+            row[j] = (j < n_vis) ? j : -1;
+        }
+    }
+}
+
+// RAD `rad_dsv41_dsa.cu`: auto/opt-in `8 queries/CTA` widening for same-slot full-scan TC indexer.
+inline bool parse_indexer_q8_env(const char* v) noexcept {
+    if (v == nullptr || v[0] == '\0') return true; // auto ON for eligible M >= 8 batches
+    return std::atoi(v) != 0;
+}
+
+inline bool env_indexer_q8_enabled() noexcept {
+    static const bool on = parse_indexer_q8_env(std::getenv("DS41_DSA_IDX_Q8"));
+    return on;
+}
+
+DS41_GRAPH_HD inline constexpr bool should_use_indexer_q8(
+    int M_q, bool all_same_slot, bool is_full_scan, bool enabled = true
+) noexcept {
+    return enabled && all_same_slot && is_full_scan && M_q >= 8;
+}
+
+// RAD `rad_dsv41_mqa_multi.cu`: `HB=4` low-CTA multi-user MQA dispatch tuned for
+// 32 local heads at WORLD=2 on GB10 (48 SMs): when `(H_local / 8) * M < sm_count`,
+// `HB=4` doubles CTA parallelism (`32 / 4 = 8` CTAs/user -> saturates 48 SMs by M=6!).
+inline bool parse_mqa_hb4_env(const char* v) noexcept {
+    if (v == nullptr || v[0] == '\0') return true; // default ON
+    return std::atoi(v) != 0;
+}
+
+inline bool env_mqa_hb4_enabled() noexcept {
+    static const bool on = parse_mqa_hb4_env(std::getenv("DS41_MQA_HB4"));
+    return on;
+}
+
+DS41_GRAPH_HD inline constexpr int select_mqa_heads_per_cta(
+    int H_local, int M, int sm_count = 48, bool allow_hb4 = true
+) noexcept {
+    if (H_local <= 0 || M <= 0) return 16;
+    if (allow_hb4 && (H_local % 4) == 0 && H_local >= 4 && sm_count > 0 &&
+        ((H_local / 8) * M < sm_count)) {
+        return 4;
+    }
+    return ((H_local % 16) == 0) ? 16 : 8;
+}
+
+} // namespace dsa_w4
 
 // A radix CTA shares slot_ids[first] across its queries. Keep each run
 // intact until it exceeds the workspace, including for non-graph prefills.
@@ -116,30 +247,118 @@ inline constexpr int pick_lctx_decode_target_qgrp(int rows) noexcept {
 // A workspace boundary should not leave a single-query tail in a long
 // run. Runtime workspaces hold 16 or 32 rows (or the entire smaller batch).
 template<class Launch>
-inline void for_each_lctx_launch(const int32_t* slots, int M, int capacity, Launch launch) {
+inline void for_each_lctx_tile(int rows, int capacity, Launch launch) {
     if (capacity <= 0) return;
+    for (int first = 0; rows > 0;) {
+        int count = std::min(capacity, rows);
+        if (count > 2 && rows - count == 1) --count;
+        launch(first, count, pick_lctx_decode_target_qgrp(count));
+        first += count;
+        rows -= count;
+    }
+}
+template<class Launch>
+inline void for_each_lctx_launch(const int32_t* slots, int M, int capacity, Launch launch) {
     compute_lctx_slot_runs(slots, M, [&](int first, int rows) {
-        while (rows > 0) {
-            int count = std::min(capacity, rows);
-            if (count > 2 && rows - count == 1) --count;
-            launch(first, count, pick_lctx_decode_target_qgrp(count));
-            first += count;
-            rows -= count;
-        }
+        for_each_lctx_tile(rows, capacity, [&](int off, int count, int qgrp) { launch(first + off, count, qgrp); });
     });
 }
 
-// One bit per run start after row zero. M is already in the key. Physical
-// slot IDs and positions are device inputs and may change at replay.
-using LctxRunMask = std::array<uint64_t, (kDecodeGraphMaxM + 63) / 64>;
-inline LctxRunMask lctx_run_mask(const int32_t* slots, int M) noexcept {
-    LctxRunMask mask{};
-    if (M > kDecodeGraphMaxM) return mask; // outside graph eligibility
-    compute_lctx_slot_runs(slots, M, [&](int first, int) {
-        if (first) mask[first / 64] |= uint64_t{1} << (first % 64);
-    });
-    return mask;
+// DS41_CSA2_SHARED_BIGM (default 1, 0 disables): decode steps of 9 to 192 rows read each index page
+// once per group of rows of one slot, not once per row. The groups are a device input
+// (LctxQueryGroups), so one captured graph per row count serves every split of the rows between
+// streams.
+inline bool csa2_shared_bigm_enabled() noexcept {
+    const char* v = std::getenv("DS41_CSA2_SHARED_BIGM");
+    return !(v && v[0] == '0' && v[1] == '\0');
 }
+
+inline constexpr bool csa2_shared_decode(bool enabled, bool prefill, int rows) noexcept {
+    return enabled && !prefill && rows > 8 && rows <= kDecodeGraphMaxM;
+}
+
+inline constexpr bool csa2_cert_layer(int layer) noexcept {
+    return layer == 2 || layer == 8 || layer == 14;
+}
+
+// Row groups of one workspace tile. A group is up to `max_width` adjacent rows of one slot, scored
+// by the same CTAs from one read of every page. Rows count from the start of the tile. The host packs
+// the groups of every step next to slot_ids, and the score kernel reads them at replay.
+struct LctxQueryGroups {
+    static constexpr int max_rows  = 32; // largest tile of the radix workspace
+    static constexpr int max_width = 8;  // rows one CTA can score
+    uint8_t count;
+    uint8_t first[max_rows + 1]; // group g holds rows [first[g], first[g + 1])
+};
+
+// The workspace holds 16 or 32 rows, or a whole smaller batch.
+inline constexpr int kLctxMaxTiles = kDecodeGraphMaxM / 16;
+
+// Tiles start at fixed rows, so their launches depend on the row count and never on the slots.
+template<class Visit>
+inline void for_each_lctx_group_tile(int rows, int capacity, Visit visit) {
+    capacity = std::min(capacity, LctxQueryGroups::max_rows);
+    if (capacity <= 0) return;
+    for (int tile = 0, first = 0; first < rows; ++tile, first += capacity)
+        visit(tile, first, std::min(capacity, rows - first));
+}
+
+inline int lctx_group_tiles(int rows, int capacity) noexcept {
+    int tiles = 0;
+    for_each_lctx_group_tile(rows, capacity, [&](int, int, int) { ++tiles; });
+    return tiles;
+}
+
+// A run of rows that crosses the edge of a tile is packed as two groups. Returns the number of
+// tiles, or 0 (nothing written) if there are none or more than `max_tiles`.
+inline int pack_lctx_query_groups(const int32_t* slots, int rows, int capacity,
+                                  LctxQueryGroups* out, int max_tiles) noexcept {
+    const int tiles = lctx_group_tiles(rows, capacity);
+    if (!slots || !out || tiles > max_tiles) return 0;
+    for_each_lctx_group_tile(rows, capacity, [&](int tile, int first, int n) {
+        LctxQueryGroups groups{};
+        compute_lctx_slot_runs(slots + first, n, [&](int start, int length) {
+            for (int i = 0; i < length; i += LctxQueryGroups::max_width)
+                groups.first[groups.count++] = static_cast<uint8_t>(start + i);
+        });
+        groups.first[groups.count] = static_cast<uint8_t>(n);
+        out[tile] = groups;
+    });
+    return tiles;
+}
+
+// Queries per CTA of the score kernel variant that fits a group.
+DS41_GRAPH_HD inline constexpr int lctx_group_width(int rows) noexcept {
+    return rows <= 2 ? rows : rows <= 4 ? 4 : 8;
+}
+
+// Pruning costs a seed pass, a cutoff per row and a check of the scales before every page read. That
+// pays off when a page read serves several rows. A row without neighbours of its slot takes the scan
+// of the ungrouped launch instead: all pages in the last pass, nothing in the seed and cutoff passes.
+// Both ways give the same top keys, so the choice can follow the groups of the replayed step.
+DS41_GRAPH_HD inline constexpr bool lctx_group_prunes(int rows) noexcept {
+    return rows > 1;
+}
+
+// Block grid of a grouped launch. A captured grid cannot follow the number of groups. A grid of one
+// row of blocks per possible group would leave most blocks idle: 4 groups in a 32-row tile would run
+// on 12 blocks instead of 96. The kernel therefore derives the page splits per group from the
+// replayed group count. Block b takes split b % splits of group b / splits, the order of a
+// (splits, groups) launch, and blocks behind the last group exit at once.
+struct LctxGroupGrid {
+    int budget;     // blocks to divide among the groups
+    int min_splits; // keeps the 16-bit histogram bins of a split from overflowing
+    int max_splits; // 1 page per split
+
+    DS41_GRAPH_HD constexpr int splits(int groups) const noexcept {
+        const int n = budget / groups;
+        return n < min_splits ? min_splits : n > max_splits ? max_splits : n;
+    }
+    // Enough for any 1 <= groups <= rows: groups * splits(groups) never exceeds it.
+    constexpr int blocks(int rows) const noexcept {
+        return std::min(std::max(budget, rows * min_splits), rows * max_splits);
+    }
+};
 
 // Pass 31A fallback for larger batches. Pass 33D uses one fixed group
 // for up to eight decode rows and resolves physical sharing on device.
@@ -159,11 +378,23 @@ inline void for_each_lctx_decode_launch(const int32_t* slots, int M, int capacit
         launch(first, std::min(capacity, M - first), 1);
 }
 
-inline constexpr LctxRunMask lctx_decode_graph_mask(bool longctx, bool all_same_slot,
-                                                    uint8_t skip) noexcept {
-    // Bit zero is never a run boundary. It distinguishes mixed-slot captures.
-    return longctx && (skip & 3u) != 3u && use_independent_lctx_queries(true, all_same_slot)
-        ? LctxRunMask{1u} : LctxRunMask{};
+// What a captured graph knows about the slots of its rows. The IDs and the run boundaries are device
+// inputs and may change at replay. Two host branches remain:
+//   - `one_slot`: the shared-slot prefill indexer from 64 rows on (never with grouped tiles), and
+//     above kSwaWindow rows the contiguous writers of the window ring and of the compressed KV;
+//   - `mixed_slots`: without grouped tiles, rows of several slots are scored one query per CTA.
+struct DecodeSlotLayout {
+    uint8_t one_slot    = 0;
+    uint8_t mixed_slots = 0;
+};
+
+inline constexpr DecodeSlotLayout decode_slot_layout(int M, bool all_same_slot, bool longctx,
+                                                     bool grouped, uint8_t skip) noexcept {
+    DecodeSlotLayout layout{};
+    layout.one_slot = (all_same_slot && (grouped ? M > kSwaWindow : M >= 64)) ? 1u : 0u;
+    layout.mixed_slots = (longctx && !grouped && (skip & 3u) != 3u &&
+                          use_independent_lctx_queries(true, all_same_slot)) ? 1u : 0u;
+    return layout;
 }
 
 struct DecodeGraphKey {
@@ -177,10 +408,11 @@ struct DecodeGraphKey {
     uint8_t  keep_full_logits   = 0; // Pass 9C: 1 => full BF16 LM head into d_logits_local_ (verify=block)
     uint8_t  skip_target_sample = 0; // Pass 11B: 1 => skip redundant target argmax when keep_full_logits=1
     uint8_t  segment            = 0; // Pass 12A: 0=full, 1=SegA(embed+L0), 2=SegB(L1..L13), 3=SegC(L14..L39+head)
-    uint8_t  longctx_flags      = 0; // bit0=shared index, bit1=certified pruning
+    uint8_t  longctx_flags      = 0; // bit0=shared index, bit1=certified pruning, bit2=grouped tiles
+    uint8_t  mixed_slots        = 0; // 1 => ungrouped long-context tiles, one query per CTA
     uint8_t  short_idx_skip     = 0; // Pass 12B: bit0=ratio2(<=1024), bit1=ratio1(<=511) 0-ULP indexer skip
+    uint8_t  glp_active         = 0; // Per-step GLP active bit (0 = unsteered stock, 1 = steered GLP)
     uint64_t generation         = 0;
-    LctxRunMask lctx_runs{};
 
     bool operator==(const DecodeGraphKey& o) const noexcept {
         return M == o.M &&
@@ -195,7 +427,8 @@ struct DecodeGraphKey {
                segment == o.segment &&
                longctx_flags == o.longctx_flags &&
                short_idx_skip == o.short_idx_skip &&
-               lctx_runs == o.lctx_runs &&
+               mixed_slots == o.mixed_slots &&
+               glp_active == o.glp_active &&
                generation == o.generation;
     }
 };
@@ -219,9 +452,10 @@ struct DecodeGraphKeyHash {
             (static_cast<uint64_t>(k.skip_target_sample) << 21) |
             (static_cast<uint64_t>(k.segment)            << 22) |
             (static_cast<uint64_t>(k.short_idx_skip)     << 24) |
-            (static_cast<uint64_t>(k.longctx_flags)      << 40);
+            (static_cast<uint64_t>(k.longctx_flags)      << 40) |
+            (static_cast<uint64_t>(k.mixed_slots)        << 48) |
+            (static_cast<uint64_t>(k.glp_active)         << 56);
         mix(bits);
-        for (auto word : k.lctx_runs) mix(word);
         mix(k.generation);
         return static_cast<size_t>(h);
     }
@@ -238,14 +472,14 @@ inline DecodeGraphKey make_decode_graph_segment_key(
     k.segment = segment;
     const uint8_t attn_split_bits = static_cast<uint8_t>(base_key.short_idx_skip & 0x30u);
     if (segment == kDecodeGraphSegmentA) {
-        k.lctx_runs          = {}; // No CSA2 indexers in segment A.
+        k.mixed_slots        = 0u; // No CSA2 indexers in segment A.
         k.engram_mask        = 0u;
         k.do_head            = 0u;
         k.keep_full_logits   = 0u;
         k.skip_target_sample = 0u;
         k.short_idx_skip     = attn_split_bits; // SegA (embed + L0) has no CSA2 indexers (preserves attn split mode)
     } else if (segment == kDecodeGraphSegmentB) {
-        if (base_key.short_idx_skip & 1u) k.lctx_runs = {}; // Both ratio-2 indexers skipped.
+        if (base_key.short_idx_skip & 1u) k.mixed_slots = 0u; // Both ratio-2 indexers skipped.
         k.engram_mask        = static_cast<uint8_t>(engram_bits & 0x01u);
         k.do_head            = 0u;
         k.keep_full_logits   = 0u;
@@ -431,16 +665,20 @@ inline void dspark_reduce4_argmax_pick(
     if (s3 > best_s || (s3 == best_s && id3 < best_id)) { best_s = s3; best_id = id3; }
 }
 
+// Host twin of dspark_reduce4_argmax_pack_kernel<W>. `gathered` holds W rows of `bc` packets.
+template <int W = 4>
 inline DsparkArgmaxPackHost dspark_reduce4_argmax_host(
-    const DsparkArgmaxPackHost* gathered_4xbc,
+    const DsparkArgmaxPackHost* gathered,
     int bc,
     int bi,
     int self_rank
 ) noexcept {
-    const DsparkArgmaxPackHost& p0 = gathered_4xbc[0 * bc + bi];
-    const DsparkArgmaxPackHost& p1 = gathered_4xbc[1 * bc + bi];
-    const DsparkArgmaxPackHost& p2 = gathered_4xbc[2 * bc + bi];
-    const DsparkArgmaxPackHost& p3 = gathered_4xbc[3 * bc + bi];
+    static_assert(W == 4 || W == 3 || W == 2);
+    const DsparkArgmaxPackHost& p0 = gathered[0 * bc + bi];
+    const DsparkArgmaxPackHost& p1 = gathered[1 * bc + bi];
+    // Two/three ranks: repeating the last valid packet never wins, and unwritten rows are never read.
+    const DsparkArgmaxPackHost& p2 = gathered[(W >= 3 ? 2 : W - 1) * bc + bi];
+    const DsparkArgmaxPackHost& p3 = gathered[(W - 1) * bc + bi];
     DsparkArgmaxPackHost out{};
     dspark_reduce4_argmax_pick(
         p0.score, p0.token_id,
@@ -448,12 +686,21 @@ inline DsparkArgmaxPackHost dspark_reduce4_argmax_host(
         p2.score, p2.token_id,
         p3.score, p3.token_id,
         out.score, out.token_id);
-    const int sr = (self_rank >= 0 && self_rank < 4) ? self_rank : 0;
-    out.conf = gathered_4xbc[sr * bc + bi].conf;
+    const int sr = (self_rank >= 0 && self_rank < W) ? self_rank : 0;
+    out.conf = gathered[sr * bc + bi].conf;
     return out;
 }
 
+// True if the ranks can merge their results on the GPU: a single rank always, three and four ranks
+// through the ring's byte all-gather, which CUDA graphs can capture. Block verify, its startup
+// digest, the LM head argmax and the DSpark draft all ask this one function. If they disagreed, some
+// step would skip its all-gather and merge a rank's own result alone.
+inline constexpr bool gpu_merge_comm_ready(int world, bool has_allgather, bool graph_capturable) noexcept {
+    return world == 1 || (tp::tp_feature_policy(world).gpu_merge && has_allgather && graph_capturable);
+}
+
 struct DecodeGraphGateInput {
+    int max_m = kDecodeGraphMaxM;
     bool   is_prefill            = false;
     int    M                     = 0;
     bool   cuda_graph_enabled    = true;
@@ -544,6 +791,129 @@ inline SpEngramChunkPlan plan_sp_engram_chunk(
     return p;
 }
 
+// Which rank holds each row of a sharded prefill batch, and where in that rank's Engram buffer.
+//
+// An A/B split of the batch (`ma` > 0) shards each half by itself. A rank's rows of half B follow its rows
+// of half A in the buffer. Half A is a multiple of tp::sp_half_align(world), so every rank has the same
+// number of its rows.
+struct SpEngramRows {
+    int M     = 0;
+    int ma    = 0; // rows of half A, 0 = the batch is not split
+    int world = tp::kMaxWorld;
+
+    // Rows of half B, or of the whole batch.
+    constexpr int tail() const noexcept { return M - ma; }
+    constexpr int a_rows() const noexcept { return static_cast<int>(tp::sp_stride(ma, world)); }
+    constexpr int tail_stride() const noexcept { return static_cast<int>(tp::sp_stride(tail(), world)); }
+    // Rows of every rank's buffer. The last ranks can own fewer.
+    constexpr int stride() const noexcept { return a_rows() + tail_stride(); }
+    constexpr int rows(int rank) const noexcept {
+        return a_rows() + static_cast<int>(tp::sp_rows(tail(), rank, world).size());
+    }
+
+    // Batch row -> rank and buffer row, with the strides read once.
+    struct Locator {
+        uint32_t ma, a_rows, tail_stride;
+        constexpr void operator()(uint32_t m, uint32_t& rank, uint32_t& row) const noexcept {
+            if (m < ma) {
+                rank = m / a_rows;
+                row  = m - rank * a_rows;
+            } else {
+                rank = (m - ma) / tail_stride;
+                row  = a_rows + (m - ma) - rank * tail_stride;
+            }
+        }
+    };
+    constexpr Locator locator() const noexcept {
+        return {static_cast<uint32_t>(ma), static_cast<uint32_t>(a_rows()), static_cast<uint32_t>(tail_stride())};
+    }
+
+    // The rank's rows of the half that holds batch row m0. `first` is a batch row, `buf_first` its buffer row.
+    struct Window {
+        int first     = 0;
+        int rows      = 0;
+        int buf_first = 0;
+    };
+    constexpr Window window(int m0, int rank) const noexcept {
+        if (m0 < ma) return {rank * a_rows(), a_rows(), 0};
+        const tp::Range r = tp::sp_rows(tail(), rank, world);
+        return {ma + static_cast<int>(r.first), static_cast<int>(r.size()), a_rows()};
+    }
+};
+
+// Engram rows per block when no rank-aligned grid applies.
+inline constexpr int kEngramFixedBlockRows = 2048;
+
+inline bool parse_engram_sp_grid(const char* v) noexcept {
+    return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+}
+
+// DS41_ENGRAM_SP_GRID (default 1): 0 = blocks of 2,048 rows in sharded prefill too. Read once; every
+// rank needs the same value (prefill_w2_startup_digest).
+inline bool env_engram_sp_grid() noexcept {
+    static const bool on = parse_engram_sp_grid(std::getenv("DS41_ENGRAM_SP_GRID"));
+    return on;
+}
+
+// Rows of the Engram block that starts at row m0 of a microbatch of M rows.
+//
+// Blocks of 2,048 rows cut across the rank shares of a sharded microbatch: with 9,216 rows on four ranks
+// rank 3 got 1,280 + 1,024 rows, and calls of up to 1,024 rows never reach the fast projection kernels.
+// The rank-aligned grid restarts at every share, so a block belongs to one rank. A share of more than
+// `cap` rows is split evenly, which keeps every part above cap / 2.
+//
+// The result must not depend on the rank: all ranks call fetch_rows for every block, in lockstep.
+inline constexpr int engram_block_rows(int m0, int M, int cap, bool rank_aligned, int world = tp::kMaxWorld) noexcept {
+    const int fixed = cap < kEngramFixedBlockRows ? cap : kEngramFixedBlockRows;
+    const int left  = M - m0;
+    if (!rank_aligned || M <= fixed) return left < fixed ? left : fixed;
+    const int share = static_cast<int>(tp::sp_stride(M, world)); // the rank stride of every sharded prefill path
+    const int parts = (share + cap - 1) / cap;
+    const int step  = (share + parts - 1) / parts;
+    const int edge  = share - m0 % share;
+    const int rows    = step < edge ? step : edge;
+    return rows < left ? rows : left;
+}
+
+// True if the block of mc rows at batch row m0 cannot come from the A/B split of `layout`, so its caller did not split the
+// batch. A half of up to kEngramFixedBlockRows rows has no rank-aligned grid: its block covers the shares of several ranks.
+inline constexpr bool engram_caller_is_unsplit(const SpEngramRows& layout, int m0, int mc, int cap,
+                                               bool rank_aligned) noexcept {
+    if (layout.ma <= 0) return false;
+    const bool in_a = m0 < layout.ma;
+    if (in_a && m0 + mc > layout.ma) return true;
+    const int half_m0    = in_a ? m0 : m0 - layout.ma;
+    const int half_M     = in_a ? layout.ma : layout.tail();
+    const int half_share = in_a ? layout.a_rows() : layout.tail_stride();
+    if (rank_aligned && half_M > kEngramFixedBlockRows && half_share > 0 &&
+        half_m0 / half_share != (half_m0 + mc - 1) / half_share) {
+        return true;
+    }
+    return layout.M >= cap && mc != engram_block_rows(half_m0, half_M, cap, rank_aligned, layout.world) &&
+           mc == engram_block_rows(m0, layout.M, cap, rank_aligned, layout.world);
+}
+
+// Row counts at which boot runs `engram.wkv` through cuBLASLt once: the quarters of a full 16K chunk
+// (2,304 and 1,792), the cap of the fixed grid (2,048), and quarters of chunks of 4.6K to 11.5K rows.
+// Other row counts occur too (odd chunk tails, 4-gram dedup) and build their plan on first use.
+inline constexpr int kEngramWkvWarmRows[] = {1152, 1280, 1440, 1536, 1792, 2048, 2304};
+
+// Three ranks: every row count of full 16K and 8K chunks, whole (1,821 and 1,366) and split in two halves
+// (1,536 and 1,195, 1,408 and 1,324). The smaller number next to each is the end of a share, or of the
+// shorter share of rank 2.
+inline constexpr int kEngramWkvWarmRowsTp3[] = {1193, 1195, 1320, 1324, 1362, 1366, 1408, 1536, 1818, 1820, 1821};
+
+struct EngramWarmRows {
+    const int* first = nullptr;
+    const int* last  = nullptr;
+    constexpr const int* begin() const noexcept { return first; }
+    constexpr const int* end() const noexcept { return last; }
+};
+inline constexpr EngramWarmRows engram_wkv_warm_rows(int world) noexcept {
+    if (world == 3) return {std::begin(kEngramWkvWarmRowsTp3), std::end(kEngramWkvWarmRowsTp3)};
+    return {std::begin(kEngramWkvWarmRows), std::end(kEngramWkvWarmRows)};
+}
+
 struct DecodeGraphGate {
     // Pass 6A P0-2: Deterministic cluster-wide prestaging gate — NEVER conditioned on
     // rank-local `graph_disabled_fault` or `cuda_graph_enabled` so ALL 4 ranks ALWAYS
@@ -552,7 +922,7 @@ struct DecodeGraphGate {
         if (in.is_prefill) return false;
         if (in.profile_step) return false;
         if (in.has_custom_init_state || !in.run_embed || in.has_host_diag_outputs) return false;
-        if (in.M <= 0 || in.M > kDecodeGraphMaxM) return false;
+        if (in.M <= 0 || in.M > kDecodeGraphMaxM || in.M > in.max_m) return false;
         if (in.world_size > 1) {
             if (!in.ring_direct_active) return false;
             const size_t ar_elems = static_cast<size_t>(in.M) * in.hidden_size;
@@ -572,7 +942,7 @@ struct DecodeGraphGate {
 
     static bool parse_env_enabled() noexcept {
         const char* e = std::getenv("DS41_CUDA_GRAPH");
-        if (!e || e[0] == '\0') return true; // default 1 for decode M <= 96
+        if (!e || e[0] == '\0') return true; // default 1 for decode M <= 192
         return std::atoi(e) != 0;
     }
 
@@ -618,16 +988,38 @@ struct DecodeGraphGate {
 };
 
 struct DecodeGraphCacheStats {
-    uint64_t hits             = 0;
-    uint64_t captures         = 0;
-    uint64_t eager_fallbacks  = 0; // Pass 17I: segment launches that ran eager (miss/warmup/disabled)
-    uint64_t capture_failures = 0;
-    uint64_t evictions        = 0;
-    uint64_t invalidations    = 0;
-    uint64_t generation       = 1;
-    size_t   cached_entries   = 0;
-    bool     disabled_on_err  = false;
+    uint64_t hits               = 0;
+    uint64_t captures           = 0;
+    uint64_t eager_fallbacks    = 0; // Pass 17I: segment launches that ran eager (miss/warmup/disabled)
+    uint64_t capture_failures   = 0;
+    uint64_t backoff_suppressed = 0; // W4: capture misses deferred by exponential retry backoff
+    uint64_t backoff_recoveries = 0; // W4: previously failed keys that subsequently captured cleanly
+    uint64_t evictions          = 0;
+    uint64_t invalidations      = 0;
+    uint64_t generation         = 1;
+    size_t   cached_entries     = 0;
+    size_t   backoff_keys       = 0;
+    bool     disabled_on_err    = false;
 };
+
+// ============================================================================
+// Stage B W4: Exponential Capture Retry Backoff (`64 << (failures - 1)`)
+//
+// Credits & Attribution:
+//   - Ash Hart (`ashhart/TensorFold`, `#11378`, `graph_cache.zig`, Apache-2.0)
+//   - `@hackenschere` (`MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks`,
+//     PR `#314`, `patches-upstream/0134` & `0135`, Apache-2.0)
+//
+// Never permanently disables already-captured graphs on a single transient
+// capture error; defers retries for the failing key by `64 << (failures - 1)`
+// steps (`64, 128, 256, ...`) and only disables globally after 8 consecutive
+// resilient failures without any intervening recovery.
+// ============================================================================
+inline constexpr uint64_t graph_capture_backoff_steps(uint32_t consecutive_failures) noexcept {
+    if (consecutive_failures == 0u) return 0ull;
+    const uint32_t shift = (consecutive_failures - 1u) < 20u ? (consecutive_failures - 1u) : 20u;
+    return 64ull << shift;
+}
 
 // Generic cache templated on `ExecHandle` and `DestroyFn` so CUDA uses `cudaGraphExec_t`
 // and host tests use mock handles with exact leak/destructor verification.
@@ -638,9 +1030,10 @@ public:
     // Pass 17H.4: 192 default capacity (64 split shapes x 3 Engram-split segments)
     // and >= 3 warmup hits for non-canonical drain shapes so transient drain shapes
     // never capture or pollute LRU!
-    static constexpr size_t   kDefaultMaxEntries        = 192u;
-    static constexpr uint32_t kNonCanonicalWarmupHits   = 3u;
-    static constexpr uint64_t kMaxConsecutiveFailures   = 2u;
+    static constexpr size_t   kDefaultMaxEntries              = 192u;
+    static constexpr uint32_t kNonCanonicalWarmupHits         = 3u;
+    static constexpr uint64_t kMaxConsecutiveFailures         = 2u; // Legacy 0-arg overload
+    static constexpr uint64_t kMaxResilientConsecutiveFailures = 8u; // W4 per-key resilient cap
 
     explicit DecodeGraphCacheT(
         DestroyFn destroy_fn = DestroyFn{},
@@ -662,8 +1055,27 @@ public:
     bool strict_buckets() const noexcept { return strict_buckets_; }
     uint64_t generation() const noexcept { return generation_; }
     bool is_disabled_by_error() const noexcept { return disabled_on_err_; }
+    uint64_t backoff_step() const noexcept { return backoff_step_; }
+
+    // Advance the logical decode step counter used for exponential capture retry backoff.
+    void advance_capture_step(uint64_t delta = 1ull) noexcept {
+        backoff_step_ += delta;
+    }
+
+    uint32_t key_failure_count(const DecodeGraphKey& key) const noexcept {
+        auto it = key_backoff_.find(key);
+        return (it == key_backoff_.end()) ? 0u : it->second.failures;
+    }
+
+    uint64_t key_backoff_remaining_steps(const DecodeGraphKey& key) const noexcept {
+        auto it = key_backoff_.find(key);
+        if (it == key_backoff_.end() || backoff_step_ >= it->second.retry_after_step) return 0ull;
+        return it->second.retry_after_step - backoff_step_;
+    }
 
     // Lookup existing instantiated graph; returns true and populates `out_exec` on hit.
+    // Note: already-captured graphs ALWAYS stay alive and replaying even while another
+    // key is in capture-retry backoff (TensorFold #11378).
     bool find(const DecodeGraphKey& key, ExecHandle& out_exec) noexcept {
         auto it = entries_.find(key);
         if (it == entries_.end()) return false;
@@ -686,6 +1098,11 @@ public:
         if (disabled_on_err_) return false;
         if (key.M <= 0 || key.M > kDecodeGraphMaxM) return false;
         if (key.generation != generation_) return false;
+        auto bit = key_backoff_.find(key);
+        if (bit != key_backoff_.end() && backoff_step_ < bit->second.retry_after_step) {
+            ++backoff_suppressed_;
+            return false;
+        }
         if (strict_buckets_) return is_canonical_decode_bucket(key.M);
         if (hot_bucket(key)) return true;
         const uint32_t cnt = ++non_canon_seen_[key];
@@ -694,6 +1111,11 @@ public:
 
     // Inserts a newly instantiated graph executive, evicting LRU (non-canonical first) if full.
     void insert(const DecodeGraphKey& key, ExecHandle exec) {
+        auto bit = key_backoff_.find(key);
+        if (bit != key_backoff_.end()) {
+            key_backoff_.erase(bit);
+            ++backoff_recoveries_;
+        }
         auto it = entries_.find(key);
         if (it != entries_.end()) {
             destroy_fn_(it->second.exec);
@@ -701,6 +1123,7 @@ public:
             it->second.last_use_tick = ++lru_tick_;
             ++captures_;
             consecutive_failures_ = 0u;
+            consecutive_key_failures_ = 0u;
             return;
         }
         if (entries_.size() >= max_entries_) {
@@ -713,6 +1136,7 @@ public:
         entries_.emplace(key, e);
         ++captures_;
         consecutive_failures_ = 0u;
+        consecutive_key_failures_ = 0u;
     }
 
     // Pass 17I: Records an eager decode-segment execution (non-canonical warmup miss or graph disabled).
@@ -720,8 +1144,7 @@ public:
         ++eager_fallbacks_;
     }
 
-    // Records a capture/instantiation failure; disables further capture attempts cleanly
-    // after `kMaxConsecutiveFailures` consecutive errors so eager fallback takes over.
+    // Legacy 0-argument capture failure hook (preserved for backward compatibility).
     void record_capture_failure() noexcept {
         ++capture_failures_;
         ++consecutive_failures_;
@@ -730,27 +1153,50 @@ public:
         }
     }
 
+    // W4 resilient key-scoped capture failure with exponential retry backoff (`64 << (failures - 1)`).
+    // Keeps all already-captured graphs alive and only disables globally after
+    // `kMaxResilientConsecutiveFailures` (8) consecutive failures without recovery.
+    void record_capture_failure(const DecodeGraphKey& key) {
+        ++capture_failures_;
+        ++consecutive_key_failures_;
+        if (key_backoff_.size() >= max_entries_ && key_backoff_.find(key) == key_backoff_.end()) {
+            key_backoff_.clear();
+        }
+        KeyBackoffState& st = key_backoff_[key];
+        ++st.failures;
+        st.retry_after_step = backoff_step_ + graph_capture_backoff_steps(st.failures);
+        if (consecutive_key_failures_ >= kMaxResilientConsecutiveFailures) {
+            disabled_on_err_ = true;
+        }
+    }
+
     // Destroys all cached graph executives and bumps `generation_` so stale keys cannot hit.
     void invalidate_all() noexcept {
         clear_entries();
         non_canon_seen_.clear();
+        key_backoff_.clear();
         ++generation_;
         ++invalidations_;
+        backoff_step_ = 0u;
         consecutive_failures_ = 0u;
+        consecutive_key_failures_ = 0u;
         disabled_on_err_ = false;
     }
 
     DecodeGraphCacheStats stats() const noexcept {
         DecodeGraphCacheStats s{};
-        s.hits             = hits_;
-        s.captures         = captures_;
-        s.eager_fallbacks  = eager_fallbacks_;
-        s.capture_failures = capture_failures_;
-        s.evictions        = evictions_;
-        s.invalidations    = invalidations_;
-        s.generation       = generation_;
-        s.cached_entries   = entries_.size();
-        s.disabled_on_err  = disabled_on_err_;
+        s.hits               = hits_;
+        s.captures           = captures_;
+        s.eager_fallbacks    = eager_fallbacks_;
+        s.capture_failures   = capture_failures_;
+        s.backoff_suppressed = backoff_suppressed_;
+        s.backoff_recoveries = backoff_recoveries_;
+        s.evictions          = evictions_;
+        s.invalidations      = invalidations_;
+        s.generation         = generation_;
+        s.cached_entries     = entries_.size();
+        s.backoff_keys       = key_backoff_.size();
+        s.disabled_on_err    = disabled_on_err_;
         return s;
     }
 
@@ -759,6 +1205,11 @@ private:
         ExecHandle exec{};
         uint64_t   last_use_tick = 0;
         bool       canonical     = false;
+    };
+
+    struct KeyBackoffState {
+        uint32_t failures         = 0u;
+        uint64_t retry_after_step = 0ull;
     };
 
     void clear_entries() noexcept {
@@ -797,19 +1248,24 @@ private:
     size_t    max_entries_ = kDefaultMaxEntries;
     bool      strict_buckets_ = false;
 
-    std::unordered_map<DecodeGraphKey, Entry, DecodeGraphKeyHash>    entries_;
-    std::unordered_map<DecodeGraphKey, uint32_t, DecodeGraphKeyHash> non_canon_seen_;
+    std::unordered_map<DecodeGraphKey, Entry, DecodeGraphKeyHash>           entries_;
+    std::unordered_map<DecodeGraphKey, uint32_t, DecodeGraphKeyHash>        non_canon_seen_;
+    std::unordered_map<DecodeGraphKey, KeyBackoffState, DecodeGraphKeyHash> key_backoff_;
 
-    uint64_t generation_           = 1u;
-    uint64_t lru_tick_             = 0u;
-    uint64_t hits_                 = 0u;
-    uint64_t captures_             = 0u;
-    uint64_t eager_fallbacks_      = 0u;
-    uint64_t capture_failures_     = 0u;
-    uint64_t evictions_            = 0u;
-    uint64_t invalidations_        = 0u;
-    uint64_t consecutive_failures_ = 0u;
-    bool     disabled_on_err_      = false;
+    uint64_t generation_               = 1u;
+    uint64_t lru_tick_                 = 0u;
+    uint64_t backoff_step_             = 0u;
+    uint64_t hits_                     = 0u;
+    uint64_t captures_                 = 0u;
+    uint64_t eager_fallbacks_          = 0u;
+    uint64_t capture_failures_         = 0u;
+    uint64_t backoff_suppressed_       = 0u;
+    uint64_t backoff_recoveries_       = 0u;
+    uint64_t evictions_                = 0u;
+    uint64_t invalidations_            = 0u;
+    uint64_t consecutive_failures_     = 0u;
+    uint64_t consecutive_key_failures_ = 0u;
+    bool     disabled_on_err_          = false;
 };
 
 // The runtime and its host simulation share this admission policy. Generic
@@ -869,21 +1325,35 @@ public:
         return true;
     }
 
+    void advance_capture_step(uint64_t delta = 1ull) noexcept {
+        backoff_step_ += delta;
+    }
+
     bool should_capture_on_miss(const Key& key, int B_neural) {
-        if (B_neural <= 0 || failed_.count(key)) return false;
+        if (B_neural <= 0) return false;
+        auto bit = failed_.find(key);
+        if (bit != failed_.end() && backoff_step_ < bit->second.retry_after_step) {
+            return false;
+        }
         if (hot_batch(B_neural)) return true;
         const uint32_t cnt = ++non_canon_seen_[key];
         return cnt >= kNonCanonicalWarmupHits;
     }
 
     // A failed capture for one shape must not disable unrelated captures
-    // or invalidate healthy replays. Invalidation permits a fresh attempt.
+    // or invalidate healthy replays. Uses exponential retry backoff (`64 << (failures-1)`)
+    // and clear() permits an immediate fresh attempt.
     void record_capture_failure(const Key& key) {
-        if (failed_.size() >= max_entries_) failed_.clear();
-        failed_.insert(key);
+        if (failed_.size() >= max_entries_ && failed_.find(key) == failed_.end()) {
+            failed_.clear();
+        }
+        BackoffState& st = failed_[key];
+        ++st.failures;
+        st.retry_after_step = backoff_step_ + graph_capture_backoff_steps(st.failures);
     }
 
     void insert(const Key& key, int B_neural, ExecHandle exec) {
+        failed_.erase(key);
         auto it = entries_.find(key);
         if (it != entries_.end()) {
             destroy_fn_(it->second.exec);
@@ -911,6 +1381,7 @@ public:
         entries_.clear();
         non_canon_seen_.clear();
         failed_.clear();
+        backoff_step_ = 0u;
     }
 
     size_t   size() const noexcept { return entries_.size(); }
@@ -956,9 +1427,14 @@ private:
     bool hot_batch(int B) const noexcept {
         return (B > 0 && B <= immediate_through_) || is_canonical_dspark_batch(B);
     }
-    std::unordered_set<Key, KeyHash> failed_;
+    struct BackoffState {
+        uint32_t failures         = 0u;
+        uint64_t retry_after_step = 0ull;
+    };
+    std::unordered_map<Key, BackoffState, KeyHash> failed_;
     std::unordered_map<Key, Entry, KeyHash>    entries_;
     std::unordered_map<Key, uint32_t, KeyHash> non_canon_seen_;
+    uint64_t backoff_step_ = 0u;
     uint64_t lru_tick_  = 0u;
     uint64_t hits_      = 0u;
     uint64_t captures_  = 0u;
@@ -1210,7 +1686,99 @@ struct ResidentSlotCheckpointMeta {
     }
 };
 
+// ============================================================================
+// Stage B W4: RAII Side-Stream Prefetch Event-Join Helper
+//   Guarantees every forked L2/NVMe prefetch side-stream joins back onto the
+//   main stream on BOTH normal and error paths, preventing
+//   `CUDA_ERROR_STREAM_CAPTURE_ISOLATION (905)` during wide batch captures.
+//   Credit: `@hackenschere` (`MiaAI-Lab`, PR `#314`, patch `0135`, Apache-2.0).
+// ============================================================================
+template <typename StreamT, typename EventT, typename Ops>
+class SideStreamEventJoinGuardT {
+public:
+    SideStreamEventJoinGuardT(
+        StreamT main_stream,
+        StreamT aux_stream,
+        EventT ev_fork,
+        EventT ev_done,
+        bool* aux_used_flag = nullptr,
+        Ops ops = Ops{}
+    ) noexcept
+        : main_stream_(main_stream),
+          aux_stream_(aux_stream),
+          ev_fork_(ev_fork),
+          ev_done_(ev_done),
+          aux_used_flag_(aux_used_flag),
+          ops_(ops) {}
+
+    ~SideStreamEventJoinGuardT() noexcept {
+        if (forked_) {
+            (void)join();
+        }
+    }
+
+    SideStreamEventJoinGuardT(const SideStreamEventJoinGuardT&) = delete;
+    SideStreamEventJoinGuardT& operator=(const SideStreamEventJoinGuardT&) = delete;
+
+    // Fork `aux_stream_` from `main_stream_` via `ev_fork_`.
+    bool fork() noexcept {
+        if (forked_) return true;
+        if (!ops_.record_event(ev_fork_, main_stream_)) return false;
+        if (!ops_.wait_event(aux_stream_, ev_fork_)) return false;
+        forked_ = true;
+        if (aux_used_flag_) *aux_used_flag_ = true;
+        return true;
+    }
+
+    // Mark an already-forked side stream so this guard guarantees its join.
+    void adopt_forked() noexcept {
+        forked_ = true;
+        if (aux_used_flag_) *aux_used_flag_ = true;
+    }
+
+    // Record `ev_done_` on `aux_stream_` and join onto `main_stream_`.
+    bool join() noexcept {
+        if (!forked_) return true;
+        forked_ = false;
+        const bool rec_ok  = ops_.record_event(ev_done_, aux_stream_);
+        const bool wait_ok = rec_ok && ops_.wait_event(main_stream_, ev_done_);
+        if (wait_ok && aux_used_flag_) {
+            *aux_used_flag_ = false;
+        }
+        return wait_ok;
+    }
+
+    // Join here, or leave it to the caller's own join of `aux_stream_` later: `aux_used_flag_` then stays set.
+    bool join_or_defer(bool join_now) noexcept {
+        if (join_now) return join();
+        forked_ = false;
+        return true;
+    }
+
+    bool is_forked() const noexcept { return forked_; }
+
+private:
+    StreamT main_stream_{};
+    StreamT aux_stream_{};
+    EventT  ev_fork_{};
+    EventT  ev_done_{};
+    bool*   aux_used_flag_ = nullptr;
+    Ops     ops_{};
+    bool    forked_ = false;
+};
+
 #if defined(__CUDACC__) || defined(__CUDA_RUNTIME_H__) || defined(CUDART_VERSION)
+struct CudaSideStreamJoinOps {
+    bool record_event(cudaEvent_t ev, cudaStream_t s) const noexcept {
+        return ev != nullptr && cudaEventRecord(ev, s) == cudaSuccess;
+    }
+    bool wait_event(cudaStream_t s, cudaEvent_t ev) const noexcept {
+        return ev != nullptr && cudaStreamWaitEvent(s, ev, 0) == cudaSuccess;
+    }
+};
+
+using SideStreamEventJoinGuard = SideStreamEventJoinGuardT<cudaStream_t, cudaEvent_t, CudaSideStreamJoinOps>;
+
 struct CudaGraphExecDestroyer {
     void operator()(cudaGraphExec_t exec) const noexcept {
         if (exec != nullptr) {
@@ -1223,3 +1791,5 @@ using DecodeGraphCache = SpeculativeDecodeGraphCacheT<cudaGraphExec_t, CudaGraph
 #endif
 
 } // namespace ds41::runtime
+
+#undef DS41_GRAPH_HD

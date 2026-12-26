@@ -2645,8 +2645,8 @@ __device__ __forceinline__ void publish_single(
 #endif
 }
 
-// Pass 12B: Device-side 4-rank DSpark argmax reducer after `allgather_decode_bytes`.
-template <int = 0>
+// Pass 12B: Device-side W-rank DSpark argmax reducer after `allgather_decode_bytes`.
+template <int W = 4>
 __global__ void dspark_reduce4_argmax_pack_kernel(
     const DsparkStepOut* __restrict__ gathered_4xbc,
     DsparkStepOut* __restrict__ out_all,
@@ -2656,13 +2656,16 @@ __global__ void dspark_reduce4_argmax_pack_kernel(
     int pack_offset,
     ds41::engram_dpf::DsparkStreamMailbox* mb = nullptr
 ) {
+    static_assert(W == 4 || W == 3 || W == 2);
     const int bi = static_cast<int>(blockIdx.x);
     if (bi >= bc || threadIdx.x != 0) return;
 
     const DsparkStepOut p0 = gathered_4xbc[0 * bc + bi];
     const DsparkStepOut p1 = gathered_4xbc[1 * bc + bi];
-    const DsparkStepOut p2 = gathered_4xbc[2 * bc + bi];
-    const DsparkStepOut p3 = gathered_4xbc[3 * bc + bi];
+    DsparkStepOut p2{};
+    if constexpr (W >= 3) p2 = gathered_4xbc[2 * bc + bi]; // two ranks never write row 2
+    DsparkStepOut p3{};
+    if constexpr (W == 4) p3 = gathered_4xbc[3 * bc + bi]; // two/three ranks never write row 3
 
     double  best_s  = p0.score;
     int32_t best_id = p0.token_id;
@@ -2670,19 +2673,23 @@ __global__ void dspark_reduce4_argmax_pack_kernel(
         best_s  = p1.score;
         best_id = p1.token_id;
     }
-    if (p2.score > best_s || (p2.score == best_s && p2.token_id < best_id)) {
-        best_s  = p2.score;
-        best_id = p2.token_id;
+    if constexpr (W >= 3) {
+        if (p2.score > best_s || (p2.score == best_s && p2.token_id < best_id)) {
+            best_s  = p2.score;
+            best_id = p2.token_id;
+        }
     }
-    if (p3.score > best_s || (p3.score == best_s && p3.token_id < best_id)) {
-        best_s  = p3.score;
-        best_id = p3.token_id;
+    if constexpr (W == 4) {
+        if (p3.score > best_s || (p3.score == best_s && p3.token_id < best_id)) {
+            best_s  = p3.score;
+            best_id = p3.token_id;
+        }
     }
 
     DsparkStepOut winner;
     winner.score    = best_s;
     winner.token_id = best_id;
-    const int sr = (self_rank >= 0 && self_rank < 4) ? self_rank : 0;
+    const int sr = (self_rank >= 0 && self_rank < W) ? self_rank : 0;
     winner.conf = gathered_4xbc[sr * bc + bi].conf;
 
     out_all[pack_offset + bi] = winner;
@@ -4227,6 +4234,7 @@ void dspark_markov_asym_lse_clean_batched_part_kernel(
     __shared__ size_t   sm_row_off[BC_TILE];
     __shared__ size_t   sm_out_off[BC_TILE];
     __shared__ float    sm_bscale[BC_TILE];
+    __shared__ float    sm_mscale[BC_TILE];
     __shared__ float    sm_inv_t[BC_TILE];
     __shared__ float    sm_res16_h[BC_TILE][ds41::res16::kRank];
     __shared__ float    sm_res16_lam[BC_TILE];
@@ -4253,6 +4261,7 @@ void dspark_markov_asym_lse_clean_batched_part_kernel(
             sm_row_off[tid] = static_cast<size_t>(gbi * eff_base_stride + eff_j_base) * static_cast<size_t>(V_local);
             sm_out_off[tid] = static_cast<size_t>(gbi * K + j) * static_cast<size_t>(V_local);
             sm_bscale[tid]  = (base_scale_vec != nullptr) ? __ldg(base_scale_vec + gbi) : base_scale;
+            sm_mscale[tid]  = (mk_scale_vec != nullptr) ? __ldg(mk_scale_vec + gbi) : mk_scale;
             sm_inv_t[tid]   = (temps != nullptr)
                 ? ds41::gumbel_top8::gt8_effective_inv_t(__ldg(temps + gbi))
                 : 1.0f;
@@ -4262,6 +4271,7 @@ void dspark_markov_asym_lse_clean_batched_part_kernel(
         } else {
             sm_valid[tid]  = 0u;
             sm_bscale[tid] = base_scale;
+            sm_mscale[tid] = mk_scale;
             sm_inv_t[tid]  = 1.0f;
             sm_res16_lam[tid] = 0.0f;
         }
@@ -4514,7 +4524,7 @@ void dspark_markov_asym_lse_clean_batched_part_kernel(
                 const float inv_t = sm_inv_t[bi];
                 const float base_v = v_ok ? ld_f32_evict(base_logits + roff + v, ef) : 0.0f;
                 const float mk_v   = v_ok ? sm_mk[wid][bi][lane] : 0.0f;
-                float lv = unit_scales ? (base_v + mk_v) : fmaf(base_v, sm_bscale[bi], mk_v * mk_scale);
+                float lv = unit_scales ? (base_v + mk_v) : fmaf(base_v, sm_bscale[bi], mk_v * sm_mscale[bi]);
                 if (has_res16 && v_ok) {
                     const float rlam = sm_res16_lam[bi];
                     if (rlam != 0.0f) {
@@ -4600,7 +4610,7 @@ void dspark_markov_asym_lse_clean_batched_part_kernel(
                 const float inv_t = bi_ok ? sm_inv_t[bi] : 1.0f;
                 const float base_v = active ? ld_f32_evict(base_logits + roff + v, ef) : 0.0f;
                 const float mk_v   = active ? sm_mk[wid][bi][l16] : 0.0f;
-                float lv = unit_scales ? (base_v + mk_v) : fmaf(base_v, sm_bscale[bi], mk_v * mk_scale);
+                float lv = !active ? 0.0f : (unit_scales ? (base_v + mk_v) : fmaf(base_v, sm_bscale[bi], mk_v * sm_mscale[bi]));
                 if (has_res16 && active) {
                     const float rlam = sm_res16_lam[bi];
                     if (rlam != 0.0f) {

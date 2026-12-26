@@ -21,10 +21,11 @@
 //     - -235.93 MB (-225.0 MiB) RAM saved per Spark (skips pre-split allocation)
 //
 //   Part 2 (`DS41_MHC_BEHIND_AR=1`, default ON):
-//     Defers all 80 decode mHC projections (`M = 1..128`) into the single-stream
+//     Defers all 80 decode mHC projections (`M = 1..192`) into the single-stream
 //     RoCE AllReduce window (RIGHT AFTER Ring `signal_ready` / Wormhole TX waves
 //     in flight, and RIGHT BEFORE Ring `wait` + L2PF + fused mHC epilogue):
 //       1. Dedicated 512 KiB `d_mhc_split_scratch_` (`128 x 24 x 40 x 4 B = 480 KiB`)
+//          (`M > 128` runs in 128-row chunks that reuse it, one after another)
 //          + 128 B cache-line-aligned self-resetting `d_mhc_arrive_ctr_`
 //          + independent `d_mhc_rsqrt_` (`h4_a`) / `d_mhc_rsqrt_b_` (`h4_b`).
 //       2. Splits `attn_precomputed` into `MhcLayerCarryState { attn_input_ready,
@@ -38,6 +39,7 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_tp_policy.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -52,6 +54,11 @@ namespace ds41::mhc_behind_ar {
 // Memory & Bandwidth Accounting Constants (H = 5120, 40 layers = 80 sublayers)
 // ============================================================================
 
+// Largest decode batch whose projections are deferred. Separate from the scratch size:
+// the split40 launcher walks M in chunks of kMhcSplitScratchMaxM rows on one stream, and
+// its kernel resets the arrive counter before it ends, so one scratch serves any M.
+inline constexpr int    kMhcBehindArMaxM      = ds41::kMaxVerifyRows;
+// Rows per split40 launch, and the row capacity of the split scratch.
 inline constexpr int    kMhcSplitScratchMaxM  = 128;
 inline constexpr int    kMhcSplitScratchCols  = 24;
 inline constexpr int    kMhcSplitScratchK     = 40;
@@ -145,6 +152,19 @@ inline constexpr bool side_stream_attn_at_core(MhcSideStreamMode m) noexcept {
 }
 inline constexpr bool side_stream_ffn(MhcSideStreamMode m) noexcept {
     return m == MhcSideStreamMode::kCoreAndFfn || m == MhcSideStreamMode::kEntry;
+}
+
+// DS41_TP1_MHC_SIDE (opt-in, only "1"): one node has no AllReduce to hide the projection behind, so it runs on the main
+// stream. But the attention core leaves DRAM idle there too. With "1" the projections use the side stream as chosen by
+// DS41_MHC_SIDE_STREAM. The consumer of their output joins it (`ensure_ran`), as on every path without a ring.
+// Only inside a decode graph segment: elsewhere nothing forks, and the projection would just run later.
+inline bool env_tp1_mhc_side() noexcept {
+    const char* v = std::getenv("DS41_TP1_MHC_SIDE");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
+inline constexpr bool one_node_side_stream(bool enabled, bool decode_segment, MhcSideStreamMode mode, bool ffn) noexcept {
+    return enabled && decode_segment && (ffn ? side_stream_ffn(mode) : side_stream_attn(mode));
 }
 
 // The side stream is used only inside decode graph segments (captured or
@@ -318,15 +338,16 @@ struct MhcBehindArPolicyInput {
     bool hc_fn_is_f32          = false;
     bool norm_is_bf16          = false;
     bool has_dedicated_scratch = false;
+    bool one_node_side         = false; // see one_node_side_stream(), for the sublayer in question
 };
 
 inline bool can_defer_mhc_behind_ar(const MhcBehindArPolicyInput& in) noexcept {
     if (!in.env_enabled) return false;
     if (in.force_prefill_kernels || in.sp_active) return false;
-    if (in.M <= 0 || in.M > kMhcSplitScratchMaxM || in.M_q != in.M) return false;
+    if (in.M <= 0 || in.M > kMhcBehindArMaxM || in.M_q != in.M) return false;
     if ((in.H & 63) != 0 || in.H < 2560) return false;
-    if (in.world_size != ds41::kWorldSize) return false;
-    if (!in.ar_overlap_supported) return false;
+    const auto policy = ds41::tp::tp_feature_policy(in.world_size);
+    if (policy.uses_rdma ? !(policy.mhc_behind_ar && in.ar_overlap_supported) : !in.one_node_side) return false;
     if (!in.hc_fn_is_f32 || !in.norm_is_bf16) return false;
     if (!in.has_dedicated_scratch) return false;
     return true;

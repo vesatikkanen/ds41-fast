@@ -10,10 +10,12 @@ Offline verification, benchmarking, calibration, and training utilities for `ds4
 | `tools/bench_full_suite.py` | Stdlib-only benchmark and lossless qualification suite (`quick`, `full`, `longctx`, `qualify`) for a running server. |
 | `tools/build_corpus_suffix_p28b.py` | Builds and cross-validates read-only corpus suffix trees (`DS41CSUF` v1) from `.trc2` traces or `.jsonl` token streams. |
 | `tools/calibrate_dspark_proposal.py` | Stdlib-only sweep and live-evaluation harness for DSpark block-verify proposal parameters. |
+| `tools/check_prefix_parity.py` | Compares answers after prefix reuse (edited tails for `DS41_L20_CKPT`, short follow-up turns for `DS41_PREFIX_MICRO_CONT`) with cold prefills on a running server, and with `--compare-logs` the `DS41_PREFIX_DIGEST=1` hashes of every rank. |
+| `tools/fit_layer_budgets.cpp` | Derives the table of `DS41_TP2_CAP_PROFILE=routed` again from `tools/layer_budgets/miss_curves.csv`: missing experts per decode step and layer for each number of places in RAM, from recorded decode steps of 14 own prompts. Counts only, no text. |
 | `tools/golden_teacher_1214.py` | Single-Spark out-of-core PyTorch 40-layer reference forward pass, router `U(M)` profiler, and trace exporter against the official checkpoint. |
 | `tools/make_encoding_golden.py` | Generates `front/testdata/encoding1214_golden.jsonl` from the official DeepSeek-V4.1 checkpoint encoder and tokenizer. |
 | `tools/scan_sm121_binary.py` | Build-time guard verifying `sm_121` cubin/PTX loadability and reviewed SASS memory-op manifests with `cuobjdump`. |
-| `tools/test_tools_offline.py` | Offline mock-server unit test suite for `bench_full_suite.py` and `calibrate_dspark_proposal.py`. |
+| `tools/test_tools_offline.py` | Offline mock-server unit test suite for `bench_full_suite.py`, `calibrate_dspark_proposal.py` and `check_prefix_parity.py`. |
 | `tools/train_dspark_conf_and_markov.py` | Trains, evaluates, and exports lossless DSpark confidence-head and Markov drafter weights. |
 | `tools/train_p19e_res16_adapter.py` | Trains, evaluates, and exports frozen-DSpark residual logit calibrators (`DS41R16A` / `DS41R16B`) from traces. |
 | `tools/train_p33b_b2_adapter.py` | Trains and calibrates `DS41C16B` draft adapters and renewal tree parameters from recorded `T=1.0` `DS41TRC2` traces. |
@@ -23,6 +25,9 @@ Offline verification, benchmarking, calibration, and training utilities for `ds4
 ```bash
 # Run offline unit tests for the stdlib benchmark and calibration CLIs
 python3 tools/test_tools_offline.py
+
+# Derive the table of DS41_TP2_CAP_PROFILE=routed again and compare it with the one in the code
+c++ -std=c++20 -O3 -Iinclude tools/fit_layer_budgets.cpp -o /tmp/fit_layer_budgets && /tmp/fit_layer_budgets fit tools/layer_budgets/miss_curves.csv
 
 # Run the live qualification suite against rank 0
 python3 tools/bench_full_suite.py --url http://127.0.0.1:8199 --mode qualify

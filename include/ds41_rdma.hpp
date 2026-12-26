@@ -26,7 +26,10 @@ namespace ds41::comm {
 // ============================================================================
 
 inline constexpr size_t kSingleRailThresholdBytes = 16384;
-inline constexpr uint8_t kDefaultRoceQpTimeout    = 10; // 4.096 us * 2^10 = 4.19 ms (was 14 = 67.1 ms)
+// Ack timeout of the queue pairs, 4.096 us * 2^14 = 67.1 ms per try (adaptive retransmission varies single tries). After
+// the last retry the queue pair is dead, and with it the whole cluster, so the tries must last longer than a short pause
+// of a peer (10 = 4.19 ms did not) and end before the host's waits above them (5 s).
+inline constexpr uint8_t kDefaultRoceQpTimeout    = 14;
 inline constexpr uint8_t kDefaultRoceTrafficClass = 0;  // 0 = default (non-PFC); 106 = DSCP 26 / ECN / TC3
 
 // Parses a RoCEv2 GRH traffic_class integer in [0..255].
@@ -90,6 +93,19 @@ struct DirectSlabMrInfo {
 };
 static_assert(sizeof(DirectSlabMrInfo) == 32, "DirectSlabMrInfo must be 32 bytes");
 
+// How long setting up one link may take (DS41_RDMA_SETUP_TIMEOUT_MS), from the first connection to the last answer.
+inline int rdma_setup_timeout_ms() noexcept {
+    int timeout_ms = 180000; // 180s default setup budget across accept + QP exchange + ready barrier
+    if (const char* env = std::getenv("DS41_RDMA_SETUP_TIMEOUT_MS")) {
+        char* end = nullptr;
+        const long v = std::strtol(env, &end, 10);
+        if (end && end != env && *end == '\0' && v >= 1000L && v <= 600000L) {
+            timeout_ms = static_cast<int>(v);
+        }
+    }
+    return timeout_ms;
+}
+
 struct DualRailConfig {
     std::string rail0_dev        = "rocep1s0f0";
     std::string rail1_dev        = "roceP2p1s0f0";
@@ -106,6 +122,7 @@ struct DualRailConfig {
     void* (*alloc_fn)(size_t bytes) = nullptr;
     void  (*free_fn)(void* ptr)     = nullptr;
     std::string local_ip; // TCP listener address. Standalone benchmarks may omit it.
+    int world_size = 0;   // Selects how the QPs post (roce_verbs_policy). Standalone benchmarks: 0, as on three and four nodes.
 };
 
 // Per-hop rank skew diagnostics (populated ONLY when profile_skew_ is enabled; zero overhead when off).
@@ -407,7 +424,7 @@ public:
     bool arm_ctrl_recv_notify();
     void ack_ctrl_recv_events();
 
-    // Resolves DS41_ROCE_QP_TIMEOUT env var (default 10 = 4.19 ms, clamped to [6, 20]).
+    // Resolves DS41_ROCE_QP_TIMEOUT env var (default 14 = 67.1 ms, clamped to [6, 20]).
     static uint8_t resolve_qp_timeout_env() noexcept;
     // Resolves DS41_RDMA_TRAFFIC_CLASS env var (default 0, integer 0..255).
     static uint8_t resolve_traffic_class_env(bool warn_on_invalid = false) noexcept;

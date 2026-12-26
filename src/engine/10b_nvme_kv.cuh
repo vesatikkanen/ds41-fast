@@ -5,6 +5,12 @@
 #endif
 namespace nvk = ds41::nvme_kv;
 
+inline uint64_t nvme_kv_cmd_namespace(const ds41_engine_t* engine, const WireNvmeKvCmd& c) noexcept {
+    return (c.reserved & kNvmeKvFlagStockNs) != 0u
+        ? ds41::glp::kStockCacheNamespaceId
+        : engine->cache_namespace_id;
+}
+
 // The stored byte stream of slot positions [0, len): hash chain, tokens, snapshot arrays, KV and
 // index pages. Used in both directions; the snapshot vectors already have their final size.
 inline bool nvme_kv_segments(ds41_engine_t* engine, int32_t slot, int32_t len, std::vector<uint64_t>& chain,
@@ -90,7 +96,7 @@ inline bool nvme_kv_identity(ds41_engine_t* engine, nvk::Digest* out, std::strin
     const auto& hdr = engine->vmm_loader.header();
     h.update(hdr.checkpoint_sha256, sizeof(hdr.checkpoint_sha256));
     u64(engine->vmm_loader.num_tensors());
-    u64(engine->vmm_loader.payload_bytes());
+    u64(engine->vmm_loader.payload_bytes() + engine->draft_experts.absorbed_bytes());
     struct stat st{};
     if (!engine->cfg.pack_path || ::stat(engine->cfg.pack_path, &st) != 0) { *err = "cannot stat the pack"; return false; }
     u64(static_cast<uint64_t>(st.st_size));
@@ -220,6 +226,121 @@ inline void nvme_kv_note_leftover(const ds41_engine_t* engine) {
     }
 }
 
+// TP=2 NVMe Co-Tenancy Gate & Write Pacer (`write_qd = 2`, atomic `expert_demand_active`):
+// Credit: Christopher Owen (`_kv_uring.c`).
+// Pauses background NVMe KV L2 spill writes during active TP=2 decode or live cold expert demand
+// and bounds concurrent KV-L2 writes strictly to `kTp2NvmeKvWriteQd = 2`, resuming cleanly during
+// idle and prefill gaps. Strictly no-op on world_size != 2.
+inline constexpr uint32_t kTp2NvmeKvWriteQd = 2u;
+
+struct Tp2NvmeKvPacer {
+    std::atomic<uint32_t> expert_demand_active{0u};
+    std::atomic<uint32_t> active_write_qd{0u};
+
+    void enter_expert_demand() noexcept {
+        expert_demand_active.fetch_add(1u, std::memory_order_acq_rel);
+    }
+    void exit_expert_demand() noexcept {
+        uint32_t cur = expert_demand_active.load(std::memory_order_acquire);
+        while (cur > 0u && !expert_demand_active.compare_exchange_weak(cur, cur - 1u, std::memory_order_acq_rel)) {}
+    }
+    bool is_expert_demand_active() const noexcept {
+        return expert_demand_active.load(std::memory_order_acquire) != 0u;
+    }
+
+    bool try_acquire_write_slot() noexcept {
+        if (is_expert_demand_active()) return false;
+        uint32_t cur = active_write_qd.load(std::memory_order_acquire);
+        while (true) {
+            if (is_expert_demand_active() || cur >= kTp2NvmeKvWriteQd) return false;
+            if (active_write_qd.compare_exchange_weak(cur, cur + 1u, std::memory_order_acq_rel)) {
+                if (is_expert_demand_active()) {
+                    release_write_slot();
+                    return false;
+                }
+                return true;
+            }
+        }
+    }
+
+    void release_write_slot() noexcept {
+        uint32_t cur = active_write_qd.load(std::memory_order_acquire);
+        while (cur > 0u && !active_write_qd.compare_exchange_weak(cur, cur - 1u, std::memory_order_acq_rel)) {}
+    }
+};
+
+inline Tp2NvmeKvPacer& tp2_nvme_kv_pacer() noexcept {
+    static Tp2NvmeKvPacer pacer;
+    return pacer;
+}
+
+inline bool nvme_kv_should_pause_for_tp2_decode_locked(
+    const ds41_engine_t* engine,
+    bool in_decode_step = false
+) noexcept {
+    if (!nvme_offload_active_locked(engine)) return false;
+    if (in_decode_step || engine->tp2_decode_active || tp2_nvme_kv_pacer().is_expert_demand_active()) return true;
+    if (engine->cfg.rank == 0u) {
+        for (const auto& kv : engine->reqs) {
+            if (kv.second.prefill_done > 0 && kv.second.prefill_done >= static_cast<int32_t>(kv.second.prompt.size())) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+inline void nvme_kv_sync_offload_decode_pause_locked(
+    ds41_engine_t* engine,
+    bool in_decode_step
+) noexcept {
+    if (!engine) return;
+    const bool want_pause = nvme_kv_should_pause_for_tp2_decode_locked(engine, in_decode_step);
+    if (want_pause == engine->nvme_kv_tp2_decode_paused) return;
+    engine->nvme_kv_tp2_decode_paused = want_pause;
+    if (engine->nvme_kv) {
+        engine->nvme_kv->writer.pause(want_pause);
+    }
+}
+
+// RAII scope guard toggling TP=2 decode-active + atomic `expert_demand_active` state on BOTH
+// the runtime (NVMe arbiter / proxy) and the background NVMe KV L2 writer across a decode step,
+// and waking the active-inference-only Engram APST keepalive during active inference steps.
+struct Tp2DecodeActiveScopeGuard {
+    ds41_engine_t* eng = nullptr;
+    bool active = false;
+    bool engram_apst_active = false;
+
+    Tp2DecodeActiveScopeGuard(ds41_engine_t* e, bool is_decode) noexcept : eng(e) {
+        if (eng && eng->engram_store.any_active()) {
+            eng->engram_store.set_inference_active(true);
+            engram_apst_active = true;
+        }
+        if (!is_decode || !nvme_offload_active_locked(eng)) return;
+        active = true;
+        eng->tp2_decode_active = true;
+        tp2_nvme_kv_pacer().enter_expert_demand();
+        eng->tp4_runtime.tp2_set_decode_active(true);
+        nvme_kv_sync_offload_decode_pause_locked(eng, /*in_decode_step=*/true);
+    }
+
+    ~Tp2DecodeActiveScopeGuard() noexcept {
+        if (active && eng) {
+            eng->tp2_decode_active = false;
+            tp2_nvme_kv_pacer().exit_expert_demand();
+            eng->tp4_runtime.tp2_set_decode_active(false);
+            nvme_kv_sync_offload_decode_pause_locked(eng, /*in_decode_step=*/false);
+        }
+        if (engram_apst_active && eng) {
+            eng->engram_store.set_inference_active(false);
+            engram_apst_active = false;
+        }
+    }
+
+    Tp2DecodeActiveScopeGuard(const Tp2DecodeActiveScopeGuard&) = delete;
+    Tp2DecodeActiveScopeGuard& operator=(const Tp2DecodeActiveScopeGuard&) = delete;
+};
+
 // ---------------------------------------------------------------------------- spill
 // Every rank: queue the copy of a parked slot. Local problems only mean that this rank will vote
 // "no" when the record is wanted.
@@ -247,7 +368,7 @@ inline void nvme_kv_begin_spill_impl(ds41_engine_t* engine, const WireNvmeKvCmd&
     nvk::RecordMeta m{};
     m.uid = c.uid;
     m.token_digest = c.token_digest;
-    m.namespace_id = engine->cache_namespace_id;
+    m.namespace_id = nvme_kv_cmd_namespace(engine, c);
     m.created_unix = c.now_unix;
     m.len = c.len;
     m.ckpt_len = c.ckpt_len;
@@ -297,8 +418,19 @@ inline void nvme_kv_begin_spill_impl(ds41_engine_t* engine, const WireNvmeKvCmd&
     const auto* rt = &engine->tp4_runtime;
     const int32_t spill_slot = c.slot;
     auto gpu_sync_lost = t->gpu_sync_lost;
-    job.read = [segs, chain, ev_owner, st, rt, spill_slot, gpu_sync_lost](uint64_t off, size_t n, uint8_t* dst) -> bool {
+    const bool is_tp2 = nvme_offload_active_locked(engine);
+    job.read = [segs, chain, ev_owner, st, rt, spill_slot, gpu_sync_lost, is_tp2](uint64_t off, size_t n, uint8_t* dst) -> nvk::CopyResult {
         if (gpu_sync_lost && gpu_sync_lost->load(std::memory_order_acquire)) return false;
+        // Stage B W2: Enforce write_qd <= 2 and atomic expert_demand_active yield on TP=2!
+        struct WriteQdGuard {
+            bool active = false;
+            ~WriteQdGuard() noexcept { if (active) tp2_nvme_kv_pacer().release_write_slot(); }
+        } qd_guard{};
+        if (is_tp2) {
+            // A decode step is running. The writer asks again: a failed copy would lose the conversation for good.
+            if (!tp2_nvme_kv_pacer().try_acquire_write_slot()) return nvk::CopyResult::kBusy;
+            qd_guard.active = true;
+        }
         bool device = false;
         if (off == 0 && cudaStreamWaitEvent(st, static_cast<cudaEvent_t>(ev_owner.get()), 0) != cudaSuccess) return false;
         const bool ok = segs->for_range(off, n, [&](uint8_t* p, size_t at, size_t bytes, bool dev) {
@@ -352,6 +484,10 @@ inline void nvme_kv_sync_index(NvmeKvState& t) {
 inline bool nvme_kv_spill_one_locked(ds41_engine_t* engine, bool flush, bool* began = nullptr) {
     if (began) *began = false;
     auto& t = *engine->nvme_kv;
+    if (!flush && nvme_kv_should_pause_for_tp2_decode_locked(engine, /*in_decode_step=*/false)) {
+        nvme_kv_sync_offload_decode_pause_locked(engine, /*in_decode_step=*/true);
+        return true;
+    }
     const auto now = std::chrono::steady_clock::now();
     const auto delay = std::chrono::milliseconds(flush ? 0 : t.cfg.delay_ms);
     nvme_kv_sync_index(t);
@@ -378,7 +514,10 @@ inline bool nvme_kv_spill_one_locked(ds41_engine_t* engine, bool flush, bool* be
     const int32_t slot_len = std::min<int32_t>(ps->kv_tokens, engine->tp4_runtime.kv_pool().slot_seq_len(pick));
     const int32_t len = nvk::stored_len(prov, ckpt, slot_len);
     t.seen[static_cast<size_t>(pick)].done = true; // one attempt per parked state
-    if (ps->namespace_id != engine->cache_namespace_id || ps->salt_id != 0ULL) return true;
+    const uint64_t slot_ns = ps->namespace_id;
+    const bool valid_ns = (slot_ns == engine->cache_namespace_id) ||
+                          (slot_ns == ds41::glp::kStockCacheNamespaceId);
+    if (!valid_ns || ps->salt_id != 0ULL) return true;
     if (nvme_kv_slot_has_images(engine, pick)) return true;
     if (len < t.cfg.min_tokens) return true;
     // A longer parked turn of the same conversation will be stored instead.
@@ -392,7 +531,7 @@ inline bool nvme_kv_spill_one_locked(ds41_engine_t* engine, bool flush, bool* be
             std::equal(ps->tokens.begin(), ps->tokens.begin() + len, o->tokens.begin())) return true;
     }
     const std::vector<uint64_t> chain = nvk::token_chain(ps->tokens.data(), static_cast<size_t>(len));
-    if (t.index.covers(chain, len, prov.relaxed_end, ckpt, engine->cache_namespace_id)) return true;
+    if (t.index.covers(chain, len, prov.relaxed_end, ckpt, slot_ns)) return true;
 
     WireNvmeKvCmd c{};
     c.kind = kNvmeKvSpill;
@@ -408,7 +547,11 @@ inline bool nvme_kv_spill_one_locked(ds41_engine_t* engine, bool flush, bool* be
     c.strict_chunk = prov.strict_chunk;
     c.strict_frozen = prov.strict_frozen ? 1 : 0;
     c.relaxed_end = prov.relaxed_end;
-    for (uint64_t uid : t.index.covered_by(chain, len, prov.relaxed_end, engine->cache_namespace_id, kNvmeKvMaxSupersede)) {
+    if (slot_ns == ds41::glp::kStockCacheNamespaceId &&
+        engine->cache_namespace_id != ds41::glp::kStockCacheNamespaceId) {
+        c.reserved |= kNvmeKvFlagStockNs;
+    }
+    for (uint64_t uid : t.index.covered_by(chain, len, prov.relaxed_end, slot_ns, kNvmeKvMaxSupersede)) {
         c.supersede[c.n_supersede++] = uid;
     }
     if (engine->cluster.is_active() && !engine->cluster.broadcast_nvme_kv(c)) {
@@ -477,7 +620,7 @@ inline bool nvme_kv_expire_locked(ds41_engine_t* engine) {
 }
 
 // Rank 0: a request reused in-memory donor `slot`. Its stored record counts as used too.
-inline void nvme_kv_note_hit_locked(ds41_engine_t* engine, int32_t slot) {
+inline void nvme_kv_note_hit_locked(ds41_engine_t* engine, int32_t slot, uint64_t req_ns_id) {
     auto& t = *engine->nvme_kv;
     const size_t s = static_cast<size_t>(slot);
     if (slot < 0 || s >= engine->slot_history.size() || t.index.size() == 0u) return;
@@ -488,7 +631,7 @@ inline void nvme_kv_note_hit_locked(ds41_engine_t* engine, int32_t slot) {
     if (len < t.cfg.min_tokens) return;
     const auto chain = nvk::token_chain(hist.data(), static_cast<size_t>(len));
     const int64_t wall = static_cast<int64_t>(std::time(nullptr));
-    for (uint64_t uid : t.index.same_line(chain, len, engine->cache_namespace_id)) t.store->touch(uid, wall);
+    for (uint64_t uid : t.index.same_line(chain, len, req_ns_id)) t.store->touch(uid, wall);
     t.writer.kick();
 }
 
@@ -512,21 +655,50 @@ inline void nvme_kv_maintain_locked(ds41_engine_t* engine) {
     }
 }
 
+// False: the next nvme_kv_tick_locked would only read the clock.
+inline bool nvme_kv_tick_due(const ds41_engine_t* engine, std::chrono::steady_clock::time_point now) noexcept {
+    return engine->nvme_kv &&
+        (now >= engine->nvme_kv->next_tick || (engine->reqs.empty() && now >= engine->nvme_kv->next_maint));
+}
+
 // Rank 0: at most once per 250 ms. Returns false only if a broadcast failed.
 inline bool nvme_kv_tick_locked(ds41_engine_t* engine) {
     auto& t = *engine->nvme_kv;
+    nvme_kv_sync_offload_decode_pause_locked(engine, /*in_decode_step=*/false);
     if (engine->reqs.empty()) nvme_kv_maintain_locked(engine);
     const auto now = std::chrono::steady_clock::now();
     if (now < t.next_tick) return true;
     t.next_tick = now + std::chrono::milliseconds(250);
     if (!nvme_kv_expire_locked(engine)) return false;
+    if (engine->nvme_kv_tp2_decode_paused) return true;
     return nvme_kv_spill_one_locked(engine, /*flush=*/false);
+}
+
+// DS41_FIRST_TOKEN_FIRST: true if the step should return its tokens first and leave the due NVMe and KV
+// pool ticks to the next step or idle tick. Those can take a TCP round over all ranks or unmap slabs.
+inline bool defer_step_maintenance_locked(ds41_engine_t* engine, const std::vector<ds41_step_token_t>& produced) {
+    const auto now = std::chrono::steady_clock::now();
+    auto& since = engine->maint_deferred_since;
+    const bool waiting = since.time_since_epoch().count() != 0;
+    ds41::first_token::MaintInput in{};
+    in.enabled = engine->first_token_first;
+    in.due = nvme_kv_tick_due(engine, now) || kv_vmm_shrink_tick_due(engine, now);
+    in.carries_last_token = std::any_of(
+        produced.begin(), produced.end(), [](const ds41_step_token_t& t) { return t.is_finished != 0u; });
+    in.deferred_ms = waiting ? std::chrono::duration_cast<std::chrono::milliseconds>(now - since).count() : 0;
+    const bool defer = ds41::first_token::defer_maintenance(in) && !engine_has_terminal_fault(engine);
+    if (!defer) since = {};
+    else if (!waiting) since = now;
+    return defer;
 }
 
 // Clean shutdown. Rank 0 sends the remaining donors before CMD_SHUTDOWN; workers finish theirs.
 inline void nvme_kv_close(ds41_engine_t* engine) {
     if (!engine->nvme_kv) return;
     auto& t = *engine->nvme_kv;
+    // Release any TP=2 decode pause before draining shutdown spills.
+    engine->nvme_kv_tp2_decode_paused = false;
+    t.writer.pause(false);
     // Never schedule or drain spills if GPU stream synchronization was lost!
     if (t.has_gpu_sync_lost()) return;
     const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(t.cfg.flush_ms);
@@ -591,7 +763,9 @@ inline bool nvme_kv_apply_restore_locked(
     if (!t.store->find(c.uid, &r)) return fail("not stored on this rank");
     const nvk::RecordMeta& m = r.m;
     if (m.len != c.len || m.ckpt_len != c.ckpt_len || m.token_digest != c.token_digest ||
-        m.relaxed_end != c.relaxed_end || m.strict_end != c.strict_end || m.namespace_id != engine->cache_namespace_id) {
+        m.relaxed_end != c.relaxed_end || m.strict_end != c.strict_end ||
+        m.strict_chunk != c.strict_chunk || m.strict_frozen != c.strict_frozen ||
+        m.namespace_id != nvme_kv_cmd_namespace(engine, c)) {
         return fail("record does not match rank 0");
     }
     if (pool.slot_seq_len(c.slot) != 0 || pool.has_active_fork()) return fail("slot is not empty");
@@ -619,9 +793,11 @@ inline bool nvme_kv_apply_restore_locked(
         if (snap.dspark_win_valid_count > 0) snap.dspark_win_kv_bf16.resize(static_cast<size_t>(snap.dspark_num_layers) * ring);
     }
     const cudaStream_t es = engine->tp4_runtime.stream();
+    int need_comp[ds41::kNumKvSources];
     for (int src = 0; src < ds41::kNumKvSources; ++src) {
-        if (!pool.ensure_compressed_capacity(c.slot, src, m.len / ds41::kKvCompressRatios[src], es)) return fail("no KV pages");
+        need_comp[src] = m.len / ds41::kKvCompressRatios[src];
     }
+    if (!pool.ensure_compressed_capacity_all_sources(c.slot, need_comp, es)) return fail("no KV pages");
     auto mark_sync_failed = [&]() noexcept {
         if (stream_sync_failed) *stream_sync_failed = true;
         if (t.gpu_sync_lost) t.gpu_sync_lost->store(true, std::memory_order_release);
@@ -642,18 +818,19 @@ inline bool nvme_kv_apply_restore_locked(
         cudaStream_t s;
         bool* sync_fail = nullptr;
         std::shared_ptr<std::atomic<bool>> gpu_lost;
+        const bool* keep_paused = nullptr;
         InFlight(nvk::Writer& writer, cudaStream_t stream, bool* sf,
-                 std::shared_ptr<std::atomic<bool>> gl)
-            : w(writer), s(stream), sync_fail(sf), gpu_lost(std::move(gl)) { w.pause(true); }
+                 std::shared_ptr<std::atomic<bool>> gl, const bool* kp)
+            : w(writer), s(stream), sync_fail(sf), gpu_lost(std::move(gl)), keep_paused(kp) { w.pause(true); }
         ~InFlight() noexcept {
             if (cudaStreamSynchronize(s) != cudaSuccess) {
                 if (sync_fail) *sync_fail = true;
                 if (gpu_lost) gpu_lost->store(true, std::memory_order_release);
                 w.mark_gpu_faulted();
             }
-            w.pause(false);
+            w.pause(keep_paused != nullptr && *keep_paused);
         }
-    } in_flight(t.writer, rs, stream_sync_failed, t.gpu_sync_lost);
+    } in_flight(t.writer, rs, stream_sync_failed, t.gpu_sync_lost, &engine->nvme_kv_tp2_decode_paused);
     std::string err;
     bool ok = t.reader.read(
         r, t0 + std::chrono::milliseconds(t.cfg.deadline_ms),
@@ -670,6 +847,10 @@ inline bool nvme_kv_apply_restore_locked(
             }
             return true;
         }, &err);
+    if (t.reader.dead() && err != "reader is off") {
+        std::fprintf(stderr, "[ds41_engine] rank=%u nvme_kv WARNING: a read did not end within DS41_NVME_KV_DEADLINE_MS=%lld: nothing is read from this file until the next start\n",
+                     engine->cfg.rank, static_cast<long long>(t.cfg.deadline_ms));
+    }
     const bool synced = cudaStreamSynchronize(rs) == cudaSuccess; // also before a rollback frees the pages
     if (!synced) mark_sync_failed();
     if (!ok || !synced) return fail(ok ? "device copy" : err);
@@ -693,6 +874,7 @@ inline bool nvme_kv_apply_restore_locked(
         }
     }
 
+    pool.csa2_certs().invalidate_slot(c.slot); // the index keys came from the file
     for (int src = 0; src < ds41::kNumKvSources; ++src) {
         pool.set_slot_comp_len(c.slot, src, m.len / ds41::kKvCompressRatios[src]);
     }
@@ -752,7 +934,18 @@ inline bool nvme_kv_restore_and_vote_locked(ds41_engine_t* engine, const WireNvm
             }
             return reset_slot_local_fenced_locked(engine, c.slot);
         });
-    if (outcome == ds41::prefix_resume::ResumeAdmission::kFatal || stream_sync_failed) {
+    // One more vote after a failed restore. Rank 0 cannot see the reader of another rank, and each new attempt with a dead
+    // one would cost a good record.
+    bool readers_ok = true, reader_vote_ok = true;
+    if (outcome == ds41::prefix_resume::ResumeAdmission::kRolledBack) { // the same on every rank
+        reader_vote_ok = engine->tp4_runtime.vote_all_ranks(engine->nvme_kv && !engine->nvme_kv->reader.dead(), &readers_ok);
+    }
+    if (reader_vote_ok && !readers_ok && engine->nvme_kv && !engine->nvme_kv->restores_off) {
+        engine->nvme_kv->restores_off = true;
+        std::fprintf(stderr, "[ds41_engine] rank=%u nvme_kv WARNING: a rank cannot read its stored conversations any more: no restores until the next start\n",
+                     engine->cfg.rank);
+    }
+    if (outcome == ds41::prefix_resume::ResumeAdmission::kFatal || stream_sync_failed || !reader_vote_ok) {
         if (stream_sync_failed && engine->use_tp4_runtime && engine->tp4_runtime.is_initialized()) {
             engine->tp4_runtime.mark_teardown_quarantined();
         }
@@ -773,29 +966,33 @@ inline bool nvme_kv_restore_and_vote_locked(ds41_engine_t* engine, const WireNvm
 // rows to prefill than anything in memory, bring it back as an ordinary parked slot. The lookup
 // that follows treats it like any other donor. Returns false only on a fatal error.
 inline bool nvme_kv_maybe_restore_locked(ds41_engine_t* engine, const int32_t* prompt, size_t prompt_len,
+                                         uint64_t req_ns_id, bool req_glp_active,
                                          uint64_t req_prompt, uint64_t req_max_tok, uint64_t kv_pool_tokens) {
     auto& t = *engine->nvme_kv;
     t.writer.note_activity();
-    if (t.reader.dead() || static_cast<int64_t>(prompt_len) < t.cfg.min_tokens) return true;
+    if (t.reader.dead() || t.restores_off || static_cast<int64_t>(prompt_len) < t.cfg.min_tokens) return true;
     if (!nvme_kv_expire_locked(engine)) return false; // an expired record is never a candidate
     nvme_kv_sync_index(t);
     if (t.index.size() == 0u) return true;
     const int32_t P = static_cast<int32_t>(prompt_len);
-    const auto th = prefix_dispatch_thresholds(engine);
+    const auto th = prefix_dispatch_thresholds(engine, req_glp_active);
     const int32_t level = engine->batch_invariant_exact ? engine->prefix_resume_level : 0;
     const auto chain = nvk::token_chain(prompt, prompt_len);
-    const auto best = t.index.best(prompt, P, chain, engine->cache_namespace_id, level, engine->max_prefill_chunk, th);
+    const auto best = t.index.best(
+        prompt, P, chain, req_ns_id, level, engine->max_prefill_chunk, th, engine->prefix_micro_cont_enabled);
     if (best.uid == 0u || best.rows + t.cfg.min_save > P) return true;
 
     int32_t mem_rows = P, mem_slot = -1;
-    for (const auto& cand : engine->parked_mgr.lcp_candidates(prompt, prompt_len, nvk::kChainStep)) {
+    for (const auto& cand : engine->parked_mgr.lcp_candidates_in_namespace(
+             prompt, prompt_len, nvk::kChainStep, req_ns_id, 0ULL)) {
         const auto* ps = engine->parked_mgr.parked(cand.slot_id);
         std::array<std::pair<int32_t, int32_t>, ds41::ParkedSlotPrefixManager::kMaxCheckpointsPerSlot> ck{};
         size_t n = 0;
         for (const auto& e : ps->checkpoints) if (e.seq_len <= cand.lcp && n < ck.size()) ck[n++] = {e.ckpt_id, e.seq_len};
         const int32_t rows = nvk::rows_left(level, P, cand.lcp,
             std::min<int32_t>(cand.kv_tokens, engine->tp4_runtime.kv_pool().slot_seq_len(cand.slot_id)),
-            ck.data(), n, engine->max_prefill_chunk, engine->slot_resume_prov[static_cast<size_t>(cand.slot_id)], th);
+            ck.data(), n, engine->max_prefill_chunk, engine->slot_resume_prov[static_cast<size_t>(cand.slot_id)], th,
+            engine->prefix_micro_cont_enabled);
         if (rows < mem_rows) { mem_rows = rows; mem_slot = cand.slot_id; }
     }
     if (best.rows + t.cfg.min_save > mem_rows) return true;
@@ -873,6 +1070,10 @@ inline bool nvme_kv_maybe_restore_locked(ds41_engine_t* engine, const int32_t* p
     c.strict_frozen = r.m.strict_frozen;
     c.relaxed_end = r.m.relaxed_end;
     c.now_unix = static_cast<int64_t>(std::time(nullptr));
+    if (req_ns_id == ds41::glp::kStockCacheNamespaceId &&
+        engine->cache_namespace_id != ds41::glp::kStockCacheNamespaceId) {
+        c.reserved |= kNvmeKvFlagStockNs;
+    }
     const auto t0 = std::chrono::steady_clock::now();
     if (engine->cluster.is_active() && !engine->cluster.broadcast_nvme_kv(c)) {
         if (engine->kv_vmm_enabled) latch_kv_vmm_fatal_locked(engine, "nvme_kv restore broadcast failed");
@@ -891,8 +1092,9 @@ inline bool nvme_kv_maybe_restore_locked(ds41_engine_t* engine, const int32_t* p
     engine->slot_resume_prov[static_cast<size_t>(slot)] = nvk::provenance_of(r.m);
     std::vector<ds41::ParkedSlotPrefixManager::CheckpointEntry> ckpts;
     if (r.m.ckpt_len > 0) ckpts.push_back({0, r.m.ckpt_len});
-    if (!engine->parked_mgr.park_slot(slot, engine->slot_history[static_cast<size_t>(slot)], std::move(ckpts),
-                                      /*allow_without_checkpoint=*/true)) {
+    if (!engine->parked_mgr.park_slot_in_namespace(
+            slot, engine->slot_history[static_cast<size_t>(slot)], std::move(ckpts),
+            req_ns_id, 0ULL, /*allow_without_checkpoint=*/true)) {
         restore_slot_guard.disarm();
         const bool ok = reset_slot_vmm_ack_or_lockstep_locked(engine, slot);
         if (!ok) latch_kv_vmm_fatal_locked(engine, "nvme_kv park_slot fallback reset failed");

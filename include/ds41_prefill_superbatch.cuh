@@ -38,6 +38,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -450,93 +451,6 @@ struct CedCyclic4View {
 // ============================================================================
 #if defined(__CUDACC__)
 
-// Pack global active rows `g in [0, M_active)` (representing global row `m = trim_off + g`)
-// into 4 contiguous Cyclic-4 rank buckets `[4, stride, row_elems]` prior to ReduceScatter.
-// Row `m` goes to bucket `r = m & 3`, slot `(m >> 2) - l_start(trim_off, r)`.
-template <typename T>
-__global__ void rt_cyclic4_pack_rows_kernel(
-    const T* __restrict__ src_global, // [M_active, row_elems]
-    T* __restrict__ dst_buckets,      // [4, stride, row_elems]
-    int trim_off,
-    int M_active,
-    int stride,
-    int row_elems
-) {
-    const int g = static_cast<int>(blockIdx.y);
-    if (g >= M_active) return;
-    const int m = trim_off + g;
-    const int r = m & 3;
-    const int l_start_r = (trim_off <= 0) ? 0 : ((trim_off + 3 - r) >> 2);
-    const int slot = (m >> 2) - l_start_r;
-    const size_t src_row = static_cast<size_t>(g) * static_cast<size_t>(row_elems);
-    const size_t dst_row = (static_cast<size_t>(r) * static_cast<size_t>(stride) +
-                            static_cast<size_t>(slot)) * static_cast<size_t>(row_elems);
-    const int col = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (col < row_elems) {
-        dst_buckets[dst_row + col] = src_global[src_row + col];
-    }
-}
-
-// Unpack 4 Cyclic-4 rank buckets `[4, stride, row_elems]` (produced by AllGather)
-// back into global contiguous row order `[M_active, row_elems]` for `m = trim_off + g`.
-template <typename T>
-__global__ void rt_cyclic4_unpack_rows_kernel(
-    const T* __restrict__ src_buckets, // [4, stride, row_elems]
-    T* __restrict__ dst_global,        // [M_active, row_elems]
-    int trim_off,
-    int M_active,
-    int stride,
-    int row_elems
-) {
-    const int g = static_cast<int>(blockIdx.y);
-    if (g >= M_active) return;
-    const int m = trim_off + g;
-    const int r = m & 3;
-    const int l_start_r = (trim_off <= 0) ? 0 : ((trim_off + 3 - r) >> 2);
-    const int slot = (m >> 2) - l_start_r;
-    const size_t src_row = (static_cast<size_t>(r) * static_cast<size_t>(stride) +
-                            static_cast<size_t>(slot)) * static_cast<size_t>(row_elems);
-    const size_t dst_row = static_cast<size_t>(g) * static_cast<size_t>(row_elems);
-    const int col = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (col < row_elems) {
-        dst_global[dst_row + col] = src_buckets[src_row + col];
-    }
-}
-
-template <typename T>
-inline void launch_cyclic4_pack_rows(
-    const T* d_src_global,
-    T* d_dst_buckets,
-    int trim_off,
-    int M_active,
-    int row_elems,
-    cudaStream_t stream
-) {
-    if (M_active <= 0 || row_elems <= 0) return;
-    const int stride = ced_cyclic4_stride(M_active);
-    dim3 block(256);
-    dim3 grid(static_cast<unsigned int>((row_elems + 255) / 256), static_cast<unsigned int>(M_active));
-    rt_cyclic4_pack_rows_kernel<T><<<grid, block, 0, stream>>>(
-        d_src_global, d_dst_buckets, trim_off, M_active, stride, row_elems);
-}
-
-template <typename T>
-inline void launch_cyclic4_unpack_rows(
-    const T* d_src_buckets,
-    T* d_dst_global,
-    int trim_off,
-    int M_active,
-    int row_elems,
-    cudaStream_t stream
-) {
-    if (M_active <= 0 || row_elems <= 0) return;
-    const int stride = ced_cyclic4_stride(M_active);
-    dim3 block(256);
-    dim3 grid(static_cast<unsigned int>((row_elems + 255) / 256), static_cast<unsigned int>(M_active));
-    rt_cyclic4_unpack_rows_kernel<T><<<grid, block, 0, stream>>>(
-        d_src_buckets, d_dst_global, trim_off, M_active, stride, row_elems);
-}
-
 // Swizzle row-major activation scale [M, k_blks] -> cuBLASLt 128x4 scale tiles
 __global__ void sb_swizzle_sfa_kernel(
     const uint8_t* __restrict__ src,
@@ -831,6 +745,14 @@ struct SuperbatchCublasLtState {
         return false;
     }
 
+    // The caller then runs its own kernel: maybe slower, and the log should say so if a new cuBLASLt changes it.
+    int no_plan_lines = 0;
+    void note_no_plan(int M, int N, int K) {
+        if (++no_plan_lines > 4) return;
+        std::fprintf(stderr, "[ds41_tp4] NOTICE: cuBLASLt %zu has no plan without split K for M=%d N=%d K=%d, another kernel runs\n",
+                     cublaslt_version, M, N, K);
+    }
+
     void destroy_plan(CachedPlan& p) {
         if (p.layA && p_lay_destroy) p_lay_destroy(p.layA);
         if (p.layB && p_lay_destroy) p_lay_destroy(p.layB);
@@ -1042,6 +964,7 @@ struct SuperbatchCublasLtState {
         }
         if (!plan.valid) {
             destroy_plan(plan);
+            note_no_plan(M, N, K);
             return nullptr;
         }
         auto ins = ctx.plan_cache.emplace(key, plan);
@@ -1103,6 +1026,7 @@ struct SuperbatchCublasLtState {
         }
         if (!plan.valid) {
             destroy_plan(plan);
+            note_no_plan(M, N, K);
             return nullptr;
         }
         auto ins = ctx.plan_cache.emplace(key, plan);

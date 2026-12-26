@@ -21,6 +21,25 @@ static void test_env_gate_default_and_toggle() {
     unsetenv("DS41_DSPARK_FAST_P17F");
 }
 
+static void test_mk_l2_keep() {
+    using namespace ds41::dspark_p17f;
+    unsetenv("DS41_DSPARK_MK_L2_KEEP_MIB");
+    assert(env_mk_l2_keep_mib() == 20);
+    setenv("DS41_DSPARK_MK_L2_KEEP_MIB", "0", 1);
+    assert(env_mk_l2_keep_mib() == 0);
+    setenv("DS41_DSPARK_MK_L2_KEEP_MIB", "20", 1);
+    assert(env_mk_l2_keep_mib() == 20);
+    setenv("DS41_DSPARK_MK_L2_KEEP_MIB", "-5", 1);
+    assert(env_mk_l2_keep_mib() == 0);
+    unsetenv("DS41_DSPARK_MK_L2_KEEP_MIB");
+    // One node, INT8 table of 33 MB: 20 MiB over 48 CTAs. 0 = the hints of before.
+    assert(mk_keep_rows(129280, 256, 48, 20) == (20 << 20) / 256 / 48);
+    assert(mk_keep_rows(129280, 256, 48, 0) == kMkKeepAll);
+    // Two, three and four nodes: the table fits, so the switch changes nothing.
+    for (int vocab : {64640, 43104, 32320}) assert(mk_keep_rows(vocab, 256, 48, 20) == kMkKeepAll);
+    assert(mk_keep_rows(129280, 256, 0, 20) == kMkKeepAll);
+}
+
 static void test_commit_buckets_and_policy() {
     assert(ds41::dspark_p17f::select_commit_bucket(0) == 0);
     assert(ds41::dspark_p17f::select_commit_bucket(-3) == 0);
@@ -93,6 +112,15 @@ static void test_meta_slab_and_graph_key() {
         slab.seeds[i]     = 0xABCD0000ULL + static_cast<uint64_t>(i);
         slab.spos[i]      = 10ULL + static_cast<uint64_t>(i);
     }
+    static_assert(!ds41::dspark_router_rows_ok(0) && !ds41::dspark_router_rows_ok(257));
+    static_assert(ds41::dspark_p17f::kMaxMetaDraftM == 256);
+    for (int m = 0; m < 256; ++m) {
+        assert(ds41::dspark_router_rows_ok(m + 1));
+        assert((m >> 5) < ds41::kDsparkRouterWords);
+        slab.draft_ids[m] = m;
+        slab.draft_pos[m] = m + 1;
+    }
+    assert(slab.draft_pos[255] == 256);
     slab.dedup_ids[ds41::dspark_p17f::kMaxMetaBatch] = 128000;
     for (int i = 0; i < 8; ++i) {
         slab.commit_rows[i]  = (i < 5) ? i : 0;
@@ -183,6 +211,7 @@ static void test_host_asym_12_2_1_1_invariants() {
 
 int main() {
     test_env_gate_default_and_toggle();
+    test_mk_l2_keep();
     test_commit_buckets_and_policy();
     test_meta_slab_and_graph_key();
     test_host_asym_12_2_1_1_invariants();

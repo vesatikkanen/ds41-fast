@@ -5,7 +5,43 @@
 // ============================================================================
 // Pass 8C: Distributed Exact Token/Block Verification (Sun et al. 2024)
 //   ZERO full-vocab AllGather across TP4!
+//
+// Stage B W3 Additions (100% Native Lossless 0-ULP, BINV=1, TVD=0):
+//   - Pre-L0 Dead Verification Row Commit Clamp (`rt_verify_clamp_dead_rows_kernel`):
+//       Stamps `sampled[r] = 0xFFFFFFFFu` on every pruned tail row so no pruned row can
+//       EVER be committed or alter any earlier live row's distribution.
+//       Credits: Christopher Owen (`spark-ds41f` `adaptive_verification.py`, Apache-2.0)
+//                & Robert Hattala (`spark-1000gbs-moe`, Apache-2.0).
+//   - Decode-Graph Forced Suffix Replay (`rt_decode_suffix_replay_commit_last_kernel`):
+//       Replays tiny 1..8-token uncached prefix suffixes through the fast captured decode
+//       graph, emitting ONLY the final suffix row's exact target token (< 20 ms TTFT).
+//       Credit: Robert Hattala (`TF_DS_DECODE_SUFFIX`, Apache-2.0).
 // ============================================================================
+
+inline constexpr uint32_t kVerifyDeadRowSentinel = 0xFFFFFFFFu;
+
+__global__ void rt_verify_clamp_dead_rows_kernel(
+    uint32_t* __restrict__ sampled_tokens,     // [M]
+    const uint8_t* __restrict__ row_dead_mask, // [M] (0 = live, != 0 = pruned)
+    int M
+) {
+    if (sampled_tokens == nullptr || row_dead_mask == nullptr) return;
+    const int r = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (r < M && row_dead_mask[r] != 0u) {
+        sampled_tokens[r] = kVerifyDeadRowSentinel;
+    }
+}
+
+__global__ void rt_decode_suffix_replay_commit_last_kernel(
+    const int32_t* __restrict__ sampled_tokens, // [suffix_len]
+    int suffix_len,
+    int32_t* __restrict__ out_first_token       // [1]
+) {
+    if (threadIdx.x == 0 && blockIdx.x == 0 && sampled_tokens != nullptr &&
+        out_first_token != nullptr && suffix_len > 0) {
+        out_first_token[0] = sampled_tokens[suffix_len - 1];
+    }
+}
 
 bool Ds41Tp4Runtime::ensure_block_verify_scratch(
     int need_draft_rows,
@@ -1108,7 +1144,7 @@ bool Ds41Tp4Runtime::extract_local_top32_logits(
     if (!initialized_ || !weights_ || row_idx < 0) return false;
     const int V_local = weights_->head_weight().valid()
         ? weights_->head_weight().rows
-        : (kVocabSize / std::max(1, weights_->world_size()));
+        : static_cast<int>(ds41::tp::vocab_range(weights_->rank(), std::max(1, weights_->world_size())).size());
     const int vocab_off = weights_->head_vocab_offset();
     const float* d_src = from_draft ? d_draft_logits_local_ : d_logits_local_;
     const int row_cap  = from_draft ? bv_draft_rows_cap_    : logits_buf_rows_;
@@ -1155,7 +1191,7 @@ bool Ds41Tp4Runtime::extract_global_top32_lse_distributed(
     const int W = std::max(1, weights_->world_size());
     const int V_local = weights_->head_weight().valid()
         ? weights_->head_weight().rows
-        : (kVocabSize / W);
+        : static_cast<int>(ds41::tp::vocab_range(weights_->rank(), W).size());
     const int vocab_off = weights_->head_vocab_offset();
     if (!d_draft_logits_local_ || !d_logits_local_ || V_local <= 0) {
         if (err_out) *err_out = "extract_global_top32_lse_distributed: logit buffers unavailable";
@@ -1491,8 +1527,22 @@ bool Ds41Tp4Runtime::verify_dspark_block_distributed(
         // Block verification evaluates distributions 0..K-1 to decide stopping depth, and samples
         // bonus row K ONLY when all K drafts are accepted AND no earlier accepted draft hit EOS.
         // Sequential Token verification consumes only up to the earliest EOS draft or accepted_drafts.
+        // Stage B W3 (`dead_rows_tau` strict prefix commit clamp):
+        // Pruned speculative tail rows are strictly excluded BEFORE verification (k_slot <= last_live_k)
+        // and any sentinel-stamped row (`0xFFFFFFFFu`) clamps accepted_drafts to the live prefix so
+        // no pruned row can EVER be committed or influence any earlier row (0-ULP & TVD=0 exact!).
+        int32_t live_prefix_k = req.k_slot;
+        for (int32_t j = 0; j < req.k_slot; ++j) {
+            if (static_cast<uint32_t>(req.draft_tokens[j]) == kVerifyDeadRowSentinel) {
+                live_prefix_k = j;
+                break;
+            }
+        }
+        if (o.accepted_drafts > live_prefix_k) {
+            o.accepted_drafts = live_prefix_k;
+        }
         int32_t eos_draft_idx = -1;
-        const int32_t acc_clamped = std::min<int32_t>(std::max<int32_t>(0, o.accepted_drafts), req.k_slot);
+        const int32_t acc_clamped = std::min<int32_t>(std::max<int32_t>(0, o.accepted_drafts), live_prefix_k);
         if (req.ignore_eos == 0u) {
             for (int32_t j = 0; j < acc_clamped; ++j) {
                 if (req.draft_tokens[j] == ds41::kEosTokenId) {
@@ -1637,8 +1687,8 @@ bool Ds41Tp4Runtime::verify_dspark_block_impl(
     const size_t r1_bytes_per_rank = static_cast<size_t>(2 * total_drafts) * sizeof(ShardLogSumExpTok);
     const size_t r2_bytes_per_rank = static_cast<size_t>(r2_stride_cands) * sizeof(ShardResidualCand);
     const bool can_comm_gpu_merge =
-        (W == 1) ||
-        (W == 4 && static_cast<bool>(comm_.allgather_decode_bytes) && comm_.allgather_decode_bytes_graph_capturable);
+        gpu_merge_comm_ready(W, static_cast<bool>(comm_.allgather_decode_bytes),
+                             comm_.allgather_decode_bytes_graph_capturable);
     const bool use_gpu_merge =
         (mode == SpecVerifyMode::Block) &&
         env_bv_gpu_merge() &&
@@ -1806,7 +1856,7 @@ bool Ds41Tp4Runtime::verify_dspark_block_impl(
         }
 
         std::vector<ShardResidualCand> h_all(static_cast<size_t>(W) * static_cast<size_t>(stride_cands));
-        if (W == 4 && !comm_.allgather_host_small && comm_.allgather_decode_bytes) {
+        if (tp_policy_.gpu_merge && !comm_.allgather_host_small && comm_.allgather_decode_bytes) {
             if (!comm_.allgather_decode_bytes(d_bv_res_out_, d_bv_all_res_,
                                               static_cast<size_t>(stride_cands) * sizeof(ShardResidualCand), stream_)) {
                 if (err_out) *err_out = "TP4 allgather_decode_bytes failed in block verify fallback";
@@ -1965,7 +2015,7 @@ bool Ds41Tp4Runtime::verify_dspark_block_impl(
 
             const ds41::pb_cert::ShardIntervalLseTok* d_p_lse_all = d_pbc_lse_out_;
             const ShardLogSumExpTok* d_q_lse_all = d_bv_lse_out_;
-            if (W == 4) {
+            if (tp_policy_.gpu_merge) {
                 const size_t p_bytes = static_cast<size_t>(total_drafts) * sizeof(ds41::pb_cert::ShardIntervalLseTok);
                 if (!comm_.allgather_decode_bytes(d_pbc_lse_out_, d_pbc_all_lse_, p_bytes, stream_)) {
                     pb_cert_zhat_active_ = false;
@@ -2014,7 +2064,7 @@ bool Ds41Tp4Runtime::verify_dspark_block_impl(
                 any_sam_proposal ? dev->r2_sam_alpha : nullptr);
 
             const ds41::pb_cert::ShardIntervalCand* d_cand_all = d_pbc_cand_out_;
-            if (W == 4) {
+            if (tp_policy_.gpu_merge) {
                 const size_t c_bytes = static_cast<size_t>(total_r2_items) * sizeof(ds41::pb_cert::ShardIntervalCand);
                 if (!comm_.allgather_decode_bytes(d_pbc_cand_out_, d_pbc_all_cands_, c_bytes, stream_)) {
                     pb_cert_zhat_active_ = false;
@@ -2381,7 +2431,7 @@ bool Ds41Tp4Runtime::verify_dspark_block_impl(
             d_bv_t_row_, d_bv_d_row_, d_bv_tok_ids_, d_bv_inv_tp_, d_bv_inv_tq_,
             d_bv_lse_part_, d_bv_lse_out_, total_drafts, V_local, vocab_off, stream_);
         const ShardLogSumExpTok* d_lse_merged = d_bv_lse_out_;
-        if (W == 4) {
+        if (tp_policy_.gpu_merge) {
             if (!comm_.allgather_decode_bytes(d_bv_lse_out_, d_bv_all_lse_, r1_bytes_per_rank, stream_)) {
                 if (err_out) *err_out = "TP4 allgather_decode_bytes failed in GPU block verify round 1";
                 return false;
@@ -2457,7 +2507,7 @@ bool Ds41Tp4Runtime::verify_dspark_block_impl(
         const ShardResidualCand* d_res_merged = d_bv_res_out_;
         if (collect_p19c_r2) {
             const ds41::propcal_p19c::R2PiggybackPacket* d_piggy_src = d_p19c_r2_piggy_out_;
-            if (W == 4) {
+            if (tp_policy_.gpu_merge) {
                 if (!comm_.allgather_decode_bytes(d_p19c_r2_piggy_out_, d_p19c_r2_piggy_all_, r2_piggy_bytes, stream_)) {
                     if (err_out) *err_out = "TP4 allgather_decode_bytes failed in GPU block verify round 2 (Pass 19C piggyback)";
                     return false;
@@ -2467,13 +2517,13 @@ bool Ds41Tp4Runtime::verify_dspark_block_impl(
             const int ub = (total_r2_items + 63) / 64;
             bv_unpack_r2_piggyback_kernel<<<ub, 64, 0, stream_>>>(
                 d_piggy_src,
-                (W == 4) ? d_bv_all_res_ : nullptr,
+                tp_policy_.gpu_merge ? d_bv_all_res_ : nullptr,
                 d_p19c_merged_mom_, d_p19c_merged_psam_,
                 total_r2_items, W);
-            if (W == 4) {
+            if (tp_policy_.gpu_merge) {
                 d_res_merged = d_bv_all_res_;
             }
-        } else if (W == 4) {
+        } else if (tp_policy_.gpu_merge) {
             if (!comm_.allgather_decode_bytes(d_bv_res_out_, d_bv_all_res_, r2_bytes_per_rank, stream_)) {
                 if (err_out) *err_out = "TP4 allgather_decode_bytes failed in GPU block verify round 2";
                 return false;

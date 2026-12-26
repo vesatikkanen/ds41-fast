@@ -20,13 +20,14 @@ namespace ds41::ctrl {
 // Pass 16J Target 2: Low-Latency Control-Plane Fastpath
 //
 // 1. Dedicated one-sided RDMA Control Channel parameters (Rail 0 RC QP):
-//    - 64 x 4096 B receive ring on each worker (256 KiB per link).
-//    - Payloads <= 4080 B go over RoCE RDMA_WRITE_WITH_IMM (~2 us vs ~120 us TCP),
+//    - 64 x 320 KiB receive ring (20 MiB per link including optional draft tables).
+//      sparknet has its own ring with 4 KiB slots: pass its limit to plan_ctrl_send().
+//    - Payloads fitting one slot go over RoCE RDMA_WRITE_WITH_IMM (~2 us vs ~120 us TCP),
 //      with payloads <= 256 B sent via IBV_SEND_INLINE (zero NIC DMA read).
 //    - Credit window of 48 (< 64) prevents ring overwrite without per-cmd ACK;
 //      reset to 0 after every synchronous 4-rank collective, or drained via
 //      CMD_CTRL_TCP_SYNC(flags=1) if >= 48 non-collective control commands queue.
-// 2. Strict FIFO ordering between RDMA control messages and oversize (>4080 B)
+// 2. Strict FIFO ordering between RDMA control messages and oversize
 //    TCP control messages via `RdmaCtrlSyncState` + `CMD_CTRL_TCP_SYNC`.
 // 3. Single-`recv` buffered TCP reader (`CtrlRxBuffer`) eliminating 6-9 syscalls
 //    per control command on TCP fallback / large prefill commands.
@@ -34,8 +35,8 @@ namespace ds41::ctrl {
 
 inline constexpr uint32_t kRdmaCtrlRingSlots       = 64u;
 inline constexpr uint32_t kRdmaCtrlRingMask        = kRdmaCtrlRingSlots - 1u;
-inline constexpr size_t   kRdmaCtrlSlotBytes       = 4096u;
-inline constexpr size_t   kRdmaCtrlMaxPayloadBytes = 4080u;
+inline constexpr size_t   kRdmaCtrlSlotBytes       = 320u * 1024u;
+inline constexpr size_t   kRdmaCtrlMaxPayloadBytes = kRdmaCtrlSlotBytes - 16u;
 inline constexpr uint32_t kRdmaCtrlCreditWindow    = 48u;
 inline constexpr uint32_t kCtrlSyncAckMagic        = 0x53594E43u; // "SYNC"
 
@@ -573,24 +574,44 @@ struct RdmaCtrlSyncState {
     }
 };
 
+// The RDMA control channel after the startup agreement. "Not ready" alone does not say which of the first
+// and the last state holds, and only the first one may use plain TCP: a channel that worked before can have
+// commands in flight that a worker has not read yet (on ring4 rank 1 still relays them to rank 2), and a
+// plain TCP command would overtake them.
+enum class RdmaCtrlState : uint8_t {
+    DisabledByConfig = 0,    // never agreed at startup: TCP carries every command
+    ActiveHealthy = 1,
+    NegotiatedButFailed = 2, // agreed, then the transport failed: stop the session
+};
+
+inline constexpr RdmaCtrlState rdma_ctrl_state(bool negotiated, bool transport_ready) noexcept {
+    if (!negotiated) return RdmaCtrlState::DisabledByConfig;
+    return transport_ready ? RdmaCtrlState::ActiveHealthy : RdmaCtrlState::NegotiatedButFailed;
+}
+
 // Helper determining whether Rank 0 should route a control packet over RDMA or TCP.
 struct CtrlSendPlan {
     bool use_rdma              = false;
     bool need_credit_sync_ack  = false; // must drain RDMA credit window over TCP before RDMA send
     bool prepend_tcp_sync      = false; // must prepend CMD_CTRL_TCP_SYNC(rdma_tx_seq, flags=0) to TCP send
+    bool fail_closed           = false; // send nothing, on neither path: poison and abort the session
 };
 
 inline CtrlSendPlan plan_ctrl_send(
-    bool rdma_active,
+    RdmaCtrlState state,
     size_t payload_bytes,
     uint32_t unacked_rdma_ctrl,
-    bool force_tcp
+    bool force_tcp,
+    size_t transport_max_payload = kRdmaCtrlMaxPayloadBytes // slot payload of the active control transport
 ) noexcept {
     CtrlSendPlan plan{};
-    if (!rdma_active) {
+    if (state != RdmaCtrlState::ActiveHealthy) {
+        plan.fail_closed = (state != RdmaCtrlState::DisabledByConfig);
         return plan;
     }
-    if (!force_tcp && payload_bytes > 0u && payload_bytes <= kRdmaCtrlMaxPayloadBytes) {
+    const size_t rdma_max_payload =
+        transport_max_payload < kRdmaCtrlMaxPayloadBytes ? transport_max_payload : kRdmaCtrlMaxPayloadBytes;
+    if (!force_tcp && payload_bytes > 0u && payload_bytes <= rdma_max_payload) {
         plan.use_rdma = true;
         plan.need_credit_sync_ack = (unacked_rdma_ctrl >= kRdmaCtrlCreditWindow);
         return plan;
@@ -750,6 +771,7 @@ struct CoalescedTruncateState {
 
         InlineTruncateWireHdr thdr{};
         if (!reader.read_exact(&thdr, sizeof(thdr))) return false;
+        if ((thdr.flags & ~kInlineTruncFlagHasFinishFork) != 0u) return false;
         const bool has_f = (thdr.flags & kInlineTruncFlagHasFinishFork) != 0u;
         const uint32_t cnt = static_cast<uint32_t>(thdr.count);
         if ((cnt == 0u && !has_f) || cnt > max_items) return false;

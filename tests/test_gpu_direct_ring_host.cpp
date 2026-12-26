@@ -211,8 +211,10 @@ void test_allocator_and_layout() {
     bad.rank = 4; // invalid
     CHECK(!alloc.allocate_ring_slab(bad), "expected reject rank=4");
     bad.rank = 0;
-    bad.world_size = 2;
-    CHECK(!alloc.allocate_ring_slab(bad), "expected reject world_size=2");
+    bad.world_size = 1;
+    CHECK(!alloc.allocate_ring_slab(bad), "expected reject world_size=1");
+    bad.world_size = 5;
+    CHECK(!alloc.allocate_ring_slab(bad), "expected reject world_size=5");
     bad.world_size = 4;
     bad.slot_tx_bytes = 0;
     CHECK(!alloc.allocate_ring_slab(bad), "expected reject slot_tx_bytes=0");
@@ -4288,12 +4290,12 @@ void test_pass15q_unified_wormhole_4wave_roce() {
         // deterministically exercises out-of-order wave observation even on contended CI runners.
         const int ooo_order[4][4] = {{3,1,0,2}, {2,0,3,1}, {1,3,2,0}, {3,0,2,1}};
 
-        // Sweep Low-M (1, 6, 8) & High-M (12, 24, 48, 64) with in-order cut-through + OOO waves!
+        // Sweep Low-M (1, 6, 8) & High-M (12..192) with in-order cut-through + OOO waves!
         for (int M : {1, 6, 8}) {
             run_low_m_step(M, 159000ull + static_cast<uint64_t>(M), in_order, M == 6);
             run_low_m_step(M, 159100ull + static_cast<uint64_t>(M), ooo_order, M == 6);
         }
-        for (int M : {12, 24, 48, 64}) {
+        for (int M : {12, 24, 48, 64, 96, 128, 160, static_cast<int>(kRingWormholeHighMMaxM)}) {
             run_high_m_step(M, 159200ull + static_cast<uint64_t>(M), in_order, M == 24);
             run_high_m_step(M, 159300ull + static_cast<uint64_t>(M), ooo_order, false);
         }
@@ -4301,7 +4303,7 @@ void test_pass15q_unified_wormhole_4wave_roce() {
         if (do_interleaved_stress) {
             // 220 interleaved ops mixing Wormhole Low-M, Wormhole High-M, ALLREDUCE_F32_1HOP, ALLGATHER_BYTES_1HOP
             const int low_ms[3]  = {1, 6, 8};
-            const int high_ms[4] = {12, 24, 48, 64};
+            const int high_ms[4] = {12, 24, 64, 192};
             for (int step = 0; step < 220; ++step) {
                 const uint64_t seed = 160000ull + static_cast<uint64_t>(step);
                 const int mode = step & 3;
@@ -4873,7 +4875,7 @@ void test_glp_ag_canonicalization_across_rsag_threshold() {
     }
     for (int h = 0; h < H; ++h) dir[h] = static_cast<float>(dir[h] / std::sqrt(nrm));
 
-    // Engine default (06_cluster_mesh: decode_rsag_min_bytes_ = 65536 B) and struct default.
+    // Engine default (decode_rsag_min_bytes(4) = 65536 B) and struct default.
     const RingDispatchConfig rcfg_engine{true, true, 4, 512u * 5120u, 65536u / sizeof(float), true, true};
     const RingDispatchConfig rcfg_struct{true, true, 4, 512u * 5120u, 8u * 5120u + 1u, true, true};
     for (int M : {1, 2, 3, 4, 5, 7, 8, 9, 16, 33}) {
@@ -5077,6 +5079,50 @@ static void test_row_rounded_idx_a2a_pipeline_and_pairwise_sync() {
     std::printf("[PASS] Hole C row-rounded idx_topk/idx_q A2A pipeline gate + Direct-MR proxy pairwise boundary (512 KiB & 8 MiB)\n");
 }
 
+static void test_first_fault_code_preserved() {
+    uint32_t fault = 0u;
+    CHECK(ring_host_latch_fault_release_u32(&fault, kRingStatusInvalidBounds) == 0u,
+          "first latch must return 0");
+    CHECK(ring_host_load_acquire_u32(&fault) == kRingStatusInvalidBounds,
+          "first latch must store kRingStatusInvalidBounds (2)");
+    // Second fault (5) must NOT bitwise-OR with 2 into invalid code 7!
+    CHECK(ring_host_latch_fault_release_u32(&fault, kRingStatusTimeout) == kRingStatusInvalidBounds,
+          "second latch must return prior fault code");
+    CHECK(ring_host_load_acquire_u32(&fault) == kRingStatusInvalidBounds,
+          "second latch must preserve first fault code (2, not 7)");
+
+    fault = 0u;
+    CHECK(ring_host_latch_fault_release_u32(&fault, kRingStatusShutdown) == 0u,
+          "shutdown latch returns 0");
+    CHECK(ring_host_latch_fault_release_u32(&fault, kRingStatusTransportFailed) == kRingStatusShutdown,
+          "transport fault after shutdown returns shutdown (4)");
+    CHECK(ring_host_load_acquire_u32(&fault) == kRingStatusShutdown,
+          "shutdown (4) + transport (3) must preserve 4, not produce 7");
+
+    // Multi-threaded race across all codes 1..5 must always keep exactly one valid code.
+    for (int trial = 0; trial < 200; ++trial) {
+        uint32_t shared_fault = 0u;
+        const uint32_t codes[5] = {
+            kRingStatusInvalidOp,
+            kRingStatusInvalidBounds,
+            kRingStatusTransportFailed,
+            kRingStatusShutdown,
+            kRingStatusTimeout,
+        };
+        std::vector<std::thread> ths;
+        for (int i = 0; i < 5; ++i) {
+            ths.emplace_back([&, i]() {
+                (void)ring_host_latch_fault_release_u32(&shared_fault, codes[(i + trial) % 5]);
+            });
+        }
+        for (auto& th : ths) th.join();
+        const uint32_t final_code = ring_host_load_acquire_u32(&shared_fault);
+        CHECK(final_code >= kRingStatusInvalidOp && final_code <= kRingStatusTimeout,
+              "concurrent fault latch produced invalid code=%u", final_code);
+    }
+    std::printf("[PASS] test_first_fault_code_preserved (#21 atomic CAS keeps first fault code)\n");
+}
+
 int main() {
     std::printf("=== ds41-fast Pass 6-Ring: GPU-Polled 1-Hop Direct-4 RoCE Ring Host Tests ===\n");
     test_allocator_and_layout();
@@ -5101,6 +5147,7 @@ int main() {
     test_rsag_helper_spin_ms_control();
     test_glp_ag_canonicalization_across_rsag_threshold();
     test_row_rounded_idx_a2a_pipeline_and_pairwise_sync();
+    test_first_fault_code_preserved();
     flush_tl_checks();
     std::printf("ALL GPU DIRECT-4 RING HOST TESTS PASSED (%llu checks, 0 failures, 0 BIT DIFFERENCES)!\n",
                 static_cast<unsigned long long>(g_checks.load(std::memory_order_relaxed)));

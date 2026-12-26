@@ -236,24 +236,7 @@ __global__ void rt_logits_fault_or_slot_kernel(
     }
 }
 
-__global__ void rt_lm_head_reduce4_argmax_kernel(
-    const DistributedArgmaxCandidate* __restrict__ gathered_4xM,
-    DistributedArgmaxCandidate* __restrict__ out_cands,
-    int M
-) {
-    const int m = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (m >= M) return;
-    DistributedArgmaxCandidate best = gathered_4xM[m];
-    #pragma unroll
-    for (int r = 1; r < 4; ++r) {
-        const DistributedArgmaxCandidate cand = gathered_4xM[static_cast<size_t>(r) * M + m];
-        if (cand.score > best.score || (cand.score == best.score && cand.token_id < best.token_id)) {
-            best = cand;
-        }
-    }
-    best.pad = 0;
-    out_cands[m] = best;
-}
+#include "16a_argmax_merge.cuh"
 
 // Pass 16J Target 1: Publish step-j DSpark draft tokens directly to mapped host mailbox
 // inside the captured DSpark CUDA Graph so Grace-CPU Engram L1 io_uring prefetch overlaps
@@ -363,8 +346,8 @@ __global__ void rt_cert_int8_build_kernel(
     const bool row_nonfinite = (sm_nf[0] != 0u);
     const float amax = sm_max[0];
     const float sc = (!row_nonfinite && amax > 0.0f) ? (amax / 127.0f) : 0.0f;
-    const float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-    const double w_norm = sqrt(sm_sum[0]);
+    const float inv_sc = ds41::dspark_g16::int8_inv_scale(sc);
+    const double w_norm = (tid == 0) ? sqrt(sm_sum[0]) : 0.0;
 
     int8_t* dst = w_int8 + static_cast<size_t>(v) * K;
     double local_res2 = 0.0;
@@ -373,8 +356,7 @@ __global__ void rt_cert_int8_build_kernel(
         if (row_nonfinite || !isfinite(val)) {
             dst[k] = 0;
         } else {
-            float qf = fminf(127.0f, fmaxf(-127.0f, val * inv_sc));
-            int qi = __float2int_rn(qf);
+            const int qi = ds41::dspark_g16::int8_weight(val, inv_sc);
             dst[k] = static_cast<int8_t>(qi);
             float deq = static_cast<float>(qi) * sc;
             double diff = static_cast<double>(val) - static_cast<double>(deq);
@@ -1431,6 +1413,22 @@ inline cudaError_t launch_rt_cert_int8_lmhead_pass1(
         }
     }
     return cudaPeekAtLastError();
+}
+
+// The weight plane pass 1 (default arguments) streams for M <= 16 rows, and its bytes per vocabulary
+// row. Same choice as in `launch_rt_cert_int8_lmhead_pass1`; for L2 hints.
+inline const void* rt_cert_int8_pass1_plane(const CertInt8HeadView& ch, int M, int V_local, int K, size_t& row_bytes) {
+    const bool k64 = (K & 63) == 0;
+    ds41::cert_p17c::cuda::DecoupledHi4Plane hi4{};
+    row_bytes = static_cast<size_t>(K) / 2u;
+    if (ch.split_nibble && k64) return ch.hi4_plane();
+    if (!ch.split_nibble && env_cert_p17c_enabled() && k64 && env_cert_hi4_low_m() &&
+        M >= 1 && M <= env_cert_hi4_low_m_max_m() &&
+        ds41::cert_p17c::cuda::lookup_decoupled_hi4_plane(ch.w_int8, V_local, K, hi4)) {
+        return hi4.hi4_plane;
+    }
+    row_bytes = static_cast<size_t>(K);
+    return ch.w_int8;
 }
 
 inline cudaError_t launch_rt_cert_int8_lmhead_rescore(

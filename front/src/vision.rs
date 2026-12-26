@@ -6,8 +6,10 @@
 
 use crate::ffi;
 use crate::vision_cache::{FeatureBuf, FeatureCache, Grid, Lookup, SourceId, FEATURE_DIM};
+use std::collections::VecDeque;
 use std::os::raw::{c_int, c_uchar};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 pub const VISION_PATCH_SIZE: u32 = 14;
@@ -18,8 +20,8 @@ pub const VISION_MAX_VIT_DIM: u32 = VISION_MAX_IMAGE_TOKENS * VISION_DOWNSAMPLE_
 pub const VISION_MAX_PATCHES: u64 = 16_384;
 pub const VISION_MIN_PIXELS: u32 = 295_936; // 544 * 544
 
-pub const MAX_IMAGES_PER_REQUEST: usize = 16;
-pub const MAX_VISION_TOKENS_PER_REQUEST: u32 = 4096;
+pub const MAX_IMAGES_PER_REQUEST: usize = 32;
+pub const MAX_VISION_TOKENS_PER_REQUEST: u32 = 16_384;
 pub const MAX_CONCURRENT_IMAGE_DECODES: usize = 2;
 pub const MAX_OUTSTANDING_VISION_HOST_BYTES: usize = 256 * 1024 * 1024; // 256 MiB aggregate cap
 pub const MAX_BASE64_BYTES: usize = 24 * 1024 * 1024; // 24 MiB base64 (~18 MiB raw)
@@ -72,6 +74,15 @@ pub enum SubmitResolveError {
     Engine(i32),
     TimedOut,
     Disconnected,
+}
+
+impl SubmitResolveError {
+    pub fn rc(self) -> i32 {
+        match self {
+            Self::Engine(rc) => rc,
+            Self::TimedOut | Self::Disconnected => ffi::DS41_ERR_CANCELLED,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -255,6 +266,10 @@ pub struct PreparedImage {
     /// Source bytes of an image seen before whose features are not cached: decoded only if the
     /// engine asks for it (it may lie inside the reused prefix).
     raw: Vec<u8>,
+    /// Submit without the patches: the engine must not run the ViT inside the call (`submit_resolving_with`).
+    withhold_patches: bool,
+    /// `features` come from an encoder job of this request, not from the cache.
+    encoded: bool,
     /// DS41_IMAGE_* from the last submit.
     pub result: u32,
     _host_reservation: VisionHostReservation,
@@ -284,8 +299,25 @@ impl PreparedImage {
             features,
             features_out: None,
             raw,
+            withhold_patches: false,
+            encoded: false,
             result: 0,
             _host_reservation: VisionHostReservation::try_reserve(0)?,
+        })
+    }
+
+    /// Hands the patches over to an encoder job.
+    fn take_encode_input(&mut self) -> Result<EncodeInput, SubmitResolveError> {
+        let rows = FeatureBuf::zeroed(self.span_tokens as usize * FEATURE_DIM)
+            .ok_or(SubmitResolveError::Engine(ffi::DS41_ERR_OOM_FLOOR))?;
+        let none = VisionHostReservation::try_reserve(0).map_err(|_| SubmitResolveError::Engine(ffi::DS41_ERR_OOM_FLOOR))?;
+        Ok(EncodeInput {
+            patches_f32: std::mem::take(&mut self.patches_f32),
+            n_vit_h: self.n_vit_h,
+            n_vit_w: self.n_vit_w,
+            source_id: self.source_id,
+            rows,
+            _host_reservation: std::mem::replace(&mut self._host_reservation, none),
         })
     }
 
@@ -338,7 +370,11 @@ impl PreparedImage {
 
     pub fn ffi_ref(&mut self, verify: bool) -> ffi::Ds41ImageRef {
         ffi::Ds41ImageRef {
-            patches_f32: if self.patches_f32.is_empty() { std::ptr::null() } else { self.patches_f32.as_ptr() },
+            patches_f32: if self.patches_f32.is_empty() || self.withhold_patches {
+                std::ptr::null()
+            } else {
+                self.patches_f32.as_ptr()
+            },
             features_bf16: self.features.as_ref().map_or(std::ptr::null(), |f| f.as_ptr()),
             features_out: self.features_out.as_mut().map_or(std::ptr::null_mut(), FeatureBuf::as_mut_ptr),
             source_id: self.source_id,
@@ -380,31 +416,174 @@ pub fn resolve_image(raw: Vec<u8>, cache: &FeatureCache) -> Result<PreparedImage
     }
 }
 
-/// Submit a prompt with images. `submit` runs one attempt and returns (rc, payload, prompt,
-/// images). If the engine needs pixels of a deferred image (DS41_ERR_IMAGE_DATA: it is not
-/// inside the reused prefix), decode it here, on the HTTP thread, and submit again.
+/// Patches for one encoder job (DS41_VISION_ASYNC=1) and the buffer for its rows.
+pub struct EncodeInput {
+    patches_f32: Vec<f32>,
+    n_vit_h: u32,
+    n_vit_w: u32,
+    source_id: SourceId,
+    rows: FeatureBuf,
+    _host_reservation: VisionHostReservation,
+}
+
+/// Runs one encoder job and returns its complete rows.
+pub type EncodeFn<'a> = dyn FnMut(EncodeInput) -> Result<FeatureBuf, SubmitResolveError> + 'a;
+
+/// An encoder job on its way through the engine driver.
+pub struct EncodeRequest {
+    pub input: EncodeInput,
+    pub deadline: Option<std::time::Instant>,
+    /// Set by the waiting thread when it gives up.
+    pub cancelled: Arc<AtomicBool>,
+    pub reply: SyncSender<Result<FeatureBuf, SubmitResolveError>>,
+}
+
+/// Encoder jobs of the engine driver thread, the only caller of the engine. While it is not empty the
+/// driver keeps stepping: the engine runs one slice per step.
+#[derive(Default)]
+pub struct EncodeQueue {
+    waiting: VecDeque<EncodeRequest>,
+    running: Vec<(u64, EncodeRequest)>,
+}
+
+impl EncodeQueue {
+    pub fn is_empty(&self) -> bool {
+        self.waiting.is_empty() && self.running.is_empty()
+    }
+
+    pub fn push(&mut self, req: EncodeRequest) {
+        self.waiting.push_back(req);
+    }
+
+    /// Give up cancelled jobs, answer finished ones and start waiting ones. Call it before every step.
+    pub fn service(&mut self, engine: &ffi::LoadedEngine) {
+        let now = std::time::Instant::now();
+        for (job, mut req) in std::mem::take(&mut self.running) {
+            let done = if req.cancelled.load(Ordering::Acquire) {
+                Err(SubmitResolveError::Engine(ffi::DS41_ERR_CANCELLED))
+            } else if req.deadline.is_some_and(|d| now >= d) {
+                Err(SubmitResolveError::TimedOut)
+            } else {
+                match engine.vision_poll(job, req.input.rows.as_mut_slice()) {
+                    Ok(st) if st.state == ffi::DS41_VISION_JOB_DONE => Ok(()),
+                    Ok(st) if st.state == ffi::DS41_VISION_JOB_FAILED => {
+                        if st.error == ffi::DS41_ERR_ADMISSION {
+                            Err(SubmitResolveError::TimedOut)
+                        } else {
+                            let rc = if st.error == ffi::DS41_OK { ffi::DS41_ERR_INTERNAL } else { st.error };
+                            Err(SubmitResolveError::Engine(rc))
+                        }
+                    }
+                    Ok(_) => {
+                        self.running.push((job, req));
+                        continue;
+                    }
+                    Err(rc) => Err(SubmitResolveError::Engine(rc)),
+                }
+            };
+            let _ = engine.vision_cancel(job); // the engine frees a job only when its owner lets go
+            let _ = req.reply.send(done.map(|()| req.input.rows));
+        }
+        while let Some(req) = self.waiting.pop_front() {
+            if req.cancelled.load(Ordering::Acquire) {
+                continue;
+            }
+            let now = std::time::Instant::now();
+            if req.deadline.is_some_and(|d| now >= d) {
+                let _ = req.reply.send(Err(SubmitResolveError::TimedOut));
+                continue;
+            }
+            let input = &req.input;
+            // The waiting thread gives up at the same deadline; this one also stops a job nobody waits for.
+            let deadline_ms = req.deadline.map_or(0, |d| {
+                let rem = d.saturating_duration_since(now);
+                (rem.as_nanos().saturating_add(999_999) / 1_000_000).clamp(1, u32::MAX as u128) as u32
+            });
+            let started = engine.vision_begin(
+                &input.patches_f32,
+                input.source_id,
+                input.n_vit_h,
+                input.n_vit_w,
+                deadline_ms,
+            );
+            match started {
+                Ok(job) => {
+                    let mut req = req;
+                    req.input.patches_f32 = Vec::new(); // the engine has its own copy
+                    self.running.push((job, req));
+                }
+                // The engine is full: keep the order and try again after the next step.
+                Err(ffi::DS41_ERR_ADMISSION) if !self.running.is_empty() => {
+                    self.waiting.push_front(req);
+                    break;
+                }
+                Err(rc) => {
+                    let _ = req.reply.send(Err(SubmitResolveError::Engine(rc)));
+                }
+            }
+        }
+    }
+
+    /// Answer everyone with `rc` without calling the engine (it has failed, or abort_all follows).
+    pub fn fail_all(&mut self, rc: i32) {
+        for req in self.waiting.drain(..).chain(self.running.drain(..).map(|(_, r)| r)) {
+            let _ = req.reply.send(Err(SubmitResolveError::Engine(rc)));
+        }
+    }
+
+    /// Shutdown: also end the jobs in the engine.
+    pub fn shut_down(&mut self, engine: &ffi::LoadedEngine, rc: i32) {
+        for (job, _) in &self.running {
+            let _ = engine.vision_cancel(*job);
+        }
+        self.fail_all(rc);
+    }
+}
+
+/// `submit_resolving_with` without deadline or encoder jobs.
+#[cfg(test)]
 pub fn submit_resolving<T>(
     cache: &FeatureCache,
     prompt: Vec<i32>,
     images: Vec<PreparedImage>,
     submit: impl FnMut(Vec<i32>, Vec<PreparedImage>) -> (i32, T, Vec<i32>, Vec<PreparedImage>),
 ) -> Result<T, i32> {
-    submit_resolving_until(cache, prompt, images, None, &|| false, submit).map_err(|e| match e {
-        SubmitResolveError::Engine(rc) => rc,
-        SubmitResolveError::TimedOut | SubmitResolveError::Disconnected => ffi::DS41_ERR_CANCELLED,
-    })
+    submit_resolving_until(cache, prompt, images, None, &|| false, submit).map_err(SubmitResolveError::rc)
 }
 
+#[cfg(test)]
 pub fn submit_resolving_until<T>(
+    cache: &FeatureCache,
+    prompt: Vec<i32>,
+    images: Vec<PreparedImage>,
+    deadline: Option<std::time::Instant>,
+    disconnected: &dyn Fn() -> bool,
+    submit: impl FnMut(Vec<i32>, Vec<PreparedImage>) -> (i32, T, Vec<i32>, Vec<PreparedImage>),
+) -> Result<T, SubmitResolveError> {
+    submit_resolving_with(cache, prompt, images, deadline, disconnected, None, submit)
+}
+
+/// Submit a prompt with images. `submit` runs one attempt and returns (rc, payload, prompt,
+/// images). If the engine needs pixels of a deferred image (DS41_ERR_IMAGE_DATA: it is not
+/// inside the reused prefix), decode it here, on the HTTP thread, and submit again.
+///
+/// With `encode` (DS41_VISION_ASYNC=1) no submit carries patches to encode: the images the engine asks
+/// for go through `encode` first, one after the other, and are submitted as features.
+pub fn submit_resolving_with<T>(
     cache: &FeatureCache,
     mut prompt: Vec<i32>,
     mut images: Vec<PreparedImage>,
     deadline: Option<std::time::Instant>,
     disconnected: &dyn Fn() -> bool,
+    mut encode: Option<&mut EncodeFn>,
     mut submit: impl FnMut(Vec<i32>, Vec<PreparedImage>) -> (i32, T, Vec<i32>, Vec<PreparedImage>),
 ) -> Result<T, SubmitResolveError> {
     for attempt in 0..3 {
         for img in &mut images {
+            img.withhold_patches = encode.is_some() && img.features.is_none();
+            if img.withhold_patches {
+                continue;
+            }
             if !img.patches_f32.is_empty() && img.features.is_none() && img.features_out.is_none() {
                 img.features_out = cache.output_buffer(img.span_tokens);
             }
@@ -418,6 +597,7 @@ pub fn submit_resolving_until<T>(
                 let c = &cache.counters;
                 let (counter, features) = match img.result {
                     ffi::DS41_IMAGE_SKIPPED => (&c.skipped, None),
+                    ffi::DS41_IMAGE_CACHED if img.encoded => (&c.encoded, None),
                     ffi::DS41_IMAGE_CACHED => (&c.cached, None),
                     ffi::DS41_IMAGE_ENCODED => (&c.encoded, img.features_out),
                     _ => continue,
@@ -432,7 +612,9 @@ pub fn submit_resolving_until<T>(
         }
         // First ask: decode what is needed. A second ask means the reusable prefix shrank in
         // between (the donor was evicted): decode everything.
-        for img in images.iter_mut().filter(|i| !i.has_pixels() && (attempt > 0 || i.result == ffi::DS41_IMAGE_NEEDED)) {
+        for img in images.iter_mut().filter(|i| {
+            (!i.has_pixels() || i.withhold_patches) && (attempt > 0 || i.result == ffi::DS41_IMAGE_NEEDED)
+        }) {
             if disconnected() {
                 return Err(SubmitResolveError::Disconnected);
             }
@@ -441,8 +623,17 @@ pub fn submit_resolving_until<T>(
                     return Err(SubmitResolveError::TimedOut);
                 }
             }
-            cache.counters.late_decodes.fetch_add(1, Ordering::Relaxed);
-            img.materialize_until(deadline, disconnected)?;
+            if img.patches_f32.is_empty() {
+                cache.counters.late_decodes.fetch_add(1, Ordering::Relaxed);
+                img.materialize_until(deadline, disconnected)?;
+            }
+            if let Some(encode) = encode.as_deref_mut() {
+                let rows = Arc::new(encode(img.take_encode_input()?)?);
+                // Complete rows only: a failed or cancelled job never gets here.
+                cache.admit_shared(img.source_id, img.grid(), Some(Arc::clone(&rows)));
+                img.features = Some(rows);
+                img.encoded = true;
+            }
         }
     }
     Err(SubmitResolveError::Engine(ffi::DS41_ERR_INTERNAL))
@@ -971,6 +1162,8 @@ fn prepare_image_from_bytes_until(
         features: None,
         features_out: None,
         raw: Vec::new(),
+        withhold_patches: false,
+        encoded: false,
         result: 0,
         _host_reservation: host_reservation,
     })
@@ -1001,6 +1194,8 @@ fn prepare_image_from_bytes_with_permit(raw: &[u8], decode_permit: DecodePermit)
         features: None,
         features_out: None,
         raw: Vec::new(),
+        withhold_patches: false,
+        encoded: false,
         result: 0,
         _host_reservation: host_reservation,
     })
@@ -1125,6 +1320,8 @@ mod tests {
             features: None,
             features_out: None,
             raw: vec![0u8; 16], // intentionally invalid image bytes: must NOT be decoded once expired/disconnected!
+            withhold_patches: false,
+            encoded: false,
             result: ffi::DS41_IMAGE_NEEDED,
             _host_reservation: VisionHostReservation::try_reserve(0).unwrap(),
         };
@@ -1154,5 +1351,138 @@ mod tests {
             },
         );
         assert_eq!(res_disc, Err(SubmitResolveError::Disconnected));
+    }
+
+    fn png_crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                crc = if (crc & 1) != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            }
+        }
+        !crc
+    }
+
+    fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        let crc_start = out.len();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        let crc = png_crc32(&out[crc_start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+
+    fn zlib_adler32(data: &[u8]) -> u32 {
+        let (mut s1, mut s2) = (1u32, 0u32);
+        for &b in data {
+            s1 = (s1 + b as u32) % 65521;
+            s2 = (s2 + s1) % 65521;
+        }
+        (s2 << 16) | s1
+    }
+
+    #[test]
+    fn rattle_stb_jpeg_256_huff_png_palette_and_fixed_blocks() {
+        // #31: Crafted JPEG with 256-symbol Huffman table (255 8-bit codes + 1 9-bit code)
+        // previously triggered fast-table sentinel 255 collision and aborted the server!
+        let mut jpg = Vec::new();
+        jpg.extend_from_slice(&[0xFF, 0xD8]); // SOI
+        // DQT (table 0, all 1s)
+        jpg.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
+        jpg.extend_from_slice(&[1u8; 64]);
+        // SOF0: 8x8 grayscale (1 component)
+        jpg.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
+        ]);
+        // DHT DC table 0: 1 code of length 1 -> symbol 0
+        jpg.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x00]);
+        let mut dc_counts = [0u8; 16];
+        dc_counts[0] = 1;
+        jpg.extend_from_slice(&dc_counts);
+        jpg.push(0x00);
+        // DHT AC table 0: 255 codes of length 8 + 1 code of length 9 = 256 codes (all <= 9 bits!)
+        let ac_len: u16 = 2 + 1 + 16 + 256;
+        jpg.extend_from_slice(&[0xFF, 0xC4]);
+        jpg.extend_from_slice(&ac_len.to_be_bytes());
+        jpg.push(0x10); // AC class 1, table 0
+        let mut ac_counts = [0u8; 16];
+        ac_counts[7] = 255; // 8-bit codes: 0x00..0xFE
+        ac_counts[8] = 1;   // 9-bit code: 0b111111110 (index 255 -> collides with fast sentinel 255!)
+        jpg.extend_from_slice(&ac_counts);
+        for v in 0u8..=255u8 {
+            jpg.push(v);
+        }
+        // SOS: 1 component, DC=0, AC=0
+        jpg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
+        // Entropy bytes: DC=0 (bit '0') then AC symbol 255 (bits '111111110' with FF00 byte stuffing)
+        jpg.extend_from_slice(&[0x7F, 0x80, 0x00, 0x00]);
+        jpg.extend_from_slice(&[0xFF, 0xD9]); // EOI
+        assert!(
+            decode_png_or_jpeg_rgb(&jpg).is_err(),
+            "#31 crafted 256-code <=9-bit JPEG must fail cleanly without aborting"
+        );
+
+        // #32: Indexed-color 2x1 PNG with 1-entry PLTE (red) and pixel 1 = out-of-range index 42.
+        // Must decode deterministically as (0,0,0), never uninitialized stack bytes.
+        let mut png_pal = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        // IHDR: 2x1, 8-bit, color_type=3 (indexed)
+        push_png_chunk(&mut png_pal, b"IHDR", &[0, 0, 0, 2, 0, 0, 0, 1, 8, 3, 0, 0, 0]);
+        // PLTE: 1 color = (255, 0, 0)
+        push_png_chunk(&mut png_pal, b"PLTE", &[255, 0, 0]);
+        // Raw scanline: filter=0, idx0=0, idx1=42 (out of PLTE range!)
+        let raw_pal = [0u8, 0u8, 42u8];
+        let mut z_pal = vec![0x78, 0x01, 0x01, 3, 0, !3u8, 0xFF];
+        z_pal.extend_from_slice(&raw_pal);
+        z_pal.extend_from_slice(&zlib_adler32(&raw_pal).to_be_bytes());
+        push_png_chunk(&mut png_pal, b"IDAT", &z_pal);
+        push_png_chunk(&mut png_pal, b"IEND", &[]);
+        for _ in 0..8 {
+            let (w, h, rgb) = decode_png_or_jpeg_rgb(&png_pal).expect("paletted PNG decode");
+            assert_eq!((w, h), (2, 1));
+            assert_eq!(rgb, vec![255, 0, 0, 0, 0, 0], "#32 out-of-range palette index must be deterministic zero");
+        }
+
+        // #33: Valid 1x1 RGB PNG whose zlib stream starts with 50,000 empty fixed-Huffman blocks.
+        // With cached fixed tables this completes in milliseconds instead of seconds.
+        let raw_1x1 = [0u8, 12u8, 34u8, 56u8];
+        let mut z_many = Vec::with_capacity(70_000);
+        z_many.extend_from_slice(&[0x78, 0x01]);
+        // Bitwriter LSB-first: empty fixed block = bfinal=0 (1b), btype=01 (2b), EOB=256 (7b of 0) => 10 bits = 0b0000000_01_0 = 0x002.
+        let mut bitbuf: u64 = 0;
+        let mut bitcnt: u32 = 0;
+        for _ in 0..50_000 {
+            bitbuf |= 0b010u64 << bitcnt;
+            bitcnt += 10;
+            while bitcnt >= 8 {
+                z_many.push((bitbuf & 0xFF) as u8);
+                bitbuf >>= 8;
+                bitcnt -= 8;
+            }
+        }
+        // Final uncompressed block: bfinal=1, btype=00 (3 bits), then align to byte boundary
+        bitbuf |= 0b001u64 << bitcnt;
+        bitcnt += 3;
+        while bitcnt > 0 {
+            z_many.push((bitbuf & 0xFF) as u8);
+            bitbuf >>= 8;
+            bitcnt = bitcnt.saturating_sub(8);
+        }
+        z_many.extend_from_slice(&[4, 0, !4u8, 0xFF]);
+        z_many.extend_from_slice(&raw_1x1);
+        z_many.extend_from_slice(&zlib_adler32(&raw_1x1).to_be_bytes());
+        let mut png_many = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        push_png_chunk(&mut png_many, b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]);
+        push_png_chunk(&mut png_many, b"IDAT", &z_many);
+        push_png_chunk(&mut png_many, b"IEND", &[]);
+        let t0 = Instant::now();
+        let (w, h, rgb) = decode_png_or_jpeg_rgb(&png_many).expect("50k fixed-block PNG decode");
+        let elapsed = t0.elapsed();
+        assert_eq!((w, h), (1, 1));
+        assert_eq!(rgb, vec![12, 34, 56]);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "#33 50k empty fixed-Huffman blocks took {elapsed:?} (fixed table not reused)"
+        );
     }
 }

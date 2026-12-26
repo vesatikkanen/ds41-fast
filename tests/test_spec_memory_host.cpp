@@ -793,6 +793,15 @@ void test4_engram_cache_autosizer() {
         CHECK(r_clamp.cache_mib == 2048u);
         CHECK(r_clamp.post_alloc_free_mib == 8192u);
 
+        // cluster3.conf.example: 8,388,608 KV tokens (7 GiB of address space, so the full 4 GiB growth reserve),
+        // a 4 GiB safety floor and at least 3 GiB free. The 2 GiB cache keeps its size from 10 GiB available on.
+        // 10,899 MiB is the lowest seen on three nodes.
+        for (size_t avail : {10899u, 10240u, 10239u}) {
+            const auto r_tp3 = ds41::engram_pw::parse_engram_cache_mib_spec("2048", avail, true, 4096u, 4096u, 3072u);
+            CHECK(r_tp3.clamped_by_hard_floor == (avail < 10240u));
+            CHECK(r_tp3.cache_mib == std::min<size_t>(2048u, avail - 8192u));
+        }
+
         const auto r_zero = ds41::engram_pw::parse_engram_cache_mib_spec("0", 32768u, true, 0u);
         CHECK(!r_zero.used_auto_mode);
         CHECK(r_zero.cache_mib == 0u);
@@ -880,6 +889,16 @@ void test4_engram_cache_autosizer() {
         CHECK(r_live_lo.post_alloc_free_mib >= ds41::engram_pw::kPostRuntimeSafetyFloorMiB);
         CHECK(r_live_hi.cache_mib == 5440u);
         CHECK(r_live_hi.post_alloc_free_mib >= ds41::engram_pw::kPostRuntimeSafetyFloorMiB);
+
+        // One and two ranks fill the RAM with experts. With the floor of the larger worlds their cache was 0 MiB.
+        for (int world = 1; world <= 4; ++world) {
+            const size_t floor = ds41::engram_pw::default_post_runtime_floor_mib(world);
+            CHECK(floor == (world <= 2 ? 3072u : 9216u));
+            CHECK(ds41::engram_pw::parse_engram_safety_floor_mib_spec(nullptr, floor) == floor);
+            CHECK(ds41::engram_pw::parse_engram_safety_floor_mib_spec("4096", floor) == 4096u);
+            const auto r = ds41::engram_pw::parse_engram_cache_mib_spec("384", 5632u, true, 1700u, floor, 3072u);
+            CHECK(r.cache_mib == (world <= 2 ? 384u : 0u));
+        }
     }
 
     std::printf("  -> Test 4 PASSED.\n");

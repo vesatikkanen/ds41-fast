@@ -1230,7 +1230,7 @@ __global__ void p17c_cert_split_nibble_build_from_bf16_kernel(
     const float amax = sm_max[0];
     const float sc = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
     const float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-    const double w_norm = sqrt(sm_sum0[0]);
+    const double w_norm = (tid == 0) ? sqrt(sm_sum0[0]) : 0.0;
 
     const int K2 = K >> 1;
     uint8_t* dst_hi4 = w_planes + static_cast<size_t>(v) * K2;
@@ -1645,25 +1645,6 @@ __global__ void p17c_cert_split_lo4_refine_m16_kernel(
             }
         }
     }
-}
-
-// ============================================================================
-// Split-Nibble Full-INT8 Reconstructor for `M > 16` / DSpark (`w = 8*(2*hi4-15)+(lo4-8)`)
-//   Ensures `M > 16` Certified Head also works seamlessly when `split_nibble=true`!
-// ============================================================================
-__global__ void p17c_cert_split_reconstruct_row_int8_kernel(
-    const uint8_t* __restrict__ hi4_plane, // [V_local, K/2]
-    const uint8_t* __restrict__ lo4_plane, // [V_local, K/2]
-    int8_t* __restrict__ out_w_int8,       // [V_local, K]
-    int V_local, int K
-) {
-    const size_t total_pairs = static_cast<size_t>(V_local) * static_cast<size_t>(K >> 1);
-    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= total_pairs) return;
-    const uint8_t hb = hi4_plane[idx];
-    const uint8_t lb = lo4_plane[idx];
-    out_w_int8[2 * idx]     = split_nibble_decode_i8(hb & 0x0Fu, lb & 0x0Fu);
-    out_w_int8[2 * idx + 1] = split_nibble_decode_i8(hb >> 4,    lb >> 4);
 }
 
 // Reconstruct `Y[M, V_local] = X @ W_int8^T * row_scale` directly from `[hi4 | lo4]` planes

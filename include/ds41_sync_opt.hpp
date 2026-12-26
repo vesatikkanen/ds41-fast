@@ -88,6 +88,13 @@ inline constexpr bool should_overlap_auto_seed(
     return true;
 }
 
+// A vote of all ranks normally drains the ring first: it waits for the GPU stream and for every send. With
+// `work_queued` that would also wait for the next draft or the DSpark seed, so the vote only probes the health of the
+// ring. This needs host links that share no queue pair with the ring: SparkNet's host context, or Direct-MR.
+inline constexpr bool vote_drains_ring(bool work_queued, bool sparknet_active, bool direct_mr_active) noexcept {
+    return !(work_queued && (sparknet_active || direct_mr_active));
+}
+
 // ----------------------------------------------------------------------------
 // A7: Dedicated s_ckpt_ async checkpoint pinned staging layout & FSM
 // ----------------------------------------------------------------------------
@@ -238,6 +245,12 @@ inline constexpr int batch_prefix_sample_chunk_size(
     return (remaining < cap) ? remaining : cap;
 }
 
+// One hit has nothing to share a command or a sync with and stays on the one-slot path. A grammar
+// mask covers one slot, so any masked hit keeps the whole step there.
+inline constexpr bool use_batch_prefix_sample(bool enabled, int exact_hits, bool any_grammar) noexcept {
+    return enabled && exact_hits >= 2 && !any_grammar;
+}
+
 // Per-row wire payload bytes in CMD_SAMPLE_FROM_HIDDEN_BATCH:
 //   int32_t slot_id (4 B) + int32_t position (4 B) + WireSampleParams (24 B) = 32 B/row.
 inline constexpr size_t kBatchPrefixSampleWireRowBytes = 32u;
@@ -270,6 +283,22 @@ inline uint64_t fold_async_ckpt_startup_agreement(
 ) noexcept {
     if (!enabled) return binary_digest_u64;
     constexpr uint8_t kTag[4] = {'A', 'C', 'K', '1'};
+    uint64_t h = binary_digest_u64;
+    for (uint8_t b : kTag) {
+        h ^= static_cast<uint64_t>(b);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+// Fold A6 into StartupAgreement::binary_digest_u64 ONLY when enabled, so that a cluster in which only
+// some ranks overlap the seeding stops at startup. Off adds nothing to the startup digest.
+inline uint64_t fold_overlap_autoseed_startup_agreement(
+    uint64_t binary_digest_u64,
+    bool enabled
+) noexcept {
+    if (!enabled) return binary_digest_u64;
+    constexpr uint8_t kTag[4] = {'A', 'S', 'D', '1'};
     uint64_t h = binary_digest_u64;
     for (uint8_t b : kTag) {
         h ^= static_cast<uint64_t>(b);

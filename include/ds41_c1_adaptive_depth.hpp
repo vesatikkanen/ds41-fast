@@ -6,7 +6,8 @@
 //
 // Promoted defaults (v0.11.0) with explicit =0 rollback overrides:
 //   DS41_C1_ADAPT_DEPTH=1     (enable two-stage C=1 adaptive K=5..8 controller; default 1)
-//   DS41_C1_ADAPT_MAX_K=7     (max width in [5..8]; default 7; K=8 is opt-in linear-only & bypasses 8-row GPU pipeline)
+//   DS41_C1_ADAPT_MAX_K=8     (max width in [5..8]; default 8; K=8 is linear-only & bypasses 8-row GPU pipeline)
+//   DS41_C1_K8_UNLOCK_TP3=1   (three ranks only: K=8 without the 5% lead below, see ds41_tp3_cost_scale.hpp)
 //   DS41_C1_PLD=1             (enable allocation-free indexed PLD with neural bypass; default 1)
 //   DS41_C1_PLD_STOCHASTIC=1  (enable Shared-Gumbel T>0 PLD for top_p==1.0 && top_k==0; default 1)
 //   DS41_C1_PLD_MIN_MATCH=6   (minimum suffix match length for full PLD hit, [4..64])
@@ -66,6 +67,7 @@ struct C1AdaptConfig {
     bool pld_stochastic = true;  // DS41_C1_PLD_STOCHASTIC (default 1 since v0.11.0)
     int  pld_min_match  = kDefaultMinMatch; // DS41_C1_PLD_MIN_MATCH (default 6, [4..64])
     int  pld_min_tokens = kDefaultMinToks;  // DS41_C1_PLD_MIN_TOKENS (default 3, [1..8])
+    int  pld_max_k      = 0;     // DS41_C1_PLD_MAX_K (8 with two ranks, else 0 = depth of the drafter), see long_copy_target()
     bool spec_stats     = false; // DS41_C1_SPEC_STATS (default 0)
 
     static bool parse_default_on_val(const char* v) noexcept {
@@ -100,9 +102,10 @@ struct C1AdaptConfig {
         pld_min_match  = std::clamp(pld_min_match, static_cast<int>(pld::PromptLookup::kGram),
                                     pld::PromptLookup::kMaxBackward);
         pld_min_tokens = std::clamp(pld_min_tokens, 1, pld::PldResult::kMaxDraft);
+        pld_max_k      = pld_max_k <= 0 ? 0 : std::clamp(pld_max_k, kMinAdaptK, kHardMaxK);
     }
 
-    static C1AdaptConfig from_env() noexcept {
+    static C1AdaptConfig from_env(int world_size = 4) noexcept {
         C1AdaptConfig cfg{};
         cfg.adapt_depth    = parse_default_on("DS41_C1_ADAPT_DEPTH");
         cfg.adapt_max_k    = parse_int_clamped("DS41_C1_ADAPT_MAX_K", kDefaultMaxK, kMinAdaptK, kHardMaxK);
@@ -113,6 +116,7 @@ struct C1AdaptConfig {
                                                pld::PromptLookup::kMaxBackward);
         cfg.pld_min_tokens = parse_int_clamped("DS41_C1_PLD_MIN_TOKENS", kDefaultMinToks,
                                                1, pld::PldResult::kMaxDraft);
+        cfg.pld_max_k      = parse_int_clamped("DS41_C1_PLD_MAX_K", world_size == 2 ? kHardMaxK : 0, 0, kHardMaxK);
         cfg.spec_stats     = parse_opt_in("DS41_C1_SPEC_STATS");
         cfg.canonicalize();
         return cfg;
@@ -139,6 +143,7 @@ struct C1AdaptConfig {
         mix(static_cast<uint64_t>(c.adapt_max_k));
         mix(static_cast<uint64_t>(c.pld_min_match));
         mix(static_cast<uint64_t>(c.pld_min_tokens));
+        if (c.pld_max_k > 0) mix(static_cast<uint64_t>(c.pld_max_k));
         return h ? h : 0x4331414450543031ULL;
     }
 };
@@ -298,6 +303,7 @@ struct C1AdaptiveDepthState {
     int      escalation_cooldown   = 0;
     int      consec_pld_low_accept = 0;
     int      pld_cooldown          = 0;
+    bool     last_pld_full         = false; // every token of the last copy held
     bool     m9_tested             = false;
     double   neural_rate_ema       = 0.0; // deterministic modeled tok/ms
     uint64_t neural_steps          = 0u;
@@ -316,6 +322,7 @@ struct C1AdaptiveDepthState {
         escalation_cooldown   = 0;
         consec_pld_low_accept = 0;
         pld_cooldown          = 0;
+        last_pld_full         = false;
         m9_tested             = false;
         neural_rate_ema       = 0.0;
         neural_steps          = 0u;
@@ -333,8 +340,8 @@ struct C1AdaptiveDepthState {
 
     // Independent profitability gate for promoting K=7 (M=8) -> K=8 (M=9).
     // Uses frozen TreeCostV2Config (with calibrated/default M=9 price) + request-local
-    // censored survival; requires 5% predicted tok/s gain when M=9 is untested, and
-    // retains K=7 on ties.
+    // censored survival; requires 5% predicted tok/s gain when M=9 is untested (not with
+    // cost_v2.k8_unlocked), and retains K=7 on ties.
     bool m9_passes_profitability_gate(
         const TreeCostV2Config& cost_v2,
         double kv_delta_ms = 0.0,
@@ -347,7 +354,7 @@ struct C1AdaptiveDepthState {
         const double t8 = modeled_primary_ms(cost_v2, 8, kv_delta_ms) + d_extra;
         const double r7 = e7 / t7;
         const double r8 = e8 / t8;
-        const double mult = m9_tested ? 1.0 : kPromotionMargin;
+        const double mult = (m9_tested || cost_v2.k8_unlocked) ? 1.0 : kPromotionMargin;
         return r8 > r7 * mult;
     }
 
@@ -377,6 +384,16 @@ struct C1AdaptiveDepthState {
             }
         }
         return std::clamp(k, 0, max_allowed);
+    }
+
+    // How many tokens a copy may have. It follows the depth of the drafter, which grows only on neural steps, so a
+    // file that is copied from start to end would stay at five. DS41_C1_PLD_MAX_K lets a long repeat go deeper as long
+    // as every token of the last copy held.
+    int long_copy_target(const pld::PldResult& cand, int neural_k, const C1AdaptConfig& cfg) const noexcept {
+        if (cfg.pld_max_k <= neural_k || !last_pld_full || static_cast<int>(cand.match_len) < kStrongMatchBypass) {
+            return neural_k;
+        }
+        return std::clamp(static_cast<int>(cand.count), neural_k, cfg.pld_max_k);
     }
 
     // §4.3: Choose between PLD and Neural drafting using frozen cost tables and
@@ -564,6 +581,7 @@ struct C1AdaptiveDepthState {
             pld_surv.observe(proposed, accepted);
         }
         ++pld_steps;
+        last_pld_full = proposed > 0 && accepted >= proposed;
         if (accepted < 2) {
             ++consec_pld_low_accept;
             if (consec_pld_low_accept >= 2) {
@@ -579,7 +597,7 @@ struct C1AdaptiveDepthState {
 
 // Stage B: Choose optimal linear verification length K* in [0 .. min(k_drafted, max_k_allowed)]
 // using frozen TreeCostV2Config (with real M=9 price for K=8).
-// Applies 5% promotion gate when M=9 is untested, and retains incumbent on ties.
+// Applies 5% promotion gate when M=9 is untested and not unlocked, and retains incumbent on ties.
 // Invalid (non-finite or negative) confidences are treated conservatively as 0.0.
 inline int select_verify_k_linear(
     int k_drafted,
@@ -607,7 +625,7 @@ inline int select_verify_k_linear(
         emit += reach;
         const double tk = std::max(1.0, cost_v2.primary_ms(k, plant_t_ms) + kv_ms);
         const double rate = emit / tk;
-        const double req = (k == 8 && !m9_tested)
+        const double req = (k == 8 && !m9_tested && !cost_v2.k8_unlocked)
             ? (best_rate * C1AdaptiveDepthState::kPromotionMargin)
             : best_rate;
         // Strict '>' retains incumbent on ties.
@@ -621,7 +639,7 @@ inline int select_verify_k_linear(
 
 // Stage B (T>0): Compare independent linear K=8 (M=9, F=0) candidate against the
 // best M<=8 forked/linear routing tree plan. Returns true iff linear K=8 strictly wins
-// (by >= 5% when M=9 is untested, or strictly > when tested).
+// (by >= 5% when M=9 is untested, or strictly > when tested or unlocked).
 inline bool should_choose_linear_k8(
     const double* p1,
     int k_avail,
@@ -651,7 +669,7 @@ inline bool should_choose_linear_k8(
     if (out_k8_ms) *out_k8_ms = t8;
     const double r_inc = incumbent_emit / incumbent_ms;
     const double r_k8  = emit / t8;
-    const double mult  = m9_tested ? 1.0 : C1AdaptiveDepthState::kPromotionMargin;
+    const double mult  = (m9_tested || cost_v2.k8_unlocked) ? 1.0 : C1AdaptiveDepthState::kPromotionMargin;
     return r_k8 > r_inc * mult;
 }
 

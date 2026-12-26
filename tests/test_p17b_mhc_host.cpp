@@ -164,17 +164,32 @@ void test_memory_and_policy_invariants() {
     ok.has_dedicated_scratch = true;
 
     CHECK(ds41::mhc_behind_ar::can_defer_mhc_behind_ar(ok), "Standard TP4 decode M=16 must be eligible");
-    for (int m : {1, 4, 6, 8, 16, 32, 64, 96, 128}) {
+    for (int m = 1; m <= ds41::kMaxVerifyRows; ++m) {
         auto p = ok;
         p.M = m;
         p.M_q = m;
-        CHECK(ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "M in 1..128 must be eligible");
+        CHECK(ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "M in 1..192 must be eligible");
     }
-    { auto p = ok; p.M = 129; p.M_q = 129; CHECK(!ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "M=129 ineligible"); }
+    { auto p = ok; p.M = 193; p.M_q = 193; CHECK(!ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "M=193 ineligible"); }
     { auto p = ok; p.M = 16; p.M_q = 1; CHECK(!ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "M_q < M ineligible"); }
     { auto p = ok; p.sp_active = true; CHECK(!ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "SP prefill ineligible"); }
     { auto p = ok; p.force_prefill_kernels = true; CHECK(!ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "force_prefill ineligible"); }
     { auto p = ok; p.world_size = 1; CHECK(!ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "TP1 ineligible"); }
+    { // DS41_TP1_MHC_SIDE: one node without a ring, and no other world size
+        auto p = ok;
+        p.one_node_side        = true;
+        p.ar_overlap_supported = false;
+        for (int w : {2, 3, 4}) { p.world_size = w; CHECK(!ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "a ring world needs its ring"); }
+        p.world_size = 1;
+        CHECK(ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "TP1 on its own stream is eligible");
+        { auto q = p; q.force_prefill_kernels = true; CHECK(!ds41::mhc_behind_ar::can_defer_mhc_behind_ar(q), "TP1 prefill kernels ineligible"); }
+        { auto q = p; q.has_dedicated_scratch = false; CHECK(!ds41::mhc_behind_ar::can_defer_mhc_behind_ar(q), "TP1 without scratch ineligible"); }
+        { auto q = p; q.env_enabled = false; CHECK(!ds41::mhc_behind_ar::can_defer_mhc_behind_ar(q), "TP1 follows DS41_MHC_BEHIND_AR"); }
+    }
+    { auto p = ok; p.world_size = 2; CHECK(ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "TP2 with a ring is eligible"); }
+    { auto p = ok; p.world_size = 2; p.ar_overlap_supported = false; CHECK(!ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "TP2 without a ring is not"); }
+    { auto p = ok; p.world_size = 3; CHECK(ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "TP3 with a ring is eligible"); }
+    { auto p = ok; p.world_size = 3; p.ar_overlap_supported = false; CHECK(!ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "TP3 without a ring is not"); }
     { auto p = ok; p.ar_overlap_supported = false; CHECK(!ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "Non-ring ineligible"); }
     { auto p = ok; p.env_enabled = false; CHECK(!ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "Env OFF ineligible"); }
     { auto p = ok; p.hc_fn_is_f32 = false; CHECK(!ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "BF16 hc_fn ineligible"); }

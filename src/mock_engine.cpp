@@ -1,5 +1,6 @@
 #include "ds41_fast.h"
 #include "ds41_config.h"
+#include "ds41_dual_glp.hpp"
 #include "ds41_glp.hpp"
 #include "ds41_grammar_mask.hpp"
 #include "ds41_kv_state.hpp"
@@ -7,6 +8,8 @@
 #include "ds41_sched.hpp"
 #include "ds41_spec.hpp"
 #include "ds41_vision_inject.hpp"
+#include "ds41_vision_job.hpp"
+#include "ds41_vision_tp.hpp"
 #include "ds41_prefix_image.hpp"
 
 #include <algorithm>
@@ -19,6 +22,7 @@
 #include <mutex>
 #include <new>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -29,6 +33,8 @@ struct MockReq {
     int32_t prefill_done = 0;
     bool cancelled = false;
     bool ignore_eos = false;
+    bool glp_active = false;
+    uint64_t cache_ns_id = ds41::glp::kStockCacheNamespaceId;
     bool stepped = false;
     ds41_prefix_info_t prefix{};
     ds41::CedKvStateMachine kv;
@@ -43,18 +49,37 @@ struct MockPrefixEntry {
     ds41::prefix_image::Marks images;
 };
 
+// Mock only: what the tests of the vision jobs can set (ds41_mock_vision_async).
+struct ds41_mock_vision_t {
+    uint32_t enable;      // as DS41_VISION_ASYNC=1 at creation
+    uint32_t unit_us;     // time of one unit on the clock of the mock encoder; five of 8 ms fill the default slice
+    uint32_t sleep_us;    // real time of one unit
+    uint32_t fail_unit;   // this unit of every job fails (UINT32_MAX = none)
+    uint32_t lost_unit;   // the GPU wait after this unit fails (UINT32_MAX = none)
+    uint32_t reserved;
+    uint64_t avail_mib;   // MemAvailable of the memory check
+};
+
 struct ds41_engine_t {
     ds41_init_cfg_t cfg{};
     ds41::GlpFile glp_file{};
     uint16_t glp_steered_layers = 0u;
     uint64_t startup_digest = 0xD541121400000001ULL;
     uint64_t cache_namespace_id = ds41::glp::kStockCacheNamespaceId;
+    bool glp_rr_prefer_steered = false;
     std::mutex mu;
     std::unordered_map<uint64_t, MockReq> reqs;
     ds41_metrics_t metrics{};
     // Mock prefix cache: per-namespace recent prompts stand in for parked slots (LCP reuse).
     std::deque<MockPrefixEntry> parked;
     ds41_prefix_stats_t prefix_stats{};
+    // DS41_VISION_ASYNC: the scheduler of the real engine on an encoder that only counts units.
+    bool vision_async_enabled = false;
+    int vision_async_quantum_ms = ds41::vision_job::kQuantumDefaultMs;
+    ds41::vision_job::JobTable vision_jobs;
+    ds41::vision_job::CostModel vision_job_cost;
+    ds41::vision_job::Cursor vision_units;
+    ds41_mock_vision_t vision_mock{0u, 8000u, 0u, UINT32_MAX, UINT32_MAX, 0u, 1u << 20};
 };
 
 // Mock "encoder": rows are a function of the source identity, so a cached copy can be checked.
@@ -65,6 +90,49 @@ static size_t mock_feature_elems(const ds41_image_ref_t& im) {
     return static_cast<size_t>(im.span_len) * static_cast<size_t>(ds41::kHiddenSize);
 }
 
+static ds41::vision_job::MemoryView mock_vision_memory(const ds41_engine_t* engine) {
+    return {true, engine->vision_mock.avail_mib, engine->cfg.min_free_ram_mib};
+}
+
+struct MockVisionGpu {
+    ds41_engine_t* engine;
+    ds41::vision_job::Clock::time_point clock = ds41::vision_job::Clock::now();
+
+    bool join() { return true; }
+    bool open(ds41::vision_job::Job& j, std::string*) { return engine->vision_units.begin(j.id, j.plan); }
+    bool run(ds41::vision_job::Job& j, const ds41::vision_job::Ticket& t, std::string*) {
+        if (engine->vision_units.reject_reason(t) != nullptr || !j.patches || t.seq == engine->vision_mock.fail_unit) return false;
+        ++engine->vision_units.next;
+        clock += std::chrono::microseconds(engine->vision_mock.unit_us);
+        if (engine->vision_mock.sleep_us != 0u) std::this_thread::sleep_for(std::chrono::microseconds(engine->vision_mock.sleep_us));
+        return true;
+    }
+    bool copy_rows(ds41::vision_job::Job& j, std::string*) {
+        if (!engine->vision_units.complete()) return false;
+        const size_t n = ds41::vision_job::span_elems(j.n_vit_h, j.n_vit_w);
+        for (size_t i = 0u; i < n; ++i) j.rows[i] = mock_feature(j.source, i);
+        return true;
+    }
+    bool sync() { return engine->vision_units.next == 0u || engine->vision_units.next - 1u != engine->vision_mock.lost_unit; }
+    void close() { engine->vision_units.reset(); }
+    ds41::vision_job::Clock::time_point now() const { return clock; }
+};
+
+static void mock_enable_vision_async(ds41_engine_t* engine) {
+    if (engine->vision_async_enabled) return;
+    engine->vision_async_enabled = true;
+    engine->startup_digest = ds41::vision_job::fold_startup_agreement(
+        engine->startup_digest, true, engine->vision_async_quantum_ms);
+}
+
+static ds41_status_t mock_vision_quantum(ds41_engine_t* engine) {
+    if (!engine->vision_jobs.waits()) return DS41_OK;
+    MockVisionGpu gpu{engine};
+    const auto out = ds41::vision_job::run_quantum(engine->vision_jobs, engine->vision_job_cost, mock_vision_memory(engine),
+                                                   engine->vision_async_quantum_ms, gpu);
+    return out == ds41::vision_job::Outcome::Lost ? DS41_ERR_INTERNAL : DS41_OK;
+}
+
 static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t* params,
                                  const int32_t* prompt_tokens, size_t prompt_len,
                                  ds41_image_ref_t* images, size_t num_images,
@@ -72,6 +140,15 @@ static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t*
                                  uint32_t* out_cached_tokens = nullptr);
 
 extern "C" {
+
+// Not in ds41_fast.h: only this library has it.
+ds41_status_t ds41_mock_vision_async(ds41_engine_t* engine, const ds41_mock_vision_t* set) {
+    if (!engine || !set || engine->cfg.enable_vision == 0u) return DS41_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> lk(engine->mu);
+    engine->vision_mock = *set;
+    if (set->enable != 0u) mock_enable_vision_async(engine);
+    return DS41_OK;
+}
 
 ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out_engine) {
     if (!cfg || !out_engine) return DS41_ERR_INVALID_ARG;
@@ -94,6 +171,12 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
     try {
         auto eng = std::make_unique<ds41_engine_t>();
         eng->cfg = *cfg;
+        if (cfg->enable_vision != 0u) {
+            const bool async = ds41::vision_job::env_enabled();
+            if (ds41::vision_job::conflicts_with_tp(async, ds41::vision_tp::env_vision_tp())) return DS41_ERR_INVALID_ARG;
+            eng->vision_async_quantum_ms = ds41::vision_job::env_quantum_ms();
+            if (async) mock_enable_vision_async(eng.get());
+        }
         if (has_glp_path) {
             std::string glp_err;
             if (!ds41::load_glp_gguf(cfg->glp_path, eng->glp_file, &glp_err,
@@ -135,8 +218,10 @@ ds41_status_t ds41_engine_info(const ds41_engine_t* engine, ds41_engine_info_t* 
                              DS41_CAP_DSPARK_NATIVE | DS41_CAP_SKELETON_SAM |
                              DS41_CAP_CONF_ROW_ALLOC | DS41_CAP_SHORT_PF_INTERLV |
                              DS41_CAP_ENGRAM_DRAFT_PF | DS41_CAP_WEIGHTLESS_GLP |
+                             DS41_CAP_PER_REQ_GLP | DS41_CAP_REQ_FLAG_GRAMMAR |
                              DS41_CAP_GRAMMAR_MASK |
-                             (engine->cfg.enable_vision ? DS41_CAP_VISION_PACK_1214 : 0ULL);
+                             (engine->cfg.enable_vision ? DS41_CAP_VISION_PACK_1214 : 0ULL) |
+                             (engine->vision_async_enabled ? DS41_CAP_VISION_ASYNC : 0ULL);
     out_info->startup_digest = engine->startup_digest;
     out_info->cache_namespace_id = engine->cache_namespace_id;
     out_info->max_model_len = engine->cfg.max_model_len ? engine->cfg.max_model_len : ds41::kMaxCtx;
@@ -203,8 +288,8 @@ ds41_status_t ds41_engine_prompt_logprobs(
     int32_t* out_next_token_id,
     float* out_next_logprob
 ) {
-    return ds41_engine_prompt_logprobs_cancellable(
-        engine, prompt_tokens, prompt_len, out_logprobs,
+    return ds41_engine_prompt_logprobs_ex(
+        engine, prompt_tokens, prompt_len, nullptr, out_logprobs,
         out_next_token_id, out_next_logprob, nullptr, nullptr);
 }
 
@@ -218,7 +303,34 @@ ds41_status_t ds41_engine_prompt_logprobs_cancellable(
     ds41_cancel_check_fn should_cancel,
     void* cancel_user
 ) {
+    return ds41_engine_prompt_logprobs_ex(
+        engine, prompt_tokens, prompt_len, nullptr, out_logprobs,
+        out_next_token_id, out_next_logprob, should_cancel, cancel_user);
+}
+
+ds41_status_t ds41_engine_prompt_logprobs_ex(
+    ds41_engine_t* engine,
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    const ds41_submit_opts_t* opts,
+    float* out_logprobs,
+    int32_t* out_next_token_id,
+    float* out_next_logprob,
+    ds41_cancel_check_fn should_cancel,
+    void* cancel_user
+) {
     if (!engine || !prompt_tokens || prompt_len == 0u || !out_logprobs) return DS41_ERR_INVALID_ARG;
+    if (opts) {
+        if (opts->ignore_eos > 1u) return DS41_ERR_INVALID_ARG;
+        for (size_t i = 0u; i < sizeof(opts->reserved); ++i) {
+            if (opts->reserved[i] != 0u) return DS41_ERR_INVALID_ARG;
+        }
+    }
+    const bool engine_glp_active =
+        engine->glp_file.enabled && !engine->glp_file.is_noop() && engine->glp_steered_layers > 0u;
+    const auto req_glp = ds41::dual_glp::resolve_request_glp(
+        opts ? opts->flags : 0u, engine->glp_file.enabled, engine_glp_active, engine->cache_namespace_id);
+    if (!req_glp.valid) return DS41_ERR_INVALID_ARG;
     const bool want_next = (out_next_token_id != nullptr || out_next_logprob != nullptr);
     const uint64_t max_len = engine->cfg.max_model_len ? static_cast<uint64_t>(engine->cfg.max_model_len)
                                                        : static_cast<uint64_t>(ds41::kMaxCtx);
@@ -234,14 +346,16 @@ ds41_status_t ds41_engine_prompt_logprobs_cancellable(
         std::lock_guard<std::mutex> lk(engine->mu);
         if (!engine->reqs.empty()) return DS41_ERR_ADMISSION;
         if (should_cancel && should_cancel(cancel_user) != 0) return DS41_ERR_CANCELLED;
+        const float glp_lp_delta = req_glp.glp_active ? -0.11f : 0.0f;
+        const int32_t glp_tok_shift = req_glp.glp_active ? 17 : 0;
         out_logprobs[0] = std::numeric_limits<float>::quiet_NaN();
         for (size_t i = 1u; i < prompt_len; ++i) {
             if (should_cancel && should_cancel(cancel_user) != 0) return DS41_ERR_CANCELLED;
             const float bucket = static_cast<float>((prompt_tokens[i] & 63) + 1) * 0.05f;
-            out_logprobs[i] = -0.75f - bucket;
+            out_logprobs[i] = -0.75f - bucket + glp_lp_delta;
         }
-        if (out_next_token_id) *out_next_token_id = 32 + static_cast<int32_t>(prompt_len % 90u);
-        if (out_next_logprob) *out_next_logprob = -0.42f;
+        if (out_next_token_id) *out_next_token_id = 32 + static_cast<int32_t>((prompt_len + static_cast<size_t>(glp_tok_shift)) % 90u);
+        if (out_next_logprob) *out_next_logprob = -0.42f + glp_lp_delta;
         return DS41_OK;
     } catch (const std::bad_alloc&) {
         return DS41_ERR_OOM_FLOOR;
@@ -265,6 +379,12 @@ static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t*
             if (opts->reserved[i] != 0u) return DS41_ERR_INVALID_ARG;
         }
     }
+    const bool engine_glp_active =
+        engine->glp_file.enabled && !engine->glp_file.is_noop() && engine->glp_steered_layers > 0u;
+    const auto req_glp = ds41::dual_glp::resolve_request_glp(
+        opts ? opts->flags : 0u, engine->glp_file.enabled, engine_glp_active, engine->cache_namespace_id);
+    if (!req_glp.valid) return DS41_ERR_INVALID_ARG;
+    const uint64_t req_ns_id = req_glp.cache_namespace_id;
     const char* sample_err = nullptr;
     if (!ds41::validate_tp4_sampling_contract(params->temperature, params->top_p, params->top_k, &sample_err)) {
         return DS41_ERR_INVALID_ARG;
@@ -290,6 +410,8 @@ static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t*
     MockReq r;
     r.params = *params;
     r.ignore_eos = (opts != nullptr && opts->ignore_eos != 0u);
+    r.glp_active = req_glp.glp_active;
+    r.cache_ns_id = req_ns_id;
     if (r.params.top_k < 0) r.params.top_k = 0;
     r.prompt.assign(prompt_tokens, prompt_tokens + prompt_len);
     r.sam.append_tokens(prompt_tokens, prompt_len);
@@ -303,7 +425,7 @@ static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t*
         size_t lcp = 0;
         if (engine->cfg.reuse_exact && prompt_len > 0) {
             for (const auto& entry : engine->parked) {
-                if (entry.namespace_id != engine->cache_namespace_id || entry.salt_id != req_salt_id) continue;
+                if (entry.namespace_id != req_ns_id || entry.salt_id != req_salt_id) continue;
                 size_t cur = 0;
                 const size_t n = std::min(prompt_len, entry.prompt.size());
                 while (cur < n && entry.prompt[cur] == prompt_tokens[cur]) ++cur;
@@ -333,6 +455,9 @@ static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t*
             }
         }
         if (!have_data) return DS41_ERR_IMAGE_DATA;
+        for (size_t i = 0u; engine->vision_units.active() && i < num_images; ++i) {
+            if (images[i].result == DS41_IMAGE_ENCODED) return DS41_ERR_ADMISSION; // the encoder holds a paused job
+        }
         r.prefix.prompt_tokens = static_cast<uint32_t>(prompt_len);
         r.prefix.reused_tokens = static_cast<uint32_t>(lcp);
         r.prefix.kind = (lcp == 0) ? DS41_PREFIX_KIND_MISS
@@ -363,13 +488,13 @@ static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t*
         if (out_cached_tokens) *out_cached_tokens = static_cast<uint32_t>(lcp);
         if (engine->cfg.reuse_exact && prompt_len > 0) {
             for (auto it = engine->parked.begin(); it != engine->parked.end(); ++it) {
-                if (it->namespace_id == engine->cache_namespace_id && it->salt_id == req_salt_id) {
+                if (it->namespace_id == req_ns_id && it->salt_id == req_salt_id) {
                     engine->parked.erase(it);
                     break;
                 }
             }
             MockPrefixEntry pe;
-            pe.namespace_id = engine->cache_namespace_id;
+            pe.namespace_id = req_ns_id;
             pe.salt_id = req_salt_id;
             pe.prompt.assign(prompt_tokens, prompt_tokens + prompt_len);
             pe.images = std::move(marks);
@@ -425,8 +550,24 @@ ds41_status_t ds41_engine_submit_images(
     ds41_image_ref_t* images,
     size_t num_images
 ) {
+    return ds41_engine_submit_images_ex(
+        engine, params, prompt_tokens, prompt_len, images, num_images, nullptr, nullptr);
+}
+
+ds41_status_t ds41_engine_submit_images_ex(
+    ds41_engine_t* engine,
+    const ds41_req_params_t* params,
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    ds41_image_ref_t* images,
+    size_t num_images,
+    const ds41_submit_opts_t* opts,
+    uint32_t* out_cached_tokens
+) {
     try {
-        if (num_images == 0u) return ds41_engine_submit(engine, params, prompt_tokens, prompt_len);
+        if (num_images == 0u) {
+            return ds41_engine_submit_ex(engine, params, prompt_tokens, prompt_len, opts, out_cached_tokens);
+        }
         if (!engine || !params || !prompt_tokens || !images) return DS41_ERR_INVALID_ARG;
         if (!engine->cfg.enable_vision) return DS41_ERR_INVALID_ARG;
         std::vector<ds41::vision::ImageSpanMeta> spans(num_images);
@@ -437,12 +578,55 @@ ds41_status_t ds41_engine_submit_images(
         if (!ds41::vision::validate_vl_image_spans(prompt_tokens, prompt_len, spans.data(), spans.size())) {
             return DS41_ERR_INVALID_ARG;
         }
-        return mock_submit(engine, params, prompt_tokens, prompt_len, images, num_images);
+        return mock_submit(engine, params, prompt_tokens, prompt_len, images, num_images, opts, out_cached_tokens);
     } catch (const std::bad_alloc&) {
         return DS41_ERR_OOM_FLOOR;
     } catch (...) {
         return DS41_ERR_INTERNAL;
     }
+}
+
+ds41_status_t ds41_engine_vision_begin(ds41_engine_t* engine, const ds41_vision_job_req_t* req, uint64_t* out_job) {
+    if (!engine || !req || !out_job) return DS41_ERR_INVALID_ARG;
+    *out_job = 0u;
+    if (!req->patches_f32 || req->reserved != 0u) return DS41_ERR_INVALID_ARG;
+    try {
+        std::lock_guard<std::mutex> lk(engine->mu);
+        if (!engine->vision_async_enabled) return DS41_ERR_INVALID_ARG;
+        ds41::vision_job::Request q{};
+        std::memcpy(q.source.data(), req->source_id, q.source.size());
+        q.n_vit_h = req->n_vit_h;
+        q.n_vit_w = req->n_vit_w;
+        q.deadline_ms = req->deadline_ms;
+        return engine->vision_jobs.begin(q, mock_vision_memory(engine), ds41::vision_job::Clock::now(),
+                                         [](uint16_t* dst, size_t n) { std::fill(dst, dst + n, uint16_t{0}); }, *out_job);
+    } catch (const std::bad_alloc&) {
+        return DS41_ERR_OOM_FLOOR;
+    } catch (...) {
+        return DS41_ERR_INTERNAL;
+    }
+}
+
+ds41_status_t ds41_engine_vision_poll(
+    ds41_engine_t* engine,
+    uint64_t job,
+    uint16_t* features_out,
+    size_t features_elems,
+    ds41_vision_job_status_t* out_status
+) {
+    if (!engine || !out_status) return DS41_ERR_INVALID_ARG;
+    *out_status = ds41_vision_job_status_t{};
+    std::lock_guard<std::mutex> lk(engine->mu);
+    const ds41::vision_job::Job* j = engine->vision_jobs.find(job);
+    return j ? ds41::vision_job::read_job(*j, features_out, features_elems, *out_status) : DS41_ERR_NOT_FOUND;
+}
+
+ds41_status_t ds41_engine_vision_cancel(ds41_engine_t* engine, uint64_t job) {
+    if (!engine) return DS41_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> lk(engine->mu);
+    if (!engine->vision_jobs.release(job)) return DS41_ERR_NOT_FOUND;
+    if (engine->vision_units.job == job && !engine->vision_jobs.find(job)) engine->vision_units.reset();
+    return DS41_OK;
 }
 
 ds41_status_t ds41_engine_cancel(ds41_engine_t* engine, uint64_t request_id) {
@@ -473,6 +657,8 @@ ds41_status_t ds41_engine_abort_all(ds41_engine_t* engine) {
     try {
         std::lock_guard<std::mutex> lk(engine->mu);
         engine->reqs.clear();
+        engine->vision_jobs.clear();
+        engine->vision_units.reset();
         engine->metrics.active_slots = 0u;
         engine->metrics.kv_used_tokens = 0u;
         return DS41_OK;
@@ -506,6 +692,7 @@ ds41_status_t ds41_engine_step_early(
     try {
     std::lock_guard<std::mutex> lk(engine->mu);
     *out_count = 0;
+    if (const ds41_status_t vst = mock_vision_quantum(engine); vst != DS41_OK) return vst;
     if (engine->reqs.empty()) return DS41_OK;
 
     // 1. Interleaved short-prefill pass
@@ -528,12 +715,22 @@ ds41_status_t ds41_engine_step_early(
         engine->metrics.prefix_cache_misses++;
     }
 
-    // 2. Confidence-scored row auction across decode-ready requests
-    std::vector<ds41::ActiveStreamBid> bids;
-    int32_t slot = 0;
+    // 2. Confidence-scored row auction across decode-ready requests (homogeneous GLP class per step)
+    std::vector<uint64_t> dec_ids;
     for (const auto& [id, r] : engine->reqs) {
         if (r.cancelled) continue;
         if (r.prefill_done < static_cast<int32_t>(r.prompt.size())) continue;
+        dec_ids.push_back(id);
+    }
+    std::sort(dec_ids.begin(), dec_ids.end());
+    (void)ds41::dual_glp::partition_homogeneous_glp_batch(
+        dec_ids,
+        [&](uint64_t id) noexcept { return engine->reqs.at(id).glp_active; },
+        engine->glp_rr_prefer_steered);
+    std::vector<ds41::ActiveStreamBid> bids;
+    int32_t slot = 0;
+    for (uint64_t id : dec_ids) {
+        const auto& r = engine->reqs.at(id);
         bids.push_back({id, slot++, 0.78f, 6, std::max(1, r.params.max_tokens - r.generated)});
     }
     auto allocs = ds41::allocate_rows_confidence_auction(bids, ds41::kMaxDecodeRowsV1);
@@ -636,8 +833,9 @@ ds41_status_t ds41_engine_step_early(
                 }
             }
         } else {
+            const int glp_shift = r.glp_active ? 17 : 0;
             for (int i = 0; i < kMockVocab; ++i) {
-                logits[i] = -2.0f + ((i == ((static_cast<int>(pos) % 90) + 32)) ? 6.0f : 0.0f);
+                logits[i] = -2.0f + ((i == (((static_cast<int>(pos) + glp_shift) % 90) + 32)) ? 6.0f : 0.0f);
             }
             ds41::SampleParams sp{r.params.seed, r.params.temperature, r.params.top_p, r.params.top_k};
             tok = ds41::sample_token_exact(logits, kMockVocab, pos, sp);

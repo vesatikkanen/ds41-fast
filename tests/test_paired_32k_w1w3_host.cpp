@@ -4,11 +4,12 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_pp_profile_stages.hpp"
 #include "ds41_prefill_paired_32k.hpp"
 #include "ds41_prefill_w2_direct_mr_plan.hpp"
 #include "ds41_prefill_w2_l2reuse_plan.hpp"
 #include "ds41_prefill_pingpong.hpp"
-#include "ds41_prefill_w1w3_tiled.cuh"
+#include "ds41_prefill_w1w3_pipe.cuh"
 #include "ds41_prefill_w2_reuse_policy.hpp"
 
 #include <algorithm>
@@ -18,6 +19,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <random>
 #include <set>
 #include <string>
@@ -149,7 +152,7 @@ void test_planner_and_odd_tail_fallback() {
         };
         check_reject([](auto& x) { x.feature_enabled = false; }, "flag_off");
         check_reject([](auto& x) { x.cluster_agreed_ready = false; }, "scratch_not_ready");
-        check_reject([](auto& x) { x.world_size = 1; }, "not_tp4");
+        check_reject([](auto& x) { x.world_size = 1; }, "world_size");
         check_reject([](auto& x) { x.sp_prefill_enabled = false; }, "sp_prefill_off");
         check_reject([](auto& x) { x.max_prefill_chunk = 8192; }, "chunk_not_16k");
         check_reject([](auto& x) { x.resident_decoders = 1; }, "decoders_active");
@@ -307,6 +310,160 @@ void test_ag_split4_resolution() {
     std::printf("[PASS] test_ag_split4_resolution\n");
 }
 
+void test_w1w3_pipe_gate() {
+    using namespace ds41::prefill_w1w3_p24d;
+    // On by default since v0.14.0. Anything but "1" turns it off.
+    for (const char* v : {static_cast<const char*>(nullptr), "", "1"}) assert(parse_w1w3_pipe(v));
+    for (const char* v : {"0", "2", "1x", "true"}) assert(!parse_w1w3_pipe(v));
+
+    constexpr int kCap = 4096 * 6; // p16a_work_cap_ at I_rank = 576
+    for (int m : {24577, 32767, 32768}) {
+        assert(use_p43a(m, 5120, 576, false, 1, -1));
+        assert(use_w1w3_pipe(m, true, false, true, true, kCap, 48));
+        // The ticket needs a slot past the longest queue the scan can emit.
+        const int longest = compute_max_work_items(m, 576);
+        assert(!use_w1w3_pipe(m, true, false, true, true, longest, 48));
+        assert(use_w1w3_pipe(m, true, false, true, true, longest + 1, 48));
+    }
+    assert(!use_w1w3_pipe(32768, false, false, true, true, kCap, 48)); // not the P43A queue
+    assert(!use_w1w3_pipe(32768, true, true, true, true, kCap, 48));   // sized tail queues
+    assert(!use_w1w3_pipe(32768, true, false, true, false, kCap, 48)); // no K64 maps
+    assert(!use_w1w3_pipe(32768, true, false, true, true, kCap, 0));
+    assert(!use_w1w3_pipe(32768, true, false, false, true, kCap, 48)); // kernel not configured
+
+    // Width 768: four N panels, so a longer queue. p16a_work_cap_ grows with the width.
+    constexpr int kCap768 = 4096 * 8;
+    for (int m : {24577, 32767, 32768}) {
+        const int longest = compute_max_work_items(m, 768);
+        assert(longest == compute_max_work_items(m, 576) / 3 * 4);
+        assert(use_w1w3_pipe(m, true, false, true, true, kCap768, 48, 768));
+        assert(!use_w1w3_pipe(m, true, false, true, true, longest, 48, 768));
+        assert(use_w1w3_pipe(m, true, false, true, true, longest + 1, 48, 768));
+    }
+    assert(use_w1w3_pipe(32768, true, false, true, true, 1 << 20, 48, 1152));
+    for (int other : {512, 672, 2304}) assert(!use_w1w3_pipe(32768, true, false, true, true, 1 << 20, 48, other));
+    std::printf("[PASS] test_w1w3_pipe_gate\n");
+}
+
+// Eligible single-chunk sizes (M >= kPipeSingleMinRows = 14,336) and odd tails.
+constexpr int kSingleRows[] = {14336, 14337, 15463, 16383, 16384};
+
+void test_w1w3_pipe_single_gate() {
+    using namespace ds41::prefill_w1w3_p24d;
+    // On by default since v0.15.0. Anything but "1" turns it off.
+    for (const char* v : {static_cast<const char*>(nullptr), "", "1"}) assert(parse_w1w3_pipe_single(v));
+    for (const char* v : {"0", "2", "1x", "true"}) assert(!parse_w1w3_pipe_single(v));
+    // The switch of the paired path keeps its meaning.
+    assert(!parse_w1w3_pipe("2"));
+
+    constexpr int kCap = 4096 * 6;
+    for (int m : kSingleRows) {
+        assert(use_p43a(m, 5120, 576, false, 1, -1));
+        // Unsized queues only: sized ones end far below the smallest chunk.
+        assert(!ds41::p41h::encoder_sized(m, true, -1, ds41::p41h::sized_max_m(nullptr)));
+        assert(use_w1w3_pipe_single(true, m, true, true, false, true, true, kCap, 48));
+        assert(!use_w1w3_pipe_single(false, m, true, true, false, true, true, kCap, 48)); // not requested
+        assert(!use_w1w3_pipe_single(true, m, false, true, false, true, true, kCap, 48)); // no ready queue
+        assert(!use_w1w3_pipe_single(true, m, true, false, false, true, true, kCap, 48)); // not the P43A queue
+        assert(!use_w1w3_pipe_single(true, m, true, true, true, true, true, kCap, 48));   // sized tail queues
+        assert(!use_w1w3_pipe_single(true, m, true, true, false, false, true, kCap, 48)); // kernel not configured
+        assert(!use_w1w3_pipe_single(true, m, true, true, false, true, false, kCap, 48)); // no K64 maps
+        assert(!use_w1w3_pipe_single(true, m, true, true, false, true, true, kCap, 0));
+        // The ticket needs a slot past the longest queue.
+        const int longest = compute_max_work_items(m, 576);
+        assert(!use_w1w3_pipe_single(true, m, true, true, false, true, true, longest, 48));
+        assert(use_w1w3_pipe_single(true, m, true, true, false, true, true, longest + 1, 48));
+        assert(use_w1w3_pipe_single(true, m, true, true, false, true, true, 4096 * 8, 48, 768));
+        assert(!use_w1w3_pipe_single(true, m, true, true, false, true, true, compute_max_work_items(m, 768), 48, 768));
+        assert(!use_w1w3_pipe_single(true, m, true, true, false, true, true, 1 << 20, 48, 2304)); // no such kernel
+    }
+    assert(compute_max_work_items(16384, 576) == 4224);
+    for (int m : {128, 4096, 7168, 8192, 12288, 14335}) assert(!use_w1w3_pipe_single(true, m, true, true, false, true, true, kCap, 48));
+
+    // Every eligible single-chunk size runs under Mode 4 (Hybrid16kW1W3).
+    ds41::pingpong::PingPongConfig cfg;
+    cfg.worst_rank_free_mib = 65536;
+    for (int m : {14336, 15463, 16384}) {
+        cfg.total_tokens = m;
+        const auto mode = ds41::pingpong::select_pingpong_mode(cfg).selected_mode;
+        assert(mode == ds41::pingpong::PingPongMode::kHybrid16kW1W3);
+    }
+    std::printf("[PASS] test_w1w3_pipe_single_gate\n");
+}
+
+// One chunk through AgSplit4: every row resolves to the address that P24D reads, once, inside its half.
+void test_single_chunk_split() {
+    using ds41::prefill_w1w3_p24d::single_chunk_split;
+    constexpr int kStride = 5376;
+    const auto* a = reinterpret_cast<const uint8_t*>(uintptr_t{1} << 32);
+    const auto* b = reinterpret_cast<const uint8_t*>(uintptr_t{1} << 36);
+    for (int m : kSingleRows) {
+        const auto sym = ds41::pingpong::compute_microbatch_split(m), asym = ds41::pingpong::compute_h16_asymmetric_split(m);
+        assert(sym.valid && asym.valid);
+        for (int ma : {sym.a_tokens, asym.a_tokens, 128, m - 128}) {
+            const AgSplit4 s = single_chunk_split(a, b, ma, m, kStride);
+            assert(s.stride == kStride && s.off[0] == ma && s.off[1] == m && s.off[2] == m);
+            for (int r = 0; r < m; ++r) {
+                const uint8_t* p = s.resolve(r);
+                assert(p == ds41::prefill_moe_tma::split_ag_row(a, b, r, ma, kStride));
+                assert(p == (r < ma ? a + size_t(r) * kStride : b + size_t(r - ma) * kStride)); // so each row once
+            }
+            assert(s.resolve(ma - 1) + kStride == a + size_t(ma) * kStride);
+            assert(s.resolve(m - 1) + kStride == b + size_t(m - ma) * kStride);
+        }
+    }
+    std::printf("[PASS] test_single_chunk_split\n");
+}
+
+// The kernel holds all SMs, so nothing of comm_stream_ may run beside it. Before the pass, stream_
+// waits for the last AllGather. After the launch, comm_stream_ waits for the pass, ahead of the TX
+// reservation that Mode 1 and the coupled Mode 4 paths queue next.
+void test_w1w3_pipe_single_comm_fence() {
+    std::ifstream in("src/runtime/28_prefill_pingpong.cuh");
+    const std::string src((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    auto need = [&](const std::string& what, size_t from, size_t to) {
+        const size_t at = src.find(what, from);
+        if (at == std::string::npos || at >= to) {
+            std::fprintf(stderr, "FAIL: 28_prefill_pingpong.cuh: '%s' is missing or out of order\n", what.c_str());
+            std::exit(1);
+        }
+        return at;
+    };
+    const std::string launch = "p24d::launch_prefill_moe_w1w3_pipe(", call = "launch_unified_tma_w1w3(max_tiles, a4_mt)";
+    const size_t at = need(launch, 0, src.size());
+    assert(src.find(launch, at + 1) == std::string::npos); // the only launch in this file
+    const size_t end = need("launch_prefill_moe_w1w3_p24d(", at, src.size());
+    const size_t rec = need("cudaEventRecord(mbB.ev_ready, stream_)", at, end);
+    need("cudaStreamWaitEvent(comm_stream_, mbB.ev_ready, 0)", rec, end);
+    int calls = 0;
+    for (size_t c = src.find(call); c != std::string::npos; c = src.find(call, c + 1), ++calls) {
+        // Nothing enters comm_stream_ between the wait for AllGather B and the launch.
+        const size_t wait = src.rfind("cudaStreamWaitEvent(stream_, mbB.ev_comm, 0)", c);
+        assert(wait != std::string::npos && wait > end);
+        const size_t comm = src.find("comm_stream_", wait);
+        assert(comm == std::string::npos || comm > c);
+        need("w2_direct_mr_reserve_tx(", c, src.size());
+        assert(src.compare(c - 5, 5, "if (!") == 0); // a failed launch or fence ends the prefill
+    }
+    assert(calls == 2);
+    std::printf("[PASS] test_w1w3_pipe_single_comm_fence\n");
+}
+
+// All warps of a warpgroup must execute the same setmaxnreg instruction. The
+// scout and the loaders are one warpgroup, so there is one release, ahead of
+// the branch that separates them.
+void test_w1w3_pipe_setmaxnreg() {
+    std::ifstream in("include/ds41_prefill_w1w3_pipe.cuh");
+    const std::string src((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const std::string dec = "p24d_setmaxnreg_dec<", scout = "if (tid >= 384 + 32 * kPipeLoaders) {";
+    const size_t at = src.find("if (tid >= 384) detail::" + dec), split = src.find(scout);
+    if (at == std::string::npos || split == std::string::npos || at > split || src.find(dec) != src.rfind(dec)) {
+        std::fprintf(stderr, "FAIL: scout and loaders need one common setmaxnreg.dec\n");
+        std::exit(1);
+    }
+    std::printf("[PASS] test_w1w3_pipe_setmaxnreg\n");
+}
+
 void test_engram_4way_bijection_and_validation() {
     // Reject invalid splits (P1-5).
     assert(!(Paired32kEngramSplit{8192, 4096, 16384, 8192}.valid()));   // m1 != 16384
@@ -368,6 +525,7 @@ void test_engram_4way_bijection_and_validation() {
     std::printf("[PASS] test_engram_4way_bijection_and_validation\n");
 }
 
+template <int32_t I_rank>
 void verify_csr4_and_w1w3_worklist(int32_t m1, int32_t m2, bool skewed_hotspot) {
     constexpr int32_t E = ds41::kNumRoutedExperts; // 384
     constexpr int32_t K = ds41::kTopK;             // 6
@@ -464,8 +622,8 @@ void verify_csr4_and_w1w3_worklist(int32_t m1, int32_t m2, bool skewed_hotspot) 
     }
 
     namespace p24d = ds41::prefill_w1w3_p24d;
-    constexpr int32_t I_rank = ds41::kMoeInterPerRank;
-    constexpr int32_t kWorkCap = 4096 * 6;
+    constexpr int32_t kWorkCap = 4096 * (I_rank / 96);
+    constexpr int32_t kPanels = p24d::compute_n_tiles_192(I_rank);
     assert(p24d::kP43aMaxM == 32768);
     assert(p24d::use_p43a(m_total, ds41::kHiddenSize, I_rank, false, 1, -1));
     assert(p24d::can_use_w1w3_p24d(
@@ -482,18 +640,18 @@ void verify_csr4_and_w1w3_worklist(int32_t m1, int32_t m2, bool skewed_hotspot) 
         p43_total_packed += p24d::p43a_count(cnt);
     }
     assert((p43_total_packed & 65535) + (p43_total_packed >> 16) == total_m_tiles);
-    const int32_t p43_blocks = p24d::p43a_blocks(p43_total_packed);
-    assert(p43_blocks == total_m_tiles * 3 && p43_blocks <= kWorkCap);
+    const int32_t p43_blocks = p24d::p43a_blocks<I_rank>(p43_total_packed);
+    assert(p43_blocks == total_m_tiles * kPanels && p43_blocks <= kWorkCap);
 
     std::vector<p24d::P24dWorkItem> p43_items(static_cast<size_t>(p43_blocks), p24d::P24dWorkItem{-999, 0xFFFF, 0xFFFF});
     for (int32_t ei = 0; ei < csr4.num_active; ++ei) {
         const int32_t cnt = csr4.offs[static_cast<size_t>(ei + 1)] - csr4.offs[static_cast<size_t>(ei)];
-        p24d::emit_p43a(ei, cnt, p43_begin[static_cast<size_t>(ei)], p43_total_packed, p43_blocks, p43_items.data());
+        p24d::emit_p43a<I_rank>(ei, cnt, p43_begin[static_cast<size_t>(ei)], p43_total_packed, p43_blocks, p43_items.data());
     }
     std::set<std::tuple<int32_t, int32_t, int32_t>> covered_p43;
     for (int32_t i = 0; i < p43_blocks; ++i) {
         const auto& it = p43_items[static_cast<size_t>(i)];
-        assert(it.ei < csr4.num_active && it.nt < 3);
+        assert(it.ei < csr4.num_active && it.nt < kPanels);
         const int32_t cnt = csr4.offs[static_cast<size_t>(it.ei + 1)] - csr4.offs[static_cast<size_t>(it.ei)];
         assert(it.m_off >= 0 && it.m_off < cnt && (it.m_off % 96) == 0);
         assert(covered_p43.insert({it.ei, it.m_off, it.nt}).second);
@@ -504,7 +662,7 @@ void verify_csr4_and_w1w3_worklist(int32_t m1, int32_t m2, bool skewed_hotspot) 
     const int32_t w96_count = p24d::build_work_96(
         csr4.offs.data(), csr4.num_active, p24d::compute_n_tiles_192(I_rank),
         kWorkCap, false, w96_items.data(), 1);
-    assert(w96_count == total_m_tiles * 3);
+    assert(w96_count == total_m_tiles * kPanels);
     std::set<std::tuple<int32_t, int32_t, int32_t>> covered_w96;
     for (int32_t i = 0; i < w96_count; ++i) {
         const auto& it = w96_items[static_cast<size_t>(i)];
@@ -514,10 +672,11 @@ void verify_csr4_and_w1w3_worklist(int32_t m1, int32_t m2, bool skewed_hotspot) 
 }
 
 void test_csr4_and_worklists() {
-    verify_csr4_and_w1w3_worklist(16384, 16384, false);
-    verify_csr4_and_w1w3_worklist(16384, 16384, true);
-    verify_csr4_and_w1w3_worklist(16384, 8193,  false);
-    verify_csr4_and_w1w3_worklist(16384, 8193,  true);
+    for (int32_t m2 : {16384, 8193})
+        for (bool skewed : {false, true}) {
+            verify_csr4_and_w1w3_worklist<576>(16384, m2, skewed); // world_size 4
+            verify_csr4_and_w1w3_worklist<768>(16384, m2, skewed); // world_size 3
+        }
     std::printf("[PASS] test_csr4_and_worklists\n");
 }
 
@@ -736,14 +895,59 @@ void test_28b_unblocked_c1_policies() {
     std::printf("[PASS] test_28b_unblocked_c1_policies\n");
 }
 
+// DS41_PROFILE_PREFILL markers: off by default, one switch under two names, and every stage lands
+// in exactly one of wall / compute / wait / comm so the report's sums cover the layer wall.
+void test_prefill_profile_stages() {
+    using namespace ds41::pp_prof;
+    ::unsetenv("DS41_PP_PROFILE");
+    ::unsetenv("DS41_PROFILE_PREFILL");
+    assert(env_pp_profile_level() == 0);
+    ::setenv("DS41_PROFILE_PREFILL", "1", 1);
+    assert(env_pp_profile_level() == 1);
+    ::setenv("DS41_PP_PROFILE", "3", 1);
+    assert(env_pp_profile_level() == 3);
+    ::setenv("DS41_PROFILE_PREFILL", "0", 1);
+    ::setenv("DS41_PP_PROFILE", "", 1);
+    assert(env_pp_profile_level() == 0);
+    ::unsetenv("DS41_PP_PROFILE");
+    ::unsetenv("DS41_PROFILE_PREFILL");
+    assert(profile_level_from_str("-2") == 0 && profile_level_from_str("junk") == 0);
+
+    std::set<std::string> names;
+    int waits = 0, comms = 0;
+    for (int i = 0; i < kNumStages; ++i) {
+        const Stage s = static_cast<Stage>(i);
+        const std::string name = stage_name(s);
+        assert(name != "unknown" && name != "count" && name.size() <= 16u);
+        assert(names.insert(name).second);
+        assert(is_wait_stage(s) == (name.rfind("WAIT_", 0) == 0));
+        assert(is_comm_stage(s) == (name.rfind("COMM_", 0) == 0));
+        waits += is_wait_stage(s);
+        comms += is_comm_stage(s);
+    }
+    assert(waits == 8 && comms == 4);
+    assert(!is_wait_stage(Stage::kLayerWall) && !is_comm_stage(Stage::kLayerWall));
+    // The report sums [1, kCommKvAg) into the wall, so comm stages have to stay last.
+    for (int i = 0; i < kNumStages; ++i) {
+        assert(is_comm_stage(static_cast<Stage>(i)) == (i >= static_cast<int>(Stage::kCommKvAg)));
+    }
+    std::printf("[PASS] test_prefill_profile_stages\n");
+}
+
 } // namespace
 
 int main() {
     test_env_parsing();
+    test_prefill_profile_stages();
     test_planner_and_odd_tail_fallback();
     test_cluster_vote_p0_3_hardening();
     test_scratch_budget_and_ram_floor();
     test_ag_split4_resolution();
+    test_w1w3_pipe_gate();
+    test_w1w3_pipe_single_gate();
+    test_single_chunk_split();
+    test_w1w3_pipe_single_comm_fence();
+    test_w1w3_pipe_setmaxnreg();
     test_engram_4way_bijection_and_validation();
     test_csr4_and_worklists();
     test_step_agreement_tag_p1_5();

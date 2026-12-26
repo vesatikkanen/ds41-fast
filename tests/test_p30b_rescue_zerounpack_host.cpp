@@ -1,3 +1,4 @@
+#include "ds41_decode_graph.hpp"
 #include "ds41_engram_dedup.hpp"
 #include "ds41_gpu_direct_ring.hpp"
 #include "ds41_oco_sam_hfd.hpp"
@@ -168,6 +169,12 @@ void test_split_rows(int m) {
         assert(std::memcmp(base + off + kMoeAgRwOffset, weights.data() + t * k, 24) == 0);
     }
     assert(ds41::pingpong::detail::wire_sp_moe_ag_bytes(mb, 4) == 3 * b.size() / 4);
+    // Three ranks send whole even strides: 8192 rows are 3 x 2732, not 3 x 2731.
+    namespace pp = ds41::pingpong;
+    assert(pp::detail::wire_sp_moe_ag_bytes(8192, 3) == 2ull * 2732 * pp::kSpMoeAgRowBytes);
+    assert(pp::detail::wire_wo_a2a_bytes(8192, 3) == 2ull * 2732 * pp::kSpWoA2aRowBytes);
+    assert(pp::detail::wire_w2_rs_bytes(8192, 5120, 3) == 2ull * 2732 * 5120 * 4);
+    assert(pp::detail::wire_w2_rs_bytes(8191, 5120, 4) == 3ull * 2048 * 5120 * 4);
 }
 
 void test_wire_and_scratch() {
@@ -179,8 +186,15 @@ void test_wire_and_scratch() {
     assert(slot - bytes == 24576 && bytes + 32 * kSpMoeAgRowBytes > slot);
     assert(compute_h16_asymmetric_split(16384, true, 3584, 9344, bytes - 1).a_tokens < 9344);
     constexpr int scratch = ds41::engram_dedup_p24d::kMaxEngramDedupChunk;
-    static_assert(scratch == 2048);
-    for (int mb : {2049, 2107, 2176}) assert((mb + scratch - 1) / scratch == 2);
+    static_assert(scratch == 2304);
+    // The widest A half has quarters of 2,336 rows, more than the scratch holds: two even blocks each.
+    for (int m0 = 0; m0 < s.a_tokens; m0 += 1168) {
+        assert(ds41::runtime::engram_block_rows(m0, s.a_tokens, scratch, true) == 1168);
+    }
+    for (int mb : {2049, 2107, 2176}) { // unsharded: 2,048 rows and a short tail
+        assert(ds41::runtime::engram_block_rows(0, mb, scratch, false) == 2048);
+        assert(ds41::runtime::engram_block_rows(2048, mb, scratch, false) == mb - 2048);
+    }
 }
 
 } // namespace

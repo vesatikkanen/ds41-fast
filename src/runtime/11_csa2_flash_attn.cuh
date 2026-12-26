@@ -45,6 +45,12 @@ __device__ __forceinline__ void dev_dequant_fp4_to_bf16_smem(
 //   - Split register prefetch hides 288B FP4 L2 reads under QK^T + P@V!
 //   - L2::evict_first on Q & O, L2::evict_last on 2.36 MB FP4 KV pool!
 // ============================================================================
+// HEADS_PER_CTA = 8: the tail tile of 24 local heads (tp::head16_window).
+// HEADS_PER_CTA = 4: Stage B W4 low-CTA multi-user MQA dispatch tuned for 32 local heads at WORLD=2
+//   (8 CTAs/user saturating all 48 GB10 SMs by M=6; credit: Carsen Klock / RAD `rad_dsv41_mqa_multi.cu`, MIT).
+// mma.m16n8k16 has 16 rows either way, so the instructions stay identical (100% 0-ULP exact!):
+// unused rows hold leftover shared memory that never reaches stored heads.
+template <int HEADS_PER_CTA = 16>
 __global__ __launch_bounds__(128, 2) void rt_csa2_swa_flash_attn_cqsp_v2_kernel(
     const __nv_bfloat16* __restrict__ Q_local,      // [M, H_local, 512]
     const __nv_bfloat16* __restrict__ kv_win_cur,   // [M, 512]
@@ -68,8 +74,10 @@ __global__ __launch_bounds__(128, 2) void rt_csa2_swa_flash_attn_cqsp_v2_kernel(
     int inline_win_p0 = -1,
     const int32_t* __restrict__ slot_swa_src = nullptr
 ) {
+    static_assert(HEADS_PER_CTA == 16 || HEADS_PER_CTA == 8 || HEADS_PER_CTA == 4,
+                  "full 16-head tile, 8-head tail tile, or HB=4 low-CTA MQA tile");
     // Grid: (H_local / 16, M), Block: 128 (4 warps), 2 CTAs/SM!
-    const int h_tile = static_cast<int>(blockIdx.x) * 16;
+    const int h_tile = static_cast<int>(blockIdx.x) * HEADS_PER_CTA;
     const int m = static_cast<int>(blockIdx.y);
     if (m >= M || h_tile >= H_local) return;
 
@@ -96,7 +104,7 @@ __global__ __launch_bounds__(128, 2) void rt_csa2_swa_flash_attn_cqsp_v2_kernel(
     const uint4* q_src = reinterpret_cast<const uint4*>(
         Q_local + (static_cast<size_t>(m) * H_local + h_tile) * kHeadDim);
     #pragma unroll
-    for (int u = tid; u < 1024; u += 128) {
+    for (int u = tid; u < HEADS_PER_CTA * 64; u += 128) {
         const int r = u >> 6;
         const int c = u & 63;
         dev_cp_async_16b_pol(&smQ_u4[r * 64 + (c ^ (r & 7))], q_src + u, ef);
@@ -107,8 +115,16 @@ __global__ __launch_bounds__(128, 2) void rt_csa2_swa_flash_attn_cqsp_v2_kernel(
     const float scale_log2e = softmax_scale * kLog2E;
 
     // Register-only online softmax state (replicated across all 4 warps for rows g & g+8 -> deferred row_l!)
-    float row_m0 = dev_load_dense_elem(attn_sink, sink_dtype, head_base_global + h_tile + g) * kLog2E;
-    float row_m1 = dev_load_dense_elem(attn_sink, sink_dtype, head_base_global + h_tile + g + 8) * kLog2E;
+    // Guard sink reads for HEADS_PER_CTA == 4 so rows 4..7 never read past the last head tile.
+    float row_m0 = -CUDART_INF_F;
+    if (HEADS_PER_CTA >= 8 || g < HEADS_PER_CTA) {
+        row_m0 = dev_load_dense_elem(attn_sink, sink_dtype, head_base_global + h_tile + g) * kLog2E;
+    }
+    // With 4 or 8 heads per block, rows 8..15 hold no head: the sinks behind the tile may lie outside the table.
+    float row_m1 = -CUDART_INF_F;
+    if constexpr (HEADS_PER_CTA == 16) {
+        row_m1 = dev_load_dense_elem(attn_sink, sink_dtype, head_base_global + h_tile + g + 8) * kLog2E;
+    }
     float row_l0 = (wid == 0) ? 1.0f : 0.0f;
     float row_l1 = (wid == 0) ? 1.0f : 0.0f;
 
@@ -396,6 +412,8 @@ __global__ __launch_bounds__(128, 2) void rt_csa2_swa_flash_attn_cqsp_v2_kernel(
     uint8_t* smOut_fp8 = reinterpret_cast<uint8_t*>(smQ_u4);
     uint8_t* smOut_sc  = smOut_fp8 + 8192;
 
+    float2 rope_sc = make_float2(0.0f, 1.0f);
+    if (freqs32 != nullptr && wid == 3) rope_sc = ds41::prim::inv_rope_sincos(pos, freqs32, lane);
     // Emit 4 block-32s per warp (bh = 0..3 -> 32 cols each = 128 cols/warp!)
     #pragma unroll
     for (int bh = 0; bh < 4; ++bh) {
@@ -409,17 +427,7 @@ __global__ __launch_bounds__(128, 2) void rt_csa2_swa_flash_attn_cqsp_v2_kernel(
             float x0 = o0[j] * inv0, x1 = o1[j] * inv0;
             float y0 = o2[j] * inv1, y1 = o3[j] * inv1;
             if (do_rope) {
-                const float2 bx = __bfloat1622float2(__floats2bfloat162_rn(x0, x1));
-                const float2 by = __bfloat1622float2(__floats2bfloat162_rn(y0, y1));
-                const int pair = (j - 8) * 4 + t;
-                const float angle = static_cast<float>(pos) * __ldg(freqs32 + pair);
-                float sn_pos, cs;
-                __sincosf(angle, &sn_pos, &cs);
-                const float sn = -sn_pos;
-                x0 = bx.x * cs - bx.y * sn;
-                x1 = bx.x * sn + bx.y * cs;
-                y0 = by.x * cs - by.y * sn;
-                y1 = by.x * sn + by.y * cs;
+                ds41::prim::inv_rope_pair(ds41::prim::inv_rope_shfl(rope_sc, (j - 8) * 4 + t), x0, x1, y0, y1);
             }
             bf0[k] = __floats2bfloat162_rn(x0, x1);
             bf1[k] = __floats2bfloat162_rn(y0, y1);
@@ -434,8 +442,8 @@ __global__ __launch_bounds__(128, 2) void rt_csa2_swa_flash_attn_cqsp_v2_kernel(
             #pragma unroll
             for (int k = 0; k < 4; ++k) {
                 const int c0 = (bh * 4 + k) * 8 + t * 2;
-                *reinterpret_cast<__nv_bfloat162*>(o_r0 + c0) = bf0[k];
-                *reinterpret_cast<__nv_bfloat162*>(o_r1 + c0) = bf1[k];
+                if (HEADS_PER_CTA >= 8 || g < HEADS_PER_CTA) *reinterpret_cast<__nv_bfloat162*>(o_r0 + c0) = bf0[k];
+                if constexpr (HEADS_PER_CTA == 16) *reinterpret_cast<__nv_bfloat162*>(o_r1 + c0) = bf1[k];
             }
         }
         if (O_fp8_out != nullptr && O_sc_out != nullptr) {
@@ -471,10 +479,10 @@ __global__ __launch_bounds__(128, 2) void rt_csa2_swa_flash_attn_cqsp_v2_kernel(
         uint4* dst_fp8_u4 = reinterpret_cast<uint4*>(O_fp8_out + h_base * kHeadDim);
         const uint4* src_fp8_u4 = reinterpret_cast<const uint4*>(smOut_fp8);
         #pragma unroll
-        for (int u = tid; u < 512; u += 128) {
+        for (int u = tid; u < HEADS_PER_CTA * (kHeadDim / 16); u += 128) {
             dev_st_u4_pol(dst_fp8_u4 + u, src_fp8_u4[u], ef);
         }
-        if (tid < 16) {
+        if (tid < HEADS_PER_CTA) {
             dev_st_u4_pol(reinterpret_cast<uint4*>(O_sc_out + h_base * (kHeadDim >> 5)) + tid,
                           reinterpret_cast<const uint4*>(smOut_sc)[tid], ef);
         }
@@ -950,10 +958,11 @@ __global__ void rt_csa2_swa_flash_attn_kernel(
         for (int k = 0; k < tk; ++k) {
             const int c_idx = idx_row[k];
             if (c_idx < 0) continue;
-            const int pg = pt[c_idx / kKvPageTokens];
+            static_assert(kKvPageTokens == 64, "shift/mask assumes kKvPageTokens == 64");
+            const int pg = pt[c_idx >> 6];
             if (pg < 0) continue;
-            const int po = c_idx % kKvPageTokens;
-            const size_t row = static_cast<size_t>(pg) * kKvPageTokens + po;
+            const int po = c_idx & 63;
+            const size_t row = (static_cast<size_t>(pg) << 6) + static_cast<size_t>(po);
             if (comp_kv_pool) attend_vec(comp_kv_pool + row * kHeadDim, nullptr);
             else attend_vec(nullptr, comp_kv_fp4_pool + row * kKvEntryBytes);
         }

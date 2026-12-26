@@ -27,6 +27,9 @@ extern "C" {
 #define DS41_CAP_VISION_PACK_1214  (1ULL << 7)
 #define DS41_CAP_WEIGHTLESS_GLP    (1ULL << 8)
 #define DS41_CAP_GRAMMAR_MASK      (1ULL << 9)
+#define DS41_CAP_VISION_ASYNC      (1ULL << 10) // DS41_VISION_ASYNC=1 on rank 0: ds41_engine_vision_begin works
+#define DS41_CAP_PER_REQ_GLP       (1ULL << 11) // per-request GLP enable/disable via ds41_submit_opts_t::flags
+#define DS41_CAP_REQ_FLAG_GRAMMAR  (1ULL << 12) // ds41_submit_opts_t::flags may contain DS41_REQ_FLAG_GRAMMAR
 
 // Weightless GLP hook points reported in ds41_engine_info_t::glp_hook_point
 #define DS41_GLP_HOOK_NONE                0u
@@ -51,7 +54,7 @@ typedef struct ds41_engine_t ds41_engine_t;
 typedef struct ds41_init_cfg_t {
     uint32_t    abi_version;         // offset  0 (4 B)
     uint32_t    rank;                // offset  4 (4 B)
-    uint32_t    world_size;          // offset  8 (4 B) - must be 4 for TP4 (1 allowed in mock/unit mode)
+    uint32_t    world_size;          // offset  8 (4 B) - 4 for TP4 (1 allowed in mock/unit mode; 3 is refused until the TP3 kernels land)
     uint32_t    max_model_len;       // offset 12 (4 B) - up to 1,048,576
     uint32_t    kv_pool_tokens;      // offset 16 (4 B)
     uint32_t    max_slots;           // offset 20 (4 B) - 1..64
@@ -62,7 +65,7 @@ typedef struct ds41_init_cfg_t {
     uint8_t     enable_prefill_repl; // offset 31 (1 B) - auto-gated by worst-rank MemAvailable
     const char* pack_path;           // offset 32 (8 B) - rank{r}.ds41 (nullable in mock)
     const char* peers;               // offset 40 (8 B) - comma-separated IPv4:port (nullable in mock)
-    const char* verbs;               // offset 48 (8 B) - ConnectX-7 device list (nullable in mock)
+    const char* verbs;               // offset 48 (8 B) - ConnectX-7 <dev>:<gid> list, two entries (four at world_size 3: next r0, r1, prev r0, r1)
     const char* glp_path;            // offset 56 (8 B) - optional Weightless GLP GGUF v3 path (NULL/empty = OFF)
     const char* vision_pack_path;    // offset 64 (8 B) - optional external vision_1214.ds41 override (NULL = zero-copy from rank0.ds41)
     float       glp_alpha;           // offset 72 (4 B) - alpha override when glp_has_alpha != 0 (ignored when 0)
@@ -193,6 +196,17 @@ typedef struct ds41_image_input_t {
     uint32_t     span_len;
 } ds41_image_input_t;
 
+// Per-request flags for ds41_submit_opts_t::flags (advertised by DS41_CAP_PER_REQ_GLP).
+// Default (neither bit set): inherit engine-global GLP setting (backwards-compatible).
+// Setting both bits simultaneously or setting GLP_ENABLE when --glp is not loaded returns DS41_ERR_INVALID_ARG.
+#define DS41_REQ_FLAG_GLP_DISABLE  (1u << 0) // Force GLP OFF for this request (0-ULP stock, cache namespace 0)
+#define DS41_REQ_FLAG_GLP_ENABLE   (1u << 1) // Force GLP ON for this request (requires engine glp_enabled == 1)
+// The caller installs a grammar right after this submit. The prefill of such a prompt shares no pass over the experts, and the
+// choice between a cached prefix and a cold prefill has to know that. Set it only with DS41_CAP_REQ_FLAG_GRAMMAR: older
+// libraries refuse unknown bits.
+#define DS41_REQ_FLAG_GRAMMAR      (1u << 2)
+#define DS41_REQ_FLAG_KNOWN_MASK   (DS41_REQ_FLAG_GLP_DISABLE | DS41_REQ_FLAG_GLP_ENABLE | DS41_REQ_FLAG_GRAMMAR)
+
 // Optional extended submission flags for ds41_engine_submit_ex() (zero-initialized = default).
 // `cache_salt_hash` is an exact caller-supplied 64-bit prefix-cache namespace identifier
 // (0 = engine default namespace; non-zero = compared directly alongside the engine's GLP namespace).
@@ -200,7 +214,8 @@ typedef struct ds41_image_input_t {
 typedef struct ds41_submit_opts_t {
     uint64_t cache_salt_hash;     // 0 = engine default namespace; non-zero = isolated prefix-cache namespace ID
     uint8_t  ignore_eos;          // 1 = do not stop on kEosTokenId; generate until max_tokens
-    uint8_t  reserved[7];         // must be 0
+    uint8_t  flags;               // DS41_REQ_FLAG_* bitmask (0 = legacy engine default)
+    uint8_t  reserved[6];         // must be 0
 } ds41_submit_opts_t;
 
 // Request admission & execution (rank-invariant lockstep)
@@ -243,6 +258,19 @@ ds41_status_t ds41_engine_prompt_logprobs_cancellable(
     ds41_engine_t* engine,
     const int32_t* prompt_tokens,
     size_t prompt_len,
+    float* out_logprobs,
+    int32_t* out_next_token_id,
+    float* out_next_logprob,
+    ds41_cancel_check_fn should_cancel,
+    void* cancel_user
+);
+// Optional symbol (resolve with dlsym): cancellable prompt_logprobs with per-request opts
+// (e.g. DS41_REQ_FLAG_GLP_DISABLE / DS41_REQ_FLAG_GLP_ENABLE for dual-model serving).
+ds41_status_t ds41_engine_prompt_logprobs_ex(
+    ds41_engine_t* engine,
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    const ds41_submit_opts_t* opts,
     float* out_logprobs,
     int32_t* out_next_token_id,
     float* out_next_logprob,
@@ -297,6 +325,64 @@ ds41_status_t ds41_engine_submit_images(
     ds41_image_ref_t* images,
     size_t num_images
 );
+// Optional symbol (resolve with dlsym): multimodal submission with per-request opts (including
+// DS41_REQ_FLAG_GLP_DISABLE / DS41_REQ_FLAG_GLP_ENABLE) and cached_tokens readout.
+ds41_status_t ds41_engine_submit_images_ex(
+    ds41_engine_t* engine,
+    const ds41_req_params_t* params,
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    ds41_image_ref_t* images,
+    size_t num_images,
+    const ds41_submit_opts_t* opts,
+    uint32_t* out_cached_tokens
+);
+
+// Sliced image encoding (DS41_VISION_ASYNC=1, rank 0; optional symbols, resolve with dlsym). Instead of
+// running the ViT inside a submit, a job runs it in short slices between decode steps:
+//   1. ds41_engine_submit_images without pixel data. If the image lies in the reused prefix, that is all.
+//   2. Otherwise (DS41_IMAGE_NEEDED) ds41_engine_vision_begin, then ds41_engine_step as usual, also while
+//      no request is active: every step runs one slice.
+//   3. Once ds41_engine_vision_poll reports DS41_VISION_JOB_DONE, submit again with features_bf16.
+// A failed or late job never touches running requests. While a job is partly encoded, a submit that would
+// run the ViT itself (patches_f32) returns DS41_ERR_ADMISSION.
+#define DS41_VISION_JOB_QUEUED  1u
+#define DS41_VISION_JOB_RUNNING 2u
+#define DS41_VISION_JOB_DONE    3u  // every unit ran and the rows were copied out after a stream sync
+#define DS41_VISION_JOB_FAILED  4u  // see ds41_vision_job_status_t::error
+typedef struct ds41_vision_job_req_t {
+    const float* patches_f32;    // preprocessed patches, copied by the call
+    uint8_t      source_id[32];  // as in ds41_image_ref_t; equal non-zero ids share one job
+    uint32_t     n_vit_h;
+    uint32_t     n_vit_w;
+    uint32_t     deadline_ms;    // the job fails after this time; 0 = 120000
+    uint32_t     reserved;       // must be 0
+} ds41_vision_job_req_t;
+typedef struct ds41_vision_job_status_t {
+    uint32_t state;              // DS41_VISION_JOB_*
+    int32_t  error;              // ds41_status_t of a failed job: DS41_ERR_OOM_FLOOR, DS41_ERR_ADMISSION (deadline)
+                                 // or DS41_ERR_INTERNAL
+    uint32_t units_done;
+    uint32_t units_total;        // 0 until the job runs
+    double   gpu_ms;
+    uint32_t quanta;             // engine steps that ran a slice of it
+    uint32_t reserved;
+} ds41_vision_job_status_t;
+// DS41_ERR_ADMISSION: four jobs exist, try again after one is given up. DS41_ERR_OOM_FLOOR: too little free
+// memory, nothing was allocated. Every successful call needs one ds41_engine_vision_cancel, also after the
+// job is done.
+ds41_status_t ds41_engine_vision_begin(ds41_engine_t* engine, const ds41_vision_job_req_t* req, uint64_t* out_job);
+// features_out (nullable): receives the [span_len, 5120] BF16 rows if, and only if, the state is DONE.
+ds41_status_t ds41_engine_vision_poll(
+    ds41_engine_t* engine,
+    uint64_t job,
+    uint16_t* features_out,
+    size_t features_elems,
+    ds41_vision_job_status_t* out_status
+);
+// Gives the job up. The last owner ends it in any state.
+ds41_status_t ds41_engine_vision_cancel(ds41_engine_t* engine, uint64_t job);
+
 ds41_status_t ds41_engine_cancel(ds41_engine_t* engine, uint64_t request_id);
 // Terminal abort cleanup: quiesces CUDA work, clears pending vision injection descriptors,
 // and immediately frees all active request slabs without requiring another distributed forward.
@@ -369,6 +455,9 @@ typedef struct ds41_prefix_stats_t {
 
 // Outcome of the prefix-cache lookup for an admitted request. Valid while the request is
 // active (call it right after a successful submit). DS41_ERR_NOT_FOUND otherwise.
+// DS41_PREFIX_INFLIGHT_SHARE: a request that waits for another one's prefill reports MISS and 0
+// reused tokens until it resumes from it, then RESUME. ds41_engine_prefix_stats counts it once,
+// with the final outcome.
 ds41_status_t ds41_engine_prefix_info(const ds41_engine_t* engine, uint64_t request_id,
                                       ds41_prefix_info_t* out_info);
 ds41_status_t ds41_engine_prefix_stats(const ds41_engine_t* engine, ds41_prefix_stats_t* out_stats);
@@ -440,12 +529,15 @@ ds41_status_t ds41_engine_set_request_grammar(
 static_assert(sizeof(ds41_metrics_t) == 88, "ds41_metrics_t ABI size mismatch");
 static_assert(sizeof(ds41_prefix_info_t) == 16, "ds41_prefix_info_t size");
 static_assert(sizeof(ds41_image_ref_t) == 88, "ds41_image_ref_t size");
+static_assert(sizeof(ds41_vision_job_req_t) == 56, "ds41_vision_job_req_t size");
+static_assert(sizeof(ds41_vision_job_status_t) == 32, "ds41_vision_job_status_t size");
 static_assert(sizeof(ds41_prefix_stats_t) == 112, "ds41_prefix_stats_t size");
 static_assert(sizeof(ds41_submit_opts_t) == 16, "ds41_submit_opts_t size");
 static_assert(alignof(ds41_submit_opts_t) == 8, "ds41_submit_opts_t alignment");
 static_assert(offsetof(ds41_submit_opts_t, cache_salt_hash) == 0, "submit_opts cache_salt_hash offset");
 static_assert(offsetof(ds41_submit_opts_t, ignore_eos) == 8, "submit_opts ignore_eos offset");
-static_assert(offsetof(ds41_submit_opts_t, reserved) == 9, "submit_opts reserved offset");
+static_assert(offsetof(ds41_submit_opts_t, flags) == 9, "submit_opts flags offset");
+static_assert(offsetof(ds41_submit_opts_t, reserved) == 10, "submit_opts reserved offset");
 static_assert(sizeof(ds41_grammar_hooks_t) == 32, "ds41_grammar_hooks_t size");
 #endif
 
