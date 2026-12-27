@@ -28,23 +28,24 @@ control handshake; the 200G ring carries the `sparknet` Direct-MR transport.
 
 ## Branches
 
-The fork keeps `main` identical to upstream `knapcio/ds41-fast` and carries the ring changes on
-`qspark-ring`. Upstream releases are merged into `qspark-ring` (never rebased) so the ring clone
-can fast-forward.
+The fork's `main` is the ring release branch: upstream releases are merged into it (never rebased)
+and `qspark-ring` is fast-forwarded to `main`, so the ring clone can fast-forward. Upstream
+`knapcio/ds41-fast` is tracked as the `upstream` remote.
 
 | Branch | Contents |
 | :--- | :--- |
 | `qspark-ring-v0.7.8` | Last known-good ring state: upstream **v0.7.8** + fork metrics (ABI 3). Roll back to this if a newer merge misbehaves. |
 | `qspark-ring-v0.10.1` | Upstream **v0.10.1** merged into the fork (ABI **4**). Previous integration branch; kept for rollback. |
 | `qspark-ring-v0.11.1` | Upstream **v0.11.1** merged into the fork (ABI **4**). Previous integration branch; kept for rollback. |
-| `qspark-ring-v0.19.0` | Upstream **v0.19.0** merged into the fork (ABI **4**). Integration branch; validate on the ring before fast-forwarding `qspark-ring`. |
-| `qspark-ring` | Ring branch the nodes track. |
+| `qspark-ring-v0.19.0` | Upstream **v0.19.0** merged into the fork (ABI **4**). Integration branch for the v0.19.0 upgrade; kept for rollback. |
+| `main` | Ring release branch. Upstream releases are merged here. |
+| `qspark-ring` | Ring branch the nodes track; fast-forwarded to `main`. |
 
 On the ring (clone of the fork, `origin` only) the simplest update is:
 
 ```bash
 cd ~/ds41-fast
-git pull                       # fast-forwards qspark-ring to the fork's merged state
+git pull                       # fast-forwards qspark-ring to the fork's main
 ```
 
 To roll back to the last known-good state:

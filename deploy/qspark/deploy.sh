@@ -7,8 +7,9 @@
 #   cd ~/ds41-fast
 #   ./deploy/qspark/deploy.sh all          # preflight -> deps -> build -> weights -> distribute -> config -> start
 #
-# The fork keeps `main` identical to upstream (knapcio/ds41-fast) and carries the ring changes on
-# `qspark-ring`, so `git fetch upstream && git merge upstream/main` on qspark-ring stays conflict-free.
+# The fork's `main` is the ring release branch (upstream knapcio/ds41-fast is the `upstream` remote),
+# and `qspark-ring` is fast-forwarded to `main`, so `git fetch upstream && git merge upstream/main`
+# on main stays conflict-free.
 #
 # Phases (each is idempotent and can be run alone):
 #   preflight    check tools, SSH to ranks 1-3, ring addresses, disk space
