@@ -539,12 +539,14 @@ public:
     }
 
     // Call before a prefill chunk. The counts go on while the chunks continue one prompt and start again
-    // with any other chunk.
-    void begin_chunk(int32_t first_slot, int32_t first_pos, int32_t last_slot, int32_t last_pos, uint64_t rows) noexcept {
-        if (first_slot != next_slot_ || first_pos != next_pos_) reset();
+    // with any other chunk. Returns true if they start again.
+    bool begin_chunk(int32_t first_slot, int32_t first_pos, int32_t last_slot, int32_t last_pos, uint64_t rows) noexcept {
+        const bool fresh = first_slot != next_slot_ || first_pos != next_pos_;
+        if (fresh) reset();
         next_slot_ = last_slot;
         next_pos_  = last_pos + 1;
         add_tokens(rows);
+        return fresh;
     }
 
     void add_tokens(uint64_t tokens) noexcept { total_tokens_ += tokens; }
@@ -577,6 +579,50 @@ private:
 struct PrefillSweepOrder {
     const bool*    active      = nullptr; // experts that the batch is routed to
     const int16_t* wave_of_eid = nullptr; // the wave that computes the expert
+};
+
+// DS41_TP2_NEW_CHAT (default 1, one node only): which experts leave RAM for those that the prompt of a new conversation brings.
+// The scores still hold what the last answer used, and that belongs to another text. With 1 the rule forgets these recent
+// uses, once per layer, and scores the residents by how often they were used next to the missing experts that the prompt
+// uses most. A prompt that continues a cached one, or that runs beside another request, keeps the rule of 0. Residency
+// decides where the bytes of an expert are read from, never what they are.
+inline bool parse_tp2_new_chat_env(const char* raw, int world_size) noexcept {
+    if (world_size != 1) return false;
+    return !raw || !raw[0] || (raw[0] == '1' && raw[1] == '\0');
+}
+
+class NewChatRule {
+public:
+    void init(bool on) noexcept { on_ = on; end(); }
+    bool on() const noexcept { return on_; }
+
+    // Before every prefill chunk. `fresh`: the chunk does not continue the last one. `alone`: no other request exists,
+    // and `id` is this one, never used twice. A second question can go on exactly where the first prompt ended.
+    void begin_chunk(bool fresh, int32_t first_pos, bool alone, uint64_t id) noexcept {
+        if (fresh || id != id_) {
+            active_ = on_ && first_pos == 0;
+            first_  = ~0ULL;
+            id_     = id;
+        }
+        active_ = active_ && alone;
+    }
+    // Before every decode pass.
+    void end() noexcept { active_ = false; }
+
+    bool active() const noexcept { return active_; }
+    // True once per layer and prompt.
+    bool take_first(uint32_t layer) noexcept {
+        const uint64_t bit = 1ULL << (layer & 63u);
+        const bool     was = active_ && (first_ & bit) != 0ULL;
+        first_ &= ~bit;
+        return was;
+    }
+
+private:
+    bool     on_     = false;
+    bool     active_ = false;
+    uint64_t id_     = 0ULL;
+    uint64_t first_  = 0ULL; // layers without a plan for this prompt
 };
 
 struct PrefillAdmitEntry {
@@ -721,6 +767,9 @@ public:
 
     // An expert that a prefill has made resident counts as used just now.
     void record_seed(uint16_t eid) noexcept { recent_[eid] = std::max(recent_[eid], kRecentUnit); }
+
+    // A new conversation starts: what the last answer used just now says little about it. The slow counts stay.
+    void forget_recent() noexcept { recent_.fill(0u); }
 
     // Every use of e adds at most two to a pair count. keep_scores() relies on it.
     bool verify_invariants() const noexcept {
@@ -915,7 +964,13 @@ public:
         LayerReservation& res,
         bool admit_cold = true
     ) {
-        res = LayerReservation{};
+        // The proxy keeps these four lists for the next layer.
+        res.hot_eids.clear();
+        res.hot_slots.clear();
+        res.cold_eids.clear();
+        res.admissions.clear();
+        res.generation = 0ULL;
+        res.active = res.needs_scratch_subpass = false;
         res.layer = layer_idx_;
         if (has_pending_) return false;
         settle_step();
@@ -1255,11 +1310,15 @@ public:
     //
     // With `sweep` the experts come from the scratch banks of that sweep while it runs, so only experts that
     // it reads qualify, and a resident that a later wave still computes with cannot be replaced.
+    //
+    // With `new_chat` (DS41_TP2_NEW_CHAT) the first `max_admit` of those experts, whether or not each finds a place, count
+    // as active when CoRouted scores the residents: the ones that are often used next to them stay longer.
     bool plan_post_prefill_admit(
         const PrefillRoutingHistogram& hist,
         uint32_t max_admit,
         std::vector<PrefillAdmitEntry>& out_entries,
-        const PrefillSweepOrder* sweep = nullptr
+        const PrefillSweepOrder* sweep = nullptr,
+        bool new_chat = false
     ) const {
         if (has_pending_ || max_admit == 0u || effective_cap() <= pin_count_) return true;
 
@@ -1286,8 +1345,11 @@ public:
         std::array<uint8_t, kNumExperts> claimed_slot{};
         std::array<int64_t, kNumExperts> keep{};
         if (is_co_routed(policy_)) {
-            const uint64_t none[kBitmapWords]{};
-            settled_stats().keep_scores(none, keep);
+            uint64_t context[kBitmapWords]{};
+            for (size_t i = 0u; new_chat && i < cands.size() && i < max_admit; ++i) {
+                context[cands[i].eid >> 6u] |= 1ULL << (cands[i].eid & 63u);
+            }
+            settled_stats().keep_scores(context, keep);
         }
         uint32_t admitted = 0u;
 
@@ -1326,6 +1388,14 @@ public:
             ++admitted;
         }
         return true;
+    }
+
+    // DS41_TP2_NEW_CHAT: before the first plan for a new conversation. Residents, slots and the window that protects the
+    // experts of the last steps stay as they are.
+    void begin_new_chat() noexcept {
+        if (!is_co_routed(policy_)) return;
+        settle_step();
+        co_routing_.forget_recent();
     }
 
     // Plans which experts come in while no request runs (ds41_tp2_idle_load.hpp): the missing ones with the highest
@@ -1497,7 +1567,7 @@ private:
         bool allow_probation = true
     ) const noexcept {
         const uint32_t cap = effective_cap();
-        // Pass 0: honor MRU probation window (never evict a slot touched within the last
+        // honor MRU probation window (never evict a slot touched within the last
         // `mru_protect_steps_` steps unless all unpinned unprotected slots are in probation).
         // Pass 1: deterministic fallback when all unpinned candidates are within probation.
         // CoRouted needs no window in decode: its score knows which recent experts belong to the present text.

@@ -13,7 +13,7 @@
 use crate::dsml_parser::{MarkedText, PostThinkStopFilter, StreamEvent, StreamingDsmlSseState, ToolCall, ToolParam};
 use crate::encoding1214::{encode_normalized, image_order, normalize_messages, ChatMessage, ContentBlock, THINK_END};
 use crate::json_schema::{self, CompiledSchema};
-use crate::response_store::{History, ResponseStore, StoreLimits};
+use crate::response_store::{above_free_part, heap_bytes, waiting_bytes, History, ResponseStore, StoreLimits};
 use crate::tokenizer1214::BpeTokenizer1214;
 use crate::{ffi, http_json_error, json_escape, parse_json, vision, EngineBackend, GenerationError, JsonVal};
 use std::collections::HashSet;
@@ -215,6 +215,7 @@ fn parse_request(root: JsonVal, store_enabled: bool) -> Result<Request, String> 
                 chat.push(("max_completion_tokens".to_string(), value));
             }
             "temperature" | "top_p" | "seed" => chat.push((key, value)),
+            // Not a field of this API. The check of its value and the rest are in `parse_chat_req_params`.
             "metadata" => {
                 let JsonVal::Obj(pairs) = &value else {
                     return Err(invalid(&key, "Expected an object of strings"));
@@ -463,20 +464,23 @@ fn check_tool_outputs(items: &[&JsonVal], path: &dyn Fn(usize) -> String) -> Res
     Ok(())
 }
 
-struct Conversation {
+struct Conversation<'a> {
     messages: Vec<ChatMessage>,
     images: Vec<vision::PreparedImage>,
     image_tokens: u32,
     vision_enabled: bool,
+    preparing: &'a vision::Preparing<'a>,
     /// The last message is an assistant turn that following assistant items extend.
     open_turn: bool,
     ignored_detail: bool,
 }
 
-impl Conversation {
+impl Conversation<'_> {
     fn push(&mut self, role: &str, blocks: Vec<ContentBlock>) {
         self.open_turn = role == "assistant";
-        self.messages.push(ChatMessage { role: role.to_string(), blocks, ..Default::default() });
+        let message = ChatMessage { role: role.to_string(), blocks, ..Default::default() };
+        self.preparing.holds(message.own_bytes());
+        self.messages.push(message);
     }
 
     /// The assistant turn under construction: one model generation is one message.
@@ -489,11 +493,16 @@ impl Conversation {
 
     fn content(&mut self, content: Option<&JsonVal>, path: &str, images_allowed: bool) -> Result<Vec<ContentBlock>, String> {
         let parts = match content {
-            Some(JsonVal::Str(text)) => return Ok(vec![ContentBlock::Text(text.clone())]),
+            Some(JsonVal::Str(text)) => {
+                let text = ContentBlock::Text(text.clone());
+                self.preparing.holds(text.bytes());
+                return Ok(vec![text]);
+            }
             Some(JsonVal::Arr(parts)) => parts,
             _ => return Err(invalid(path, "Expected a string or an array of content parts")),
         };
         let mut blocks = Vec::with_capacity(parts.len());
+        self.preparing.holds(parts.len() * size_of::<ContentBlock>());
         for (i, part) in parts.iter().enumerate() {
             let path = format!("{path}[{i}]");
             match str_field(part, "type").unwrap_or("") {
@@ -508,17 +517,10 @@ impl Conversation {
                     };
                     self.ignored_detail |= field(part, "detail").is_some_and(|d| d.as_str() != Some("auto"));
                     // Same decoder, limits and errors as the chat API.
-                    let block = JsonVal::Arr(vec![obj([("type", s("image_url")), ("image_url", s(url))])]);
-                    let image = crate::parse_content_blocks_with_images(
-                        &block,
-                        false,
-                        true,
-                        self.vision_enabled,
-                        &mut self.images,
-                        &mut self.image_tokens,
-                    );
-                    blocks.extend(image.map_err(|e| {
-                        if e.contains("vision host memory budget exceeded") {
+                    let prepare = || vision::resolve_image_until(vision::data_url_payload(url)?, crate::vision_cache::global(), self.preparing);
+                    let image = crate::add_image(self.vision_enabled, &mut self.images, &mut self.image_tokens, self.preparing, prepare);
+                    blocks.push(image.map_err(|e| {
+                        if crate::vision::is_overload(&e) {
                             error("503 Service Unavailable", "server_error", Some(&path), None, &e)
                         } else {
                             invalid(&path, &e)
@@ -528,6 +530,7 @@ impl Conversation {
                 "input_image" => return Err(unsupported(&path, "Images are only supported in user messages and tool outputs")),
                 kind => return Err(unsupported(&path, &format!("Content type '{kind}' is not supported"))),
             }
+            self.preparing.holds(blocks[i].bytes() - 2 * size_of::<ContentBlock>()); // its place counts already
         }
         Ok(blocks)
     }
@@ -553,10 +556,13 @@ impl Conversation {
                         self.open_turn = false;
                     }
                     let reasoning = self.turn().reasoning.get_or_insert_with(String::new);
+                    let before = reasoning.capacity();
                     if !reasoning.is_empty() {
                         reasoning.push_str("\n\n");
                     }
                     reasoning.push_str(&text);
+                    let grown = reasoning.capacity() - before;
+                    self.preparing.holds(grown);
                 }
             }
             kind if is_call(kind) => {
@@ -575,13 +581,18 @@ impl Conversation {
                 };
                 let id = str_field(item, "call_id").unwrap_or("").to_string();
                 let turn = self.turn();
-                turn.tool_calls.push(ToolCall { name: name.to_string(), params });
+                let call = ToolCall { name: name.to_string(), params };
+                let bytes = call.bytes() + 2 * size_of::<String>() + id.capacity();
+                turn.tool_calls.push(call);
                 turn.tool_call_ids.push(id);
+                self.preparing.holds(bytes);
             }
             kind if is_output(kind) => {
                 let blocks = self.content(item.get("output"), &format!("{path}.output"), true)?;
                 self.push("tool", blocks);
-                self.messages.last_mut().expect("just pushed").tool_call_id = str_field(item, "call_id").unwrap_or("").to_string();
+                let id = str_field(item, "call_id").unwrap_or("").to_string();
+                self.preparing.holds(id.capacity());
+                self.messages.last_mut().expect("just pushed").tool_call_id = id;
             }
             kind => return Err(unsupported(path, &format!("Input item type '{kind}' is not supported"))),
         }
@@ -616,12 +627,13 @@ fn reasoning_text(item: &JsonVal, path: &str) -> Result<String, String> {
 }
 
 /// Render the conversation. `known` is the number of leading items that come from the store.
-fn build_conversation(
+fn build_conversation<'a>(
     items: Vec<&JsonVal>,
     known: usize,
     r: &Request,
     vision_enabled: bool,
-) -> Result<Conversation, String> {
+    preparing: &'a vision::Preparing<'a>,
+) -> Result<Conversation<'a>, String> {
     let path = |i: usize| {
         if i < known { "previous_response_id".to_string() } else { format!("input[{}]", i - known) }
     };
@@ -640,11 +652,14 @@ fn build_conversation(
         images: Vec::new(),
         image_tokens: 0,
         vision_enabled,
+        preparing,
         open_turn: false,
         ignored_detail: false,
     };
     if let Some(text) = &r.instructions {
-        c.push("system", vec![ContentBlock::Text(text.clone())]);
+        let text = ContentBlock::Text(text.clone());
+        preparing.holds(text.bytes());
+        c.push("system", vec![text]);
     }
     for (i, item) in items.into_iter().enumerate() {
         c.item(item, &path(i))?;
@@ -692,7 +707,7 @@ struct Envelope {
 impl Envelope {
     fn new(r: &Request, params: &ffi::Ds41ReqParams) -> Result<Self, String> {
         let opt = |v: &Option<String>| v.as_deref().map_or("null".to_string(), js);
-        let fixed = format!(
+        let mut fixed = format!(
             "\"background\":false,\"instructions\":{},\"max_output_tokens\":{},\"max_tool_calls\":null,\"metadata\":{},\
              \"model\":{},\"parallel_tool_calls\":{},\"previous_response_id\":{},\
              \"reasoning\":{{\"effort\":{},\"summary\":null}},\"service_tier\":\"default\",\"temperature\":{},\
@@ -711,6 +726,7 @@ impl Envelope {
             r.tools.to_json_string(),
             params.top_p,
         );
+        fixed.shrink_to_fit(); // the last small pieces double the buffer
         Ok(Self {
             id: format!("resp_{}", random_hex()?),
             created_at: unix_now(),
@@ -720,6 +736,12 @@ impl Envelope {
             ignored: r.ignored.clone(),
             advisory: r.advisory.clone(),
         })
+    }
+
+    /// What stays in memory until the answer is complete, with the names of the custom tools.
+    fn kept_bytes(&self, custom_tools: &HashSet<String>) -> usize {
+        let names = self.ignored.iter().chain(&self.advisory).chain(custom_tools);
+        self.fixed.capacity() + names.map(|n| std::mem::size_of::<String>() + n.capacity()).sum::<usize>()
     }
 
     fn render(&self, status: Status, output: &[JsonVal], usage: Option<&Usage>) -> String {
@@ -1077,6 +1099,10 @@ struct Prepared {
     history: History,
     prompt: Vec<i32>,
     images: Vec<vision::PreparedImage>,
+    /// For `request.input`, which waits for the store, and for `history`.
+    kept: vision::VisionHostReservation,
+    /// For the tools and instructions of `request`, until the envelope has them.
+    kept_fields: vision::VisionHostReservation,
 }
 
 fn prepare(
@@ -1084,11 +1110,28 @@ fn prepare(
     store: &ResponseStore,
     tokenizer: &BpeTokenizer1214,
     vision_enabled: bool,
+    token_filters: bool,
     max_model_len: usize,
+    disconnected: &dyn Fn() -> bool,
 ) -> Result<Prepared, String> {
+    // The whole request stays in memory while images wait for a decoder, and all but the input twice. (The message with the
+    // instructions counts when it is made.)
+    let twice = root.other_fields(&["input", "instructions"]).map(heap_bytes).sum::<usize>();
+    let preparing = vision::Preparing::new(disconnected, heap_bytes(&root) + twice);
     let mut request = parse_request(root, store.enabled())?;
     let req_id = crate::NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
     let mut params = crate::parse_chat_req_params(&request.chat, req_id)?;
+    crate::check_token_filters(token_filters, &params, &mut Default::default())?; // the endpoint has no min_p
+    request.input.shrink_to_fit(); // the parser leaves room for more items
+    let new = if request.store { waiting_bytes(&request.input) } else { 0 };
+    // An earlier conversation needs a byte: it may leave the store meanwhile and counts in full then (`History::release`),
+    // so none is taken while the waiting requests already hold more than the limit.
+    let kept = vision::reserve_kept(new.max(usize::from(request.previous.is_some())))
+        .map_err(|e| error("503 Service Unavailable", "server_error", Some("input"), None, &e))?;
+    // The tools are there twice, as they came and in chat form. A new image may wait for its decoder below.
+    let own = heap_bytes(&request.tools) + request.instructions.as_ref().map_or(0, String::capacity);
+    let kept_fields = vision::reserve_kept(above_free_part(own) + above_free_part(heap_bytes(&request.chat)))
+        .map_err(|e| error("503 Service Unavailable", "server_error", None, None, &e))?;
     let history = match &request.previous {
         None => History::default(),
         Some(id) => store.history(id).ok_or_else(|| {
@@ -1104,19 +1147,21 @@ fn prepare(
     let mut items = history.items();
     let known = items.len();
     items.extend(request.input.iter());
-    let mut c = build_conversation(items, known, &request, vision_enabled)?;
-    if c.ignored_detail {
+    preparing.holds(items.capacity() * size_of::<&JsonVal>());
+    let Conversation { messages, mut images, ignored_detail, .. } = build_conversation(items, known, &request, vision_enabled, &preparing)?;
+    drop(preparing);
+    if ignored_detail {
         request.ignored.push("input_image.detail".to_string());
     }
-    let encoded = encode_normalized(&c.messages, params.thinking_mode != 0, params.reasoning_effort as u32)
+    let encoded = encode_normalized(&messages, params.thinking_mode != 0, params.reasoning_effort as u32)
         .map_err(|e| invalid("input", &e))?;
     params.thinking_mode = u8::from(encoded.opens_thinking());
-    let prompt = if c.images.is_empty() {
+    let prompt = if images.is_empty() {
         tokenizer.encode_prompt(&encoded)
     } else {
-        let spans: Vec<u32> = c.images.iter().map(|i| i.span_tokens).collect();
+        let spans: Vec<u32> = images.iter().map(|i| i.span_tokens).collect();
         let (ids, starts) = tokenizer.encode_prompt_vl(&encoded, &spans).map_err(|e| invalid("input", &e))?;
-        for (image, start) in c.images.iter_mut().zip(starts) {
+        for (image, start) in images.iter_mut().zip(starts) {
             image.span_start = start;
         }
         ids
@@ -1127,10 +1172,13 @@ fn prepare(
         return Err(error("400 Bad Request", "invalid_request_error", Some("input"), Some("context_length_exceeded"), &message));
     }
     params.max_tokens = params.max_tokens.min(remaining.min(i32::MAX as usize) as i32);
-    Ok(Prepared { request, params, history, prompt, images: c.images })
+    Ok(Prepared { request, params, history, prompt, images, kept, kept_fields })
 }
 
 fn submit_error(rc: i32) -> String {
+    if let Some(text) = crate::vision::never_fit_text(rc) {
+        return error("400 Bad Request", "invalid_request_error", None, None, &text);
+    }
     match rc {
         ffi::DS41_ERR_INVALID_ARG => {
             error("400 Bad Request", "invalid_request_error", None, None, "The engine rejected the request parameters")
@@ -1174,7 +1222,6 @@ fn generate(
             idle_until = keepalive.map(|d| Instant::now() + d);
             continue;
         };
-        idle_until = keepalive.map(|d| Instant::now() + d);
         if tokens.is_empty() {
             continue;
         }
@@ -1246,6 +1293,7 @@ fn generate(
         if !out.frames.is_empty() {
             send(Some(&out.frames)).map_err(|_| GenerationError::Disconnected)?;
             out.frames.clear();
+            idle_until = keepalive.map(|d| Instant::now() + d);
         }
     }
 }
@@ -1258,8 +1306,8 @@ fn create<B: EngineBackend>(
     writer: &mut impl Write,
     disconnected: &dyn Fn() -> bool,
 ) -> Result<(), String> {
-    let p = prepare(root, store, tokenizer, backend.vision_enabled(), backend.max_model_len())?;
-    let Prepared { mut request, params, history, prompt, images } = p;
+    let p = prepare(root, store, tokenizer, backend.vision_enabled(), backend.token_filters(), backend.max_model_len(), disconnected)?;
+    let Prepared { mut request, params, mut history, prompt, images, kept, kept_fields } = p;
     let resolved_model = backend
         .model_catalog()
         .resolve(request.requested_model.as_deref())
@@ -1274,7 +1322,7 @@ fn create<B: EngineBackend>(
             if !backend.grammar_enabled() {
                 return Err(unsupported(
                     "text.format",
-                    "Loaded engine library does not support constrained grammar masks (DS41_CAP_GRAMMAR_MASK)",
+                    json_schema::NO_GRAMMAR_MASKS,
                 ));
             }
             let defer_until = if params.thinking_mode != 0 {
@@ -1292,13 +1340,25 @@ fn create<B: EngineBackend>(
     let mut envelope = Envelope::new(&request, &params)?;
     let mut out = Output::new(&request)?;
     let mut usage = Usage { input: prompt.len(), ..Usage::default() };
+    let has_tools = crate::request_has_tools_enabled(&request.chat);
+    // The request may wait for minutes. The envelope has the tools and instructions as the answer shows them, so their
+    // other copies go now; only the store needs the input and the history.
+    let mut items = std::mem::take(&mut request.input);
+    drop(request);
+    if !envelope.store {
+        items = Vec::new();
+        history = History::default();
+    }
+    // Held until the end: the last event has the envelope, too.
+    let _kept_envelope = kept_fields.resize_kept(above_free_part(envelope.kept_bytes(&out.custom_tools)))
+        .map_err(|e| error("503 Service Unavailable", "server_error", None, None, &e))?;
     let mut stream = match backend.submit_request_full_cancellable(
         &params,
         prompt,
         images,
         submit_opts,
         grammar,
-        crate::generation_timeout(request.stream),
+        crate::generation_timeout(out.streaming),
         disconnected,
     ) {
         Ok(s) => s,
@@ -1319,18 +1379,20 @@ fn create<B: EngineBackend>(
     };
     usage.cached = crate::cached_prompt_tokens(stream.prefix(), usage.input);
 
-    if request.stream {
+    if out.streaming {
         stream.set_streaming();
-        let initial = envelope.render(Status::InProgress, &[], None);
         out.frames.push_str(SSE_HEADER);
-        out.event("response.created", format_args!("\"response\":{initial}"));
-        out.event("response.in_progress", format_args!("\"response\":{initial}"));
-        if crate::write_sse_frame(writer, &out.frames).is_err() {
-            return Ok(()); // dropping the stream cancels the request
+        for name in ["response.created", "response.in_progress"] {
+            // One at a time: each has the tools and instructions again, and the client may read slowly.
+            out.event(name, format_args!("\"response\":{}", envelope.render(Status::InProgress, &[], None)));
+            // Counted, not refused: the answer runs already, so clients that stop reading here can pass the limit for a while.
+            let _room = vision::count_kept(above_free_part(out.frames.len()));
+            if crate::write_sse_frame(writer, &out.frames).is_err() {
+                return Ok(()); // dropping the stream cancels the request
+            }
+            out.frames = String::new();
         }
-        out.frames.clear();
     }
-    let has_tools = crate::request_has_tools_enabled(&request.chat);
     let mut send = |frames: Option<&str>| crate::write_sse_frame(writer, frames.unwrap_or(crate::OPENAI_SSE_KEEPALIVE));
     let result = generate(&mut stream, tokenizer, &params, has_tools, &mut out, &mut usage, disconnected, &mut send);
     // Stop the engine before storing: an early stop leaves the request running.
@@ -1338,7 +1400,7 @@ fn create<B: EngineBackend>(
     let status = match result {
         Ok(status) => status,
         Err(GenerationError::Disconnected) => return Ok(()),
-        Err(e) if !request.stream => {
+        Err(e) if !out.streaming => {
             return Err(error("500 Internal Server Error", "server_error", None, Some(e.code()), &e.message()));
         }
         Err(e @ GenerationError::GrammarFault) => Status::Failed(e.code(), e.message()),
@@ -1346,10 +1408,10 @@ fn create<B: EngineBackend>(
     };
 
     let full = if envelope.store && matches!(status, Status::Completed | Status::Incomplete) {
-        let mut items = request.input;
         items.extend(out.items.iter().cloned());
         Some(history.append(items))
     } else {
+        drop(items);
         None
     };
     envelope.store = full.is_some();
@@ -1363,12 +1425,14 @@ fn create<B: EngineBackend>(
             body = envelope.render(status.clone(), &out.items, Some(&usage));
         }
     }
-    let reply = if request.stream {
+    drop((kept, history)); // the store has the input now, or nobody: a client that reads slowly holds no room
+    let reply = if out.streaming {
         out.event(&format!("response.{}", status.name()), format_args!("\"response\":{body}"));
         out.frames
     } else {
         http_json_error("200 OK", &body)
     };
+    drop((body, envelope)); // the client may read slowly
     let _ = crate::write_sse_frame(writer, &reply);
     Ok(())
 }
@@ -1408,7 +1472,12 @@ pub fn serve<B: EngineBackend>(
         ("GET", [_]) if has_query => {
             Some(unsupported("query", "Query parameters (stream, include, starting_after) are not supported; the stored object is returned"))
         }
-        ("GET", [id]) => Some(store.get(id).map_or_else(|| not_found(id), |body| http_json_error("200 OK", &body))),
+        ("GET", [id]) => store.get(id).map_or_else(|| Some(not_found(id)), |body| {
+            // The head alone, then the body from the store: no copy for a client that reads slowly.
+            let head = http_json_error("200 OK", "").replace("Content-Length: 0", &format!("Content-Length: {}", body.len()));
+            let _ = crate::write_sse_frame(writer, &head).and_then(|()| crate::write_sse_frame(writer, &body));
+            None
+        }),
         ("DELETE", [id]) => Some(if store.delete(id) {
             http_json_error("200 OK", &format!("{{\"id\":{},\"object\":\"response\",\"deleted\":true}}", js(id)))
         } else {
@@ -1423,11 +1492,11 @@ pub fn serve<B: EngineBackend>(
         _ => Some(error("404 Not Found", "invalid_request_error", None, None, &format!("Unknown route: {method} {path}"))),
     };
     if let Some(reply) = reply {
-        let _ = crate::write_sse_frame(writer, &reply);
+        let _ = crate::write_sse_frame(writer, &crate::omit_body_for_head(method == "HEAD", reply));
     }
     None
 }
 
 #[cfg(test)]
 #[path = "responses_tests.rs"]
-mod tests;
+pub mod tests;

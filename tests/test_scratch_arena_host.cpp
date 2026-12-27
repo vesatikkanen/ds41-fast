@@ -130,6 +130,11 @@ static void verify_layout(const sa::RuntimeScratchDims& d, const char* tag,
     assert_all_disjoint({shared_gate, shared_act, shared_out, moe_pair_out}, tag);
     assert_all_disjoint({shared_gate, shared_act, shared_out, moe_out_band}, tag);
 
+    // Why the early projection of layer 1 has an output of its own (DS41_TP2_ENGRAM_IN_WAIT=2): beside layer 0 this one
+    // would lie on Q of the attention and on the shared expert.
+    assert(engram_kv.lo < q_local.hi && q_local.lo < engram_kv.hi);
+    assert(engram_kv.lo < shared_gate.hi && shared_gate.lo < engram_kv.hi);
+
     // Disabled fallback mode: must invoke fallback exactly 22 times with exact unaligned byte sizes.
     sa::ScratchArena fb{};
     sa::RuntimeScratchPtrs<Bf16Stub, ds41::longctx::PackedIndexQuery> p_fb{};

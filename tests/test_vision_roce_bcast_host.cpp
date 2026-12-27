@@ -775,12 +775,13 @@ void test_wire_metadata_parser_and_staged_fsm() {
         CHECK(!fsm.on_forward(0u) && fsm.aborted && fsm.staged_seq == 0u, "stale staged seq must fail closed");
     }
 
-    // 5. P1-1: Staged-but-unmatched CMD_VISION_CHUNK hits bounded deadline (5000 ms) and aborts!
+    // 5. P1-1: Staged-but-unmatched CMD_VISION_CHUNK survives a late forward of 20 s, but not one behind the deadline
     {
         WorkerVisionFsm fsm{};
         CHECK(fsm.parse_vision_roce_pkt(pkt.data(), pkt.size(), kSlot12M, VisionTransportState::Ready), "parse ok");
         bool expired = false;
-        for (int i = 0; i < 120; ++i) {
+        for (int i = 0; i < 400; ++i) CHECK(fsm.on_timeout_poll(50u), "a forward that is 20 s late must not end the transfer");
+        for (int i = 0; i < 400; ++i) {
             if (!fsm.on_timeout_poll(50u)) {
                 expired = true;
                 break;
@@ -835,7 +836,7 @@ void test_capability_and_startup_agreement() {
                                    ds41::STARTUP_FLAG_CONF_ALLOC |
                                    ds41::STARTUP_FLAG_PREFILL_REPL |
                                    ds41::STARTUP_FLAG_EMBED_REPLICATED;
-        sa[r].reserved           = 0u;
+        sa[r].settings           = 0u;
         sa[r].engram_meta_digest = 0xDEADBEEF12345678ull;
         sa[r].binary_digest_u64  = on_digest;
         sa[r].pack_digest_u64    = 0xCAFEBABE00000001ull;

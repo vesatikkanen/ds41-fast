@@ -280,15 +280,22 @@ static void test_toggle_and_images() {
     REQUIRE(pr::micro_cont_enabled_from_env() && pr::micro_cont_requested_in_env());
     setenv("DS41_PREFIX_MICRO_CONT", "0", 1);
     REQUIRE(!pr::micro_cont_enabled_from_env() && !pr::micro_cont_requested_in_env());
+    for (const char* v : {"", "0", "1", "false", "off", "true", "2", "1 "}) { // words that leave it on do not ask for more than the default
+        setenv("DS41_PREFIX_MICRO_CONT", v, 1);
+        REQUIRE(pr::micro_cont_one_in_env() == !std::strcmp(v, "1"));
+    }
     unsetenv("DS41_PREFIX_MICRO_CONT");
+    REQUIRE(!pr::micro_cont_one_in_env());
     // Parking, BINV exact math and the exact CED trim are needed. DS41_PREFILL_CUBLASLT is not asked.
     REQUIRE(pr::micro_cont_supported(true, true, true));
     REQUIRE(!pr::micro_cont_supported(false, true, true) && !pr::micro_cont_supported(true, false, true));
     REQUIRE(!pr::micro_cont_supported(true, true, false));
-    // Four ranks follow DS41_CED_CYCLIC4_SP, as before. Three crop the tail in blocks and wait for a request.
-    for (const bool requested : {false, true}) {
-        REQUIRE(pr::micro_cont_tail_ok(true, true, requested) && !pr::micro_cont_tail_ok(true, false, requested));
-        REQUIRE(pr::micro_cont_tail_ok(false, false, requested) == requested);
+    // Four ranks need their cyclic tail, also when asked. One and two have none. Three need theirs, or a setting by hand: their
+    // block tail (DS41_TP3_CYCLIC3_CED=0, or batches too small for the cyclic one) was never compared with a cold prefill.
+    for (const bool cyclic : {false, true}) for (const bool asked : {false, true}) {
+        REQUIRE(pr::micro_cont_tail_ok(1, cyclic, asked) && pr::micro_cont_tail_ok(2, cyclic, asked));
+        REQUIRE(pr::micro_cont_tail_ok(3, cyclic, asked) == (cyclic || asked));
+        REQUIRE(pr::micro_cont_tail_ok(4, cyclic, asked) == cyclic);
     }
     // One rank needs neither sequence-parallel prefill nor a tail rule. Several need both.
     for (const bool sp : {false, true}) for (const bool tail : {false, true}) {

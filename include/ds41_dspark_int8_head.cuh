@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-// include/ds41_dspark_int8_head.cuh — Pass 8A / 9C / 12B / 12J / 14C
+// include/ds41_dspark_int8_head.cuh —
 //   Blackwell GB10 (`sm_121a`) INT8/INT4 DSpark Proposal Head & Coalesced
 //   v-Major Batched Markov+Argmax Rollout Kernels
 //
@@ -11,7 +11,7 @@
 //   - Reuses the already-resident per-row symmetric INT8 `cert_int8_head_`
 //     (`w_int8` [V_local, H] + `row_scale` [V_local], 165.5 MB = 2x smaller
 //     than BF16 `head.weight`). A packed proposal owns separate storage.
-//   - Pass 14C Upgrades (100% 0-ULP Bit-Exact Markov + INT8 Head; <=5e-7 rel INT4 TC):
+//   - Upgrades (100% 0-ULP Bit-Exact Markov + INT8 Head; <=5e-7 rel INT4 TC):
 //       1. Coalesced v-Major Batched Markov+Argmax (`BC_TILE = 1, 4, 8, 16`):
 //          * High-occupancy 24–32 warps/CTA saturating GB10's 48 SMs on
 //            `grid.x = n_ctas = 48` (1 CTA/SM)!
@@ -145,7 +145,7 @@ __device__ __forceinline__ uint32_t i8x2_to_bf16x2(int8_t a, int8_t b) {
     return *reinterpret_cast<const uint32_t*>(&v);
 }
 
-// Pass 14C: 4-instruction 0-ULP bit-exact signed int8x2 (low 16 bits) -> bf16x2!
+// 4-instruction 0-ULP bit-exact signed int8x2 (low 16 bits) -> bf16x2!
 __device__ __forceinline__ uint32_t i8x2_packed_to_bf16x2(uint32_t b01) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     uint32_t lo;
@@ -161,7 +161,7 @@ __device__ __forceinline__ uint32_t i8x2_packed_to_bf16x2(uint32_t b01) {
 #endif
 }
 
-// Pass 14C: 3-instruction 0-ULP bit-exact unsigned nibble pair -> bf16(q-8)x2!
+// 3-instruction 0-ULP bit-exact unsigned nibble pair -> bf16(q-8)x2!
 __device__ __forceinline__ uint32_t u4x2_byte_to_bf16x2(uint32_t byte_val) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     const uint32_t x = 0x43004300u | (byte_val & 0x0Fu) | ((byte_val & 0xF0u) << 12);
@@ -255,7 +255,7 @@ __device__ __forceinline__ float ordered_int_to_float(int i) {
     return __int_as_float((i >= 0) ? i : (i ^ 0x7FFFFFFF));
 }
 
-// Pass 9C / 14C: 0-ULP Bit-Exact 3-Stage Pruned Philox4x32-10 Gumbel-Max update!
+// 0-ULP Bit-Exact 3-Stage Pruned Philox4x32-10 Gumbel-Max update!
 __device__ __forceinline__ void philox_gumbel_f64_update_pruned(
     uint64_t seed, uint64_t pos, uint32_t token_id,
     float logit_f,
@@ -339,7 +339,7 @@ __device__ __forceinline__ void philox_gumbel_f64_update_pruned(
 }
 
 // ============================================================================
-// 1b. Pass 9C / 14C: Per-Group-32 Symmetric INT4 DSpark Proposal Head (M <= 8)
+// 1b. Per-Group-32 Symmetric INT4 DSpark Proposal Head (M <= 8)
 // ============================================================================
 struct DsparkInt4HeadView {
     uint8_t*     w_int4      = nullptr; // [vocab_local, hidden_size / 2]
@@ -396,7 +396,7 @@ __global__ void dspark_int4_build_from_int8_kernel(
     }
 }
 
-// Pass 20D-2: Build identical DSpark INT4 head directly from 2-plane Split-Nibble
+// Build identical DSpark INT4 head directly from 2-plane Split-Nibble
 // `[hi4 | lo4]` layout (0-ULP bit-identical to `dspark_int4_build_from_int8_kernel`,
 // 0 B extra RAM — completely decouples `DS41_CERT_SPLIT_NIBBLE=1` from DSpark INT4!).
 template <int = 0>
@@ -554,7 +554,7 @@ void dspark_int4_head_gemv_kernel(
     }
 }
 
-// Pass 14C: Zero-Spill Blackwell TC INT4 Proposal Head (`M = 2..8`, N_TILE=32, K_OUTER=256!)
+// Zero-Spill Blackwell TC INT4 Proposal Head (`M = 2..8`, N_TILE=32, K_OUTER=256!)
 // 128B full-cache-line W_int4 bursts, 4 warps = 128T -> 4+ CTAs/SM, 0 bytes stack spill!
 template <int = 0>
 __global__ __launch_bounds__(128, 4)
@@ -743,7 +743,7 @@ void dspark_int4_head_mma_kernel(
     }
 }
 
-// Pass 15S: High-Throughput Pre-Scaled Batched Blackwell TC INT4 Head (`M = 2..128+`, C1–C16!)
+// High-Throughput Pre-Scaled Batched Blackwell TC INT4 Head (`M = 2..128+`, C1–C16!)
 //   - `K_OUTER = 128` (4 groups of 32 = 64B bursts; 4 threads/row -> 2x parallel unpack, 50% fewer regs!)
 //   - Fuses per-group `am` scale into BF16 `smB` during unpack (`__hmul2`), eliminating `smAM` and
 //     inner-loop per-group `fmaf` overhead so MMA runs at full `dspark_int8_head_mma_kernel` speed!
@@ -1244,7 +1244,7 @@ void dspark_int8_head_gemv_kernel(
 }
 
 // ============================================================================
-// 2. Pass 14C: Hybrid `N_TILE=64/32` Full-Cache-Line (`K_OUTER=128`, 128B/row)
+// 2. Hybrid `N_TILE=64/32` Full-Cache-Line (`K_OUTER=128`, 128B/row)
 //    Blackwell TC `W_int8 -> BF16` Proposal Head (100% 0-ULP Bit-Exact!)
 // ============================================================================
 template <int M_TILE, int N_TILE, int M_WARPS, int N_WARPS, int STAGES = 2>
@@ -1816,7 +1816,7 @@ inline bool launch_dspark_int8_head(
 }
 
 // ============================================================================
-// 3. Pass 14C: High-Occupancy Coalesced v-Major Batched Markov+Argmax
+// 3. High-Occupancy Coalesced v-Major Batched Markov+Argmax
 //    - ZERO-EXTRA-READ 99.7th-percentile Wave-0 CTA warm-seeding (when T > 0):
 //      Wave-0 warps compute `lv` into `sm_mk` in parallel, record per-warp max
 //      in `sm_s`/`sm_id`, ONE warp evaluates exact FP64 Gumbel on the top-2
@@ -2645,7 +2645,7 @@ __device__ __forceinline__ void publish_single(
 #endif
 }
 
-// Pass 12B: Device-side W-rank DSpark argmax reducer after `allgather_decode_bytes`.
+// Device-side W-rank DSpark argmax reducer after `allgather_decode_bytes`.
 template <int W = 4>
 __global__ void dspark_reduce4_argmax_pack_kernel(
     const DsparkStepOut* __restrict__ gathered_4xbc,
@@ -2868,7 +2868,7 @@ inline void launch_dspark_markov_argmax_batched(
 }
 
 // ============================================================================
-// Pass 15R: Exact Clean Local Top-2 + Conditional Exact-Gumbel Top-8 Switcher
+// Exact Clean Local Top-2 + Conditional Exact-Gumbel Top-8 Switcher
 //   (`DS41_GSAMPLE_TOP8=1`, Shared-Gumbel Mode ONLY — 0-ULP / TVD = 0.0!)
 //
 // Skips ALL per-vocab Philox4x32 + `-log(-log(u))` calls across the 32,320
@@ -3333,7 +3333,7 @@ __global__ void dspark_local_top2_strided_pack_kernel(
     }
 }
 
-// Pass 15R: Deterministic device-side Exact-Gumbel Top-8 switcher (`pick_top8`)
+// Deterministic device-side Exact-Gumbel Top-8 switcher (`pick_top8`)
 // + clean top-8 softmax fork probabilities (`p_top1 / p_top2`) + on-device `prev_tok`
 // update! Works identically for `world_size == 1` (single-rank) and `world_size == 4`
 // (after `allgather_decode_bytes`), 100% CUDA-Graph-capturable and bit-exact across ranks!
@@ -3463,7 +3463,7 @@ inline void launch_dspark_markov_top2_clean_batched(
 }
 
 // ============================================================================
-// Pass 15S Wave 1: Exact Clean Local Top-4 + Cancellation-Free Residual LSE
+// Wave 1: Exact Clean Local Top-4 + Cancellation-Free Residual LSE
 //   (`RankTop4LseCand` = 48 B/rank -> 192 B < 256 B inline Direct-MR RDMA!)
 //   + Exact Gumbel-Realized Posterior `pi(v, g)` (`pick_top16_lse`)
 //
@@ -4039,7 +4039,7 @@ __global__ void dspark_local_top4_lse_strided_pack_kernel(
     }
 }
 
-// Pass 15S Wave 1: Deterministic device-side Top-16 + Exact Residual LSE Switcher
+// Wave 1: Deterministic device-side Top-16 + Exact Residual LSE Switcher
 // (`pick_top16_lse`) + Exact Gumbel-Realized Posterior `(pi_primary, pi_alt)` +
 // on-device `prev_tok` update! 100% CUDA-Graph-capturable and 0-ULP bit-exact across all 4 ranks!
 template <int = 0>
@@ -4178,7 +4178,7 @@ inline void launch_dspark_markov_top4_lse_clean_batched(
 }
 
 // ============================================================================
-// Pass 16G: Asymmetric 12+2+1+1 Top-16 + Cancellation-Free Residual LSE
+// Asymmetric 12+2+1+1 Top-16 + Cancellation-Free Residual LSE
 //   (`RankTop12LseCand` = 112 B/rank -> 448 B total, 1-hop Direct-MR RDMA,
 //    captures 99.94-100.0% of Global Top-16 under contiguous BPE sharding!)
 //   + Warp-Parallel < 4 KB Bayes-Optimal Top-16 Scorer (`score_top16_bayes`)
@@ -5009,7 +5009,7 @@ inline void launch_c1_sparse_support(
         logits, temperature, out, 1, K, 0, V, offset, 0);
 }
 
-// Pass 16G: Warp-Parallel (<<<bc, 32>>>) Asymmetric 12+2+1+1 Top-16 + Exact Residual LSE +
+// Warp-Parallel (<<<bc, 32>>>) Asymmetric 12+2+1+1 Top-16 + Exact Residual LSE +
 // < 4 KB Bayes-Optimal Top-16 Scorer (`score_top16_bayes`) + on-device `prev_tok` update!
 // Parallelizes the 16 independent candidates across lanes 0..15 while preserving 0-ULP exact
 // reduction order with serial `ds41::top16_bayes::score_top16_bayes`! 100% CUDA-Graph-capturable!
@@ -5654,7 +5654,7 @@ inline void launch_dspark_local_asym_lse_strided_pack(
 }
 
 // ============================================================================
-// Pass 19C: 5x4 Natural `(c_B, c_M)[j][H]` Causal Entropy + Multi-Depth `q_mix`
+// 5x4 Natural `(c_B, c_M)[j][H]` Causal Entropy + Multi-Depth `q_mix`
 //   All kernels are 100% CUDA-Graph capturable & deterministic (0-ULP W=1==W=4)!
 // ============================================================================
 

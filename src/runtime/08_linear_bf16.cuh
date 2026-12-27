@@ -137,11 +137,11 @@ __global__ __launch_bounds__(THREADS, 4) void rt_linear_bf16_mma_smallm_kernel(
     }
 }
 
-// Pass 7A: 2-Stage cp.async.cg.L2::cache_hint Multi-Warp Blackwell BF16 Decode MMA (`mma.m16n8k16`)
+// 2-Stage cp.async.cg.L2::cache_hint Multi-Warp Blackwell BF16 Decode MMA (`mma.m16n8k16`)
 // Every warp owns EXACTLY 16 M-rows x 8 N-cols; all M_WARPS warps share double-buffered smB loaded via
 // contiguous 128B/256B/512B L2::evict_first async bursts (4 KB in flight per SM even at M_WARPS=1!).
 // 0-ULP BIT-EXACT to rt_linear_bf16_mma_smallm_kernel / rt_linear_bf16_mma_large_kernel!
-// Pass 13A: 4-warp cooperative cp.async loader for M_WARPS=1,2 (3x faster @ M<=32, 0-ULP exact to M=1..384!)
+// 4-warp cooperative cp.async loader for M_WARPS=1,2 (3x faster @ M<=32, 0-ULP exact to M=1..384!)
 template <bool OUT_BF16, int EPILOGUE, int M_WARPS>
 __global__ __launch_bounds__((M_WARPS < 4 ? 128 : M_WARPS * 32), (M_WARPS <= 2 ? 4 : 2))
 void rt_linear_bf16_tc_decode_kernel(
@@ -505,7 +505,7 @@ __global__ void rt_linear_dense_kernel(
 }
 
 // High-Bandwidth Multi-Token Vectorized BF16 GEMV for M = 1..8 (reads W ONCE via 128-bit uint4!)
-// Pass 9C: MLP=2 software-pipelined L2::evict_first loads + EXACT_M specialization (0-ULP bit-exact!).
+// MLP=2 software-pipelined L2::evict_first loads + EXACT_M specialization (0-ULP bit-exact!).
 template <bool OUT_BF16, int EPILOGUE, int M_MAX, bool EXACT_M = false>
 __global__ __launch_bounds__(128, 8) void rt_linear_bf16_gemv_multi_kernel(
     const __nv_bfloat16* __restrict__ X, // [M, K]
@@ -611,7 +611,7 @@ cudaError_t launch_linear_dense(
         if (!force_prefill_kernels && use_tc_gemv &&
             ((M >= 1 && M <= 16) || (M >= tc_min_m && M <= 128 && N <= 512))) {
             // Pass 7A-v3/12H/13A/16H: 0-ULP batch-invariant ascending-K BF16 TC MMA across M = 1..128!
-            // Pass 16H: Closes the M=97..128 1-warp smallm cliff (11.3 ms -> 3.0 ms/40L @ M=108!) and
+            // Closes the M=97..128 1-warp smallm cliff (11.3 ms -> 3.0 ms/40L @ M=108!) and
             // uses 64x128x64 cp.async opt kernel for M=33..128, N>=128 (0-ULP identical ascending-K MMA!).
             if (M >= 33 && N >= 128 && use_pf_attn_opt &&
                 ((K & 63) == 0) && ((N & 1) == 0) &&

@@ -527,7 +527,7 @@ static ds41::StartupAgreement make_base_agree(uint8_t world_size, uint64_t tp2_r
     a.max_graph_m        = 64u;
     a.max_model_len      = (world_size == 2u) ? 327680u : 1048576u;
     a.kv_pool_tokens     = 2097152u;
-    a.reserved           = 0u;
+    a.settings           = 0u;
     a.flags              = ds41::STARTUP_FLAG_EMBED_REPLICATED | ds41::STARTUP_FLAG_KV_PACKED_ONLY;
     a.engram_meta_digest = 0xAA55AA55AA55AA55ULL;
     a.pack_digest_u64    = 0x1122334455667788ULL;

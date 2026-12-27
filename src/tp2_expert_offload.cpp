@@ -7,11 +7,15 @@
 
 #if defined(__linux__)
 #include <csignal>
+#include <linux/fiemap.h>
+#include <linux/fs.h>
 #include <linux/io_uring.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <sys/uio.h>
 #endif
 
@@ -464,6 +468,15 @@ public:
     void close_ring() noexcept override {
         if (is_open() && inflight_sqes_ > 0u) {
             cancel_all_inflight();
+        }
+        if (inflight_sqes_ > 0u) {
+            // Reads that did not come back, not even cancelled: they hold their own references to the registered pages, so
+            // an unregister would not end them, and some kernels let it wait for them without a limit. The caller MUST
+            // quarantine the backing slabs; closing the ring gives the rest back.
+            buffers_quarantined_ = true;
+            registered_files_    = false;
+            registered_bufs_     = false;
+            registered_fd_       = -1;
         }
         if (ring_fd_ >= 0 && registered_files_) {
             if (sys_io_uring_register(ring_fd_, IORING_UNREGISTER_FILES, nullptr, 0u) != 0 && errno == EBUSY) {
@@ -1019,6 +1032,96 @@ int open_experts_file_direct(
     bool* out_o_direct_active
 ) noexcept {
     return open_expb_fd_readonly(path, /*use_o_direct=*/true, allow_buffered_fallback, out_o_direct_active);
+}
+
+bool file_blocks_fit(const std::vector<FileExtent>& extents, uint64_t device_start, uint64_t file_bytes) noexcept {
+    uint64_t fit = 0ULL;
+    for (size_t i = 0u; i < extents.size();) {
+        const FileExtent& first = extents[i];
+        uint64_t bytes = 0ULL;
+        do {
+            bytes += extents[i++].bytes;
+        } while (i < extents.size() && extents[i].known == first.known && extents[i].file_offset == first.file_offset + bytes &&
+                 extents[i].device_offset == first.device_offset + bytes);
+        // The last extent can go on behind the end of the file.
+        bytes = first.file_offset < file_bytes ? std::min(bytes, file_bytes - first.file_offset) : 0ULL;
+        if (!first.known || (device_start + first.device_offset) % kAlignedReadBytes != first.file_offset % kAlignedReadBytes) continue;
+        const uint64_t head = bytes_to_block(first.file_offset, kAlignedReadBytes);
+        if (bytes > head) fit += (bytes - head) / kAlignedReadBytes * kAlignedReadBytes;
+    }
+    return fit > file_bytes / 2u;
+}
+
+uint64_t read_block_device(const std::string& sys, unsigned dev_major, unsigned dev_minor, DriveCommandMap& map) {
+    const auto number = [](const std::string& path, unsigned long long& out) {
+        std::FILE* const f = std::fopen(path.c_str(), "r");
+        if (f == nullptr) return false;
+        const bool ok = std::fscanf(f, "%llu", &out) == 1;
+        std::fclose(f);
+        return ok;
+    };
+    const std::string link = sys + "/dev/block/" + std::to_string(dev_major) + ":" + std::to_string(dev_minor);
+    char* const real = ::realpath(link.c_str(), nullptr);
+    if (real == nullptr) return 0ULL;
+    std::string disk = real;
+    std::free(real);
+    unsigned long long value = 0ULL, start_sectors = 0ULL;
+    bool start_known = true;
+    if (number(disk + "/partition", value)) {
+        start_known = number(disk + "/start", start_sectors);
+        if (!start_known) start_sectors = 0ULL;
+        disk.resize(disk.rfind('/'));
+    }
+    // An NVMe drive behind a network has another transport.
+    char transport[8] = {};
+    if (std::FILE* const f = std::fopen((disk + "/device/transport").c_str(), "r"); f != nullptr) {
+        if (std::fscanf(f, "%7s", transport) != 1) transport[0] = '\0';
+        std::fclose(f);
+    }
+    map.one_nvme = disk.compare(disk.rfind('/') + 1u, 4u, "nvme") == 0 && std::strcmp(transport, "pcie") == 0;
+    if (number(disk + "/queue/max_sectors_kb", value) && value >= kPageBytes / 1024u && value <= kMaxSqeBytes / 1024u) {
+        map.command_bytes = static_cast<uint32_t>(value) * 1024u;
+        map.known         = start_known;
+    }
+    return start_sectors * 512ULL;
+}
+
+DriveCommandMap read_drive_command_map(int fd) {
+    DriveCommandMap map{};
+#if defined(__linux__)
+    struct stat st{};
+    if (fd < 0 || ::fstat(fd, &st) != 0) return map;
+    const uint64_t device_start = read_block_device("/sys", major(st.st_dev), minor(st.st_dev), map);
+    std::vector<FileExtent> extents;
+
+    constexpr uint32_t kBatch = 256u;
+    std::vector<uint64_t> raw((sizeof(struct fiemap) + kBatch * sizeof(struct fiemap_extent)) / sizeof(uint64_t) + 1u);
+    auto* const fm = reinterpret_cast<struct fiemap*>(raw.data());
+    uint64_t at = 0ULL;
+    for (bool last = false; !last;) {
+        std::fill(raw.begin(), raw.end(), 0ULL);
+        fm->fm_start        = at;
+        fm->fm_length       = FIEMAP_MAX_OFFSET - at;
+        fm->fm_extent_count = kBatch;
+        if (::ioctl(fd, FS_IOC_FIEMAP, fm) != 0) {
+            map.borders.clear(); // a file system without this call
+            return map;
+        }
+        if (fm->fm_mapped_extents == 0u) break;
+        for (uint32_t i = 0u; i < fm->fm_mapped_extents; ++i) {
+            const struct fiemap_extent& e = fm->fm_extents[i];
+            if (e.fe_logical > 0ULL) map.borders.push_back(e.fe_logical);
+            extents.push_back(FileExtent{e.fe_logical, e.fe_physical, e.fe_length,
+                (e.fe_flags & (FIEMAP_EXTENT_UNKNOWN | FIEMAP_EXTENT_ENCODED | FIEMAP_EXTENT_NOT_ALIGNED)) == 0u});
+            at   = e.fe_logical + e.fe_length;
+            last = (e.fe_flags & FIEMAP_EXTENT_LAST) != 0u;
+        }
+    }
+    map.blocks_fit = file_blocks_fit(extents, device_start, static_cast<uint64_t>(st.st_size));
+#else
+    (void)fd;
+#endif
+    return map;
 }
 
 } // namespace ds41::tp2

@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_stochastic_sam_host.cpp — Pass 15L Host Verification Suite
+// tests/test_stochastic_sam_host.cpp — Host Verification Suite
 //
 // Proves 100% Lossless Exactness (`TVD < 1e-14`) of Stochastic T > 0 SAM /
 // PersistentSpecMemory Proposals:
@@ -498,7 +498,7 @@ void test_alpha_schedule_and_log_q_mix_normalization() {
         REQUIRE_NEAR(log_r, std::log(0.25), 1e-15);
     }
 
-    // Env toggle test (Pass 15M: DS41_STOCHASTIC_SAM defaults ON = 1, explicit 0 disables)
+    // Env toggle test (DS41_STOCHASTIC_SAM defaults ON = 1, explicit 0 disables)
     unsetenv("DS41_STOCHASTIC_SAM");
     REQUIRE(StochasticSamConfig::from_env().enabled);
     setenv("DS41_STOCHASTIC_SAM", "0", 1);

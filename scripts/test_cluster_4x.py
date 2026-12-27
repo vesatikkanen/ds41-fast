@@ -42,7 +42,8 @@ case "$script" in
 esac
 """
 
-# Linux tools that the pre-flight needs, so that it also runs on macOS. sha256sum records what it reads.
+# Linux tools that the pre-flight needs, so that it also runs on macOS. sha256sum records what it reads,
+# and with LAUNCHED it writes that file for rank 1 meanwhile.
 # With FAKE_PROC, awk reads the files of that directory instead of those in /proc.
 STUBS = {
     "awk": """#!/bin/bash
@@ -70,6 +71,10 @@ import hashlib, os, sys
 for name in sys.argv[1:]:
     with open(os.environ["SHA_LOG"], "a") as log:
         log.write(name + "\\n")
+        try: os.fstat(9), log.write("locked\\n")
+        except OSError: pass
+    if os.environ.get("LAUNCHED") and name.endswith("rank1.bin"):
+        with open(os.environ["LAUNCHED"], "w") as pid_file: pid_file.write("x\\n")
     print(hashlib.sha256(open(name, "rb").read()).hexdigest() + "  " + name)
 """,
 }
@@ -115,8 +120,8 @@ class EngramShaTests(unittest.TestCase):
     def table(self, layer, rank):
         return self.pack / f"engram_L{layer}_rank{rank}.bin"
 
-    def start(self, **settings):
-        """Runs the pre-flight. Returns {rank: error} and the Engram tables that were read."""
+    def preflight(self, **settings):
+        """Runs the pre-flight. Returns {rank: error}."""
         log = self.work / "sha.log"
         log.write_text("")
         env = {k: v for k, v in os.environ.items() if not k.startswith("DS41_")}
@@ -124,16 +129,48 @@ class EngramShaTests(unittest.TestCase):
                    DS41_HOSTS=" ".join(f"node{rank}" for rank in range(self.world)),
                    DS41_PEERS=",".join(f"10.0.0.{rank + 1}:29610" for rank in range(self.world)),
                    DS41_PACK_DIR=str(self.pack), DS41_RUN_DIR=str(self.work / "run"), DS41_PREBOOT_COMPACT="0",
-                   DS41_SERVE_BIN="/bin/bash", DS41_LIB="/bin/bash", DS41_MIN_FREE_MIB="9999999999", **settings)
+                   DS41_SERVE_BIN="/bin/bash", DS41_LIB="/bin/bash", **{"DS41_MIN_FREE_MIB": "9999999999", **settings})
         result = subprocess.run(["bash", START], cwd=self.work, env=env, capture_output=True, text=True, timeout=60)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("nothing started", result.stderr)
         self.warnings = re.findall(r"^rank \d .*?: WARN (.*)$", result.stderr, re.M)
-        errors = {int(rank): text for rank, text in re.findall(r"^rank (\d) .*?: FAIL \S+: (.*)$", result.stderr, re.M)}
-        self.assertEqual(sorted(errors), list(range(self.world)), result.stderr)
+        return {int(rank): text for rank, text in re.findall(r"^rank (\d) .*?: FAIL \S+: (.*)$", result.stderr, re.M)}
+
+    def start(self, **settings):
+        """Returns {rank: error} and the Engram tables that were read."""
+        errors = self.preflight(**settings)
+        self.assertEqual(sorted(errors), list(range(self.world)))
+        log = self.work / "sha.log"
         # The memory floor comes after the Engram check: whoever reaches it has passed.
         return ({rank: text for rank, text in errors.items() if "hard floor" not in text},
                 sorted(name for name in log.read_text().split() if name.startswith("engram_")))
+
+    def test_the_pack_has_to_fit(self):
+        """Three and four nodes load the whole pack. A node without room for it says so before anything starts."""
+        (self.work / "proc").mkdir()
+        (self.work / "proc/meminfo").write_text(f"MemAvailable: {102400 * 1024} kB\n")
+        for world, rest in ((3, 6512), (4, 3000)):  # three: 512 MiB more, the floor of the engine
+            with self.subTest(world=world):
+                self.make_pack(world)
+                fits = 102400 - rest - 3072
+                for rank in range(world):  # sparse files: the last node has 1 MiB too much, the first ones just fit
+                    os.truncate(self.pack / f"rank{rank}.ds41", (fits + (rank == world - 1)) << 20)
+                errors = self.preflight(FAKE_PROC=str(self.work / "proc"), DS41_MIN_FREE_MIB="3072", DS41_VERIFY_ENGRAM="0")
+                self.assertEqual(list(errors), [world - 1])
+                self.assertIn(f"the pack takes {fits + 1} MiB", errors[world - 1])
+
+    def test_small_memlock_only_warns(self):
+        self.make_pack(1)
+        (self.pack / "rank0.experts.bin").write_bytes(b"DS41EXPB")
+        (self.work / "fake-ssh").write_text("""{ echo 'ulimit() { echo "$LIMIT"; }'; cat; } | bash -c "$2"\n""")
+        for limit in ("0", "8192", "2097152", "4194304", "unlimited", ""):
+            with self.subTest(limit=limit):
+                self.assertEqual(self.start(LIMIT=limit, DS41_VERIFY_ENGRAM="0")[0], {})
+                warnings = [w for w in self.warnings if "ulimit -l" in w]
+                self.assertEqual(len(warnings), int(limit in ("0", "8192", "2097152")))
+                if warnings:
+                    self.assertIn(f"{limit} KiB", warnings[0])
+                    self.assertIn("LimitMEMLOCK=infinity", warnings[0])
 
     def test_watermark_boost_only_warns(self):
         """Linux hides memory while a zone has a watermark boost. The pre-flight says so and goes on, whatever /proc holds."""
@@ -157,9 +194,10 @@ class EngramShaTests(unittest.TestCase):
                         (proc / name).write_text(content + "\n")
                 # start() checks that every rank then stops at the memory floor, which comes after the warning.
                 self.assertEqual(self.start(FAKE_PROC=str(proc), DS41_VERIFY_ENGRAM="0")[0], {})
-                self.assertEqual(len(self.warnings), 0 if text is None else 3, self.warnings)
+                warnings = [w for w in self.warnings if "watermark" in w]
+                self.assertEqual(len(warnings), 0 if text is None else 3, warnings)
                 if text is not None:
-                    self.assertIn(text, self.warnings[0])
+                    self.assertIn(text, warnings[0])
 
     def test_verified_once_then_only_after_a_change(self):
         for world, indent in ((4, 2), (3, 2), (3, None)):
@@ -169,6 +207,8 @@ class EngramShaTests(unittest.TestCase):
                 self.make_pack(world, indent)
                 every = sorted(self.table(layer, rank).name for layer in (1, 14) for rank in range(world))
                 self.assertEqual(self.start(), ({}, every))
+                # Reading takes minutes. An interrupted start must not keep the lock of the node (descriptor 9) for so long.
+                self.assertNotIn("locked", (self.work / "sha.log").read_text())
                 self.assertEqual(self.start(), ({}, []))
                 table = self.table(14, 1)
                 os.utime(table, ns=(1, 1))
@@ -182,6 +222,13 @@ class EngramShaTests(unittest.TestCase):
                     errors, read = self.start()
                     self.assertEqual((list(errors), read), ([1], [table.name]))
                     self.assertIn("does not match", errors[1])
+
+    def test_launch_while_tables_are_read(self):
+        """Another start may launch in these minutes. The pre-flight then ends before it compacts the memory of a running server."""
+        self.make_pack(3)
+        errors, _ = self.start(LAUNCHED=str(self.work / "run" / "rank1.pid"))
+        self.assertEqual(list(errors), [1])
+        self.assertIn("malformed pid file", errors[1])  # as good as a running rank, which needs /proc
 
     def test_swapped_tables_are_named(self):
         for world in (4, 3):
@@ -245,7 +292,7 @@ class LauncherTests(unittest.TestCase):
     def test_defaults_and_roles(self):
         for config in ("", EXAMPLE.read_text()):
             out = self.invoke("--port", "8200", config=config)
-            self.assertIn("v0.19.0 TP4", out)
+            self.assertIn("v0.20.2 TP4", out)
             self.assertIn("vision=on(zero-copy)", out)
             self.assertEqual(out.count(" --vision "), 4)
             self.assertIn("glp=off", out)
@@ -413,6 +460,16 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("RFC 5737", result.stderr)
         self.assertIn("management-LAN IPv4", result.stderr)
 
+    def test_windows_config_and_array_settings(self):
+        conf = ('DS41_HOSTS=(localhost)\r\nDS41_SSH=(false)\r\nDS41_PORT=8264\r\n'
+                'DS41_ENV=(DS41_SPEC_K=2)\r\nDS41_EXTRA_ARGS=()\r\nDS41_RUN_DIR="a b"\r\n')
+        self.assertIn("--bind 127.0.0.1:8264", self.invoke(config=conf))
+        self.assertIn("a b/rank0.lock", self.invoke(script=STOP, config=conf))
+        for script in (START, STOP):
+            for bad in ("DS41_PORT=(8198 8199)", "DS41_RUN_DIR=()"):
+                self.invoke(script=script, config="# settings\n" + bad, reject=":2: " + bad.split("=")[0])
+            self.invoke(script=script, config='DS41_PORT="$(echo 1)"\r\n', reject="expected DS41_NAME")
+
     def test_host_count_selects_world_size(self):
         peers = [f"10.0.0.{rank + 1}:29610" for rank in range(4)]
         for world, example in ((4, EXAMPLE), (3, EXAMPLE3)):
@@ -495,6 +552,37 @@ class LauncherTests(unittest.TestCase):
             self.assertIn("launching 2 ranks", result.stdout, result.stderr)
             self.assertEqual(re.findall(r"^.*WARNING: .*memory.*$", result.stderr, re.M),
                              ["rank 1 (b): WARNING: free memory & more: 100 % 'reported' $HOME\\n"])
+
+    def test_exit_while_waiting_for_health(self):
+        # The launch replies, but the server has already gone by a later check.
+        fake = FAKE_SSH.replace('case "$script" in', r"""
+case "$script" in
+  *'GEN_ID="$3"; BIN_IN'*)
+    echo "999999999 123 ${OTHER:-$6}" >run/rank0.pid; echo server >>run/rank0.pid
+    echo "LAUNCHED rank=0 gen=$6 pid=11 watchdog=12 log=x" ;;
+  *'MAXT="$5"'*|*'echo "OK MemAvailable='*)
+    if [[ "$CHECK" = ready && "$script" != *'MAXT="$5"'* ]]; then echo OK
+    else bash "${@:2}" <<<"$script"; fi ;;
+""")
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work)
+            (path / "run").mkdir(mode=0o700)
+            (path / "run/rank0.log").write_text("old line\n" + "x" * 10000 + "\nlast error\x1b[0m\n")
+            (path / "fake").write_text(fake)
+            (path / "stat").write_text(STUBS["stat"])
+            (path / "stat").chmod(0o755)
+            env = {k: v for k, v in os.environ.items() if not k.startswith("DS41_")}
+            env.update(DS41_HOSTS="node0", DS41_RUN_DIR="run", DS41_SSH="bash fake", PATH=f"{path}:{env['PATH']}")
+            for check, other in (("alive", ""), ("ready", ""), ("alive", "older"), ("ready", "older")):
+                with self.subTest(check=check, other=other):
+                    result = subprocess.run(["bash", START], cwd=work, capture_output=True, text=True, timeout=15,
+                                            env={**env, "CHECK": check, "OTHER": other})
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("rolling back generation", result.stderr)
+                    self.assertEqual(result.stderr.count("last error"), int(not other), result.stderr[-500:])
+                    self.assertNotIn("old line", result.stderr)
+                    self.assertNotIn("\x1b", result.stderr)
+                    self.assertLess(len(result.stderr), 4096)
 
     def test_engram_exports_must_agree(self):
         good, other = "0x00000000000000aa ok(sha256)", "0x00000000000000bb ok(unchanged)"
@@ -729,7 +817,11 @@ class LauncherTests(unittest.TestCase):
         start_src = START.read_text()
         self.assertIn('\'"$REMOTE_LIB"\'', start_src)
         self.assertNotIn("/tmp/ds41_cluster_rank", start_src)
-        self.assertEqual(start_src.count("make_run_dir\nacquire_rank_lock"), 2)
+        self.assertEqual(start_src.count("make_run_dir\nacquire_rank_lock"), 1)
+        self.assertEqual(start_src.count("make_run_dir\nlock_idle_rank"), 1)
+        # The pre-flight gives the lock back while it reads the Engram files. It takes it and looks again before it compacts memory.
+        self.assertIn("lock_idle_rank() {\n  acquire_rank_lock\n  for f in \"$PID_FILE\" \"$WD_FILE\"; do\n", start_src)
+        self.assertIn("\nexec 9>&-\ncheck_engram\nlock_idle_rank\nCOMPACT_STATUS=", start_src)
 
         stop_src = STOP.read_text()
         self.assertIn('\'"$REMOTE_LIB"\'', stop_src)
@@ -782,8 +874,8 @@ class LauncherTests(unittest.TestCase):
         self.assertIn('>>"$LOG"\n      kill -TERM "$PID"', start_src)
 
     def test_engine_floor_above_watchdog_floor(self):
-        """One and two nodes: the engine stops growing 512 MiB above the floor of the watchdog. Others: same floor."""
-        for hosts, engine in (("spark-01", 3584), ("spark-01 spark-02", 3584), ("a b c", 3072), ("a b c d", 3072)):
+        """One to three nodes: the engine stops growing 512 MiB above the floor of the watchdog. Four: same floor."""
+        for hosts, engine in (("spark-01", 3584), ("spark-01 spark-02", 3584), ("a b c", 3584), ("a b c d", 3072)):
             out = self.invoke(config=f"DS41_HOSTS=({hosts})\n")
             self.assertEqual(out.count(f"DS41_MIN_FREE_MIB={engine} "), len(hosts.split()))
             self.assertIn("MemAvailable>=3072 MiB", out)
@@ -885,7 +977,10 @@ class LauncherTests(unittest.TestCase):
                              ("v0.16.0", True), ("v0160", True),
                              ("v0.17.0", True), ("v0170", True),
                              ("v0.18.0", True), ("v0180", True),
-                             ("v0.19.0", False), ("v0190", False)):
+                             ("v0.19.0", True), ("v0190", True),
+                             ("v0.20.0", True), ("v0200", True),
+                             ("v0.20.1", True), ("v0201", True),
+                             ("v0.20.2", False), ("v0202", False)):
             with self.subTest(version=version):
                 lib = f"libds41_fast-{version}-sm121a-cuda135.so"
                 self.invoke(config=f"DS41_LIB=/opt/{lib}\n")
@@ -918,7 +1013,7 @@ class LauncherTests(unittest.TestCase):
     def test_combined_vision_and_glp_dry_run(self):
         # Combined --vision + --glp + --glp-alpha
         out = self.invoke("--vision", "--glp", "~/vec.gguf", "--glp-alpha", "0.5")
-        self.assertIn("v0.19.0 TP4", out)
+        self.assertIn("v0.20.2 TP4", out)
         self.assertIn("glp=~/vec.gguf(alpha=0.5)", out)
         self.assertIn("vision=on(zero-copy)", out)
         self.assertEqual(out.count(" --vision --glp ~/vec.gguf --glp-alpha 0.5"), 4)
@@ -1005,6 +1100,13 @@ class LauncherTests(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("RFC 5737", res.stderr)
 
+    def test_stop_generation_must_have_a_value(self):
+        for args in (("--gen", ""), ("--gen=",), ("--gen=chosen", "--gen", "another")):
+            self.invoke(*args, script=STOP, reject="--gen")
+        for args in (("--gen", "one:2"), ("--gen=one:2",)):
+            self.assertEqual(self.invoke(*args, script=STOP).count("matching gen=one:2"), 4)
+        self.assertNotIn("matching gen=", self.invoke(script=STOP))
+
     def test_single_node_config_and_dry_run(self):
         for config in ("DS41_HOSTS=(localhost)\n", EXAMPLE1.read_text()):
             out = self.invoke("--port", "8201", config=config)
@@ -1039,6 +1141,20 @@ class LauncherTests(unittest.TestCase):
             out_stop = self.invoke(*args, script=STOP, config=cfg)
             self.assertEqual(out_stop.count("acquire "), 1)
             self.assertNotIn("rank1", out_stop)
+
+    @unittest.skipUnless(os.access("/dev/shm", os.W_OK), "needs the RAM disk of Linux")
+    def test_stop_with_full_drive(self):
+        for room in ("/dev/shm", "/tmp"):  # the only place that still takes a file
+            with self.subTest(room=room), tempfile.TemporaryDirectory(dir=room) as work:
+                full = Path(work) / "mktemp"
+                full.write_text(f'#!/bin/sh\ncase "$*" in *{room}/ds41-*) exec /usr/bin/mktemp "$@" ;; esac\n'
+                                'echo "No space left on device" >&2; exit 1\n')
+                full.chmod(0o755)
+                env = {k: v for k, v in os.environ.items() if not k.startswith("DS41_") and k != "TMPDIR"}
+                env.update(PATH=f"{work}:{env['PATH']}", DS41_RUN_DIR=f"{work}/none")
+                out = subprocess.run(["bash", str(STOP), "--world-size=1"], env=env, capture_output=True, text=True, timeout=60)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertIn("not running", out.stdout)
 
     def test_expert_pool_size_setting(self):
         for world in ("1", "2"):

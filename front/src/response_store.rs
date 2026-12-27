@@ -8,7 +8,8 @@
 //! renders and tokenizes the whole conversation again, and the engine alone decides KV reuse by
 //! comparing token IDs.
 
-use crate::JsonVal;
+use crate::vision::{count_kept, VisionHostReservation};
+use crate::{vision_cache, JsonVal};
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -43,6 +44,15 @@ struct Segment {
     chain_bytes: usize,
     /// Stored responses ending here plus stored child segments. Changed only under the store lock.
     store_refs: AtomicUsize,
+    /// Set while no stored response reaches the segment and a waiting request still does. The bytes are given back when it
+    /// is dropped (last field: after the items).
+    kept: Mutex<Option<VisionHostReservation>>,
+}
+
+impl Segment {
+    fn set_kept(&self, kept: Option<VisionHostReservation>) -> Option<VisionHostReservation> {
+        std::mem::replace(&mut *self.kept.lock().unwrap_or_else(|e| e.into_inner()), kept)
+    }
 }
 
 impl Drop for Segment {
@@ -73,6 +83,7 @@ impl History {
             own_bytes,
             chain_bytes: own_bytes + self.bytes(),
             store_refs: AtomicUsize::new(0),
+            kept: Mutex::new(None),
         })))
     }
 
@@ -91,24 +102,31 @@ impl History {
         self.0.as_ref().map_or(0, |s| s.chain_bytes)
     }
 
-    /// Count the chain as stored; returns the bytes that were not stored before.
-    fn retain(&self) -> usize {
-        self.segments()
-            .take_while(|s| s.store_refs.fetch_add(1, Ordering::Relaxed) == 0)
-            .map(|s| s.own_bytes)
-            .sum()
+    /// Count the chain as stored; returns the bytes that were not stored before, and what waiting requests no longer keep.
+    fn retain(&self) -> (usize, Vec<VisionHostReservation>) {
+        let new: Vec<_> = self.segments().take_while(|s| s.store_refs.fetch_add(1, Ordering::Relaxed) == 0).collect();
+        (new.iter().map(|s| s.own_bytes).sum(), new.iter().filter_map(|s| s.set_kept(None)).collect())
     }
 
-    /// Undo `retain`; returns the bytes no stored response reaches any more.
+    /// Undo `retain`; returns the bytes no stored response reaches any more. Those that a waiting request still uses
+    /// count for the limit of waiting requests from here on, also above it.
     fn release(&self) -> usize {
-        self.segments()
-            .take_while(|s| s.store_refs.fetch_sub(1, Ordering::Relaxed) == 1)
-            .map(|s| s.own_bytes)
-            .sum()
+        let (mut next, mut bytes, mut used) = (self.0.as_ref(), 0, false);
+        while let Some(s) = next.filter(|s| s.store_refs.fetch_sub(1, Ordering::Relaxed) == 1) {
+            // One owner is the response or the later segment that goes now. A used segment keeps all before it. Responses
+            // removed in the same step may still be owners: that is over when the caller drops them.
+            used |= Arc::strong_count(s) > 1;
+            if used {
+                s.set_kept(Some(count_kept(s.own_bytes)));
+            }
+            bytes += s.own_bytes;
+            next = s.parent.as_ref();
+        }
+        bytes
     }
 }
 
-fn heap_bytes(v: &JsonVal) -> usize {
+pub fn heap_bytes(v: &JsonVal) -> usize {
     match v {
         JsonVal::Null | JsonVal::Bool(_) => 0,
         JsonVal::Num(n) => n.heap_bytes(),
@@ -119,6 +137,17 @@ fn heap_bytes(v: &JsonVal) -> usize {
                 + o.iter().map(|(k, v)| k.capacity() + heap_bytes(v)).sum::<usize>()
         }
     }
+}
+
+/// The room that new items need while they wait for the store.
+pub fn waiting_bytes(items: &Vec<JsonVal>) -> usize {
+    above_free_part(items.capacity() * size_of::<JsonVal>() + items.iter().map(heap_bytes).sum::<usize>())
+}
+
+/// Up to 256 KiB is free: ordinary text and ordinary tools are never refused. A request has this up to three times, for its
+/// input and for its tools and instructions in two forms, so the 256 connections together hold about 192 MiB that way.
+pub fn above_free_part(bytes: usize) -> usize {
+    if bytes > 256 << 10 { bytes } else { 0 }
 }
 
 struct Entry {
@@ -155,11 +184,14 @@ impl Inner {
 pub struct ResponseStore {
     limits: StoreLimits,
     inner: Mutex<Inner>,
+    /// Is less memory free than the engine needs to grow (`DS41_MIN_FREE_MIB`)?
+    little_memory: fn() -> bool,
 }
 
 impl ResponseStore {
     pub fn new(limits: StoreLimits) -> Self {
-        Self { limits, inner: Mutex::new(Inner::default()) }
+        let little_memory = || vision_cache::mem_available().is_some_and(|free| free < vision_cache::min_free_bytes());
+        Self { limits, inner: Mutex::new(Inner::default()), little_memory }
     }
 
     pub fn limits(&self) -> &StoreLimits {
@@ -199,20 +231,26 @@ impl ResponseStore {
         if !self.fits(&history, body.len()) {
             return;
         }
+        let little_memory = (self.little_memory)();
         let mut g = self.lock();
         let mut dropped = self.expire(&mut g, now);
         dropped.extend(g.remove(id));
+        // With little memory a store above a quarter of its size does not grow: the oldest responses make room. Only the
+        // newest one stays in any case, so a single long conversation still grows.
+        let limit = if little_memory { g.bytes.max(self.limits.max_bytes / 4) } else { self.limits.max_bytes };
         g.tick += 1;
-        g.bytes += body.len() + history.retain();
+        let (new, kept) = history.retain();
+        g.bytes += body.len() + new;
         let tick = g.tick;
         g.entries.insert(id.to_string(), Entry { body, history, last_used: now, tick });
         // The new response is the most recent one and fits on its own, so it is never the victim.
-        while g.entries.len() > self.limits.max_responses || g.bytes > self.limits.max_bytes {
+        while g.entries.len() > self.limits.max_responses || (g.bytes > limit && g.entries.len() > 1) {
             let Some(oldest) = g.entries.iter().min_by_key(|(_, e)| e.tick).map(|(id, _)| id.clone()) else {
                 break;
             };
             dropped.extend(g.remove(&oldest));
         }
+        drop(kept); // not before the others have gone, or a new request could take the room in between
         drop(g);
     }
 
@@ -266,11 +304,8 @@ mod tests {
     use super::*;
 
     fn store(max_responses: usize, max_bytes: usize, ttl_secs: u64) -> ResponseStore {
-        ResponseStore::new(StoreLimits {
-            max_responses,
-            max_bytes,
-            ttl: (ttl_secs > 0).then(|| Duration::from_secs(ttl_secs)),
-        })
+        let limits = StoreLimits { max_responses, max_bytes, ttl: (ttl_secs > 0).then(|| Duration::from_secs(ttl_secs)) };
+        ResponseStore { little_memory: || false, ..ResponseStore::new(limits) }
     }
 
     fn turn(text: &str) -> Vec<JsonVal> {
@@ -313,6 +348,40 @@ mod tests {
         assert_eq!(st.usage(), (0, 0));
     }
 
+    /// The segments, newest first: does each count for the waiting requests?
+    fn kept(h: &History) -> Vec<bool> {
+        h.segments().map(|s| s.kept.lock().unwrap().is_some()).collect()
+    }
+
+    #[test]
+    fn a_conversation_that_leaves_the_store_counts_for_the_request_that_uses_it() {
+        let st = store(8, 1 << 20, 0);
+        let root = History::default().append(turn(&"r".repeat(1000)));
+        st.insert("root", body("R"), root.clone());
+        st.insert("a", body("A"), root.append(turn("a")));
+        st.insert("b", body("B"), root.append(turn("b")));
+        drop(root);
+        let (a, b) = (st.history("a").unwrap(), st.history("b").unwrap());
+        // Other responses still reach the root.
+        assert!(st.delete("root") && st.delete("a"));
+        assert_eq!((kept(&a), kept(&b)), (vec![true, false], vec![false, false]));
+        assert!(st.delete("b"));
+        assert_eq!((kept(&a), kept(&b), st.usage()), (vec![true, true], vec![true, true], (0, 0)));
+        // Stored again with a new turn: the store counts the shared part, nobody counts it twice.
+        let a2 = a.append(turn("a2"));
+        let all = a2.bytes();
+        st.insert("a2", body("A"), a2);
+        assert_eq!((kept(&a), kept(&b), st.usage()), (vec![false, false], vec![true, false], (1, all + 1)));
+        // The new response is deleted and the request with "b" ends: the other one still uses "a" and the root.
+        drop(b);
+        assert!(st.delete("a2"));
+        assert_eq!((kept(&a), st.usage()), (vec![true, true], (0, 0)));
+        // Nobody uses it: nothing is kept.
+        st.insert("c", body("C"), a);
+        let weak = Arc::downgrade(st.lock().entries["c"].history.0.as_ref().unwrap());
+        assert!(st.delete("c") && weak.upgrade().is_none());
+    }
+
     #[test]
     fn idle_ttl_count_and_byte_limits_evict() {
         let t0 = Instant::now();
@@ -338,6 +407,24 @@ mod tests {
         assert!(!st.fits(&History::default().append(turn(&"y".repeat(4000))), 10));
         st.insert("big", body(&"y".repeat(4000)), History::default());
         assert!(st.get("big").is_none() && st.get("b").is_some());
+    }
+
+    #[test]
+    fn with_little_memory_only_a_small_store_grows() {
+        let mut st = store(100, 4000, 0);
+        let add = |st: &ResponseStore, ids: &str| ids.chars().for_each(|id| st.insert(&id.to_string(), body(&"x".repeat(500)), History::default()));
+        let ids = |st: &ResponseStore| { let mut ids: Vec<_> = st.lock().entries.keys().cloned().collect(); ids.sort(); ids.concat() };
+        st.little_memory = || true;
+        add(&st, "abc"); // a quarter is always there
+        assert_eq!((ids(&st).as_str(), st.usage()), ("bc", (2, 1000)));
+        st.little_memory = || false;
+        add(&st, "def");
+        assert_eq!((ids(&st).as_str(), st.usage()), ("bcdef", (5, 2500)));
+        st.little_memory = || true;
+        add(&st, "g"); // it stays as large as it is
+        assert_eq!((ids(&st).as_str(), st.usage()), ("cdefg", (5, 2500)));
+        st.insert("large", body(&"x".repeat(3000)), History::default()); // the newest one stays, whatever its size
+        assert_eq!((ids(&st).as_str(), st.usage()), ("large", (1, 3000)));
     }
 
     #[test]

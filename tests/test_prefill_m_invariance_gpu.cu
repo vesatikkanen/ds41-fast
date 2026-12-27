@@ -49,7 +49,7 @@
 // the prompt. MINV_GLP=1 turns on GLP steering. No NIC required.
 
 #define main p24b_ced_tail_main
-#include "test_p24b_ced_tail_gpu.cu"
+#include "test_ced_tail_gpu.cu"
 #undef main
 #include "ds41_prefill_w2_l2reuse_plan.hpp"
 #include "ds41_prefill_w2_reuse_policy.hpp"

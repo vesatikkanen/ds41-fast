@@ -55,6 +55,33 @@ enum StartupFlags : uint32_t {
     STARTUP_FLAG_EMBED_REPLICATED    = 1u << 30,
 };
 
+// Settings that are named when the ranks differ. A bit says that the rank left the default, so zero is a rank without
+// any of them, or an older one.
+enum StartupSettings : uint32_t {
+    STARTUP_SETTING_ATTN_DECODER_WHOLE = 1u << 0, // two ranks: DS41_SHARD_ATTN_DECODER=0
+    STARTUP_SETTING_DEC_CQSP64_OFF     = 1u << 1, // DS41_DEC_CQSP64=0
+    STARTUP_SETTING_DEC_CQSP64_TP2     = 1u << 2, // two ranks: DS41_DEC_CQSP64=1, there it is off by default
+    STARTUP_SETTING_DENSE_RAW          = 1u << 3, // two ranks: DS41_DENSE_ONE_COPY=0
+    STARTUP_SETTING_NO_ROW_LOGITS      = 1u << 4, // cannot gather the logits of a row. The switches of the ring are agreed before
+};
+inline constexpr uint32_t kStartupSettingsValidMask =
+    STARTUP_SETTING_ATTN_DECODER_WHOLE | STARTUP_SETTING_DEC_CQSP64_OFF | STARTUP_SETTING_DEC_CQSP64_TP2 | STARTUP_SETTING_DENSE_RAW |
+    STARTUP_SETTING_NO_ROW_LOGITS;
+
+inline std::string format_startup_settings(uint32_t bits) {
+    std::string out;
+    if (bits & STARTUP_SETTING_ATTN_DECODER_WHOLE) out = "DS41_SHARD_ATTN_DECODER";
+    if (bits & (STARTUP_SETTING_DEC_CQSP64_OFF | STARTUP_SETTING_DEC_CQSP64_TP2)) {
+        out += out.empty() ? "DS41_DEC_CQSP64" : ", DS41_DEC_CQSP64";
+    }
+    if (bits & STARTUP_SETTING_DENSE_RAW) out += out.empty() ? "DS41_DENSE_ONE_COPY" : ", DS41_DENSE_ONE_COPY";
+    if (bits & STARTUP_SETTING_NO_ROW_LOGITS) {
+        if (!out.empty()) out += ", ";
+        out += "DS41_BATCH_INVARIANT_EXACT or DS41_TC_DECODE_GEMV";
+    }
+    return out.empty() ? "unknown" : out;
+}
+
 inline constexpr uint32_t kStartupFlagsValidMask =
     STARTUP_FLAG_REUSE_EXACT |
     STARTUP_FLAG_SKELETON_SAM |
@@ -88,10 +115,10 @@ inline constexpr uint32_t kStartupFlagsValidMask =
     STARTUP_FLAG_KV_PACKED_ONLY |
     STARTUP_FLAG_EMBED_REPLICATED;
 
-// Collective protocol revision (Pass 15 Grand Wire: bumped 14 -> 15 for Pass 13E mHC/W2,
-// Pass 15B B18 scored verify budget, Pass 15C PDL fused Ring-mHC epilogue, Pass 15D DSpark
-// 3L body opt, Pass 15E ROW_SPLIT/cuBLASLt FP32-out/16K superbatch, Pass 15G selective
-// fork-verify + online proposal calibration, and Pass 16B Engram auto-size + SpecMemory).
+// Collective protocol revision (Grand Wire: bumped 14 -> 15 for mHC/W2,
+// B18 scored verify budget, PDL fused Ring-mHC epilogue, DSpark
+// 3L body opt, ROW_SPLIT/cuBLASLt FP32-out/16K superbatch, selective
+// fork-verify + online proposal calibration, and Engram auto-size + SpecMemory).
 // 16 (v0.8.0): CMD_NVME_KV = 19, CMD_PREFILL_RESUME = 20, CMD_FORWARD bit 21 (vision class) and
 // bit 22 (slice trailer). The feature branches reused 19 and bit 21 with other meanings, so a
 // build of one of them must never join a v0.8.0 cluster.
@@ -108,7 +135,16 @@ inline constexpr uint32_t kStartupFlagsValidMask =
 // rounds there from 16 rows. An older rank would wait for a different transfer.
 // 22: while a request runs, the KV memory pressure probe uses the RDMA control channel and two ring votes. An older rank
 // would wait on TCP.
-inline constexpr uint64_t kStartupProtocolRev = 22ULL;
+// 23: so does everything else that changes the KV pool: its growth, the return of empty memory, the probe of an idle server
+// and the evictions of parked prompts.
+// 24: a pass may hold 15 drafts (kMaxCopyK). An older rank refuses more than 8, and takes 10 to 16 rows for a chunk of the
+// prompt.
+// 25: CMD_GRAMMAR_MASK holds the rows whose token a JSON schema refused, and the ranks draw them again after the pass. An older
+// rank expects the masks of all rows before the pass.
+// 26: CMD_GRAMMAR_MASK without masks brings the logits of the rows to rank 0. An older rank ends on it.
+// 27: before a picture goes over the ring, before the forward behind it, before a shared encode and before the log
+// probabilities of a prompt, all ranks vote that they have the command. An older rank would wait for the data instead.
+inline constexpr uint64_t kStartupProtocolRev = 27ULL;
 
 // DS41_DSPARK_MOE_M3_PDL & frozen DSpark control startup agreement tag (folded into
 // StartupAgreement proto_fields via FNV-1a). Unconditionally folds the requested flag and
@@ -154,7 +190,7 @@ struct StartupAgreement {
     uint16_t max_graph_m;        // offset  6 (2 B)
     uint32_t max_model_len;      // offset  8 (4 B)
     uint32_t kv_pool_tokens;     // offset 12 (4 B)
-    uint32_t reserved;           // offset 16 (4 B) - must be 0
+    uint32_t settings;           // offset 16 (4 B) - bitmask of StartupSettings
     uint32_t flags;              // offset 20 (4 B) - bitmask of StartupFlags
     uint64_t engram_meta_digest; // offset 24 (8 B) - exact hash metadata SHA-256 prefix
     uint64_t pack_digest_u64;    // offset 32 (8 B)
@@ -398,7 +434,7 @@ inline std::string fmt_u64_hex_mismatch(int rank, const char* field, uint64_t r0
 // Returns true iff:
 //   1) ranks != nullptr and 1 <= world_size <= kStartupAgreementMaxWorldSize,
 //   2) every rank satisfies local sanity invariants (non-zero ABI/slots/KV/graph,
-//      matching world_size, no unknown flag bits, zero reserved bytes, and
+//      matching world_size, no unknown flag or settings bits, and
 //      consistent glp_enabled <-> glp_digest_u64), and
 //   3) every rank 1..world_size-1 matches rank 0 bit-for-bit across every field.
 // On failure, populates *err_out (if non-null) with an exact human-readable report.
@@ -469,8 +505,10 @@ inline bool verify_cluster_agreement(const StartupAgreement* ranks, int world_si
             detail::append_err(report, buf);
             field_diff = true;
         }
-        if (rr.reserved != r0.reserved) {
-            detail::append_err(report, detail::fmt_u64_hex_mismatch(r, "reserved", r0.reserved, rr.reserved));
+        if (rr.settings != r0.settings) {
+            detail::append_err(report, "rank " + std::to_string(r) + " and rank 0 have different values of " +
+                                           format_startup_settings(r0.settings ^ rr.settings) +
+                                           ": set it to the same value on every node");
             field_diff = true;
         }
         if (rr.pack_digest_u64 != r0.pack_digest_u64) {
@@ -549,9 +587,9 @@ inline bool verify_cluster_agreement(const StartupAgreement* ranks, int world_si
                           r, rr.flags & ~kStartupFlagsValidMask);
             detail::append_err(report, buf);
         }
-        if (rr.reserved != 0u) {
-            std::snprintf(buf, sizeof(buf), "rank %d non-zero reserved=0x%016llx",
-                          r, static_cast<unsigned long long>(rr.reserved));
+        if ((rr.settings & ~kStartupSettingsValidMask) != 0u) {
+            std::snprintf(buf, sizeof(buf), "rank %d unknown settings bits=0x%08x", r,
+                          rr.settings & ~kStartupSettingsValidMask);
             detail::append_err(report, buf);
         }
         const bool glp_on = (rr.flags & STARTUP_FLAG_GLP_ENABLED) != 0u;

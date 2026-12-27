@@ -11,13 +11,17 @@
 #endif
 #include "ds41_prefill_paired_32k.hpp"
 #include "ds41_prefill_slice.hpp"
+#include "ds41_prefix_resume.hpp"
 #include "ds41_sched.hpp"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <map>
 #include <random>
+#include <sstream>
+#include <string>
 #include <vector>
 
 #define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); std::exit(1); } } while (0)
@@ -131,6 +135,30 @@ static std::vector<PrefillSlicePlan> legacy_plan(const std::vector<PrefillQueueI
         out.push_back({longs[0].request_id, std::min((fixed_long_chunk / 2) * 2, longs[0].remaining_tokens), false});
     }
     return out;
+}
+
+static void test_short_queue() {
+    // Without batching only four fit. Four newer IDs below 100 arrive on every turn.
+    for (auto order : {kRr, kSrtf}) {
+        PrefillFairness fair;
+        std::vector<PrefillQueueItem> q{{200, 50000, 50000}};
+        for (uint64_t i = 0; i < 13; ++i) q.push_back({100 + i, 100, 100, 0, 0, 1 + i});
+        for (unsigned turn = 0; turn < 5; ++turn) {
+            for (uint64_t i = 1; i <= 4; ++i) {
+                const auto n = 4 * turn + i;
+                q.push_back({n, 64, 64, 0, 0, 20 + n});
+            }
+            const auto p = ds41::plan_interleaved_prefill(q, kChunk, 256, 4, &fair, order);
+            if (turn == 3) {
+                CHECK(p.size() == 1 && p[0].request_id == 200 && p[0].chunk_tokens == kChunk);
+                continue;
+            }
+            CHECK(p.size() == 4 && p[0].request_id == 100 + 4 * std::min(turn, 3u));
+            for (const auto& s : p) for (auto& r : q) if (r.request_id == s.request_id) r.remaining_tokens = 0;
+        }
+        // All fit, so keep the old order.
+        CHECK(plan({{30, 64, 64, 0, 0, 1}, {20, 64, 64, 0, 0, 2}}, order)[0].request_id == 20);
+    }
 }
 
 static void test_flag_off_is_legacy() {
@@ -487,12 +515,12 @@ static void test_even_chunks() {
         const int32_t n = (total + C - 1) / C, rest = total - (n - 1) * C;
         int32_t count = 0, shortest = C;
         for (int32_t left = total; left > 0; ++count) {
-            const int32_t rows = ds41::next_long_chunk(left, C, kEven);
+            const int32_t rows = ds41::next_long_chunk(left, C, {kEven});
             CHECK(rows > 0 && rows <= C && rows <= left);
             CHECK(rows == left || rows % 128 == 0);
-            CHECK(ds41::next_long_chunk(left, C, 0) == std::min(left, C));
+            CHECK(ds41::next_long_chunk(left, C, {}) == std::min(left, C));
             ds41::PrefillQueueItem item{7, left, total};
-            item.even_rows = kEven;
+            item.chunks.even_rows = kEven;
             const auto plan = ds41::plan_interleaved_prefill({item}, C, 512, 4);
             CHECK(plan.size() == 1u && (plan[0].is_short || plan[0].chunk_tokens == rows));
             shortest = std::min(shortest, rows);
@@ -510,13 +538,209 @@ static void test_even_chunks() {
     }
     CHECK(ds41::prefill_even_rows("0", 2) == 0 && ds41::prefill_even_rows("9000", 2) == 9000);
     CHECK(ds41::prefill_even_rows("9000", 4) == 0);
+    // DS41_PREFIX_RESUME=1 ends the first chunk behind a cached prefix where a full one ends: no even chunks with it.
+    CHECK(ds41::prefill_even_rows(nullptr, 2, /*full_only=*/true) == 0 && ds41::prefill_even_rows("10240", 2, true) == 0);
+}
+
+// DS41_PREFILL_LONG_ROWS: the last one to three chunks are longer if that makes one chunk less, all others stay as they are.
+static void test_long_chunks() {
+    constexpr int32_t C = 16384, L = ds41::kLongChunkRows, kEven = ds41::kPrefillEvenRowsTp2, kMore = L - C;
+    const ds41::ChunkRule today{kEven}, rule{kEven, L};
+    const auto cut = [&](int32_t left, const ds41::ChunkRule& r) {
+        std::vector<int32_t> rows;
+        for (; left > 0; left -= rows.back()) rows.push_back(ds41::next_long_chunk(left, C, r));
+        return rows;
+    };
+    int64_t saved = 0;
+    for (int32_t total = 1; total <= 327680; total += total < 90000 ? 1 : 37) {
+        const int32_t n = (total + C - 1) / C, rest = total - (n - 1) * C, last = (rest + kMore - 1) / kMore;
+        const bool fewer = n > 1 && last <= std::min(n - 1, 3);
+        const auto rows = cut(total, rule);
+        const auto count = static_cast<int32_t>(rows.size());
+        CHECK(count == n - (fewer ? 1 : 0));
+        if (!fewer) CHECK(rows == cut(total, today));
+        int32_t left = total;
+        for (int32_t i = 0; i < count; ++i) {
+            const int32_t m = rows[static_cast<size_t>(i)];
+            CHECK(m > 0 && m <= L && m <= left && (m == left || m % 128 == 0));
+            if (fewer) CHECK(i < count - last ? m == C : m > C); // so all chunks before the longer ones start on the grid
+            if (fewer && i >= count - last) CHECK(m <= rows[static_cast<size_t>(count - last)]);
+            ds41::PrefillQueueItem item{7, left, total};
+            item.chunks = rule;
+            const auto plan = ds41::plan_interleaved_prefill({item}, C, 512, 4);
+            CHECK(plan.size() == 1u && (plan[0].is_short || plan[0].chunk_tokens == m));
+            left -= m;
+        }
+        saved += n - count;
+    }
+    CHECK(saved > 0);
+    using Rows = std::vector<int32_t>;
+    const auto full_then = [&](size_t n, Rows end) { Rows r(n, C); r.insert(r.end(), end.begin(), end.end()); return r; };
+    // The lengths of the prefill benchmark: a rest of a few rows goes into the last chunk.
+    CHECK(cut(16405, rule) == Rows{16405} && cut(32786, rule) == full_then(1, {16402}) && cut(65556, rule) == full_then(3, {16404}));
+    CHECK(cut(131092, rule) == full_then(7, {16404}) && cut(262161, rule) == full_then(15, {16401}));
+    // Real prompts: 33K, 34K, 36.5K, 50.5K, 70K and one of 256K with a longer rest.
+    CHECK(cut(32996, rule) == full_then(1, {16612}) && cut(34000, rule) == full_then(1, {17616}));
+    CHECK(cut(36507, rule) == (Rows{18304, 18203}) && cut(50506, rule) == full_then(2, {17738}));
+    CHECK(cut(70001, rule) == full_then(1, {17920, 17920, 17777}) && cut(267144, rule) == full_then(13, {18176, 18048, 17928}));
+    // Behind a cached beginning only the rows that are left count: 70,000 tokens, of which 32,768 or 33,000 are there.
+    CHECK(cut(70000 - 32768, rule) == cut(37232, today) && cut(70000 - 33000, rule) == cut(37000, today));
+    CHECK(cut(70000 - 33280, rule) == (Rows{18432, 18288}) && cut(131092 - 16384, rule) == full_then(6, {16404}));
+    CHECK(cut(131092 - 20000, rule) == cut(111092, today)); // 6 x 16,384 + 12,788: nothing to save
+    // Behind a checkpoint the server cuts the first chunk to what checkpoint_gate() allows, and the rule sees the rest.
+    const auto behind = [&](int32_t prompt, int32_t cached) {
+        namespace pr = ds41::prefix_resume;
+        pr::Provenance made;
+        made.relaxed_end = cached;
+        const auto gate = pr::checkpoint_gate(0, cached, prompt, C, made, pr::with_class_min({}, 1025)); // DS41_PREFIX_CLASS_MIN_M as shipped
+        CHECK(gate.allowed() && gate.first_chunk > 0);
+        Rows r{std::min(gate.first_chunk, ds41::next_long_chunk(prompt - cached, C, rule))};
+        const auto rest = cut(prompt - cached - r[0], rule);
+        r.insert(r.end(), rest.begin(), rest.end());
+        return r;
+    };
+    CHECK(behind(70000, 33280) == (Rows{3952, 16384, 16384}));
+    CHECK(behind(100353, 34816) == (Rows{13108, 16384, 18048, 17997})); // the last two take the rest in
+    for (const char* unset : {static_cast<const char*>(nullptr), ""}) CHECK(ds41::prefill_long_rows(unset, 2, C) == L && ds41::prefill_long_rows(unset, 2, 8192) == 0);
+    for (const char* off : {"0", "16384", "-1", "9000"}) CHECK(ds41::prefill_long_rows(off, 2, C) == 0);
+    CHECK(ds41::prefill_long_rows("1", 2, C) == L && ds41::prefill_long_rows("99999", 2, C) == L);
+    CHECK(ds41::prefill_long_rows("17500", 2, C) == 17408 && ds41::prefill_long_rows("1", 2, 8192) == 0);
+    for (const int world : {1, 3, 4}) CHECK(ds41::prefill_long_rows("1", world, C) == 0 && ds41::prefill_long_rows(nullptr, world, C) == 0);
+}
+
+// What a start still takes decides between chunks of 16,384 and 8,192 rows.
+static void test_start_memory() {
+    constexpr int32_t C = 16384;
+    for (const int world : {1, 2, 3, 4}) CHECK(ds41::chunk_start_mib(world, C) >= ds41::chunk_start_mib(world, 8192) + 1700);
+    CHECK(ds41::chunk_start_mib(1, C) == 4651 && ds41::chunk_start_mib(2, C) == 3586); // as before: the rest is checked elsewhere
+    // Three and four nodes: at least the sum of the known buffers.
+    CHECK(ds41::chunk_start_mib(3, C) >= 5710 && ds41::chunk_start_mib(4, C) >= 5377);
+}
+
+// Longer chunks need the shipped value of the settings that they rest on.
+static void test_long_chunk_settings() {
+    for (const auto& s : ds41::kLongChunkSettings) unsetenv(s.name);
+    CHECK(ds41::long_chunk_blocker() != nullptr && std::strcmp(ds41::long_chunk_blocker(), "DS41_TP2_AVG_CAP") == 0); // unset = a fixed number
+    setenv("DS41_TP2_AVG_CAP", "auto", 1); // as the launcher does
+    CHECK(ds41::long_chunk_blocker() == nullptr);
+    for (const auto& s : ds41::kLongChunkSettings) {
+        setenv(s.name, "", 1);
+        CHECK(ds41::long_chunk_blocker() == (s.unset_ok ? nullptr : s.name));
+        setenv(s.name, s.shipped, 1);
+        CHECK(ds41::long_chunk_blocker() == nullptr);
+        for (const char* other : {"-1", "272", "2048", "yes", std::strcmp(s.shipped, "0") == 0 ? "1" : "0"}) {
+            setenv(s.name, other, 1);
+            CHECK(ds41::long_chunk_blocker() == s.name);
+        }
+        if (s.unset_ok) unsetenv(s.name);
+        else setenv(s.name, s.shipped, 1);
+    }
+    unsetenv("DS41_TP2_AVG_CAP");
+}
+
+// Short prompts keep coming next to an answer that has little in reserve. Returns the steps in which the long prompt ran, with
+// the bookkeeping of the engine or with the one before note_prefill_hold().
+static std::vector<int> held_long_turns(int world, bool now, int32_t prompt, double decode_ms, double slack_ms) {
+    ps::Config cfg{};
+    cfg.enabled = cfg.adaptive = true;
+    cfg.grace_ms = ps::default_grace_ms(world);
+    ps::CostModel cost{};
+    cost.decode_ms = decode_ms;
+    PrefillFairness fair;
+    std::vector<int> ran;
+    uint32_t wait = 0;
+    int held = 0;
+    for (int step = 0; step < 400; ++step) {
+        PrefillOrder order = kSrtf;
+        order.one_group = world <= 2; // the experts are on the drive
+        std::vector<PrefillQueueItem> q{{1, prompt, prompt, wait}, {uint64_t(2 + step), 100, 100}};
+        PrefillFairness ahead = fair; // a look ahead, not a turn
+        const auto next = plan(q, order, &ahead);
+        bool hold = false;
+        if (!next[0].is_short) {
+            const int rows = next[0].chunk_tokens;
+            const ps::Chunk k{rows, true, rows == prompt, prompt - rows};
+            hold = !ps::in_grace(cfg, cost, 0, k, 0.0) && ps::hold_for_decode(cfg, cost, 0, k, slack_ms, held, true);
+        }
+        if (now) ds41::note_prefill_hold(hold, false, held, order);
+        else held = hold ? held + 1 : 0;
+        if (hold) q.clear();
+        else ++wait;
+        const auto p = plan(q, order, &fair);
+        CHECK(p.empty() == hold);
+        if (!p.empty() && !p[0].is_short) { ran.push_back(step); wait = 0; }
+    }
+    return ran;
+}
+
+// Short prompts keep coming, and each stops `stops` times between two layers. While it goes on, nobody else is in the queue. Only
+// packed short prompts are that long (DS41_PACKED_SHORT_PREFILL=1 set by hand on three and four nodes, at least 2,048 tokens,
+// or any with DS41_PREFILL_SLICE_FORCE). Returns the steps in which the long prompt started a chunk.
+static std::vector<int> cut_short_long_turns(int world, bool now, int stops) {
+    PrefillFairness fair;
+    std::vector<int> ran;
+    uint32_t wait = 0;
+    int held = 0, left = 0;
+    for (int step = 0; step < 400; ++step) {
+        PrefillOrder order = kSrtf;
+        order.one_group = world <= 2;
+        const bool suspended = left > 0;
+        std::vector<PrefillQueueItem> q;
+        if (!suspended) q = {{1, 100000, 100000, wait++}, {uint64_t(2 + step), 2048, 2048}};
+        if (now) ds41::note_prefill_hold(false, suspended, held, order);
+        const auto p = ds41::plan_interleaved_prefill(q, 16384, 2048, 64, &fair, order);
+        CHECK(p.empty() == suspended);
+        if (suspended) { --left; continue; }
+        if (p[0].is_short) left = stops;
+        else { ran.push_back(step); wait = 0; }
+    }
+    return ran;
+}
+
+static void test_held_long_prompt() {
+    for (const int world : {1, 2, 3, 4}) {
+        for (const int stops : {1, 3}) {
+            const auto now = cut_short_long_turns(world, true, stops), before = cut_short_long_turns(world, false, stops);
+            const int round = 3 * (1 + stops); // three short prompts, each with its stops, then the long one
+            CHECK(now.size() == size_t(400 / (round + 1)) && now[0] == round && now[1] == 2 * round + 1);
+            CHECK(world <= 2 ? before == now : before.empty()); // never, on three and four nodes
+        }
+    }
+    for (const int32_t prompt : {30000, 100000}) {
+        for (const double decode_ms : {25.0, 45.0, 60.0}) {
+            for (const double slack_ms : {60.0, 100.0}) {
+                for (const int world : {1, 2, 3, 4}) {
+                    const auto now = held_long_turns(world, true, prompt, decode_ms, slack_ms);
+                    CHECK(now.size() == 66 && now[0] == 5 && now[1] == 11); // three short ones, two steps for the answers, its chunk
+                    const auto before = held_long_turns(world, false, prompt, decode_ms, slack_ms);
+                    CHECK(world <= 2 ? before == now : before.empty()); // never, on three and four nodes
+                }
+            }
+        }
+    }
+    CHECK(held_long_turns(4, true, 30000, 25.0, 1000.0) == held_long_turns(4, false, 30000, 25.0, 1000.0)); // no hold, nothing changes
+
+    // The step itself needs CUDA to run: it calls the same function and gives the result to the planner.
+    std::ifstream f("src/engine/12_step_tp4.cuh");
+    std::stringstream s;
+    s << f.rdbuf();
+    const std::string src = s.str();
+    const size_t mark = src.find("ds41::note_prefill_hold(hold_prefill, slice.active(), slice.held, pf_order);");
+    const size_t call = src.find("auto pf_plan = ds41::plan_interleaved_prefill(", mark);
+    CHECK(mark != std::string::npos && call != std::string::npos && src.find("no_turn", mark) > call);
+    std::puts("  a long prompt that waits for the answers, or for short ones that stop on the way, keeps its turn");
 }
 
 int main() {
     test_env();
+    test_start_memory();
+    test_long_chunk_settings();
+    test_held_long_prompt();
     test_even_chunks();
+    test_long_chunks();
     test_order();
     test_leader_priority();
+    test_short_queue();
     test_flag_off_is_legacy();
     test_chunks_do_not_depend_on_order();
     test_wait_bound();

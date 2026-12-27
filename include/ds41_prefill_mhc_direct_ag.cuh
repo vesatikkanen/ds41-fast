@@ -1,7 +1,7 @@
 #ifndef DS41_PREFILL_MHC_P21B_HOST_GUARD
 #define DS41_PREFILL_MHC_P21B_HOST_GUARD
 // ============================================================================
-// include/ds41_prefill_mhc_direct_ag.cuh — Pass 21B 0-ULP Exact Prefill mHC +
+// include/ds41_prefill_mhc_direct_ag.cuh — 0-ULP Exact Prefill mHC +
 //                                     Zero-Unpack Direct MoE-AG Policy & Kernels
 //                                     (Blackwell GB10 sm_121a)
 //
@@ -15,9 +15,9 @@
 //        - Eliminates redundant `fp8_sp + sc_sp` write in `mhc_router` on A (~1.0 ms/20L).
 //        - `shared_w1w3`, `CSR_ab`, and unified 16K `routed W1W3` read directly from
 //          128B-aligned `moe_ag_buf` (`5376 B/row = 5120 FP8 + 160 scale + 24 eids + 24 rw + 48B pad`;
-//          Pass 24C: upgrading from 5328B to 5376B eliminates L2 sector split-line loads across
+//          upgrading from 5328B to 5376B eliminates L2 sector split-line loads across
 //          `routed W1W3 TMA` and `shared_w1w3` for -6.3 to -11.4 ms/20L net!).
-//   2. Pass 21B `rt_mhc_p21b_128t_kernel` (`DS41_PREFILL_MHC_P21B=1`):
+//   2. `rt_mhc_p21b_128t_kernel` (`DS41_PREFILL_MHC_P21B=1`):
 //        - Pre-splits raw FP32 `hc_fn` ONCE per layer (`0.032 ms`) into a single reusable
 //          2.81 MiB L2-hot scratch buffer shared by microbatches A and B -> eliminates
 //          256x redundant per-tile FP32->3xBF16 splits without 236 MiB VRAM overhead!
@@ -40,7 +40,7 @@ namespace ds41::prefill_p21b {
 
 inline constexpr int    kHidden5120            = 5120;
 inline constexpr int    kMoeAgLegacyRowBytes   = 5328; // Legacy single-layer/CED packed row (16B aligned)
-inline constexpr int    kMoeAgRowBytes         = 5376; // Pass 24C: 5120 FP8 + 160 UE8M0 + 24 eids + 24 rw + 48B pad (42 x 128B L2-line aligned!)
+inline constexpr int    kMoeAgRowBytes         = 5376; // 5120 FP8 + 160 UE8M0 + 24 eids + 24 rw + 48B pad (42 x 128B L2-line aligned!)
 inline constexpr int    kMoeAgScaleOffset      = 5120;
 inline constexpr int    kMoeAgEidsOffset       = 5280;
 inline constexpr int    kMoeAgRwOffset         = 5304;
@@ -288,7 +288,7 @@ __device__ __forceinline__ void dev_p21b_discard_l2_128b(void* ptr) {
 }
 
 // ============================================================================
-// Pass 21B Unified 128T (TRUE 2 CTAs/SM) Super-Fused Prefill mHC Kernel
+// Unified 128T (TRUE 2 CTAs/SM) Super-Fused Prefill mHC Kernel
 //   MODE == 0 : Attn Post-Update + FFN Pre-Mix + Fused Sinkhorn (`mhc_router`, optional h4_out)
 //   MODE == 1 : FFN Post-Update (`skip_h4b` recompute) + Next Attn Pre-Mix + Fused Sinkhorn (`mhc_pre`)
 //   MODE == 2 : Standalone Attn Pre-Mix + Fused Sinkhorn (L0, L1, L14 — ZERO FP64 pipe stalls!)

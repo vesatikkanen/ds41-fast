@@ -251,7 +251,7 @@ inline bool mhc_sharded_value_recognised(const char* v) noexcept {
 struct ShardPolicyInput {
     bool enabled      = false; // DS41_MHC_SHARDED=1 active
     bool binv         = false;
-    bool deferred     = false; // Pass 17B deferral would apply
+    bool deferred     = false; // deferral would apply
     bool onthefly_f32 = false;
     bool p41a_terms   = false; // DS41_P41A_MHC_TERMS uses another kernel
     bool paired       = true;  // DS41_C1_MHC_PAIRED selects split40<1,true,true>

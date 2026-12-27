@@ -5,7 +5,10 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <random>
+#include <sstream>
+#include <string>
 #include <vector>
 
 #define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); std::exit(1); } } while (0)
@@ -55,6 +58,67 @@ static void test_choice() {
     CHECK(none(pick({fresh(3, 30000, 1), fresh(4, 500, 2)}, turn(kChunk))));
     // After three short turns a long prompt gets the next one.
     CHECK(pick({fresh(3, 30000, 1), fresh(4, 500, 2)}, turn(kChunk), kSrtf, {PrefillFairness::kMaxShortTurns}).request_id == 3);
+}
+
+// With packed short prefill, prompts of up to 2,048 tokens run in the batch of the short ones. A look ahead with the old limit of
+// 512 reads for a turn that never comes, and a pair of 32K chunks does not see that such a prompt waits.
+static void test_limit_of_short_prompts() {
+    constexpr int kPacked = 2048;
+    // 1,500 and 540 tokens run as one batch: nothing to read for one slot.
+    std::vector<qla::Prompt> w{fresh(3, 1500, 1), fresh(6, 540, 4), fresh(4, 30000, 2)};
+    std::vector<PrefillQueueItem> q{w[0].item, w[1].item, w[2].item};
+    PrefillFairness f;
+    const auto both = ds41::plan_interleaved_prefill(q, kChunk, kPacked, 16, &f, kSrtf);
+    const auto batch = ds41::group_prefill_slices(both, kChunk, true, kPacked, kPacked);
+    CHECK(batch.size() == 1u && batch[0].is_batched && batch[0].total_tokens == 2040);
+    qla::Turn t = turn(kChunk);
+    CHECK(pick(w, t).request_id == 6 && pick(w, t).rows == 540); // the old limit read for one of them
+    t.short_thresh = kPacked;
+    CHECK(none(pick(w, t)));
+    // One alone runs as a single prompt, so it is read for. Up to 512 tokens it is not, as before.
+    w = {fresh(3, 1500, 1), fresh(4, 30000, 2)};
+    q = {w[0].item, w[1].item};
+    CHECK(pick(w, t).request_id == 3 && pick(w, t).rows == 1500);
+    t.max_chunk = 1024; // DS41_PREFILL_CHUNK: no chunk is longer
+    CHECK(pick(w, t).request_id == 3 && pick(w, t).rows == 1024);
+    t.max_chunk = kChunk;
+    for (const int limit : {kShort, kPacked}) {
+        t.short_thresh = limit;
+        CHECK(none(pick({fresh(3, 512, 1), fresh(4, 30000, 2)}, t)));
+    }
+    t.short_thresh = kPacked;
+    // After three short turns the long prompt has its chunk. A pair of 32K chunks would take two turns of it.
+    f = {PrefillFairness::kMaxShortTurns};
+    const auto turn4 = ds41::plan_interleaved_prefill(q, kChunk, kPacked, 16, &f, kSrtf);
+    CHECK(turn4.size() == 1u && turn4[0].request_id == 4 && turn4[0].chunk_tokens == kChunk);
+    ds41::paired_32k::Paired32kPlanInput in{};
+    in.feature_enabled = in.cluster_agreed_ready = in.sp_prefill_enabled = in.ced_prefill_enabled = in.mode4_allowed = true;
+    in.world_size = 4;
+    in.max_prefill_chunk = in.first_chunk_planned = turn4[0].chunk_tokens;
+    in.prompt_len = 30000;
+    for (const int limit : {kShort, kPacked}) {
+        in.other_prefill_queued = ds41::prefill_must_yield_after_chunk(q, 4, limit, kSrtf, kChunk);
+        CHECK(ds41::paired_32k::plan_paired_32k(in).eligible == (limit == kShort));
+    }
+
+    // Two prompts of 1,500 tokens do not fit into one batch: two groups in one turn. A guess made behind the first one would be about
+    // the turn after both, and with the third short turn that is the long prompt.
+    const std::vector<qla::Prompt> three{fresh(3, 1500, 1), fresh(5, 1500, 3), fresh(4, 30000, 2)};
+    q = {three[0].item, three[1].item, three[2].item};
+    f = {PrefillFairness::kMaxShortTurns - 1};
+    const auto plan = ds41::plan_interleaved_prefill(q, kChunk, kPacked, 16, &f, kSrtf);
+    const auto groups = ds41::group_prefill_slices(plan, kChunk, true, kPacked, kPacked);
+    CHECK(plan.size() == 2u && groups.size() == 2u && !groups[0].is_batched && !groups[1].is_batched);
+    CHECK(pick({three[1], three[2]}, t, kSrtf, f).request_id == 4); // but prompt 5 runs next
+
+    std::ifstream code("src/engine/12_step_tp4.cuh");
+    std::stringstream all;
+    all << code.rdbuf();
+    const std::string src = all.str();
+    const auto has = [&](const char* s) { return src.find(s) != std::string::npos; };
+    CHECK(has("qla::Turn now{r.slot_id, chunk, engine->max_prefill_chunk, eff_pf_short_thresh, pf_max_short,"));
+    CHECK(has("} else if (is_final_prefill_chunk && &grp == &pf_groups.back() && engine->engram_queue_lookahead &&"));
+    CHECK(has("p32k_in.other_prefill_queued  = ds41::prefill_must_yield_after_chunk(\n                pf_q, sl.request_id, eff_pf_short_thresh, pf_order, chunk);"));
 }
 
 static void test_unsafe_prompts() {
@@ -137,6 +201,7 @@ static void test_wire() {
 int main() {
     test_env();
     test_choice();
+    test_limit_of_short_prompts();
     test_unsafe_prompts();
     test_decoding_streams();
     test_same_as_scheduler();

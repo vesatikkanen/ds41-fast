@@ -98,6 +98,7 @@ __device__ __forceinline__ void hold_up_late_blocks(int where) {
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <numeric>
 #include <random>
 #include <thread>
 #include <type_traits>
@@ -888,8 +889,11 @@ static void run_compact_slot_tests(int sm_count) {
     d_x.upload(x);
     d_xs.upload(xs);
 
-    // Up to 8 rows per expert, more than one tile of the strips, and the M32 kernels.
-    for (int M : {4, 8, 23, 32, kMaxM}) {
+    // Every pass of a decode step with one stream, more than one tile of the strips, and the M32 kernels.
+    std::vector<int> row_counts(16);
+    std::iota(row_counts.begin(), row_counts.end(), 1);
+    row_counts.insert(row_counts.end(), {23, 32, kMaxM});
+    for (int M : row_counts) {
         const HostCsr csr = make_canonical_csr(M, kTestE, kTopK, rng);
         DevBuf<int32_t> d_act_e(csr.active_exp.size()), d_offs(csr.offs.size()), d_rows(csr.rows.size()), d_nact(1);
         DevBuf<int32_t> d_ei(csr.active_exp.size());
@@ -902,7 +906,7 @@ static void run_compact_slot_tests(int sm_count) {
 
         const size_t n_part = static_cast<size_t>(M) * kTopK * kH, n_out = static_cast<size_t>(M) * kH;
         std::vector<float> ref_partials, ref_out;
-        for (int variant = 0; variant < 6; ++variant) {
+        for (int variant = 0; variant < 9; ++variant) { // staged, streamed, streamed with DS41_TP2_STREAM_L2PF
             const int  form    = variant % 3; // raw, compact residents, staging slots of a compact file
             const bool stream  = variant >= 3, is_cold = form == 2;
             const uint8_t* const* slots = form != 0 ? d_refs_compact.p : d_refs_raw.p;
@@ -910,7 +914,7 @@ static void run_compact_slot_tests(int sm_count) {
             CHECK_CUDA(sp::launch_tp2_decode_phase_a_hot_slots(
                 d_x.p, d_xs.p, d_rows.p, d_rw.p, d_slot.p, d_offs.p, d_act_e.p, d_ei.p, d_nact.p, slots,
                 d_act.p, d_sc.p, d_partials.p, d_ctrs.p, M, kH, kI, sm_count, nullptr, /*dev_ptr_table=*/true,
-                is_cold, d_fault.p, stream, d_strip_ctrs.p));
+                is_cold, d_fault.p, stream, d_strip_ctrs.p, /*stream_l2pf=*/variant >= 6));
             CHECK_CUDA(sp::launch_tp2_prefill_w2_wave_accum_slots(
                 d_act.p, d_sc.p, d_offs.p, d_act_e.p, csr.active, slots, d_rows.p, d_slot.p, nullptr, d_out.p,
                 M, kH, kI, sm_count, nullptr, /*dev_ptr_table=*/true, is_cold, d_fault.p));
@@ -936,17 +940,17 @@ static void run_compact_slot_tests(int sm_count) {
         if (M == 4) lates.push_back({0, 95, 1u, 4000000u});
         for (const LateBlocks& late : lates) {
             CHECK_CUDA(cudaMemcpyToSymbol(g_late, &late, sizeof(late)));
-            for (int rep = 0; rep < 5; ++rep) {
+            for (int rep = 0; rep < 6; ++rep) {
                 clear_counters(); d_partials.fill_byte(0xFF); d_act.fill_byte(0xFF); d_sc.fill_byte(0xFF);
                 CHECK_CUDA(sp::launch_tp2_decode_phase_a_hot_slots(
                     d_x.p, d_xs.p, d_rows.p, d_rw.p, d_slot.p, d_offs.p, d_act_e.p, d_ei.p, d_nact.p, d_refs_compact.p,
                     d_act.p, d_sc.p, d_partials.p, d_ctrs.p, M, kH, kI, sm_count, nullptr, /*dev_ptr_table=*/true,
-                    /*is_cold=*/false, d_fault.p, /*decode_stream=*/true, d_strip_ctrs.p));
+                    /*is_cold=*/false, d_fault.p, /*decode_stream=*/true, d_strip_ctrs.p, /*stream_l2pf=*/rep % 2 != 0));
                 CHECK_CUDA(cudaDeviceSynchronize());
                 CHECK_TRUE(d_fault.download(1)[0] == sp::kTp2FaultNone, "a late block must not make the others give up");
                 CHECK_TRUE(count_bit_diffs_f32(ref_partials, d_partials.download(n_part), n_part) == 0,
                            "late blocks must not change a bit");
-                if (late.block >= 0) break;
+                if (late.block >= 0 && rep == 1) break;
             }
         }
         const LateBlocks none{-1, -1, 1u, 0u};

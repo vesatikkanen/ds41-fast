@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-// include/ds41_engram_draft_prefetch.hpp — Pass 16J Incremental Draft-Depth
+// include/ds41_engram_draft_prefetch.hpp — Incremental Draft-Depth
 //   Engram L1 NVMe Prefetch (StepPrefetchCache + GPU->CPU DsparkStreamMailbox)
 //
 // Zero-quality-change, 100% 0-ULP / BINV=1 lossless latency hiding:
@@ -38,7 +38,7 @@ inline constexpr int    kMaxDraftDepth     = 16;
 inline constexpr size_t kRawRowBytes       = 264u; // 256 FP8 E4M3 + 8 UE8M0 scales
 inline constexpr size_t kDecodeCompactHdrBytes   = 4u;   // uint32_t flat output row index (< M * 24)
 inline constexpr size_t kDecodeCompactEntryBytes = kDecodeCompactHdrBytes + kRawRowBytes; // 268 B
-inline constexpr int    kCompactRoceMaxM         = 1024; // Pass 26D: covers decode + all non-SP BINV=1 prefills (<= 6.28 MiB < 16 MiB MR)
+inline constexpr int    kCompactRoceMaxM         = 1024; // covers decode + all non-SP BINV=1 prefills (<= 6.28 MiB < 16 MiB MR)
 inline constexpr size_t kStepCacheCapacity = 2048u; // power of 2 (~570 KiB total)
 inline constexpr size_t kStepCacheMaxProbe = 16u;
 inline constexpr size_t kStepCacheDeepProbe = 128u; // with DS41_ENGRAM_DRAFT_PF_DEPTH
@@ -48,7 +48,7 @@ inline constexpr bool can_use_compact_roce_m(int M, int sp_min_m) noexcept {
 }
 
 inline bool parse_engram_draft_prefetch_str(const char* v) noexcept {
-    if (!v || !*v) return true; // Default ON in Pass 16J
+    if (!v || !*v) return true; // Default ON
     if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N' ||
         ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'f' || v[1] == 'F'))) {
         return false;
@@ -87,10 +87,10 @@ inline constexpr int ready_l14_depths(int B, int published, int l1_done) noexcep
     return B == 1 && l1_done > 0 ? l1_done : 0;
 }
 
-// Pass 18E: Async background RoCE gather on isolated legacy peer_links_::qp for M <= 96 decode
+// Async background RoCE gather on isolated legacy peer_links_::qp for M <= 96 decode
 // when GPU collectives run exclusively on ring_qp (ring_direct_active && direct_mr_active).
 inline bool parse_engram_async_roce_str(const char* v) noexcept {
-    if (!v || !*v) return true; // Default ON in Pass 18E (0-ULP, BINV=1, isolated QP)
+    if (!v || !*v) return true; // Default ON (0-ULP, BINV=1, isolated QP)
     if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N' ||
         ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'f' || v[1] == 'F'))) {
         return false;
@@ -104,12 +104,12 @@ inline bool engram_async_roce_enabled_from_env() noexcept {
     return enabled;
 }
 
-// Pass 25A: Compact 268 B Raw MXFP8+UE8M0 Decode Hypercube AllGather + GPU Dequant (M <= 96, W = 4).
+// Compact 268 B Raw MXFP8+UE8M0 Decode Hypercube AllGather + GPU Dequant (M <= 96, W = 4).
 // Replaces dense BF16 hypercube_gather_disjoint_bf16 (75% zeros, 384 KiB @ M=32) with compact
 // owned-only 268 B entries (~51 KiB/rank @ M=32 = 5-7.5x less RoCE wire, zero 384 KiB memset/OR,
 // 1.94x smaller H2D, 0-ULP bit-identical GPU dequant!).
 inline bool parse_engram_decode_compact_roce_str(const char* v) noexcept {
-    if (!v || !*v) return true; // Default ON in Pass 25A (0-ULP, BINV=1)
+    if (!v || !*v) return true; // Default ON (0-ULP, BINV=1)
     if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N' ||
         ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'f' || v[1] == 'F'))) {
         return false;
@@ -123,7 +123,7 @@ inline bool engram_decode_compact_roce_enabled_from_env() noexcept {
     return enabled;
 }
 
-// Pass 25A: Pin Engram L1/L14 background prefetch threads to dedicated Cortex-X925 P-cores
+// Pin Engram L1/L14 background prefetch threads to dedicated Cortex-X925 P-cores
 // (CPUs 7 & 8 on GB10, avoiding main engine CPU 5 and ring proxy CPU 6).
 inline bool parse_engram_pf_pin_str(const char* v) noexcept {
     if (!v || !*v) return true;
@@ -140,7 +140,7 @@ inline bool engram_pf_pin_enabled_from_env() noexcept {
     return enabled;
 }
 
-// Pass 25A: Cap speculative draft-prefetch depth on high-concurrency multi-user batches so
+// Cap speculative draft-prefetch depth on high-concurrency multi-user batches so
 // background NVMe reads never flood the SSD with depths that PB-B18 prunes away.
 inline constexpr int select_draft_pf_k_cap(int B, int K) noexcept {
     if (B <= 0 || K <= 0) return 0;

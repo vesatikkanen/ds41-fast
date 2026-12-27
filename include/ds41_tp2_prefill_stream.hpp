@@ -506,7 +506,7 @@ private:
             ExpertReadOp op{};
             op.file_offset = cfg_.file_offset(static_cast<uint32_t>(s.layer), s.eid) + s.asked;
             op.dst         = to.ptr + s.asked;
-            op.byte_len    = static_cast<uint32_t>(std::min<uint64_t>(kStreamChunkBytes, cfg_.slot_bytes - s.asked));
+            op.byte_len    = static_cast<uint32_t>(std::min<uint64_t>(engine_->read_ahead_chunk_len(op.file_offset), cfg_.slot_bytes - s.asked));
             op.buf_index   = to.buf_index;
             op.slot_tag    = static_cast<uint32_t>(cur_);
             if (!engine_->try_read_ahead(op)) {

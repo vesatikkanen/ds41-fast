@@ -7,7 +7,7 @@ Other topologies: [two Sparks](tp2.md) · [three](tp3.md) · [four with a switch
 ## What you get
 
 - **The original model.** What is in RAM decides how fast a token comes, never which token.
-- **Speed:** one answer at 19.4&nbsp;tok/s on average, eight together at 30.4&nbsp;tok/s ([results](#results))
+- **Speed:** one answer at 21.4&nbsp;tok/s on average, eight together at 32.1&nbsp;tok/s ([results](#results))
 - **The same APIs** as with more Sparks: OpenAI and Anthropic, with images, tools and prefix caching
 - **1M tokens** per request, prompt and answer together, 4M tokens for all requests ([how much fits](one-and-two-sparks-details.md#memory-for-long-conversations)), and **16 request slots**
 
@@ -63,12 +63,12 @@ scripts/cluster_start.sh --config cluster.conf
 
 curl -fsS http://127.0.0.1:8199/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"Say hello."}],"max_tokens":64}'
+  -d '{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"Say hello."}],"reasoning_effort":"none","max_tokens":64}'
 ```
 
 The example file works without changes if the build is in `~/ds41-run` and the pack in `~/models/ds41-pack-tp1`. To start a Spark from another computer, put its SSH name into `DS41_HOSTS`.
 
-A start takes 98&nbsp;s. The first start takes longer, because it also compares the Engram tables with their checksums. The log is `~/.cache/ds41-fast-cluster/rank0.log`, and a good start ends with `READY engine='ds41-fast-sm121a-v0.6-tp1'`. To stop, run `scripts/cluster_stop.sh --config cluster.conf`.
+A start takes about 50&nbsp;s. The first start takes longer, because it also compares the Engram tables with their checksums. The log is `~/.cache/ds41-fast-cluster/rank0.log`, and after a good start it has a line with `READY engine='ds41-fast-sm121a-v0.6-tp1'`. To stop, run `scripts/cluster_stop.sh --config cluster.conf`. The log then has the line `[ds41_engine] rank=0 is down`. Without it, look at the end of the log for the reason: the server left behind an error, crashed or was killed, or the drive was full.
 
 The server listens on `127.0.0.1:8199` only and has no authentication. To use it from another computer, forward the port: `ssh -N -L 8199:127.0.0.1:8199 your-spark`.
 
@@ -82,29 +82,37 @@ The server listens on `127.0.0.1:8199` only and has no authentication. To use it
 | `WARNING:` with `watermark boost` or `vm.watermark_boost_factor` | The start goes on, but with fewer experts in RAM. `sudo sysctl -w vm.watermark_boost_factor=0` prevents it ([why](one-and-two-sparks-details.md#a-warning-about-the-watermark-boost)) |
 | `io_uring` is not allowed in a container | Start the container with `--security-opt seccomp=scripts/seccomp-io-uring.json` |
 
+**Locked memory:** The engine locks more than 2&nbsp;GiB of RAM so that the SSD can write into it. Where the server starts, `ulimit -l` should say `unlimited`. The launcher warns at 2&nbsp;GiB or less. DGX OS 7.5.0 sets this for logins, but Docker containers and systemd services have 8&nbsp;MiB by default. In Docker add `--ulimit memlock=-1`, in a systemd service `LimitMEMLOCK=infinity`.
+
 ## Results
 
-Measured on 2026-12-25 with v0.19.0: default settings, CUDA 13.5.79 build, vision on, GLP off, GPU clock capped at 2,200&nbsp;MHz. After the start, 6.3&nbsp;GiB of memory were free, and RAM held 132 of the 384 experts per layer on average (106 to 214). `speedbench`, `sparkDash` with long prompts and `sparkDash` with 8 streams ran on the same server, in this order. SparkModelBench ran on another start of the server. The speeds were measured with limits of 320K tokens per request and 2M for all; the larger ones of now keep as many experts in RAM and change no output.
+Measured on 2026-12-27 with v0.20.0: default settings, CUDA 13.5.79 build, vision on, GLP off, GPU clock capped at 2,200&nbsp;MHz. After the start, 6.3&nbsp;GiB of memory were free, and RAM held 132 of the 384 experts per layer on average.
 
 | [`speedbench`](https://github.com/knapcio/speedbench) quick, one stream | Decode |
 | :--- | ---: |
-| **All (geomean)** | **19.4&nbsp;tok/s** |
-| Code | 19.8&nbsp;tok/s |
-| Prose | 19.2&nbsp;tok/s |
-| Structured | 21.4&nbsp;tok/s |
-| Agentic | 19.5&nbsp;tok/s |
-| Long context | 18.5&nbsp;tok/s |
-| Multilingual | 18.5&nbsp;tok/s |
+| **All (geomean)** | **21.4&nbsp;tok/s** |
+| Code | 22.0&nbsp;tok/s |
+| Prose | 21.2&nbsp;tok/s |
+| Structured | 23.5&nbsp;tok/s |
+| Agentic | 21.1&nbsp;tok/s |
+| Long context | 20.0&nbsp;tok/s |
+| Multilingual | 20.7&nbsp;tok/s |
 
-30 prompts at temperature 0, up to 160 tokens per answer, first token after 2.33&nbsp;s (median). The same tool gave 107.5&nbsp;tok/s on [four Sparks in a ring](switchless-ring.md#benchmarks) (v0.17.0) and 80.7&nbsp;tok/s on [three](tp3.md#benchmarks) (v0.16.0).
+30 prompts at temperature 0, up to 160 tokens per answer, first token after 2.35&nbsp;s (median).
 
 | [`sparkDash`](https://github.com/MiaAI-Lab/sparkDash) prompt | 8K | 32K | 64K | 128K | 256K |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| Cold prefill, tokens / TTFT, tok/s | 3,358 | 4,732 | 5,088 | 5,279 | 5,122 |
+| Cold prefill, tokens / TTFT, tok/s | 3,306 | 4,821 | 5,161 | 5,312 | 5,194 |
 
-These prompts are synthetic; ordinary text needs more experts from the SSD, so it takes longer: 2,365, 3,570 and 4,010&nbsp;tok/s at 32K, 64K and 128K (tokens / time to first token, my own script, two runs each). `sparkDash` itself reports a higher rate, because it subtracts the 1.27&nbsp;s of a very short prompt ([how](benchmarks.md#how-sparkdash-measures)): 5,794&nbsp;tok/s at 32K and 5,564&nbsp;tok/s at 128K. That rate compares with the `sparkDash` tables of three and four Sparks. 8 streams together decode 30.4&nbsp;tok/s (prose, temperature 1.0, 400 tokens per answer).
+These prompts are synthetic. Ordinary text needs more experts from the SSD: with v0.19.0 its rate was about half of the `sparkDash` rate of that version at 32K and three quarters at 128K ([numbers](one-and-two-sparks-details.md#ordinary-text-as-a-prompt)). `sparkDash` itself reports a higher rate, because it subtracts the 1.80&nbsp;s of a very short prompt ([how](benchmarks.md#how-sparkdash-measures)): 6,559&nbsp;tok/s at 32K and 5,730&nbsp;tok/s at 128K.
 
-| [SparkModelBench](https://github.com/enntity/sparkmodelbench) | Result |
+| `sparkDash`, chats at once | 4 | 8 |
+| :--- | ---: | ---: |
+| Decode together, tok/s | 28.7 | 32.1 |
+
+Prose, temperature 1.0, 400 tokens per answer.
+
+| [SparkModelBench](https://github.com/enntity/sparkmodelbench), v0.19.0 | Result |
 | :--- | :--- |
 | **SparkIndex 2.3** | **62.3** |
 | Decode, code / prose / structured | **27.1** / **21.4** / **49.1**&nbsp;tok/s |
@@ -124,9 +132,9 @@ Low reasoning effort, suite `19827fe1b246`. The SparkIndex was calculated with t
 - **Long follow-up messages start slowly.** Behind a message of more than 1,024 new tokens, or in a conversation with images, about 5,000 tokens may be computed again.
 - **Several prompts of 11K to 16K tokens at once** are slow if each continues from a cached beginning, because they run one after the other.
 - **Memory is tight.** Below 3,072&nbsp;MiB of free memory the engine is stopped, so that the machine does not hang (`WATCHDOG_KILL` in the log). A long prompt or an image that does not fit gets HTTP 503; send it again when others are done.
-- **Not available:** `DS41_VISION_TP` and `--shard-vision` (four Sparks), `DS41_L20_CKPT` (three or four), and `DS41_C1_GPU_PIPELINE` together with `DS41_OFFLOAD_EMBED=1`.
+- **Not available:** `DS41_VISION_TP` and `--shard-vision` (four Sparks), and `DS41_C1_GPU_PIPELINE` together with `DS41_OFFLOAD_EMBED=1`. `DS41_L20_CKPT=1` can be switched on, but it has not been tested on one Spark.
 
-More: [known limits of v0.19.0](one-and-two-sparks-details.md#known-limits).
+More: [known limits](one-and-two-sparks-details.md#known-limits).
 
 ## If something is slow
 
@@ -135,7 +143,8 @@ More: [known limits of v0.19.0](one-and-two-sparks-details.md#known-limits).
 | The first answers after a start are slow | Normal. The server still learns which experts your texts need. Send a few prompts before you measure |
 | First tokens come late while others are being answered | `DS41_DECODE_SHARE=0` gives prompts more of the time. Running answers then hardly move while prompts are read |
 | New conversations with the same system prompt and tools start slowly | `DS41_PREFIX_SPLIT=1` keeps that part. It helps one conversation after the other, but several that start together can get slower ([numbers](tuning.md#shared-beginnings-of-new-conversations-one-spark)) |
-| Long prompts or images get HTTP 503 | Set `DS41_TP2_AVG_CAP` to a number. `auto` equals about `127` without a desktop session, and each step down frees 720&nbsp;MiB |
+| Other programs run on the same Spark, and the server stops with `WATCHDOG_KILL` in the log | `auto` counts only the memory that is free at the start. Start the other programs first, or leave more room: set `DS41_TP2_AVG_CAP` to 12 less than `avg_cap=` in the log of the start, together with `DS41_TP2_PREFILL_BANK_SLOTS=20`, which `auto` uses too if at least 48&nbsp;GiB are free. That leaves about 4.5&nbsp;GiB more, and answers get a little slower |
+| Long prompts or images get HTTP 503, and the message names memory | Look for `avg_cap=` in the log of the start and set `DS41_TP2_AVG_CAP` to 8 less. Each further step down frees about 720&nbsp;MiB. With a number, `DS41_TP2_PREFILL_BANK_SLOTS` is `8` unless you set it, so copies are at most 7 tokens per step |
 | Everything pauses for seconds after days of use | Free memory is in small pieces: [Long pauses](running.md#long-pauses) |
 
 <a id="settings-and-tuning"></a>
@@ -146,20 +155,24 @@ The defaults are good values for one Spark. `DS41_PORT`, `DS41_MAX_SLOTS`, `DS41
 
 | Setting | Default | What it does |
 | :--- | :--- | :--- |
-| `DS41_TP2_AVG_CAP` | `auto` | Memory for experts: `auto` fills what is free, a number is the average per layer in places of 18&nbsp;MiB |
+| `DS41_TP2_AVG_CAP` | `auto` | Memory for experts: `auto` fills what is free, a number is the average per layer in places of 18&nbsp;MiB. Experts are stored a little smaller, so more of them fit than the number says |
 | `DS41_DECODE_SHARE` | `33` | Percent of the time for running answers while prompts are being read, `0` to `90` |
 | `DS41_PREFIX_SPLIT` | `0` | `1` computes the shared beginning of new conversations only once |
+| `DS41_TP2_NEW_CHAT` | `1` | When the prompt of a new chat brings its experts into RAM, the choice of those that leave follows the new prompt and not the last answer. The first answer then reads less from the SSD; `0` = off |
 | `DS41_TP2_IDLE_LOAD` | `1` | In a pause the server reads up to 16 experts per layer that the next prompt will probably need; `2` to `64` sets the number |
-| `DS41_VISION` | `1` | `0` turns images off and saves 211&nbsp;MiB |
+| `DS41_VISION` | `1` | `0` turns images off. This saves no memory while nobody sends one: the encoder is loaded for the first image |
 | `DS41_TP2_VISION_OFFLOAD` | `1` | Loads the vision weights when an image arrives and drops them after `DS41_VISION_IDLE_UNLOAD_SEC` (`60`) seconds without one |
 | `DS41_MIN_FREE_MIB` | `3072` | The engine is stopped below this much free memory |
 | `DS41_ENGRAM_CACHE_MIB` | `384` | RAM cache for the Engram tables; `auto` uses 384&nbsp;MiB at most |
 | `DS41_PREFILL_CHUNK` | `16384` | Tokens per prompt chunk; `8192` needs less memory and is slower with long prompts |
 
-The next ones make the engine faster. None of them changes the output, and `0` turns each off unless the table says otherwise. Change one at a time and compare with your own prompts.
+The next ones make the engine faster. None of them changes the output. `0` turns a setting off, unless its default is a word or the table names another value. Change one at a time and compare with your own prompts.
 
 | Setting | Default | What it does |
 | :--- | :--- | :--- |
+| `DS41_PAGE_KINDS` | `1` | The start sorts the memory so that the weights read faster. It takes 5 to 11&nbsp;s longer for that; `0` = off |
+| `DS41_DENSE_ONE_COPY` | `1` | Keeps four large matrices of each layer in memory only once, packed; `0` keeps them unpacked |
+| `DS41_EDIT_COPY` | `1` | Drafts copy earlier text of the chat with the changes that the answer makes, up to 11 tokens per step |
 | `DS41_TP2_CAP_PROFILE` | `routed` | Gives each place in RAM to the layer where it saves the most reads; `entropy` is the older split |
 | `DS41_TP2_EVICTION` | `corouted-next` | Keeps the experts that usually come next; `corouted` and `lfu` are the older rules |
 | `DS41_TP2_WS_LOAN` | `1` | Experts use the prompt buffers while no prompt is read, about 215 more places |
@@ -167,7 +180,7 @@ The next ones make the engine faster. None of them changes the output, and `0` t
 | `DS41_TP2_PROMO_STREAM` | `1` | Missing experts are copied to RAM while the model already runs on |
 | `DS41_TP2_COLD_BESIDE` | `1` | Experts from the SSD are computed beside the ones in RAM |
 | `DS41_TP2_DECODE_STREAM` | `1` | Faster kernels for the experts of a decode step |
-| `DS41_STREAM_PRICES` | `1` | One request at temperature 0: draft length from measured step times |
+| `DS41_STREAM_PRICES` | `1` | One request: draft length from measured step times |
 | `DS41_TP2_DYNAMIC_K` | `1` | Shorter drafts when many experts are missing |
 | `DS41_TP2_DEAD_ROWS_TAU` | adaptive | Drops drafts that are unlikely to be used; a number from `0` to `0.99` fixes the limit |
 | `DS41_TP1_DSPARK_EXPERT_CACHE` | `50` | Percent of the draft model's experts that stay in RAM; `0` keeps all |

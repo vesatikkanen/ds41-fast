@@ -14,6 +14,7 @@ __global__ void rt_lm_head_local_argmax_kernel(
     double* __restrict__ out_best_score,    // [M_chunk]
     int32_t* __restrict__ out_best_id,      // [M_chunk]
     int M_chunk, int V_local, int vocab_offset,
+    const __nv_bfloat16* __restrict__ hidden = nullptr,        // [M_chunk, H]: input of the head, a row of zeros is a fault
     const uint32_t* __restrict__ grammar_masks = nullptr,      // [M_chunk, grammar_vocab_words]
     const uint8_t* __restrict__ grammar_row_active = nullptr,  // [M_chunk]
     int grammar_vocab_words = 0
@@ -43,6 +44,11 @@ __global__ void rt_lm_head_local_argmax_kernel(
     double best_s = -1e300;
     int32_t best_id = vocab_offset;
     bool bad = false; // any NaN/Inf logit in this row (numerical quarantine)
+    if (hidden != nullptr) {
+        bool nonzero = false;
+        for (int k = tid; k < kHiddenSize; k += blockDim.x) nonzero |= __bfloat162float(hidden[static_cast<size_t>(m) * kHiddenSize + k]) != 0.0f;
+        bad = __syncthreads_or(nonzero ? 1 : 0) == 0;
+    }
     if (greedy) {
         for (int v = tid; v < V_local; v += blockDim.x) {
             float lv = row[v];
@@ -117,7 +123,7 @@ __global__ void rt_lm_head_local_argmax_kernel(
     }
 }
 
-// Pass 16J Target 2: Pack local argmax (score, id) into 16B DistributedArgmaxCandidate
+// Target 2: Pack local argmax (score, id) into 16B DistributedArgmaxCandidate
 // and reduce 4-rank Direct-MR Ring AllGather right inside Segment-C CUDA Graph (0-ULP exact!).
 template <bool USE_PDL = false>
 __global__ void rt_lm_head_pack_arg_cands_kernel(
@@ -238,7 +244,7 @@ __global__ void rt_logits_fault_or_slot_kernel(
 
 #include "16a_argmax_merge.cuh"
 
-// Pass 16J Target 1: Publish step-j DSpark draft tokens directly to mapped host mailbox
+// Target 1: Publish step-j DSpark draft tokens directly to mapped host mailbox
 // inside the captured DSpark CUDA Graph so Grace-CPU Engram L1 io_uring prefetch overlaps
 // draft_{j+1}..draft_{K-1} + L0 (~0.5 us/step, 100% CUDA Graph capturable, 0-ULP!).
 __global__ void rt_dspark_publish_step_toks_host_kernel(
@@ -432,7 +438,7 @@ __global__ void rt_cert_int8_xnorm_init_kernel(
 }
 
 // Pass 1: Coalesced Streaming INT8 Certified GEMV (8 warps = 8 rows/CTA, reads W_int8 ONCE for all M <= M_MAX!)
-// Pass 9C: Also tracks top-1 coarse candidate `seed_v[m]` so a 1.5 us exact 1-row seed rescore tightens
+// Also tracks top-1 coarse candidate `seed_v[m]` so a 1.5 us exact 1-row seed rescore tightens
 // `best_lb[m]` from `max - err` to `max` (cutting the survivor window in half: 2*err -> 1*err, 0-ULP exact!).
 template <int M_MAX>
 __global__ void rt_cert_int8_pass1_kernel(
@@ -570,7 +576,7 @@ __global__ void rt_cert_int8_pass1_kernel(
     }
 }
 
-// Pass 1b (Pass 9C / 15M): 1-warp/row exact BF16 MMA seed rescore of `seed_v[m]` (~1.5 us total!).
+// 1-warp/row exact BF16 MMA seed rescore of `seed_v[m]` (~1.5 us total!).
 // Uses exact `mma.sync.aligned.m16n8k16` sequential K-order -> 0-ULP bit-identical to M=1..1024 BF16 MMA LM head!
 __global__ void rt_cert_int8_seed_rescore_kernel(
     const __nv_bfloat16* __restrict__ X,          // [M, K]
@@ -654,7 +660,7 @@ __global__ void rt_cert_int8_filter_kernel(
     }
 }
 
-// Pass 3a (Pass 9C): Deduplicated Multi-Row Union BF16 Rescore (reads each surviving `head_bf16[v]` ONCE!)
+// Deduplicated Multi-Row Union BF16 Rescore (reads each surviving `head_bf16[v]` ONCE!)
 // Uses L2::evict_first on `head_bf16` + exact Y-first FMA pair order -> 0-ULP bit-exact to full BF16 GEMV!
 template <bool USE_PDL = false>
 __global__ void rt_cert_int8_rescore_part_kernel(
@@ -760,7 +766,7 @@ __global__ void rt_cert_int8_rescore_part_kernel(
     ds41::prim::pdl_launch_dependents<USE_PDL>();
 }
 
-// Pass 3b: Final 1-warp reduction across `num_part_ctas` partial winners
+// Final 1-warp reduction across `num_part_ctas` partial winners
 template <bool USE_PDL = false>
 __global__ void rt_cert_int8_rescore_final_kernel(
     const double* __restrict__ part_score,   // [M, num_part_ctas]
@@ -815,10 +821,10 @@ __global__ void rt_cert_int8_rescore_final_kernel(
 }
 
 // ============================================================================
-// Pass 15S Wave 1: Wide Certified INT8 LM Head for M in (16, 64] (`C8 / C16`!)
-//   - Pass 1a: Reuses Blackwell Tensor-Core `dspark_int8::launch_dspark_int8_head`
+// Wave 1: Wide Certified INT8 LM Head for M in (16, 64] (`C8 / C16`!)
+//   - Reuses Blackwell Tensor-Core `dspark_int8::launch_dspark_int8_head`
 //     (reads 165.5 MB `W_int8` ONCE at 220 GB/s = ~0.74 ms vs 331 MB BF16!)
-//   - Pass 1b: Warp-pruned FP32->FP64 outward-rounded bounds + ordered-u64 `best_lb`
+//   - Warp-pruned FP32->FP64 outward-rounded bounds + ordered-u64 `best_lb`
 //     (prunes >99% of FP64 `log()` calls -> ~0.10 ms for all M <= 64 rows!)
 //   - Pass 2/3: 64-bit union survivor bitmask + exact `mma.sync.aligned.m16n8k16`
 //     sequential K-order rescore -> 100% 0-ULP BIT-EXACT!
@@ -856,7 +862,7 @@ __global__ void rt_cert_int8_bounds_from_yhat_kernel(
     __shared__ float              sm_cur_lb_f;
     if (tid == 0) {
         const double cur_g = dev_ordered_u64_to_f64(best_lb[m]);
-        sm_cur_lb_f = (cur_g > -1e299) ? __double2float_rd(cur_g) : -3.4e38f;
+        sm_cur_lb_f = (cur_g > -1e299) ? __double2float_rd(cur_g) : ds41::cert_p17c::kNoLowerBound;
     }
     __syncthreads();
 
@@ -912,7 +918,7 @@ __global__ void rt_cert_int8_bounds_from_yhat_kernel(
             const uint32_t hi24 = static_cast<uint32_t>(bits52 >> 28);
 
             const float hi_term = __double2float_ru((yhat + err) * inv_t);
-            const float cur_lb_f = fmaxf(sm_cur_lb_f, (my_lb > -1e299) ? __double2float_rd(my_lb) : -3.4e38f);
+            const float cur_lb_f = fmaxf(sm_cur_lb_f, (my_lb > -1e299) ? __double2float_rd(my_lb) : ds41::cert_p17c::kNoLowerBound);
             bool fast_pruned = false;
             if (hi24 < 0xFF0000u) {
                 const float u_hi = static_cast<float>(hi24 + 1u) * (1.0f / 16777216.0f);
@@ -961,7 +967,7 @@ __global__ void rt_cert_int8_bounds_from_yhat_kernel(
     }
 }
 
-// Pass 17C: `rt_cert_int8_filter_wide_kernel` replaced by fixed-capacity `p17c_cert_filter_f32_wide_kernel`.
+// `rt_cert_int8_filter_wide_kernel` replaced by fixed-capacity `p17c_cert_filter_f32_wide_kernel`.
 
 __global__ void rt_cert_int8_rescore_part_wide_kernel(
     const __nv_bfloat16* __restrict__ X,          // [M, K]
@@ -1204,7 +1210,7 @@ __global__ void rt_cert_int8_rescore_part_m96_kernel(
 }
 
 // Unified launcher for Certified INT8 LM Head (`M <= 64`, 100% 0-ULP exact, CUDA-Graph safe).
-// Pass 17C:
+//
 //   - Stage 17C-1 (default): Fused TC-INT8 `m16n8k16` + Exact Integer-Philox LUT (`M <= 16`)
 //     and Zero-FP64 Integer-Philox LUT bounds (`M in (16, 64]`).
 //   - Stage 17C-2 (`ch.split_nibble == true`): 2-Plane Split-Nibble (`hi4` 82.7 MB Pass 1 +
@@ -1270,7 +1276,7 @@ inline cudaError_t launch_rt_cert_int8_lmhead_pass1(
             }
         } else if (use_decoupled_hi4) {
             if (out_pass1_variant) *out_pass1_variant = 6;
-            // Pass 27C: Decoupled low-M hi4 plane (`82.7 MB`) — keeps flat INT8 intact for Pass 25A M32!
+            // Decoupled low-M hi4 plane (`82.7 MB`) — keeps flat INT8 intact for M32!
             const int gx64 = (V_local + 63) / 64;
             float* d_ub_f32 = reinterpret_cast<float*>(d_cert_coarse);
             ds41::cert_p17c::cuda::p17c_cert_split_hi4_m16_pass1_kernel<false><<<gx64, 256, 0, stream>>>(

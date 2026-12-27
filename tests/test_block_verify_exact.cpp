@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_block_verify_exact.cpp — Pass 8C Host Verification Suite
+// tests/test_block_verify_exact.cpp — Host Verification Suite
 //
 // Proves:
 //  1. Independent Philox4x32-10 domains (`BVU1`, `BVR1`, `BVB1`) strictly in
@@ -657,7 +657,7 @@ static void test_prefix_stop_confidence_gating_causality() {
 }
 
 // ============================================================================
-// Test 5: Pass 11B Numerical Stability (expm1 log-residual & near-1 log_w!)
+// Test 5: Numerical Stability (expm1 log-residual & near-1 log_w!)
 // ============================================================================
 static void test_expm1_residual_numerical_stability() {
     double r_lin = 0.0, log_r = 0.0;
@@ -724,7 +724,7 @@ static void test_expm1_residual_numerical_stability() {
 }
 
 // ============================================================================
-// Test 6: Pass 12C Exact Brute-Force Proofs for E[N] = 1 + sum E[w_j]
+// Test 6: Exact Brute-Force Proofs for E[N] = 1 + sum E[w_j]
 //   & Residual Sibling Gain Delta N_j = E[max(0, w_j * p_j(s) - q_j(s))]
 // ============================================================================
 static void test_exact_identities_bruteforce_enumeration() {
@@ -897,7 +897,7 @@ static void test_exact_identities_bruteforce_enumeration() {
 }
 
 // ============================================================================
-// Test 7: Pass 12C CausalProposalCalibrator (Zero Leakage, Bounds, Convergence
+// Test 7: CausalProposalCalibrator (Zero Leakage, Bounds, Convergence
 //   & 100% Lossless Chi-Square Proof!)
 // ============================================================================
 static void test_causal_proposal_calibrator() {

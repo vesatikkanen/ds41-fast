@@ -41,9 +41,12 @@ inline constexpr uint32_t kVisionAlignerInDim    = kVisionHidden * kVisionDownsa
 inline constexpr uint32_t kVisionMaxTokens       = 1024u;
 inline constexpr uint32_t kVisionMaxVitDim       = kVisionMaxTokens * kVisionDownsampleRatio; // 3072 (covers 1x16384..16384x1)
 inline constexpr uint32_t kVisionMaxPatches      = 16384u; // actual max over all span<=1024 grids is 9189 (3x3063)
-inline constexpr uint32_t kVisionMaxImagesPerReq = 32u;
-inline constexpr uint32_t kVisionMaxTokensPerReq = 16384u; // matches kVisionRoceMaxRows (160 MiB BF16 <= 256 MiB slab cap)
+inline constexpr uint32_t kVisionMaxImagesPerReq = 128u;
 inline constexpr uint64_t kVisionMaxOutstandingSlabBytes = 256ULL * 1024ULL * 1024ULL; // 256 MiB aggregate VL slab cap
+// 26,214: all image rows of a request fit in the slab cap, also with no cached prefix. A chunk never sends more than
+// kVisionRoceMaxRows of them to the other ranks.
+inline constexpr uint32_t kVisionMaxTokensPerReq =
+    static_cast<uint32_t>(kVisionMaxOutstandingSlabBytes / (static_cast<uint64_t>(ds41::kHiddenSize) * 2u));
 inline constexpr uint32_t kVisionMinPixels       = 295936u; // 544 * 544
 inline constexpr uint32_t kVisionTextHidden      = static_cast<uint32_t>(ds41::kHiddenSize); // 5120
 inline constexpr uint32_t kVisionPlaceholderId   = static_cast<uint32_t>(ds41::kImageTokenId); // 129264
@@ -207,7 +210,7 @@ inline bool validate_vl_image_spans(
         }
         total_span_tokens += static_cast<uint64_t>(exp_len);
         if (total_span_tokens > kVisionMaxTokensPerReq) {
-            if (err_out) *err_out = "total image span tokens exceeds per-request limit (16384)";
+            if (err_out) *err_out = "total image span tokens exceeds per-request limit (" + std::to_string(kVisionMaxTokensPerReq) + ")";
             return false;
         }
         const uint64_t st = static_cast<uint64_t>(s.span_start);

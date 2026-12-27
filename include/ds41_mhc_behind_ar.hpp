@@ -2,7 +2,7 @@
 #define DS41_MHC_BEHIND_AR_HPP
 
 // ============================================================================
-// Pass 17B: On-the-Fly FP32 -> 3xBF16 mHC Split + mHC-Behind-AR Overlap
+// On-the-Fly FP32 -> 3xBF16 mHC Split + mHC-Behind-AR Overlap
 //
 // Clean-room host/device policy, bit-exact reference math, and RAII execution
 // guards for `ds41-fast` (`BINV=1`, 0-ULP bit-exact, CUDA-Graph safe, 4-rank
@@ -120,7 +120,7 @@ inline bool env_mhc_behind_ar() noexcept {
 // differ in this flag without affecting results (not in the startup digest,
 // like DS41_MHC_BEHIND_AR).
 //   unset/empty  same as 1
-//   0  off (unchanged single-stream Pass 17B)
+//   0  off (unchanged single-stream)
 //   1  attention projection forked at the attention core (after the q path),
 //      FFN projection forked at FFN entry (after the attention epilogue)
 //   2  attention as in 1; FFN projection stays in the MoE AR window
@@ -295,8 +295,8 @@ inline size_t hilo_swizzled_u4_index(int d_blk, int stream_r, int term, int nr, 
 struct MhcLayerCarryState {
     bool attn_input_ready       = false; // x_norm / act_fp8 / act_scale (+ d_mhc_rsqrt_ in small-M) ready
     bool attn_mhc_coeff_ready   = false; // d_pre_mix_b_ / d_hc_post_ / d_hc_comb_ (or prefill mix_sp) ready
-    bool attn_mhc_sinkhorn_done = false; // Pass 24B: Step 3 fused Sinkhorn already populated pm_b/post/comb!
-    int  attn_hc_bank           = 0;     // Pass 24B: 0 or 1 ping-pong bank for Cyclic-4 d_hc_post_/d_hc_comb_!
+    bool attn_mhc_sinkhorn_done = false; // Step 3 fused Sinkhorn already populated pm_b/post/comb!
+    int  attn_hc_bank           = 0;     // 0 or 1 ping-pong bank for Cyclic-4 d_hc_post_/d_hc_comb_!
 
     void reset() noexcept {
         attn_input_ready       = false;

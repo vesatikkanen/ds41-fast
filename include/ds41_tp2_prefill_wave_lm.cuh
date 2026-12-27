@@ -162,12 +162,13 @@ inline int env_stream_guess_min() noexcept {
 }
 
 // DS41_PREFILL_STREAM_WAVE=<full>,<idle>: a wave takes at most `full` cold experts and at least `idle`.
-// The sizes hold for banks of up to 40 slots. Larger ones let the drive read further ahead, but the waves stay as they
+// The sizes hold for banks of up to 40 slots, with one node 24. Larger ones let the drive read further ahead, but the waves stay as they
 // are: with a larger `idle` the GPU would wait longer for the first experts of a layer.
 inline constexpr int kStreamWaveBankSlots = 40;
-inline ds41::tp2::StreamWaveRule stream_wave_rule(int bank_slots) noexcept {
+inline constexpr int kStreamWaveBankSlotsOneNode = 24;
+inline ds41::tp2::StreamWaveRule stream_wave_rule(int bank_slots, int world_size) noexcept {
     ds41::tp2::StreamWaveRule r{};
-    const int slots = std::min(bank_slots, kStreamWaveBankSlots);
+    const int slots = std::min(bank_slots, world_size == 1 ? kStreamWaveBankSlotsOneNode : kStreamWaveBankSlots);
     r.full = static_cast<uint32_t>(std::max(1, slots * 3 / 4));
     r.idle = static_cast<uint32_t>(std::max(1, slots / 5));
     if (const char* raw = std::getenv("DS41_PREFILL_STREAM_WAVE"); raw && raw[0] != '\0') {

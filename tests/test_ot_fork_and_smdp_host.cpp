@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_ot_fork_and_smdp_host.cpp — Pass 15N Exhaustive Host Verification
+// tests/test_ot_fork_and_smdp_host.cpp — Exhaustive Host Verification
 //   for `include/ds41_ot_fork_exact.hpp` & `include/ds41_smdp_rls_control.hpp`
 //
 // Proves:
@@ -110,7 +110,7 @@ static double compute_tvd(const std::vector<double>& a, const std::vector<double
 
 // ============================================================================
 // Test 1: Exhaustive Exact-Enumeration TVD=0 Proof for Internal OT-ForkVerify
-//         + Sibling Acceptance Lift (>= 1.8x vs Pass 15J Passive Collision!)
+//         + Sibling Acceptance Lift (>= 1.8x vs Passive Collision!)
 // ============================================================================
 static void test_internal_ot_fork_exhaustive_tvd_and_lift() {
     TestRng rng(0x15F01234ULL);
@@ -229,7 +229,7 @@ static void test_internal_ot_fork_exhaustive_tvd_and_lift() {
                     if (p_rej0 <= 0.0) continue;
 
                     const auto q2 = softmax_f64(q0_logits.data(), V, inv_tq_sib, d1);
-                    const auto q2_pl = softmax_f64(q0_logits.data(), V, inv_tq, d1); // gamma=1 Plackett-Luce for Pass 15J
+                    const auto q2_pl = softmax_f64(q0_logits.data(), V, inv_tq, d1); // gamma=1 Plackett-Luce
 
                     // Stage-2 residual r2(v) = max(0, p_res(v) - q2(v))
                     std::vector<double> r2(static_cast<size_t>(V), 0.0);
@@ -279,7 +279,7 @@ static void test_internal_ot_fork_exhaustive_tvd_and_lift() {
                         }
                     }
 
-                    // Pass 15J passive collision probability given primary reject at d1:
+                    // passive collision probability given primary reject at d1:
                     // <q2_pl, p_res>
                     double inner = 0.0;
                     for (int v = 0; v < V; ++v) {
@@ -317,7 +317,7 @@ static void test_internal_ot_fork_exhaustive_tvd_and_lift() {
     REQUIRE(avg_lift >= 1.80);
 
     // 1B. Direct live Monte Carlo verification of `verify_ot_fork_distributed_cpu` vs
-    //     Pass 15J `verify_distributed_fork_recovery_cpu` proving >= 1.8x sibling lift!
+    //     `verify_distributed_fork_recovery_cpu` proving >= 1.8x sibling lift!
     {
         constexpr int V = 16;
         constexpr int K = 3;
@@ -369,7 +369,7 @@ static void test_internal_ot_fork_exhaustive_tvd_and_lift() {
 }
 
 // ============================================================================
-// Test 2: Pass 19D Sparse-Support Sequential OT-ForkVerify (Replaces Retired K2-OT)
+// Test 2: Sparse-Support Sequential OT-ForkVerify (Replaces Retired K2-OT)
 //         Proves TVD < 1e-14 for F=1 and F=2 with ZERO Round-3 RoCE hops!
 // ============================================================================
 static void test_sparse_ot_fork_sequential_smoke() {

@@ -4,19 +4,19 @@
 // ds41_top16_bayes_weights.hpp — Pass 26C / Pass 16D < 4 KB Bayes-Optimal
 //   Exact-Gumbel Top-16 Candidate Scorer + Dynamic Renewal Tree + PB-B18 Helper
 //
-// Pass 26C Zero-Overfit Live-DS41TRC2 Refit (L2-anchored warm-start from Pass 16D
+// Zero-Overfit Live-DS41TRC2 Refit (L2-anchored warm-start from the previous fit
 // 2.0M-step general prior, mu=0.5, strict 5-fold prompt-grouped CV across all
 // 3,303 real live 4-Spark <think> T=1.0 steps / 29 prompts / 7 diverse domains):
 //   - Weight footprint: 940 FP32 floats = 3,760 bytes (< 4 KB L1 page, ZERO pack file,
-//     0.00 us extra latency vs Pass 16D, 0-ULP CPU==GPU warp-parallel parity!)
+//     0.00 us extra latency vs the previous fit, 0-ULP CPU==GPU warp-parallel parity!)
 //   - 100% Lossless (0-ULP pointwise parity / TVD = 0.0 under Shared-Gumbel GSAMPLE=2)
 //   - Held-out 5-fold CV calibration:
 //       * ECE:   0.0337 -> 0.0032 (10.5x better calibration across all depths 0..4!)
 //       * NLL:   1.1663 -> 1.1447 (train 1.1417 vs val 1.1469, zero overfitting!)
 //       * Brier: 0.1524 -> 0.1489
 //       * Depth-wise underconfidence gap eliminated:
-//           Pass 16D: d0=-0.0052, d1=-0.0330, d2=-0.0443, d3=-0.0845, d4=-0.0928
-//           Pass 26C: d0=-0.0004, d1=-0.0019, d2=+0.0068, d3=-0.0161, d4=-0.0028
+//           d0=-0.0052, d1=-0.0330, d2=-0.0443, d3=-0.0845, d4=-0.0928
+//           d0=-0.0004, d1=-0.0019, d2=+0.0068, d3=-0.0161, d4=-0.0028
 //   - Recommended TP4 gather: Asymmetric 12+2+1+1 = 16 clean candidates (448 B packet,
 //     DS41_HYBRID_TOPRACE=0 default, ZERO extra RoCE hops!).
 // ============================================================================
@@ -59,7 +59,7 @@ static constexpr float kOptPerDepthTop16_A[5]      = {1.15f, 1.25f, 1.60f, 1.60f
 static constexpr float kOptPerDepthTop16_B[5]      = {0.15f, 0.15f, 0.30f, -0.05f, 0.15f};
 static constexpr float kOptPerDepthTop16_Dmax[5]   = {8.00f, 5.00f, 8.00f, 3.50f, 3.50f};
 
-// --- Pass 26C Live-TRC2 L2-Anchored < 4 KB DeepSet Weights (940 FP32 floats = 3,760 B) ---
+// --- Live-TRC2 L2-Anchored < 4 KB DeepSet Weights (940 FP32 floats = 3,760 B) ---
 #define DS41_B16_FC1W_INIT { \
     0.063277371f, 0.17560665f, -0.13824385f, 0.096470855f, 0.17215288f, 0.2440055f, -0.14283289f, 0.077617593f, \
     -0.10515634f, 0.26606774f, -0.31063086f, -0.36185429f, 0.14476459f, 0.21542461f, -0.16747969f, 0.083664574f, \
@@ -538,7 +538,7 @@ DS41_B16_HD Top16BayesResult score_top16_bayes(
     return out;
 }
 
-// Pass 23A: Exact Causal Dinkelbach Dynamic Renewal Tree Selector
+// Exact Causal Dinkelbach Dynamic Renewal Tree Selector
 //   Supports K in [k_min..k_max] with 0 <= k_min <= k_max <= 7, F in [0..f_max], M = 1 + K + F <= m_max (<= 8):
 //   max_{K, F} (1 + sum_{j=0}^{K-1} S_{j+1} + sum_{(j,a) in F} S_j * q_{ja}) - lambda * T(1+K, F)
 static constexpr int32_t kMaxTreeK = 7;

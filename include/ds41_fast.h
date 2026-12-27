@@ -12,9 +12,11 @@ extern "C" {
 // 3 (v0.8.0): finish reason 4, image references, early tokens, idle tick, stream slack. Raise it in
 // every release that changes a struct, a symbol or the meaning of a value, so that ds41-serve and a
 // library of different releases refuse each other instead of running with features missing.
-// 4 (qspark fork): ds41_metrics_t gained prefill_tokens_total and cached_tokens_total. Upstream
-// v0.8.0-v0.10.1 also call their layout 3, so the fork's larger struct needs its own number.
-#define DS41_ABI_VERSION 4u
+// 4 (v0.20.0): up to 128 images and 26,214 image tokens per request, DS41_IMAGE_SKIPPED also if other images are missing,
+// ds41_engine_set_tokenizer, grammars without the request flag and the capability bit of v0.19.0, min_p of a request.
+// 5 (qspark fork): ds41_metrics_t gained prefill_tokens_total and cached_tokens_total. Upstream v0.20.0
+// also calls its layout 4, so the fork's larger struct needs its own number.
+#define DS41_ABI_VERSION 5u
 
 // Capability bits negotiated at startup
 #define DS41_CAP_LOSSLESS_0ULP     (1ULL << 0)
@@ -26,10 +28,11 @@ extern "C" {
 #define DS41_CAP_ENGRAM_DRAFT_PF   (1ULL << 6)
 #define DS41_CAP_VISION_PACK_1214  (1ULL << 7)
 #define DS41_CAP_WEIGHTLESS_GLP    (1ULL << 8)
-#define DS41_CAP_GRAMMAR_MASK      (1ULL << 9)
+#define DS41_CAP_GRAMMAR_MASK      (1ULL << 9)  // ds41_engine_set_request_grammar takes hooks
 #define DS41_CAP_VISION_ASYNC      (1ULL << 10) // DS41_VISION_ASYNC=1 on rank 0: ds41_engine_vision_begin works
 #define DS41_CAP_PER_REQ_GLP       (1ULL << 11) // per-request GLP enable/disable via ds41_submit_opts_t::flags
-#define DS41_CAP_REQ_FLAG_GRAMMAR  (1ULL << 12) // ds41_submit_opts_t::flags may contain DS41_REQ_FLAG_GRAMMAR
+// 1ULL << 12 and the request flag 1u << 2: v0.19.0 only, "a grammar follows this submit". Do not use them again.
+#define DS41_CAP_TOKEN_FILTER      (1ULL << 13) // top_p < 1, top_k > 0 and min_p > 0 also at temperature > 0
 
 // Weightless GLP hook points reported in ds41_engine_info_t::glp_hook_point
 #define DS41_GLP_HOOK_NONE                0u
@@ -143,7 +146,7 @@ static_assert(offsetof(ds41_engine_info_t, engine_name) == 56, "info engine_name
 typedef struct ds41_req_params_t {
     uint64_t request_id;
     uint64_t seed;
-    float    temperature;
+    float    temperature;         // 0 selects greedy decoding. Positive values below 2^-20 are served at 2^-20.
     float    top_p;
     int32_t  top_k;
     int32_t  max_tokens;
@@ -201,11 +204,7 @@ typedef struct ds41_image_input_t {
 // Setting both bits simultaneously or setting GLP_ENABLE when --glp is not loaded returns DS41_ERR_INVALID_ARG.
 #define DS41_REQ_FLAG_GLP_DISABLE  (1u << 0) // Force GLP OFF for this request (0-ULP stock, cache namespace 0)
 #define DS41_REQ_FLAG_GLP_ENABLE   (1u << 1) // Force GLP ON for this request (requires engine glp_enabled == 1)
-// The caller installs a grammar right after this submit. The prefill of such a prompt shares no pass over the experts, and the
-// choice between a cached prefix and a cold prefill has to know that. Set it only with DS41_CAP_REQ_FLAG_GRAMMAR: older
-// libraries refuse unknown bits.
-#define DS41_REQ_FLAG_GRAMMAR      (1u << 2)
-#define DS41_REQ_FLAG_KNOWN_MASK   (DS41_REQ_FLAG_GLP_DISABLE | DS41_REQ_FLAG_GLP_ENABLE | DS41_REQ_FLAG_GRAMMAR)
+#define DS41_REQ_FLAG_KNOWN_MASK   (DS41_REQ_FLAG_GLP_DISABLE | DS41_REQ_FLAG_GLP_ENABLE)
 
 // Optional extended submission flags for ds41_engine_submit_ex() (zero-initialized = default).
 // `cache_salt_hash` is an exact caller-supplied 64-bit prefix-cache namespace identifier
@@ -215,7 +214,8 @@ typedef struct ds41_submit_opts_t {
     uint64_t cache_salt_hash;     // 0 = engine default namespace; non-zero = isolated prefix-cache namespace ID
     uint8_t  ignore_eos;          // 1 = do not stop on kEosTokenId; generate until max_tokens
     uint8_t  flags;               // DS41_REQ_FLAG_* bitmask (0 = legacy engine default)
-    uint8_t  reserved[6];         // must be 0
+    uint8_t  reserved[2];         // must be 0
+    float    min_p;               // 0 = off, up to 1. Above 0 only with DS41_CAP_TOKEN_FILTER
 } ds41_submit_opts_t;
 
 // Request admission & execution (rank-invariant lockstep)
@@ -294,7 +294,8 @@ ds41_status_t ds41_engine_submit_vl(
 //   - patches_f32: preprocessed patches; the ViT runs. If features_out is set, it receives the
 //     [span_len, 5120] BF16 rows.
 //   - neither: allowed if the image lies entirely inside the reused prefix. Otherwise the submit
-//     fails with DS41_ERR_IMAGE_DATA and result = DS41_IMAGE_NEEDED for every missing image.
+//     fails with DS41_ERR_IMAGE_DATA and result = DS41_IMAGE_NEEDED for every missing image,
+//     DS41_IMAGE_SKIPPED for every image inside the reused prefix (the next submit can leave out its pixels).
 // `source_id` identifies the pixels exactly: SHA-256 over the source bytes and the preprocessing
 // identity. It is compared, with position, length and grid, before a cached prefix is reused.
 // All-zero = unknown: the image never matches a cached one.
@@ -467,6 +468,18 @@ ds41_status_t ds41_engine_prefix_stats(const ds41_engine_t* engine, ds41_prefix_
 // applies to that step only. A negative value clears it. Scheduling only: output never depends on it.
 ds41_status_t ds41_engine_set_stream_slack(ds41_engine_t* engine, int64_t slack_us);
 
+// Rank 0, optional. The tokenizer of the server. The engine drafts from text with it (DS41_EDIT_COPY); output never
+// depends on it. Both functions run inside this call and ds41_engine_step() and must not call the engine. `ctx` and the
+// text of the tokens have to live as long as the engine.
+typedef struct ds41_tokenizer_t {
+    const void* ctx;
+    // Bytes of a token. Returns their number, 0 for a token without text (special tokens).
+    size_t (*token_text)(const void* ctx, int32_t token, const uint8_t** out_text);
+    // Tokens of a piece of text. Returns their number, or -1 if they do not fit into `cap`.
+    int32_t (*encode)(const void* ctx, const uint8_t* text, size_t len, int32_t* out_tokens, size_t cap);
+} ds41_tokenizer_t;
+ds41_status_t ds41_engine_set_tokenizer(ds41_engine_t* engine, const ds41_tokenizer_t* tokenizer);
+
 // Per-request constrained grammar decoding hooks (optional symbol, zero ABI break).
 //
 // `build_verify_masks` builds per-row allowed-token bitmasks `[num_rows * vocab_words]` for
@@ -518,7 +531,7 @@ typedef struct ds41_grammar_hooks_t {
 } ds41_grammar_hooks_t;
 
 // Optional symbol (resolve with dlsym): attach constrained-grammar callbacks to a freshly admitted
-// request before it begins decoding (or clear with hooks == NULL).
+// request before it begins decoding (or clear with hooks == NULL). Without DS41_CAP_GRAMMAR_MASK, hooks get DS41_ERR_INVALID_ARG.
 ds41_status_t ds41_engine_set_request_grammar(
     ds41_engine_t*              engine,
     uint64_t                    request_id,
@@ -538,7 +551,9 @@ static_assert(offsetof(ds41_submit_opts_t, cache_salt_hash) == 0, "submit_opts c
 static_assert(offsetof(ds41_submit_opts_t, ignore_eos) == 8, "submit_opts ignore_eos offset");
 static_assert(offsetof(ds41_submit_opts_t, flags) == 9, "submit_opts flags offset");
 static_assert(offsetof(ds41_submit_opts_t, reserved) == 10, "submit_opts reserved offset");
+static_assert(offsetof(ds41_submit_opts_t, min_p) == 12, "submit_opts min_p offset");
 static_assert(sizeof(ds41_grammar_hooks_t) == 32, "ds41_grammar_hooks_t size");
+static_assert(sizeof(ds41_tokenizer_t) == 24, "ds41_tokenizer_t size");
 #endif
 
 #ifdef __cplusplus

@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_c1_dinkelbach_host.cpp — Pass 15L Host Verification Suite
+// tests/test_c1_dinkelbach_host.cpp — Host Verification Suite
 //
 // Proves:
 //   1. C1StepTimeModel real 4-Spark GB10 defaults (M=1..10), sibling discount
@@ -100,7 +100,7 @@ void test_step_time_model_defaults_and_sibling() {
     }
 
     // Sibling collision discount: rho_sib = 0.72, ovh = 0.35
-    // Pass 20C real live 4-Spark marginal slope = 2.6 ms/row -> 0.28 * 2.6 + 0.35 = 1.078 ms
+    // real live 4-Spark marginal slope = 2.6 ms/row -> 0.28 * 2.6 + 0.35 = 1.078 ms
     REQUIRE_NEAR(m.rho_sib, 0.72, 1e-12);
     REQUIRE_NEAR(m.sib_overhead_ms, 0.35, 1e-12);
     REQUIRE_NEAR(m.sibling_delta_ms(4), 0.28 * 2.6 + 0.35, 1e-12);
@@ -140,7 +140,7 @@ void test_online_ema_and_outlier_safety() {
     REQUIRE(after_spike <= before + m.ema_alpha * before + 1e-9);
     REQUIRE(after_spike > before);
 
-    // 3. Convergence to new Pass 15J hardware step curve (M=1..8)
+    // 3. Convergence to new hardware step curve (M=1..8)
     C1StepTimeModel m2 = C1StepTimeModel::gb10_default();
     const double true_curve[9] = {0.0, 16.2, 20.0, 23.8, 27.6, 31.4, 35.2, 38.4, 41.6};
     for (int iter = 0; iter < 80; ++iter) {
@@ -213,7 +213,7 @@ void test_critical_safety_invariants() {
         REQUIRE(m.step_ms(6) - pl.expected_step_ms >= 3.5);
         REQUIRE(pl.expected_rate_tok_per_ms > pl.full_k_rate_tok_per_ms * 1.05);
     }
-    // Pass 15M/20C regression guard: Healthy medium-confidence prose MUST NOT over-prune to k*=2!
+    // regression guard: Healthy medium-confidence prose MUST NOT over-prune to k*=2!
     // (On recalibrated 19.5 + 2.6*M, k*=3 yields 82.57 tok/s > k*=4 80.71 tok/s > k*=2 80.15 tok/s.)
     {
         const float conf_healthy[5] = {0.72f, 0.65f, 0.60f, 0.55f, 0.50f};

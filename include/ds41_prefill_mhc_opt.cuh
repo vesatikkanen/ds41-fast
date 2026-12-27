@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_prefill_mhc_opt.cuh — Pass 13E 0-ULP Exact Prefill mHC + W2
+// include/ds41_prefill_mhc_opt.cuh — 0-ULP Exact Prefill mHC + W2
 //                                    Compute & Memory Bandwidth Optimization
 //                                    (Blackwell GB10 sm_121a)
 //
@@ -16,7 +16,7 @@ __device__ __forceinline__ void dev_twosum_f32(float& hi, float& lo, float x) {
     lo = __fadd_rn(lo, e);
 }
 
-// Pass 16C: Canonical exact BF16-rounded 4-stream mHC combine pair helper.
+// Canonical exact BF16-rounded 4-stream mHC combine pair helper.
 // Shared identically by attn_post_mhc and ffn_post_mhc (h4_b-skip recompute)
 // to guarantee 0-ULP bit-identical FMA/RNE instruction sequence.
 __device__ __forceinline__ __nv_bfloat162 dev_mhc_mix_pair(
@@ -28,7 +28,7 @@ __device__ __forceinline__ __nv_bfloat162 dev_mhc_mix_pair(
     return __floats2bfloat162_rn(ax, ay);
 }
 
-// Pass 17B: Exact 0-ULP FP32 -> 3-term BF16 (hi, mid, lo) register splitter.
+// Exact 0-ULP FP32 -> 3-term BF16 (hi, mid, lo) register splitter.
 // Bit-identical to `rt_split_pack_hc_fn_f32_kernel` across all IEEE-754 floats.
 __device__ __forceinline__ void dev_mhc_split_pair3_f32(
     float x, float y, uint32_t& hi_out, uint32_t& mid_out, uint32_t& lo_out
@@ -45,7 +45,7 @@ __device__ __forceinline__ void dev_mhc_split_pair3_f32(
     lo_out  = *reinterpret_cast<const uint32_t*>(&lo);
 }
 
-// Pass 17B: On-the-fly raw FP32 `hc_fn[24, 4*H]` loader & 3xBF16 XOR-swizzle splitter
+// On-the-fly raw FP32 `hc_fn[24, 4*H]` loader & 3xBF16 XOR-swizzle splitter
 // into `smB_u4[4][3][24][8]` (`smB_flat`), 0-ULP identical to pre-packed `hc_fn_hilo`
 // while cutting weight bandwidth by 33.3% (24 KiB vs 36 KiB per d_blk).
 template <int THREADS>
@@ -82,7 +82,7 @@ __device__ __forceinline__ void dev_mhc_load_smB_onthefly_f32(
 // Recommended persistent grid size for rt_mhc_post_update_next_fused_p13e_kernel:
 //   - write_x_norm == 0 && M >= 3072: sm_count (48 CTAs) -> keeps out_x_norm scratch
 //     at 48 * 16 * 5120 * 2B = 7.86 MB (100% L2-resident inside GB10's 24 MiB L2!).
-//   - Pass 16M GB10 receipt: when full > cap (e.g. M_sp=2048 -> full=128 vs cap=96),
+//   - GB10 receipt: when full > cap (e.g. M_sp=2048 -> full=128 vs cap=96),
 //     balance across `waves = ceil(full / cap)` so every CTA runs equal tiles with ZERO
 //     tail-wave idle SMs (128/64 = 2.00 exact, 10.5 MB L2 scratch vs 15.7 MB -> -0.28 ms/L!).
 inline int ds41_mhc_p13e_grid(int M, int sm_count = 48, int write_x_norm = 1) {
@@ -95,7 +95,7 @@ inline int ds41_mhc_p13e_grid(int M, int sm_count = 48, int write_x_norm = 1) {
 }
 
 // ============================================================================
-// 1. Pass 13E Super-Fused Prefill mHC Kernel (`M_TILE=16`, 128T, 2 CTAs/SM):
+// 1. Super-Fused Prefill mHC Kernel (`M_TILE=16`, 128T, 2 CTAs/SM):
 //    - FP32 Knuth TwoSum `(hi, lo)` flushed ONCE per d_blk -> eliminates GB10's
 //      1/64-rate FP64 pipe bottleneck (40x fewer FP64 ops!) while preserving
 //      0-ULP exact parity (including audit P0-6 high-dynamic-range witness).
@@ -481,7 +481,7 @@ __global__ __launch_bounds__(128, 2) void rt_mhc_post_update_next_fused_p13e_ker
 }
 
 // ============================================================================
-// 1b. Pass 16C (h4_b-Skip): 0-ULP Exact Fused FFN Post-Update + Next
+// 1b. (h4_b-Skip): 0-ULP Exact Fused FFN Post-Update + Next
 //     Attn Pre-mHC with On-The-Fly BF16-Rounded h4_b Recompute!
 //     - Eliminates the 167.8 MB intermediate h4_b DRAM write after attention
 //       (recomputes bit-exact BF16-rounded h4_b from h4_a + 41.9 MB attn_sub_bf16).
@@ -976,7 +976,7 @@ __global__ void rt_mhc_post_update_skip_h4b_kernel(
 }
 
 // ============================================================================
-// 2. Pass 13E 0-ULP Compact Cyclic-L2 Prefill MoE W2 Kernel
+// 2. 0-ULP Compact Cyclic-L2 Prefill MoE W2 Kernel
 //    - Drop-in ABI compatible with rt_prefill_moe_w2_c4_opt_kernel<M_TILE, INPLACE_DST>!
 //    - Keeps c4_opt's 93-TFLOPS 0-spill 2x8 128x256 K_STEP=128 MXFP8xMXFP4 MMA engine!
 //    - Eliminates redundant 3+2 double-launch per band (1 launch per band or 1 single

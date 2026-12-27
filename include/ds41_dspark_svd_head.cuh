@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-// include/ds41_dspark_svd_head.cuh — Pass 15S: L2-Resident Rank-256 INT8 SVD
+// include/ds41_dspark_svd_head.cuh — L2-Resident Rank-256 INT8 SVD
 //   Drafter Proposal Head (+ Optional Exact Top-K In-Place Rescore)
 //
 // Strictly lossless target output (TVD = 0.0 / 0-ULP):
@@ -124,7 +124,7 @@ inline int env_dspark_svd_rescore_k() noexcept {
     return canonicalize_svd_rescore_k(std::atoi(v));
 }
 
-// Pass 27D: Deduplicated Candidate-Union Rescore across batched `M` rows (`DS41_DSPARK_SVD_UNION=1`, default ON).
+// Deduplicated Candidate-Union Rescore across batched `M` rows (`DS41_DSPARK_SVD_UNION=1`, default ON).
 // Strictly 0-ULP bit-identical to per-row INT8 / Split-Nibble / BF16 rescore while loading each unique
 // vocab weight row ONCE instead of up to `M` times (live GB10 M=80 K=256: 0.870 ms -> 0.269 ms, 3.23x!).
 // Mode 1 (default): active for M >= 16 (C4/C8/C16, zero overhead on C1 M=5 which fits in L2).
@@ -1045,7 +1045,7 @@ void dspark_svd_rescore_int8_inplace_kernel(
     }
 }
 
-// Pass 20D-2: 0-ULP bit-identical Stage-3 INT8 rescore directly from 2-plane Split-Nibble
+// 0-ULP bit-identical Stage-3 INT8 rescore directly from 2-plane Split-Nibble
 // `[hi4 | lo4]` layout (same 1 B/elem DRAM read, decouples `DS41_CERT_SPLIT_NIBBLE=1` from DSpark SVD!)
 template <int = 0>
 __global__ __launch_bounds__(128, 8)
@@ -1164,7 +1164,7 @@ void dspark_svd_rescore_bf16_inplace_kernel(
 }
 
 // ============================================================================
-// Pass 27D: Stage 3B-Union — 0-ULP Bit-Exact Candidate-Union Deduplicated Rescore
+// Stage 3B-Union — 0-ULP Bit-Exact Candidate-Union Deduplicated Rescore
 //   - Reuses dead Stage-1 `sc.d_z_f32` (`>= V` int32s) as `head[0..V-1]` and
 //     in-place `sc.d_cand_ids` as `cand_next[0..M*K_cand-1]` -> ZERO extra VRAM,
 //     100% CUDA-Graph-capturable!

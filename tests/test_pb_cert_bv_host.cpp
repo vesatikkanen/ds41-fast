@@ -1,6 +1,6 @@
 // ============================================================================
 // tests/test_pb_cert_bv_host.cpp — Strict Host Verification for `PB-Cert-BV`
-//   (Pass 15N: Block-32 INT8 + Outlier-64 BF16 Rateless Exact `BlockVerify`)
+//   (Block-32 INT8 + Outlier-64 BF16 Rateless Exact `BlockVerify`)
 //
 // Tests:
 //   1. Layout & Storage Budget (`V_local = 32320, H = 5120 -> 173.1 MB = 8.36 b/w`)
@@ -554,6 +554,43 @@ void test_adversarial_near_ties_and_boundaries() {
     CHECK(adv_diffs == 0, "Expected 0 diffs across adversarial trials, got %d", adv_diffs);
 }
 
+// The first token verification for seed 23124 at position 1. At T=2^-20, adding
+// log(sum) to the maximum before subtraction moves p(0) across the draw.
+void test_small_temperature() {
+    const int gaps[] = {0, 4, 9, 14, 17, 18, 22, 24};
+    constexpr float t = 0x1p-20f;
+    float logits[8];
+    double sum = 0;
+    for (int i = 0; i < 8; ++i) {
+        logits[i] = 16.0f - gaps[i] * t;
+        sum += std::exp(-double(gaps[i]));
+    }
+    const auto shard = compute_shard_lse_and_tok_cpu(logits, 8, 0, 0, 1.0 / t);
+    const double lp = merge_logsumexp_shards(&shard, 1, 1.0 / t).log_prob_tok;
+    const double u = philox_verify_uniform_f64(derive_step_seed(23124, 1), 1, 0);
+    CHECK(1.0 / sum < u && u < std::exp(lp), "control must reproduce the rounding error");
+
+    for (auto mode : {SpecVerifyMode::Token, SpecVerifyMode::Block}) {
+        ds41::SampleParams sp{23124, t, 1.0f, 0};
+        CHECK(!can_use_exact_verify(mode, sp, 1.0), "rounding case must use the target draw");
+        sp = {0, 0x1p-110f, 1.0f, 0};
+        ds41::take_filter(sp, 4);
+        const float p[] = {0, 0, 1, 1};
+        CHECK(!can_use_exact_verify(mode, sp, 1.0) && ds41::sample_token_exact(p, 4, 1, sp) == 3,
+              "at seed 0, position 1, token 3 has more noise than token 2");
+        sp.temperature = 0x1p-10f;
+        CHECK(can_use_exact_verify(mode, sp, 1.0), "at the limit");
+        CHECK(!can_use_exact_verify(mode, sp, std::nextafter(1.0, 0.0)), "draft just below the limit");
+        sp.temperature = std::nextafter(sp.temperature, 0.0f);
+        CHECK(!can_use_exact_verify(mode, sp, 1.0), "target just below the limit");
+        sp.temperature = 1.0f;
+        CHECK(!can_use_exact_verify(mode, sp, 0x1p-11), "only the draft is cold");
+        CHECK(can_use_exact_verify(mode, sp, 0x1p-10), "only the draft is at the limit");
+        sp.temperature = 0.01f;
+        CHECK(can_use_exact_verify(mode, sp, 0.8), "ordinary request");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -561,6 +598,7 @@ int main() {
     test_cauchy_schwarz_soundness_edge_cases();
     test_realistic_heavy_tailed_bv_and_tv();
     test_adversarial_near_ties_and_boundaries();
+    test_small_temperature();
 
     if (g_failures == 0) {
         std::printf("\nALL PB-CERT-BV HOST TESTS PASSED (0 / N certification errors)!\n");

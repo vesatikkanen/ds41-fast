@@ -10,6 +10,7 @@
 //   7. Failed reads, teardown with reads in flight
 //   8. DS41_OFFLOAD_ROUTER_PRED_W2 and _REACH=2: the order of the reads, W2 hits, guesses two layers ahead
 //   9. DS41_OFFLOAD_READ_AHEAD_TAIL: guesses behind the last W2 bytes of a demand read, 8 chunks in flight
+//  10. DS41_OFFLOAD_ROUTER_PRED_GATE4 and _LEARN: the small gate, the correction, and that no request sees another one's
 //
 // The expert slots have their real size (18 MiB at W=1, 9 MiB at W=2) and the real W13 / W2 split. The fake drive
 // writes only a few tagged words per 128 KiB, so the slabs stay mostly untouched.
@@ -29,11 +30,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <random>
+#include <string>
 #include <sys/mman.h>
 #include <thread>
 #include <utility>
@@ -485,6 +489,21 @@ public:
 };
 
 // ---------------------------------------------------------------------------
+void test_guess_switch() {
+    std::printf("[0] Who guesses, by the experts that are missing and those that past requests name\n");
+    rp::GuessSwitch s{};
+    CHECK(s.next(0.0f, 0.0f, false)); // a new server: the router
+    CHECK(s.next(rp::kRouterFrom, 0.0f, true) && s.next(rp::kRouterUntil + 0.1f, 0.0f, true)); // on until the lower bound
+    CHECK(!s.next(rp::kRouterUntil, 0.0f, true) && !s.next(rp::kRouterFrom, 0.0f, true));      // off until the upper one is passed
+    CHECK(s.next(rp::kRouterFrom + 0.1f, 0.0f, true));
+    CHECK(s.next(20.0f, 1.5f, true) && !s.next(20.0f, 1.7f, true)); // past requests name 7.5 %, then 8.5 % of 20
+    CHECK(!s.next(20.0f, 1.5f, true) && !s.next(20.0f, 0.9f, true) && s.next(20.0f, 0.7f, true)); // the router again below 4 %
+    CHECK(!s.next(25.0f, 2.0f, true) && !s.next(25.0f, 1.0f, true)); // exactly 8 % ends it, exactly 4 % does not begin it
+    CHECK(s.passes == 0u);
+    for (const bool now : {false, true, true, false}) s.count(now); // what the passes had, whatever was decided
+    CHECK(s.passes == 4u && s.by_router == 2u && s.changes == 2u);
+}
+
 void test_config() {
     std::printf("[1] Flags and layer list\n");
     const auto cfg = [](int world, const char* on, const char* k = nullptr, const char* skip = nullptr) {
@@ -499,9 +518,19 @@ void test_config() {
     }
     CHECK(!w1.predicts(-1, 1) && !w1.predicts(64, 1));
     CHECK(!cfg(1, "0").enabled && cfg(1, "").enabled && cfg(1, "1").enabled);
-    CHECK(!cfg(2, nullptr).enabled && !cfg(2, "").enabled && !cfg(2, "0").enabled && cfg(2, "1").enabled);
-    CHECK(!cfg(2, nullptr).predicts(5, 1));
-    CHECK(!cfg(3, "1").enabled && !cfg(4, "1").enabled); // all experts in RAM
+    CHECK(cfg(2, nullptr).enabled && cfg(2, "").enabled && !cfg(2, "0").enabled && !cfg(2, "x").enabled && cfg(2, "1").enabled);
+    CHECK(!cfg(2, "0").predicts(5, 1) && cfg(2, nullptr).predicts(5, 1));
+    CHECK(!cfg(3, "1").enabled && !cfg(4, "1").enabled && !cfg(3, nullptr).enabled && !cfg(4, nullptr).enabled); // all experts in RAM
+
+    // 2, the default on two nodes: the small gates and one kernel. One node knows only on and off.
+    for (const char* on : {static_cast<const char*>(nullptr), "", "2"}) {
+        const rp::Config sw = cfg(2, on);
+        CHECK(sw.enabled && sw.by_misses && sw.gate4 && sw.start == rp::Start::Fused && sw.max_candidates == 3u && !sw.whole);
+    }
+    CHECK(!cfg(1, nullptr).by_misses && !cfg(1, nullptr).gate4);
+    CHECK(!cfg(2, nullptr, nullptr, "0-38").by_misses && !cfg(2, nullptr, nullptr, "0-38").enabled); // no layer left: past requests alone
+    CHECK(!cfg(2, "1").by_misses && !cfg(2, "1").gate4 && !cfg(1, "2").by_misses && cfg(1, "2").enabled && !cfg(3, "2").enabled);
+    CHECK(!rp::resolve_config(2, "2", nullptr, nullptr, nullptr, nullptr, nullptr, "0").gate4);
 
     for (uint32_t k = 1u; k <= rp::kMaxCandidates; ++k) {
         for (const int w : {1, 2}) CHECK(cfg(w, "1", std::to_string(k).c_str()).max_candidates == k);
@@ -526,7 +555,7 @@ void test_config() {
     for (const char* v : {"DS41_OFFLOAD_ROUTER_PRED", "DS41_OFFLOAD_ROUTER_PRED_K", "DS41_OFFLOAD_ROUTER_PRED_SKIP"}) {
         ::unsetenv(v);
     }
-    CHECK(rp::config_from_env(1).enabled && !rp::config_from_env(2).enabled);
+    CHECK(rp::config_from_env(1).enabled && rp::config_from_env(2).by_misses);
 
     // Two layers ahead needs both layers, and there is no layer behind the last one. Only the exact values count.
     CHECK(!w1.two_layers && w1.whole && !w1.predicts_second(5, 1));
@@ -543,6 +572,65 @@ void test_config() {
         CHECK(!rp::resolve_config(1, "1", nullptr, nullptr, bad, bad[0] == '1' ? "0" : bad).two_layers);
         CHECK(rp::resolve_config(1, "1", nullptr, nullptr, bad, bad[0] == '1' ? "0" : bad).whole == (bad[0] == '\0'));
     }
+
+    // DS41_OFFLOAD_ROUTER_PRED_FIRST: 2 at one node and 0 at two unless it is exactly "0", "1" or "2", never without the guess,
+    // and it moves nothing else.
+    const auto start = [](int w, const char* on, const char* v) { return rp::resolve_config(w, on, nullptr, nullptr, nullptr, nullptr, v); };
+    CHECK(w1.start == rp::Start::Fused && rp::config_from_env(1).start == rp::Start::Fused);
+    CHECK(rp::config_from_env(2).start == rp::Start::Fused && start(2, "1", nullptr).start == rp::Start::Beside);
+    for (const char* bad : {"3", "11", "21", "00", "-1", "", " ", "x"}) {
+        CHECK(start(1, "1", bad).start == rp::Start::Fused && start(2, "1", bad).start == rp::Start::Beside);
+    }
+    CHECK(start(1, "1", "0").start == rp::Start::Beside && start(1, nullptr, "0").start == rp::Start::Beside);
+    for (const int w : {1, 2}) {
+        const rp::Config a = rp::resolve_config(w, "1", nullptr, nullptr);
+        for (const auto& [v, want] : {std::pair{"1", rp::Start::Front}, std::pair{"2", rp::Start::Fused}}) {
+            const rp::Config f = start(w, "1", v);
+            CHECK(f.start == want && f.layers == a.layers && f.max_candidates == a.max_candidates && f.whole == a.whole && f.two_layers == a.two_layers);
+            CHECK(start(w, "0", v).start == rp::Start::Beside);
+        }
+        CHECK(start(w, "0", nullptr).start == rp::Start::Beside);
+    }
+    for (const int w : {3, 4}) CHECK(start(w, "1", nullptr).start == rp::Start::Beside && start(w, "1", "1").start == rp::Start::Beside && start(w, "1", "2").start == rp::Start::Beside);
+
+    // DS41_OFFLOAD_ROUTER_PRED_GATE4 and _LEARN: exactly "1", never without the guess. With _LEARN all layers may guess.
+    CHECK(!w1.gate4 && !w1.learn && w1.one_kernel() && !start(1, "1", "0").one_kernel() && w1.extra_bytes() == 0ULL && w1.gate4_layers() == 35u);
+    const auto small = [](int w, const char* on, const char* gate4, const char* learn, const char* skip = nullptr) {
+        return rp::resolve_config(w, on, nullptr, skip, nullptr, nullptr, nullptr, gate4, learn);
+    };
+    for (const char* bad : {"0", "2", "11", "", " ", "x"}) CHECK(!small(1, "1", bad, bad).gate4 && !small(1, "1", bad, bad).learn);
+    for (const int w : {1, 2, 3, 4}) {
+        const rp::Config a = rp::resolve_config(w, "1", nullptr, nullptr), g = small(w, "1", "1", nullptr), l = small(w, "1", nullptr, "1");
+        CHECK(g.gate4 == (w <= 2) && !g.learn && l.learn == (w == 1) && !l.gate4 && g.one_kernel() == g.gate4 && l.one_kernel() == (w == 1));
+        CHECK(g.layers == a.layers && (w == 1 || l.layers == a.layers));
+        for (const rp::Config& c : {g, l}) CHECK(c.max_candidates == a.max_candidates && c.whole == a.whole && c.start == a.start);
+        CHECK(!small(w, "0", "1", "1").gate4 && !small(w, "0", "1", "1").learn);
+    }
+    CHECK(small(1, "1", "1", "1").extra_bytes() == 39u * 1105920u + sizeof(rp::Correction));
+    CHECK(small(1, "1", "1", "0").extra_bytes() == 35u * 1105920u);
+    const auto corrected = small(1, "1", nullptr, "1");
+    CHECK(corrected.learn && corrected.extra_bytes() == sizeof(rp::Correction) && sizeof(rp::Correction) < 128u * 1024u);
+    const auto far_corrected = rp::resolve_config(1, nullptr, nullptr, nullptr, "2", "1", nullptr, nullptr, "1");
+    for (int l = -1; l <= ds41::kNumLayers; ++l) {
+        CHECK(corrected.predicts(l, 1) == (l >= 0 && l < ds41::kNumLayers - 1));
+        CHECK(far_corrected.predicts_second(l, 16) == (l >= 0 && l < ds41::kNumLayers - 2));
+    }
+    CHECK(small(1, "1", nullptr, "1", "0-1,15-16").layers == w1.layers);
+    CHECK(small(1, "1", nullptr, "1", "5-3").layers == corrected.layers);
+    CHECK(small(1, "1", "1", "1", "0-38").extra_bytes() == 0u);
+    ::setenv("DS41_OFFLOAD_ROUTER_PRED_LEARN", "1", 1);
+    CHECK(rp::config_from_env(1).learn && rp::config_from_env(1).layers == corrected.layers);
+    CHECK(!rp::config_from_env(1, false).learn && rp::config_from_env(1, false).layers == w1.layers);
+    ::unsetenv("DS41_OFFLOAD_ROUTER_PRED_LEARN");
+    const rp::Config every = small(1, "1", "1", nullptr, "");
+    CHECK(every.gate4_layers() == 39u && every.gate4_index(1) == 0u && every.gate4_index(39) == 38u);
+    for (const int w : {1, 2}) { // without a layer that guesses there is nothing to allocate
+        const rp::Config none = small(w, "1", "1", nullptr, "0-38"), last = small(w, "1", "1", nullptr, "0-37");
+        CHECK(none.enabled && none.layers == 0ULL && !none.gate4 && none.extra_bytes() == 0ULL);
+        CHECK(last.gate4 && last.gate4_layers() == 1u && last.extra_bytes() == 1105920u);
+    }
+    CHECK(w1.gate4_index(3) == 0u && w1.gate4_index(15) == 12u && w1.gate4_index(18) == 13u && w1.gate4_index(39) == 34u);
+    CHECK(rp::raw_bytes(true) == rp::raw_bytes(false) + 64u);
 
     // DS41_OFFLOAD_DOORBELL_FIRST
     for (const int w : {1, 2}) {
@@ -1302,12 +1390,144 @@ void test_tail(int world, bool compact) {
 
 } // namespace
 
+// ---------------------------------------------------------------------------
+// 10. The small gate and the correction
+// ---------------------------------------------------------------------------
+void test_small_gate() {
+    namespace gg = ds41::guess_gate;
+    constexpr int E = ds41::kNumRoutedExperts, H = ds41::kHiddenSize;
+    std::mt19937 rng(5u);
+    std::normal_distribution<float> gauss(0.0f, 1.0f);
+    std::vector<uint16_t> gate(size_t(E) * H), to(H), from(H), scales(size_t(E) * gg::kScales), x(H);
+    std::vector<uint32_t> words(gg::kWordBytes / 4u);
+    CHECK(gg::kLayerBytes == words.size() * 4u + scales.size() * 2u);
+    for (auto& v : gate) v = gg::bf16_near(0.02f * gauss(rng));
+    for (int c = 0; c < H; ++c) {
+        to[size_t(c)]   = gg::bf16_near(0.5f + 0.1f * gauss(rng));
+        from[size_t(c)] = gg::bf16_near(0.7f + 0.1f * gauss(rng));
+        x[size_t(c)]    = gg::bf16_near(gauss(rng));
+    }
+    from[7] = 0u;                                             // a column without a state
+    for (int c = 64; c < 96; ++c) gate[size_t(9) * H + size_t(c)] = 0u; // a group without weights
+    // Lost energy: 0.76 % of normal weights (16 even steps with one scale for all of them: 1.15 %), 0.92 % with the factors,
+    // which make the weights of a group differ more.
+    for (const bool factors : {false, true}) {
+        const uint16_t *const t = factors ? to.data() : nullptr, *const f = factors ? from.data() : nullptr;
+        gg::build_host(gate.data(), t, f, words.data(), scales.data());
+        double off = 0.0, all = 0.0;
+        for (int e = 0; e < E; ++e) {
+            for (int c = 0; c < H; ++c) {
+                const double want = double(gg::bf16_up(gate[size_t(e) * H + size_t(c)])) * gg::column_factor(t, f, c);
+                const double got  = gg::weight_of(words.data(), scales.data(), e, c);
+                if ((factors && c == 7) || (e == 9 && c >= 64 && c < 96)) CHECK(got == 0.0);
+                CHECK(std::isfinite(got));
+                off += (got - want) * (got - want);
+                all += want * want;
+            }
+        }
+        CHECK(off < (factors ? 0.0095 : 0.0078) * all);
+    }
+    std::vector<double> z(E);
+    gg::logits_host(words.data(), scales.data(), x.data(), 1, z.data());
+    double zoff = 0.0, zall = 0.0;
+    for (int e = 0; e < E; ++e) {
+        double want = 0.0;
+        for (int c = 0; c < H; ++c) {
+            want += double(gg::bf16_up(x[size_t(c)])) * gg::bf16_up(gate[size_t(e) * H + size_t(c)]) * gg::column_factor(to.data(), from.data(), c);
+        }
+        zoff += (z[size_t(e)] - want) * (z[size_t(e)] - want);
+        zall += want * want;
+    }
+    CHECK(zoff < 0.02 * zall);
+    CHECK(gg::bf16_up(gg::bf16_near(1.0f)) == 1.0f && gg::bf16_near(1.00390625f) == 0x3F80u && gg::bf16_near(1.01171875f) == 0x3F82u);
+}
+
+void test_correction() {
+    constexpr int E = ds41::kNumRoutedExperts;
+    for (const float z : {-60.0f, -12.0f, -1.0f, 0.0f, 0.5f, 7.0f, 19.0f, 30.0f, 90.0f}) {
+        CHECK(std::fabs(rp::logit_of(rp::score_of(z)) - z) < 1e-3f * (1.0f + std::fabs(z)));
+    }
+    CHECK(std::isfinite(rp::logit_of(0.0f)));
+    CHECK(rp::next_error(5.0f, false, 3.0f, 1.0f) == 2.0f && std::fabs(rp::next_error(5.0f, true, 3.0f, 1.0f) - 4.4f) < 1e-6f);
+    CHECK(rp::next_error(5.0f, true, INFINITY, 1.0f) == 5.0f && rp::next_error(5.0f, false, NAN, 1.0f) == 0.0f);
+
+    // Layer 5 always guesses 1 too low for expert 3 of layer 6. The next pass knows it, another request does not.
+    auto state = std::make_unique<rp::Correction>();
+    std::memset(static_cast<void*>(state.get()), 0, sizeof(*state));
+    uint64_t seq = 10u;
+    const auto pass = [&](uint64_t key, int rows, bool with_guess = true) {
+        std::vector<float> raw(size_t(rows) * E), real(size_t(rows) * E, rp::score_of(0.0f));
+        const auto fill = [&](float z) { for (auto& v : raw) v = rp::score_of(z); };
+        fill(-1.0f);
+        if (with_guess) rp::correct_host(*state, raw.data(), real.data(), rows, 6, ++seq, key);
+        else ++seq;
+        const float seen = rp::logit_of(raw[3]);
+        fill(-1.0f);
+        rp::correct_host(*state, raw.data(), real.data(), rows, 7, ++seq, key); // layer 6 has its real scores now
+        return seen;
+    };
+    CHECK(std::fabs(pass(1, 2) + 1.0f) < 1e-4f);
+    CHECK(std::fabs(pass(1, 3)) < 1e-3f);        // corrected by 1
+    CHECK(std::fabs(pass(2, 1) + 1.0f) < 1e-4f); // another request
+    CHECK(std::fabs(pass(2, 1)) < 1e-3f);
+    CHECK(std::fabs(pass(0, 1) + 1.0f) < 1e-4f); // several requests in one pass: nothing used ...
+    CHECK(std::fabs(pass(2, 1)) < 1e-3f);        // ... and nothing changed
+    const float before = state->error[6][3];
+    (void)pass(2, 1, false);                     // no guess for layer 6 in this pass: an old one says nothing about it
+    CHECK(state->error[6][3] == before);
+    std::vector<float> raw(E, rp::score_of(-1.0f)), real(E, rp::score_of(0.0f)), offset(E, 0.25f);
+    rp::correct_host(*state, raw.data(), real.data(), 1, 9, ++seq, 3u, offset.data());
+    CHECK(std::fabs(rp::logit_of(raw[0]) + 0.75f) < 1e-4f && std::fabs(state->guessed[9][0] + 0.75f) < 1e-4f);
+
+    // A run of passes of one request has one number.
+    rp::RunKey keys;
+    int slot = 4;
+    const auto of = [&](int32_t at, int rows, bool prefill = false) {
+        std::vector<int32_t> p(static_cast<size_t>(rows));
+        for (int m = 0; m < rows; ++m) p[size_t(m)] = at + m;
+        return keys.pass([&](int) { return slot; }, p.data(), rows, prefill);
+    };
+    const uint64_t a = of(100, 5);
+    CHECK(a != 0u && of(105, 5) == a && of(106, 5) == a && of(108, 1) == a && of(109, 5) == a);
+    CHECK(of(115, 5) != a);                      // one further than the last pass reached
+    const uint64_t b = of(116, 4);
+    CHECK(of(116, 4) != b);                      // not further at all
+    const uint64_t c = of(117, 4);
+    slot = 5;
+    const uint64_t d = of(118, 4);
+    CHECK(d != c && of(119, 4) == d);
+    keys.slot_changes_owner(4);
+    CHECK(of(120, 4) == d);
+    keys.slot_changes_owner(5);
+    CHECK(of(121, 4) != d);
+    const uint64_t e = of(122, 4);
+    CHECK(of(123, 4, true) == 0u && of(124, 4) != e && of(125, rp::kMaxRows + 1) == 0u);
+    const uint64_t f = of(126, 2);
+    const int32_t two[2] = {127, 50};
+    CHECK(keys.pass([](int m) { return m; }, two, 2, false) == 0u && of(127, 2) != f && of(128, 2) != 0u);
+
+    // The next request takes over a parked slot: its prompt has no decode pass, and its first one is where the last
+    // answer could have gone on. Only slot_changes_owner() tells the two apart.
+    const uint64_t g = of(2000, 6);
+    CHECK(of(2003, 5) == g);
+    keys.slot_changes_owner(slot);
+    CHECK(of(2006, 5) != g);
+    std::ifstream file("src/runtime/35_slot_state.cuh");
+    const std::string src((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    const size_t restore = src.find("bool Ds41Tp4Runtime::restore_slot_state(");
+    const size_t told    = src.find("\n    tp2_run_key_.slot_changes_owner(slot_id);", restore);
+    CHECK(restore != std::string::npos && told < src.find("snap.resident_in_place", restore)); // before the first return true
+}
+
 int main(int argc, char** argv) {
     const uint32_t steps = argc > 1 ? static_cast<uint32_t>(std::atoi(argv[1])) : 5000u;
     std::printf("test_waveD_router_pred_host\n");
+    test_guess_switch();
     test_config();
     test_router_math();
     test_hint_line();
+    test_small_gate();
+    test_correction();
     test_same_residency(steps);
     test_gating(1, 12u * kMiB, 6u * kMiB);
     test_gating(2, 6u * kMiB, 3u * kMiB);

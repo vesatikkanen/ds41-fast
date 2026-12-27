@@ -41,19 +41,19 @@ bool Ds41Tp4Runtime::run_engram_layer(
             rows, kHiddenSize, kRmsNormEps, row_map, image_mask);
     };
 
-    // Pass 6A: CUDA-Graph-safe pre-staged Engram path (rows fetched & H2D copied BEFORE graph launch!)
+    // CUDA-Graph-safe pre-staged Engram path (rows fetched & H2D copied BEFORE graph launch!)
     if ((prestaged_engram_mask_ & 0x80u) != 0u) {
         const uint8_t bit = (layer_id == ds41::kEngramLayers[0])
             ? 1u
             : ((layer_id == ds41::kEngramLayers[1]) ? 2u : 0u);
         if ((prestaged_engram_mask_ & bit) == 0u) return true;
         __nv_bfloat16* d_rows_src = (layer_id == ds41::kEngramLayers[1]) ? d_engram_rows_l14_ : d_engram_rows_;
-        // Bit 0x40: layer 14 was projected ahead on the side stream (joined before this segment).
-        const bool ahead = layer_id == ds41::kEngramLayers[1] && (prestaged_engram_mask_ & 0x40u) != 0u;
+        // Bit 0x40: layer 14 was projected ahead on the side stream (joined before this segment). 0x20: layer 1.
+        const bool ahead = (prestaged_engram_mask_ & (bit == 1u ? 0x20u : 0x40u)) != 0u;
         if (!ahead && !run_engram_wkv_proj(d_rows_src, lw.engram.wkv, M, /*sp_active=*/false, err_out)) {
             return false;
         }
-        launch_gate(d_h4, ahead ? d_engram_kv_l14_ : d_engram_kv_, M, nullptr, nullptr);
+        launch_gate(d_h4, !ahead ? d_engram_kv_ : bit == 1u ? d_engram_kv_l1_ : d_engram_kv_l14_, M, nullptr, nullptr);
         return check_cuda(cudaGetLastError(), "run_engram_layer_prestaged", err_out);
     }
 
@@ -64,7 +64,7 @@ bool Ds41Tp4Runtime::run_engram_layer(
     for (int m0 = 0, mc = 0; m0 < M; m0 += mc) {
         mc = engram_block_rows(m0, M, block_cap, rank_aligned, sp_ranks());
         // Always call fetch_rows in full-batch lockstep so TP4 prefetch + RoCE gather stay synchronized!
-        // Pass 6A P1-2: Distinguish ABSENT (clean skip) vs READY vs ERROR (fail-closed abort!).
+        // P1-2: Distinguish ABSENT (clean skip) vs READY vs ERROR (fail-closed abort!).
         const int caller_sp_off  = sp_active ? (sp_batch_row_off + sp_row_off) : -1;
         const int caller_sp_rows = sp_active ? sp_rows : -1;
         const EngramFetchStatus est = engram_.fetch_rows_sp
@@ -83,12 +83,12 @@ bool Ds41Tp4Runtime::run_engram_layer(
             }
             return false;
         }
-        // Pass 6B P1-1: When a >8-row chunk intersects this rank's SP slice in <=8 rows,
+        // P1-1: When a >8-row chunk intersects this rank's SP slice in <=8 rows,
         // project the full `mc` chunk on MMA to preserve exact 0-ULP K32 accumulation order!
         const SpEngramChunkPlan plan = plan_sp_engram_chunk(m0, mc, sp_active, sp_row_off, sp_rows);
         if (plan.skip) continue; // Outside this rank's SP quarter -> skip GPU GEMM + gate!
 
-        // Pass 24D: Exact 4-Gram `engram.wkv` Row Deduplication (0-ULP bit-exact, BINV=1).
+        // Exact 4-Gram `engram.wkv` Row Deduplication (0-ULP bit-exact, BINV=1).
         ds41::engram_dedup_p24d::EngramDedupPlan dedup;
         if (plan.dedup_sources_owned() && d_engram_dedup_src_ != nullptr && d_engram_dedup_map_ != nullptr) {
             const bool preserve_binv_cublas =
@@ -307,7 +307,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
 
     if (ratio == 1) {
         // L=20: latent = rms_norm(linear(x, comp_wkv), comp_norm)
-        // Pass 16H: Local-1:1 356 B/row comp_kv + idx_k (2.88x smaller wire than 1024 B BF16 AG,
+        // Local-1:1 356 B/row comp_kv + idx_k (2.88x smaller wire than 1024 B BF16 AG,
         // 4x less idx_wk/RoPE/FP4 compute, and deletes rt_lctx_pack_idx_k_slot_pages_kernel, 0-ULP exact!)
         const bool use_local_r1_356b =
             env_prefill_opt_enabled() &&
@@ -375,7 +375,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
             }
             return check_cuda(cudaGetLastError(), "run_kv_source_write(local_r1_356b)", err_out);
         }
-        // Pass 11B fallback: In SP mode, compute [M/4, 512] BF16 + comp_norm locally and AllGather d_comp_latent_!
+        // fallback: In SP mode, compute [M/4, 512] BF16 + comp_norm locally and AllGather d_comp_latent_!
         if (shard_kv) {
             __nv_bfloat16* lat_sp = d_comp_latent_ + sp_ro * kHeadDim;
             if (M_sp > 0) {
@@ -432,7 +432,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
                 h_slot_ids, h_positions,
                 kv_pool_.has_any_spec_snapshot(), kv_pool_.has_active_fork());
         if (use_local_pair_356b) {
-            // Pass 15M Pillar 4: Local-Pair 2:1 comp_kv (11.5x smaller wire: 356 B / 2 tok = 178 B/row!)
+            // Pillar 4: Local-Pair 2:1 comp_kv (11.5x smaller wire: 356 B / 2 tok = 178 B/row!)
             // Because M_sp_stride & p0 are even, every pair (2k, 2k+1) lives on the same rank!
             // Run ckv+cscore -> pool_2to1 -> comp_norm -> idx_wk -> RoPE -> FP4 quant locally on M/4
             // rows, AllGather ONLY 356 B/pair, then scatter directly into all paged pools (0-ULP!).
@@ -506,7 +506,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
             }
             return check_cuda(cudaGetLastError(), "run_kv_source_write(local_pair_356b)", err_out);
         }
-        // Pass 18E: Generalized Local-Pair 2:1 356B comp_kv for ANY M >= 16 (odd M and/or odd M_sp_stride)!
+        // Generalized Local-Pair 2:1 356B comp_kv for ANY M >= 16 (odd M and/or odd M_sp_stride)!
         // Fixes the +3 collectives & +50 MB FP32 RoCE regression on M=16250, M=16161, and PF_4K (M=4111)
         // with 100% 0-ULP bit-exactness (env kill-switch: DS41_LOCAL_PAIR_KV_ANY_M=0).
         const bool any_m_elig =
@@ -675,7 +675,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
             }
             return check_cuda(cudaGetLastError(), "run_kv_source_write(local_pair_356b_any_m)", err_out);
         }
-        // Pass 11B fallback: In SP mode, compute [M/4, 512] FP32 ckv + [M/4, wg_rows] FP32 cscore locally
+        // fallback: In SP mode, compute [M/4, 512] FP32 ckv + [M/4, wg_rows] FP32 cscore locally
         // and AllGather ONLY compact ckv + cscore (eliminates 20 MiB d_x_norm_ AG -> 0-ULP exact!).
         if (shard_kv) {
             float* ckv_sp = d_comp_ckv_ + sp_ro * kHeadDim;

@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_prefill_w2_direct_mr.cuh — Pass 16B 0-ULP Exact Prefill MoE W2
+// include/ds41_prefill_w2_direct_mr.cuh — 0-ULP Exact Prefill MoE W2
 //   Producer-to-NIC Direct-MR Slot-5 TX + In-Band L2-Hot Shared-W2 +
 //   Targeted In-Kernel L2-Band Discard (Blackwell GB10 sm_121a)
 //
@@ -521,7 +521,7 @@ __global__ __maxnreg__((DIRECT_TX_MODE == 2) ? 128 : 112) void rt_prefill_moe_w2
                                     __stcg(tx_f4 + lane,      a0);
                                     __stcg(tx_f4 + lane + 32, a1);
                                 } else {
-                                    // Pass 16L DIRECT_TX_MODE == 2: Fused in-register CDFP-16 encode
+                                    // DIRECT_TX_MODE == 2: Fused in-register CDFP-16 encode
                                     // directly into Direct-MR TX (+ coalesced tagged res16/sparse extra16 in HBM)!
                                     // Uses __maxnreg__(128) (same 1 CTA/SM occupancy @ 512T & 64KiB smem) -> 0 spills!
                                     uint8_t* tx_p = reinterpret_cast<uint8_t*>(sm_tx_base)

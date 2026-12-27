@@ -82,6 +82,7 @@ struct TpFeaturePolicy {
     bool one_w2           = false; // W = 2: one W2 pass per prefill layer over all experts (DS41_TP2_PREFILL_ONE_W2)
     bool default_z2b_mxfp8 = false; // W in {3, 4}
     bool long_core_l2pf   = false; // W = 2: 12 MB beside the attention core instead of 2 MB (DS41_ATTN_L2PF_MB)
+    bool gap_l2pf_no_miss = false; // W = 1: DS41_GAP_L2PF behind the experts skips the layers with a missing expert
     bool roce_td_verbs    = false; // W = 2: thread-domain verbs without DS41_ROCE_TD_VERBS (ds41_roce_td_verbs.hpp)
     bool whole_mhc        = false; // W = 1: a prefill chunk has all rows on this rank for its mHC steps (DS41_PREFILL_MHC_W1)
 
@@ -110,6 +111,7 @@ constexpr TpFeaturePolicy tp_feature_policy(TpCapabilities c) noexcept {
     p.one_w2            = two;
     p.default_z2b_mxfp8 = (c.world_size == 3 || c.world_size == 4);
     p.long_core_l2pf    = two;
+    p.gap_l2pf_no_miss  = c.world_size == 1;
     p.roce_td_verbs     = two;
     p.whole_mhc         = c.world_size == 1;
     return p;

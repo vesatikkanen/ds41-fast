@@ -13,8 +13,9 @@
 // Opt-in via `DS41_VISION_ROCE_BCAST=1` (default `0` for clean A/B). A switchless 4-ring has its own
 // switch, `DS41_RING4_VISION_ROCE=1` (default `1` on ring4; set `0` for TCP): there the bytes go around
 // the ring in both directions (`kRingFlagRing4Split`). Without it a ring keeps TCP, also when DS41_VISION_ROCE_BCAST=1.
-// Three ranks (TP=3) have DS41_TP3_VISION_ROCE=1 (default `0`): rank 0 writes the bytes straight to ranks 1 and
-// 2, one hop each. The other two switches do nothing there, and this one does nothing with four ranks.
+// Three ranks (TP=3) have DS41_TP3_VISION_ROCE (default `1`; set `0` for TCP): rank 0 writes the bytes straight to ranks 1 and
+// 2, one hop each. Two ranks have DS41_TP2_VISION_ROCE (the same default) for the same path to rank 1. The switches above do
+// nothing with two or three ranks, and these two do nothing with four.
 // Transport state separates availability from health:
 //   - Disabled / Unavailable / Over chunk budget -> Legacy TCP fallback
 //   - Ready                                      -> Direct-MR RoCE broadcast
@@ -46,10 +47,14 @@ namespace ds41::vision_roce {
 
 inline constexpr bool     kDefaultVisionRoceBcast        = false;
 inline constexpr bool     kDefaultRing4VisionRoce        = true;
+inline constexpr bool     kDefaultTp3VisionRoce          = true;
+inline constexpr bool     kDefaultTp2VisionRoce          = true;
 inline constexpr uint32_t kVisionRoceWireMagic           = 0x56524331u; // "VRC1"
 inline constexpr uint32_t kVisionRoceMaxRows             = 16384u;      // Matches CMD_VISION_CHUNK wire cap
 inline constexpr uint32_t kVisionRoceMaxChunks                 = 64u;
-inline constexpr uint32_t kVisionStagedForwardDeadlineMs       = 5000u;   // Bounded wait for RoCE staged/suspended CMD_FORWARD
+// How long a picture command or the forward behind it may be late. Both use TCP, and DS41_PEERS may be a Wi-Fi network.
+inline constexpr uint32_t kVisionStagedForwardDeadlineMs       = 30000u;
+inline constexpr uint32_t kHeaderDeadlineMs                    = 5000u; // the rest of a header without the KV pool
 inline constexpr uint32_t kVisionLegacyPayloadDeadlineMs       = 60000u;  // Bounded per-rank TCP receive budget for legacy vision payload
 inline constexpr uint32_t kVisionLegacyStagedForwardDeadlineMs = 180000u; // Complete serialized 3-rank legacy fanout budget (3 * 60s)
 inline constexpr size_t   kVisionRowBytesBf16            = static_cast<size_t>(ds41::kHiddenSize) * sizeof(uint16_t);
@@ -69,21 +74,26 @@ inline bool env_ring4_vision_roce() noexcept {
     return ds41::parse_bool_with_default(std::getenv("DS41_RING4_VISION_ROCE"), kDefaultRing4VisionRoce);
 }
 
-// Three ranks. Same strict parser: only literal "1" enables.
+// Default ON with two and three ranks: DS41_PEERS may be a Wi-Fi network, and rank 0 sends the bytes while it holds the engine.
 inline bool env_tp3_vision_roce() noexcept {
-    return vision_roce_bcast_enabled_from_str(std::getenv("DS41_TP3_VISION_ROCE"));
+    return ds41::parse_bool_with_default(std::getenv("DS41_TP3_VISION_ROCE"), kDefaultTp3VisionRoce);
+}
+inline bool env_tp2_vision_roce() noexcept {
+    return ds41::parse_bool_with_default(std::getenv("DS41_TP2_VISION_ROCE"), kDefaultTp2VisionRoce);
 }
 inline constexpr bool tp3_vision_roce_applies(int world_size) noexcept { return world_size == 3; }
+inline constexpr bool tp2_vision_roce_applies(int world_size) noexcept { return world_size == 2; }
 
-// The switch of a cluster that is not a ring4: three ranks have their own one.
+// The switch of a cluster that is not a ring4: two and three ranks have their own ones.
 inline bool env_vision_roce_mesh(int world_size) noexcept {
+    if (tp2_vision_roce_applies(world_size)) return env_tp2_vision_roce();
     return tp3_vision_roce_applies(world_size) ? env_tp3_vision_roce() : env_vision_roce_bcast();
 }
 
 // DS41_VISION_ROCE_BCAST also turns on local async staging (effective_local_vision_staging below).
-// DS41_TP3_VISION_ROCE changes the transport and nothing else.
+// DS41_TP2_VISION_ROCE and DS41_TP3_VISION_ROCE change the transport and nothing else.
 inline bool env_vision_local_staging(int world_size) noexcept {
-    return !tp3_vision_roce_applies(world_size) && env_vision_roce_bcast();
+    return !tp2_vision_roce_applies(world_size) && !tp3_vision_roce_applies(world_size) && env_vision_roce_bcast();
 }
 
 // Which of the switches counts depends on the topology, and none acts on another's. `bcast_env` comes from

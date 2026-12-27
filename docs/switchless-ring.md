@@ -50,7 +50,11 @@ Without `SPARKNET_DIR` you get the stock switched library, with no Sparknet code
 
 ### Wired 200G control plane (`DS41_PEERS`)
 
-If your Sparks only share a Wi-Fi management network, occasional wireless packet loss or retransmit bursts can still cause ~1.3&nbsp;s TCP control stalls during request admission, prefix-cache replay, or staggered concurrency. Since v0.19.0 a running decode no longer waits for this network. Pointing `DS41_PEERS` at IP-routed addresses on your 200G ConnectX-7 ring (with static routes across the ring so rank 0 reaches rank 2 over the cables, and leaving `DS41_HOSTS` on your SSH management addresses) eliminates Wi-Fi from the control path and delivers ~0.01&nbsp;s warm replays and 1.18&nbsp;s zero-jitter staggered C4 gaps:
+While the server runs, prompts and answers use the cables. Only pictures and log probabilities of a prompt still go over the management network. The masks of a [JSON schema](tuning.md#ds41_json_schema) do so only with `DS41_RDMA_CTRL=0` or `DS41_ROCE_PREFILL_CTRL=0`.
+
+On Wi-Fi one message can take 0.3&nbsp;s, and more than a second when a packet is lost. Up to v0.19.0 new prompts waited for it too: when all 64 slots held conversations, when the KV pool grew, and after a pause of two seconds or more.
+
+To keep Wi-Fi out completely, point `DS41_PEERS` at IP-routed addresses on your 200G ConnectX-7 ring (with static routes across the ring so rank 0 reaches rank 2 over the cables), and leave `DS41_HOSTS` on your SSH management addresses. On [three Sparks](tp3.md#control-traffic-over-the-cables) the Tailscale addresses do this without routes:
 
 ```bash
 # Example using RFC 5737 documentation addresses routed over the 200G ConnectX-7 mesh:
@@ -194,9 +198,11 @@ All are `/24` networks with MTU 9000 and no IPv6. The map with the entry for ran
 - **No GID index.** `sparknet` finds it from the subnet. `roce_gid_index` and `roce_traffic_class` are old fields that its validator refuses.
 - `sparknet topology discover HOST1 HOST2 HOST3 HOST4 --out DIR` reads your cabling and writes the map and the network files.
 
-**Hosts:** allow unlimited locked memory (`ulimit -l unlimited`). The limit must apply to non-interactive SSH sessions (check with `ssh HOST 'ulimit -l'`), because the launcher starts the ranks that way and neither sets nor checks it. On kernel 7.0 also boot with `kho=off`; without it, registering memory with the NIC can fail. See `sparknet`'s [topology](https://github.com/christopherowen/dgx-spark-networking/blob/v0.8.0/docs/topology.md) and [host](https://github.com/christopherowen/dgx-spark-networking/blob/v0.8.0/docs/host-prerequisites.md) guides.
+**Hosts:** allow unlimited locked memory (`ulimit -l unlimited`). The limit must apply to non-interactive SSH sessions (check with `ssh HOST 'ulimit -l'`), because the launcher starts the ranks that way. It warns at 2&nbsp;GiB or less and leaves the limit alone. On kernel 7.0 also boot with `kho=off`; without it, registering memory with the NIC can fail. See `sparknet`'s [topology](https://github.com/christopherowen/dgx-spark-networking/blob/v0.8.0/docs/topology.md) and [host](https://github.com/christopherowen/dgx-spark-networking/blob/v0.8.0/docs/host-prerequisites.md) guides.
 
-## Three nodes (experimental)
+<a id="three-nodes-experimental"></a>
+
+## Three nodes
 
 Three Sparks form a ring with three cables. That path is built into `ds41-fast` and does not use `sparknet`. Cables, settings and status are in [Three Sparks (TP=3)](tp3.md).
 

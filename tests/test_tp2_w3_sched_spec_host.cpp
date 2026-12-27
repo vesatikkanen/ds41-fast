@@ -421,12 +421,12 @@ void test_dual_regime_packed_prefill_and_wiring() {
         scfg.min_cached_prefix_tokens = 64;
         scfg.max_suffix_tokens = 8;
 
-        const auto ok = pp::plan_decode_suffix_replay({8192, 4, true, false, false, false, false, false}, scfg);
+        const auto ok = pp::plan_decode_suffix_replay({8192, 4, true, false, false, false, false}, scfg);
         CHECK(ok.eligible && ok.use_decode_graph && ok.suffix_tokens == 4 &&
               ok.prompt_total_len_override == 0u && !ok.lm_head_last_row_only);
 
         // P1-2 regression: BINV=1 (`batch_invariant_exact = true`) MUST disable DecodeSuffixReplay!
-        const auto binv_blocked = pp::plan_decode_suffix_replay({8192, 4, true, false, false, false, false, true}, scfg);
+        const auto binv_blocked = pp::plan_decode_suffix_replay({8192, 4, true, false, false, false, true}, scfg);
         CHECK(!binv_blocked.eligible);
 
         // P0-5 regression: effective_batch_cap MUST clamp to default_batch_cap when BINV=1 or DSpark active!
@@ -480,6 +480,7 @@ void test_dual_regime_packed_prefill_and_wiring() {
         CHECK(e12.find("plan_dual_regime_prefill(") != std::string::npos);
         CHECK(e12.find("PackedShortPrefillPlanner") != std::string::npos);
         CHECK(e12.find("plan_decode_suffix_replay(") != std::string::npos);
+        CHECK(e12.find("force_prefill_class || engine->tp4_runtime.hfd_enabled(),") != std::string::npos);
         // P0-5 & P1-2 source contract checks
         CHECK(e12.find("engine->batch_invariant_exact && !tp2_packed_short_active") == std::string::npos);
         CHECK(e12.find("&pf_solo, engine->batch_invariant_exact, &pf_glp_class)") != std::string::npos);

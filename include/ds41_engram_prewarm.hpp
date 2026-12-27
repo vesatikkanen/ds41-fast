@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-// include/ds41_engram_prewarm.hpp — Pass 16B: Engram RAM-Cache Auto-Sizer (up to 24 GiB/node),
+// include/ds41_engram_prewarm.hpp — Engram RAM-Cache Auto-Sizer (up to 24 GiB/node),
 //                                   Persistent Hot-ID Recorder, Sorted-LBA
 //                                   Sequential Pre-Warm & 0-ULP Pre-Dequant Audit
 //
@@ -34,7 +34,7 @@
 //          and optional `PreDequantBf16RowCache`. Note: 512 B/row is 1.939x RAM
 //          vs 264 B raw MXFP8+UE8M0, so the bulk 12-16 GiB RAM cache should stay
 //          in raw 264 B MXFP8+UE8M0 for 1.94x higher Zipfian coverage and wire
-//          compatibility with Pass 14B Sparse A2A.
+//          compatibility with Sparse A2A.
 //        - Pre-projected `engram.wkv` (`W_kv @ row`, 25,600 outputs): REJECTED!
 //          NOT 0-ULP (breaks FP32 MMA K-loop associativity across the 24 heads
 //          K=6144, introduces intermediate BF16 rounding, depends on M-dependent
@@ -76,7 +76,7 @@ namespace engram_pw {
 inline constexpr size_t   kMinSafetyFloorMiB         = 3072u;
 inline constexpr size_t   kHardRamFloorMiB           = static_cast<size_t>(ds41::kHardMinFreeRamMiB); // 8,192 MiB
 inline constexpr size_t   kDefaultSafetyFloorMiB     = 14336u; // 14 GiB legacy pre-runtime headroom default
-inline constexpr size_t   kPostRuntimeSafetyFloorMiB = 9216u;  // Pass 26D: 9 GiB post-runtime headroom (>= 1 GiB above 8 GiB hard floor)
+inline constexpr size_t   kPostRuntimeSafetyFloorMiB = 9216u;  // 9 GiB post-runtime headroom (>= 1 GiB above 8 GiB hard floor)
 inline constexpr size_t   kMinSafeCacheMiB           = 256u;   // Minimum safe cache under tight RAM (if >= hard floor)
 inline constexpr size_t   kMaxAutoCacheMiB        = 24576u; // 24 GiB/node -> 96 GiB cluster-wide (~47% of 203 GB), hard-floor clamped
 inline constexpr size_t   kAutoSizeGranularityMiB = 64u;    // Clean 64 MiB alignment when >= 64 MiB

@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_ytree_cont.hpp — Pass 28A: Zero-Extra-Layer Multi-Token
+// include/ds41_ytree_cont.hpp — Zero-Extra-Layer Multi-Token
 //   Y-Tree Fork Continuation (`L_fork = 1..3`) under Shared-Gumbel
 //   (`GSAMPLE=2`, `BINV=1`, `0-ULP`, `TVD=0.0`, `0` training)
 //

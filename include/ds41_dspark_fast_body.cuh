@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-// include/ds41_dspark_fast_body.cuh — Pass 17F DSpark Drafter Latency Optimization
+// include/ds41_dspark_fast_body.cuh — DSpark Drafter Latency Optimization
 //   (Blackwell GB10 sm_121a, 100% 0-ULP Bit-Exact, BINV=1, CUDA-Graph Safe)
 //
 // Three coordinated pillars gated by `DS41_DSPARK_FAST_P17F` (default 1):
@@ -22,7 +22,7 @@
 //             and predicates `kv_norm_rope_qdq_scatter` on `slot >= 0`.
 //           * Coalesces 11-14 tiny H2D `cudaMemcpyAsync` calls into ONE single
 //             pinned `DsparkCoalescedMetaSlab` transfer + 1-CTA in-graph unpack!
-//   17F.3 — Forensic Fix for Pass 16G `draft = 3.8 ms (C1) / 9.5 ms (C16)` Regression:
+//   17F.3 — Forensic Fix `draft = 3.8 ms (C1) / 9.5 ms (C16)` Regression:
 //           * Wave-Parallel `dspark_markov_asym_p17f_part_kernel`: eliminates
 //             `sm_v[N_WARPS][BC_TILE][12]` SMEM explosion (frees 35+ KB -> `N_WARPS=16`
 //             at B=16!) and eliminates ALL serial Lane-0 `topk_lse_push_unique<12>`
@@ -252,7 +252,7 @@ __device__ __forceinline__ uint32_t bf16_pair_sq_unsafe(uint32_t w) {
 } // namespace detail_p17f_num
 
 // ============================================================================
-// 2. Pass 17F.2: Coalesced Meta Unpack + Predicated Prologue Window Commit
+// 2. Coalesced Meta Unpack + Predicated Prologue Window Commit
 // ============================================================================
 
 template <int = 0>
@@ -460,7 +460,7 @@ __global__ void dspark_kv_norm_rope_qdq_scatter_pred_kernel(
 }
 
 // ============================================================================
-// 3. Pass 17F.1: Fused Ring-Reduce4 / Ring-Unpack-BF16AG + DSpark mHC Epilogue
+// 3. Fused Ring-Reduce4 / Ring-Unpack-BF16AG + DSpark mHC Epilogue
 //    Supports ALL M = 1..128, Layer-0 DEDUP_IN, WRITE_FP8, and WRITE_X_PRE!
 //    100% 0-ULP bit-exact with `ring_allreduce_f32 + dspark_mhc_post_update_norm_quant_256t`!
 // ============================================================================
@@ -892,7 +892,7 @@ inline cudaError_t restore_raw_head(p37d::HeadView view, const int8_t*& raw, cud
 }
 
 // ============================================================================
-// 4. Pass 17F.3: Compact Asym-12 Wave-Parallel Markov Part + Parallel FinalPack
+// 4. Compact Asym-12 Wave-Parallel Markov Part + Parallel FinalPack
 //    + 0-Stack-Frame Parallel Bayes-16 Scorer (100% 0-ULP Bit-Exact!)
 // ============================================================================
 
@@ -1879,13 +1879,22 @@ void dspark_markov_asym_p17f_part_kernel(
     }
 }
 
-// Pass 17F.3 / Pass 23B: 256-thread Parallel Final Pack (`<<<bc, 256>>>`)!
+// 256-thread Parallel Final Pack (`<<<bc, 256>>>`)!
 // Replaces 6-stage serial `topk_lse_merge<12>` (~27.6 us) with parallel argmax
 // + single-pass parallel LSE merge (~3-4 us, 0-ULP!).
 // When `K_RACE_HYB > 0` and `temp > 0`: merges `n_ctas` Hybrid `(K_CLEAN_HYB + K_RACE_HYB)`
 // partial records into exact global `(TopClean-K_CLEAN_HYB U TopRace-K_RACE_HYB)` + exact residual LSE!
 // When `K_RACE_HYB == 0` or `temp <= 0`: exact 0-ULP legacy clean `K_LOCAL` merge!
-template <int K_LOCAL, int K_CLEAN_HYB = K_LOCAL, int K_RACE_HYB = 0, bool Fast = kP37dRollout>
+// With a RowMap the partial records count the rows of a smaller draft vocabulary. The output has token ids.
+struct RowMap {
+    const int32_t* row_ids; // row of the shard, ascending
+    int            first_id; // of the shard
+};
+__device__ __forceinline__ int32_t token_of(int32_t id) { return id; }
+__device__ __forceinline__ int32_t token_of(int32_t row, const RowMap& map) {
+    return row < 0 ? row : map.first_id + map.row_ids[row];
+}
+template <int K_LOCAL, int K_CLEAN_HYB = K_LOCAL, int K_RACE_HYB = 0, bool Fast = kP37dRollout, class... Map>
 __global__ __launch_bounds__(256, 2)
 void dspark_asym_lse_final_pack_p17f_kernel(
     const ds41::gumbel_top8::RankTop12LseCand* __restrict__ part_top12, // [bc, n_ctas]
@@ -1894,12 +1903,14 @@ void dspark_asym_lse_final_pack_p17f_kernel(
     const uint64_t* __restrict__ seeds = nullptr,
     const uint64_t* __restrict__ seq_pos_base = nullptr,
     const float* __restrict__ temps = nullptr,
-    int j = 0
+    int j = 0,
+    Map... map
 ) {
     static_assert(K_LOCAL >= 1 && K_LOCAL <= ds41::gumbel_top8::kAsymMaxRankCands,
                   "K_LOCAL must be in [1, 12]");
     static_assert(K_RACE_HYB >= 0 && (K_RACE_HYB == 0 || (K_CLEAN_HYB >= 1 && (K_CLEAN_HYB + K_RACE_HYB) <= ds41::gumbel_top8::kAsymMaxRankCands)),
                   "Hybrid K_CLEAN_HYB + K_RACE_HYB must be in [1, 12]");
+    static_assert(sizeof...(Map) == 0 || K_RACE_HYB == 0, "the race is keyed by the token id");
     const int bi = static_cast<int>(blockIdx.x);
     if (bi >= bc) return;
     const int tid  = static_cast<int>(threadIdx.x); // 256 threads = 8 warps
@@ -2139,7 +2150,7 @@ void dspark_asym_lse_final_pack_p17f_kernel(
             for (int k = 0; k < ds41::gumbel_top8::kAsymMaxRankCands; ++k) {
                 if (k < k_out) {
                     o.v[k]  = sm_out_v[k];
-                    o.id[k] = sm_out_id[k];
+                    o.id[k] = token_of(sm_out_id[k], map...);
                 } else {
                     o.v[k]  = neg_inf;
                     o.id[k] = -1;
@@ -2171,7 +2182,7 @@ __device__ __forceinline__ void publish_top8_step(
     }
 }
 
-// Pass 17F.3: 0-Stack-Frame Parallel Asymmetric 12+2+1+1 + < 4 KB Bayes-Optimal Top-16 Scorer
+// 0-Stack-Frame Parallel Asymmetric 12+2+1+1 + < 4 KB Bayes-Optimal Top-16 Scorer
 // + optional fused `DsparkStreamMailbox` publish (when `bc == 1 && stream_mb != nullptr`).
 // 100% 0-ULP BIT-EXACT to `dspark_reduce_asym_top16_lse_pack_kernel` and CPU `pick_top16_lse`!
 template <bool B2 = false, bool Fast = kP37dRollout>
@@ -2297,7 +2308,7 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
 
     const double inv_t = has_pos_t ? (1.0 / static_cast<double>(temp)) : 1.0;
 
-    // Parallel 16-lane legacy load OR Pass 23B 0-stack warp-parallel 48->16 Hybrid merge
+    // Parallel 16-lane legacy load OR 0-stack warp-parallel 48->16 Hybrid merge
     // OR 0-stack __shared__-backed general gather (0 bytes local stack frame!).
     int32_t n_valid = 0;
     bool has_dup_id = false;
@@ -2348,7 +2359,7 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
         n_valid    = __shfl_sync(0xFFFFFFFFu, n_valid, 0);
         gather_done = !has_dup_id;
     } else if (shared_gumbel_on && cfg.hybrid_toprace && w == 4) {
-        // Pass 23B: 0-stack warp-parallel 48->16 Hybrid `Clean-12 U Race-4` merge!
+        // 0-stack warp-parallel 48->16 Hybrid `Clean-12 U Race-4` merge!
         // Lanes 0..31 hold slot `idx0 = lane` (0..31); lanes 0..15 also hold `idx1 = lane + 32` (32..47).
         float   v0  = neg_inf_f, v1  = neg_inf_f;
         int32_t id0 = -1,        id1 = -1;
@@ -3391,8 +3402,20 @@ inline void launch_dspark_asym_lse_final_pack_p17f(
     const uint64_t* d_seq_pos_base = nullptr,
     const float* d_temps = nullptr,
     int j = 0,
-    int k_race_local = 0
+    int k_race_local = 0,
+    const RowMap* map = nullptr // up to three nodes, without the race
 ) {
+    if (map != nullptr) {
+        const auto launch = [&](auto k) {
+            constexpr int KL = decltype(k)::value;
+            dspark_asym_lse_final_pack_p17f_kernel<KL, KL, 0, kP37dRollout, RowMap><<<bc, 256, 0, stream>>>(
+                d_part_top12, d_out_top12, bc, n_ctas, pack_offset, nullptr, nullptr, nullptr, 0, *map);
+        };
+        if (k_local >= 12) launch(std::integral_constant<int, 12>{});
+        else if (k_local == 4) launch(std::integral_constant<int, 4>{});
+        else launch(std::integral_constant<int, 2>{});
+        return;
+    }
     const bool use_hyb = (k_race_local > 0 && d_seeds != nullptr && d_seq_pos_base != nullptr && d_temps != nullptr);
     if (use_hyb) {
         if (k_local >= 12) {

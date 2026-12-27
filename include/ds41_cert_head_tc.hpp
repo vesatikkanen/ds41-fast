@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-// include/ds41_cert_head_tc.hpp — Pass 17C Certified LM Head Math & Primitives
+// include/ds41_cert_head_tc.hpp — Certified LM Head Math & Primitives
 //
 // 100% 0-ULP Bit-Exact (`BINV=1`, CUDA-Graph safe, 0 B extra RAM):
 //   1. Exact Integer-Philox Gumbel Upper/Lower Bound Screen:
@@ -24,6 +24,7 @@
 
 #include "ds41_pb_cert_bv.hpp"
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -403,6 +404,9 @@ DS41_P17C_HD float f32_next_down(float x) noexcept {
 #endif
 }
 
+// No proven lower bound, so every token survives.
+inline constexpr float kNoLowerBound = -FLT_MAX;
+
 DS41_P17C_HD float f32_mul_ru(float a, float b) noexcept {
 #if defined(__CUDA_ARCH__)
     return __fmul_ru(a, b);
@@ -448,7 +452,7 @@ DS41_P17C_HD float d2f_ru(double x) noexcept {
     return __double2float_ru(x);
 #else
     float f = static_cast<float>(x);
-    if (std::isfinite(f) && static_cast<double>(f) < x) f = f32_next_up(f);
+    if (static_cast<double>(f) < x) f = f32_next_up(f);
     return f;
 #endif
 }
@@ -458,7 +462,7 @@ DS41_P17C_HD float d2f_rd(double x) noexcept {
     return __double2float_rd(x);
 #else
     float f = static_cast<float>(x);
-    if (std::isfinite(f) && static_cast<double>(f) > x) f = f32_next_down(f);
+    if (static_cast<double>(f) > x) f = f32_next_down(f);
     return f;
 #endif
 }
@@ -482,9 +486,9 @@ DS41_P17C_HD void certified_score_bounds_f32(
     float& mid_out
 ) noexcept {
     if (!std::isfinite(yf)) {
-        lb_out  = -3.4e38f;
+        lb_out  = kNoLowerBound;
         ub_out  = f32_pos_inf(); // +inf (always survives!)
-        mid_out = -3.4e38f;
+        mid_out = kNoLowerBound;
         return;
     }
     const float err_f = f32_mul_ru(bf, xn_f);
@@ -496,9 +500,9 @@ DS41_P17C_HD void certified_score_bounds_f32(
     // guaranteeing no product or partial sum in the BF16 MMA K-loop can overflow FP32.
     // Otherwise force ub_out = +inf so the exact BF16 rescore inspects and quarantines the row.
     if (!std::isfinite(err_f) || err_f >= 2.0e35f || !std::isfinite(y_hi) || !std::isfinite(y_lo)) {
-        lb_out  = -3.4e38f;
+        lb_out  = kNoLowerBound;
         ub_out  = f32_pos_inf();
-        mid_out = -3.4e38f;
+        mid_out = kNoLowerBound;
         return;
     }
     if (greedy) {
@@ -513,7 +517,7 @@ DS41_P17C_HD void certified_score_bounds_f32(
     const float ub_raw = f32_add_ru(t_hi, g_ub);
     const float lb_raw = f32_add_rd(t_lo, g_lb);
     ub_out  = std::isfinite(ub_raw) ? f32_next_up(ub_raw) : f32_pos_inf();
-    lb_out  = std::isfinite(lb_raw) ? f32_next_down(lb_raw) : -3.4e38f;
+    lb_out  = std::isfinite(lb_raw) ? f32_next_down(lb_raw) : kNoLowerBound;
     mid_out = yf * inv_t_ru + 0.5f * (g_lb + g_ub);
 }
 

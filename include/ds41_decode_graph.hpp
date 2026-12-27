@@ -26,19 +26,19 @@
 namespace ds41::runtime {
 
 // ============================================================================
-// Pass 6A: Single-Graph 40-Layer TP4 Decode Capture Cache (`DS41_CUDA_GRAPH=1`)
+// Single-Graph 40-Layer TP4 Decode Capture Cache (`DS41_CUDA_GRAPH=1`)
 //
-// Isolated header so merge with Pass 6B/6C is trivial AND macOS host unit tests
+// Isolated header so that macOS host unit tests
 // can exercise 100% of bucket gating, key differentiation, LRU eviction,
 // generation invalidation, and capture-failure fallback without CUDA!
 // ============================================================================
 
 inline constexpr int kDecodeGraphMaxM = kMaxVerifyRows;
 
-// Pass 17I / 20C: 100%-Graphed Multi-User C2..C16 Canonical Decode Buckets (24 entries):
+// 100%-Graphed Multi-User C2..C16 Canonical Decode Buckets (24 entries):
 //   - Single-user / small batches: 1..8
 //   - Multi-user C2..C16 (`M = 9..64`): 11 buckets `{12,16,20,24,28,32,36,40,48,56,64}`
-//     (Pass 20C added M=36 to eliminate the 32->40 forced +7-row snap-up jump at C16!
+//     (added M=36 to eliminate the 32->40 forced +7-row snap-up jump at C16!
 //      11 x 3 Engram-split segments = 33 entries, comfortably inside 192-entry LRU -> 1st-hit capture!)
 //   - Wide decode tail through 192
 inline constexpr std::array<int, 24> kCanonicalDecodeBuckets = {
@@ -82,12 +82,12 @@ inline constexpr int prev_or_eq_canonical_decode_bucket(int M) noexcept {
 //   - `engram_mask`: bit 0 = L1 pre-staged active, bit 1 = L14 pre-staged active
 //   - `keep_full_logits`: 1 => full BF16 LM head into d_logits_local_ (verify=block)
 //   - `skip_target_sample`: 1 => skip redundant local argmax inside graph when `keep_full_logits == 1`
-//   - `segment`: Pass 12A 3-segment overlapped Engram decode graph ID:
+//   - `segment`: 3-segment overlapped Engram decode graph ID:
 //       0 = full single graph (embed + [start..end) + head) when Engram absent/disabled
 //       1 = Segment A (embed + L0, no Engram dependency)
 //       2 = Segment B (L1..L13, consumes L1 Engram while L14 NVMe/RoCE overlaps!)
 //       3 = Segment C (L14..L39 + last_hidden + optional head, consumes L14 Engram)
-//   - `short_idx_skip`: Pass 12B 0-ULP short-context indexer skip mask (`DS41_DECODE_SHORT_IDX_SKIP=1`):
+//   - `short_idx_skip`: 0-ULP short-context indexer skip mask (`DS41_DECODE_SHORT_IDX_SKIP=1`):
 //       bit 0 = ratio-2 indexers (L2, L8, L14) skip when `(max_pos_batch + 1) / 2 <= 512` (pos <= 1024)
 //       bit 1 = ratio-1 indexers (L20, L24, L28, L32, L36) skip when `(max_pos_batch + 1) <= 512` (pos <= 511)
 //   - `generation`: monotonic invalidation epoch (weights / comm / engram / cert-head changes)
@@ -360,7 +360,7 @@ struct LctxGroupGrid {
     }
 };
 
-// Pass 31A fallback for larger batches. Pass 33D uses one fixed group
+// fallback for larger batches. uses one fixed group
 // for up to eight decode rows and resolves physical sharing on device.
 inline constexpr bool use_independent_lctx_queries(bool prestaged, bool all_same_slot) noexcept {
     return prestaged && !all_same_slot;
@@ -405,13 +405,14 @@ struct DecodeGraphKey {
     uint8_t  do_head            = 0;
     uint8_t  engram_mask        = 0;
     uint8_t  kernel_flags       = 0; // bit0=tc_dec, bit1=wide_sh, bit2=l2pf
-    uint8_t  keep_full_logits   = 0; // Pass 9C: 1 => full BF16 LM head into d_logits_local_ (verify=block)
-    uint8_t  skip_target_sample = 0; // Pass 11B: 1 => skip redundant target argmax when keep_full_logits=1
-    uint8_t  segment            = 0; // Pass 12A: 0=full, 1=SegA(embed+L0), 2=SegB(L1..L13), 3=SegC(L14..L39+head)
+    uint8_t  keep_full_logits   = 0; // 1 => full BF16 LM head into d_logits_local_ (verify=block)
+    uint8_t  skip_target_sample = 0; // 1 => skip redundant target argmax when keep_full_logits=1
+    uint8_t  segment            = 0; // 0=full, 1=SegA(embed+L0), 2=SegB(L1..L13), 3=SegC(L14..L39+head)
     uint8_t  longctx_flags      = 0; // bit0=shared index, bit1=certified pruning, bit2=grouped tiles
     uint8_t  mixed_slots        = 0; // 1 => ungrouped long-context tiles, one query per CTA
-    uint8_t  short_idx_skip     = 0; // Pass 12B: bit0=ratio2(<=1024), bit1=ratio1(<=511) 0-ULP indexer skip
+    uint8_t  short_idx_skip     = 0; // bit0=ratio2(<=1024), bit1=ratio1(<=511) 0-ULP indexer skip
     uint8_t  glp_active         = 0; // Per-step GLP active bit (0 = unsteered stock, 1 = steered GLP)
+    uint8_t  router_guesses     = 0; // 1 => with the kernels that guess the next experts (ds41::router_pred::GuessSwitch)
     uint64_t generation         = 0;
 
     bool operator==(const DecodeGraphKey& o) const noexcept {
@@ -429,6 +430,7 @@ struct DecodeGraphKey {
                short_idx_skip == o.short_idx_skip &&
                mixed_slots == o.mixed_slots &&
                glp_active == o.glp_active &&
+               router_guesses == o.router_guesses &&
                generation == o.generation;
     }
 };
@@ -454,14 +456,15 @@ struct DecodeGraphKeyHash {
             (static_cast<uint64_t>(k.short_idx_skip)     << 24) |
             (static_cast<uint64_t>(k.longctx_flags)      << 40) |
             (static_cast<uint64_t>(k.mixed_slots)        << 48) |
-            (static_cast<uint64_t>(k.glp_active)         << 56);
+            (static_cast<uint64_t>(k.glp_active)         << 56) |
+            (static_cast<uint64_t>(k.router_guesses)     << 57);
         mix(bits);
         mix(k.generation);
         return static_cast<size_t>(h);
     }
 };
 
-// Pass 12A/12B: Normalize per-segment DecodeGraphKey so Segment A & Segment B share cached
+// Normalize per-segment DecodeGraphKey so Segment A & Segment B share cached
 // graphs across head/logits variants and only depend on their own Engram mask & indexer skip bits!
 inline DecodeGraphKey make_decode_graph_segment_key(
     const DecodeGraphKey& base_key,
@@ -480,7 +483,8 @@ inline DecodeGraphKey make_decode_graph_segment_key(
         k.short_idx_skip     = attn_split_bits; // SegA (embed + L0) has no CSA2 indexers (preserves attn split mode)
     } else if (segment == kDecodeGraphSegmentB) {
         if (base_key.short_idx_skip & 1u) k.mixed_slots = 0u; // Both ratio-2 indexers skipped.
-        k.engram_mask        = static_cast<uint8_t>(engram_bits & 0x01u);
+        // 0x20: layer 1's projection ran ahead on a side stream (DS41_TP2_ENGRAM_IN_WAIT), the graph has the gate only.
+        k.engram_mask        = static_cast<uint8_t>(engram_bits & 0x21u);
         k.do_head            = 0u;
         k.keep_full_logits   = 0u;
         k.skip_target_sample = 0u;
@@ -551,26 +555,26 @@ struct DsparkStepProfile {
     }
 };
 
-// Pass 12B: Single-Graph 0-Sync DSpark Full Capture Key (3L body + proposal head + K Markov/argmax + ring exchange).
+// Single-Graph 0-Sync DSpark Full Capture Key (3L body + proposal head + K Markov/argmax + ring exchange).
 struct DsparkFullGraphKey {
     int32_t  B               = 0;
     int32_t  K               = 0;
     int32_t  blk             = 0;
     uint8_t  use_int8        = 0;
     uint8_t  use_int4        = 0;
-    uint8_t  use_svd         = 0; // Pass 15S: 1 iff L2-resident Rank-256 INT8 SVD drafter head active
-    uint16_t svd_rescore_k   = 0; // Pass 15S: exact Top-K rescore count (0, 64, 128, 256, 512)
+    uint8_t  use_svd         = 0; // 1 iff L2-resident Rank-256 INT8 SVD drafter head active
+    uint16_t svd_rescore_k   = 0; // exact Top-K rescore count (0, 64, 128, 256, 512)
     uint8_t  save_logits     = 0;
     uint8_t  has_conf        = 0;
     uint8_t  has_markov      = 0;
     uint8_t  use_fused_mk    = 0;
     uint8_t  kflags          = 0;
     uint8_t  ring_mode       = 0; // 0 = single-rank zero-sync, 1 = TP4 ring allgather_decode_bytes
-    uint8_t  use_gumbel_top8 = 0; // Pass 15R: 1 iff clean local top-2 + exact Top-8 switcher active
-    uint8_t  commit_bucket   = 0; // Pass 17F.2: graphed prologue commit bucket {0,8,16,32,64,96,128}
+    uint8_t  use_gumbel_top8 = 0; // 1 iff clean local top-2 + exact Top-8 switcher active
+    uint8_t  commit_bucket   = 0; // graphed prologue commit bucket {0,8,16,32,64,96,128}
     uint8_t  prologue_shard_main = 0; // 1 iff graphed prologue uses sharded main_proj + allgather_bf16
     uint8_t  p17f_fast       = 0; // 1 host-seeded, 2 device-seeded, bit 2 paired continuation
-    uint8_t  p20a_flags      = 0; // Pass 20A: bit0=mk_int8, bit1=sl_1ag, bit2=dense_fp4, bit3=direct_mr
+    uint8_t  p20a_flags      = 0; // bit0=mk_int8, bit1=sl_1ag, bit2=dense_fp4, bit3=direct_mr
     uint64_t gcouple_bits    = 0; // exact IEEE-754 double bits of gcouple
     uint32_t base_scale_bits = 0; // exact IEEE-754 float bits of DS41_DSPARK_BASE_SCALE
     uint32_t mk_scale_bits   = 0; // exact IEEE-754 float bits of DS41_DSPARK_MK_SCALE
@@ -638,7 +642,7 @@ struct DsparkFullGraphKeyHash {
     }
 };
 
-// Pass 12B: Exact host+device 4-rank argmax tie-break comparator matching `hypercube_allreduce_argmax`
+// Exact host+device 4-rank argmax tie-break comparator matching `hypercube_allreduce_argmax`
 // bit-for-bit: higher FP64 score wins; exact tie breaks to smaller global `token_id`.
 // Preserves `self_rank`'s local `conf` identically to host fallback.
 struct DsparkArgmaxPackHost {
@@ -717,7 +721,7 @@ struct DecodeGraphGateInput {
     bool   graph_disabled_fault  = false;
 };
 
-// Pass 6A P1-2: Explicit 3-state Engram fetch contract so active-layer NVMe/RoCE/CUDA
+// P1-2: Explicit 3-state Engram fetch contract so active-layer NVMe/RoCE/CUDA
 // failures NEVER silently masquerade as an absent Engram layer!
 enum class EngramFetchStatus : uint8_t {
     ABSENT = 0u, // Engram table/layer intentionally absent -> clean skip (clear mask bit)
@@ -742,7 +746,7 @@ inline constexpr bool apply_engram_prestage_status(
     return false; // EngramFetchStatus::ERROR -> fail closed!
 }
 
-// Pass 6B P1-1: Sequence-Parallel Engram chunk projection planner.
+// P1-1: Sequence-Parallel Engram chunk projection planner.
 // Guarantees strict 0-ULP equivalence with replicated TP4 execution when a >8-row
 // chunk intersects this rank's SP slice in <=8 rows (e.g. M=1028 rank 0 owns [0,257),
 // chunk [256,512) intersects in run_mc=1): projects the full `mc` chunk on tiled MMA
@@ -915,7 +919,7 @@ inline constexpr EngramWarmRows engram_wkv_warm_rows(int world) noexcept {
 }
 
 struct DecodeGraphGate {
-    // Pass 6A P0-2: Deterministic cluster-wide prestaging gate — NEVER conditioned on
+    // P0-2: Deterministic cluster-wide prestaging gate — NEVER conditioned on
     // rank-local `graph_disabled_fault` or `cuda_graph_enabled` so ALL 4 ranks ALWAYS
     // execute the exact same L1/L14 Engram prestaging and collective schedule!
     static bool should_prestage_decode(const DecodeGraphGateInput& in) noexcept {
@@ -952,7 +956,7 @@ struct DecodeGraphGate {
         return std::atoi(e) != 0;
     }
 
-    // Pass 12A: 3-Segment Overlapped Engram Decode CUDA Graph (`DS41_GRAPH_ENGRAM_SPLIT=1` default ON).
+    // 3-Segment Overlapped Engram Decode CUDA Graph (`DS41_GRAPH_ENGRAM_SPLIT=1` default ON).
     // Splits decode graph into SegA (embed+L0) -> fetch L1 -> SegB (L1..L13) -> fetch L14 -> SegC (L14..L39+head)
     // so L14 NVMe + legacy-QP RoCE is 100% hidden behind L1..L13 (~9.5 ms on GB10)!
     static bool parse_engram_split_env() noexcept {
@@ -961,7 +965,7 @@ struct DecodeGraphGate {
         return std::atoi(e) != 0;
     }
 
-    // Pass 12B: 0-ULP Short-Context Indexer Skip in ordinary decode (`DS41_DECODE_SHORT_IDX_SKIP=1` default ON).
+    // 0-ULP Short-Context Indexer Skip in ordinary decode (`DS41_DECODE_SHORT_IDX_SKIP=1` default ON).
     // Skips `idx_wq_b`, RoPE, FP4 quant, and `idx_weights_proj` whenever all rows have `c_len <= 512`!
     static bool parse_short_idx_skip_env() noexcept {
         const char* e = std::getenv("DS41_DECODE_SHORT_IDX_SKIP");
@@ -990,7 +994,7 @@ struct DecodeGraphGate {
 struct DecodeGraphCacheStats {
     uint64_t hits               = 0;
     uint64_t captures           = 0;
-    uint64_t eager_fallbacks    = 0; // Pass 17I: segment launches that ran eager (miss/warmup/disabled)
+    uint64_t eager_fallbacks    = 0; // segment launches that ran eager (miss/warmup/disabled)
     uint64_t capture_failures   = 0;
     uint64_t backoff_suppressed = 0; // W4: capture misses deferred by exponential retry backoff
     uint64_t backoff_recoveries = 0; // W4: previously failed keys that subsequently captured cleanly
@@ -1027,7 +1031,7 @@ enum class DecodeAdmission { Canonical, Speculative };
 template <typename ExecHandle, typename DestroyFn, DecodeAdmission Admission = DecodeAdmission::Canonical>
 class DecodeGraphCacheT {
 public:
-    // Pass 17H.4: 192 default capacity (64 split shapes x 3 Engram-split segments)
+    // 192 default capacity (64 split shapes x 3 Engram-split segments)
     // and >= 3 warmup hits for non-canonical drain shapes so transient drain shapes
     // never capture or pollute LRU!
     static constexpr size_t   kDefaultMaxEntries              = 192u;
@@ -1139,7 +1143,7 @@ public:
         consecutive_key_failures_ = 0u;
     }
 
-    // Pass 17I: Records an eager decode-segment execution (non-canonical warmup miss or graph disabled).
+    // Records an eager decode-segment execution (non-canonical warmup miss or graph disabled).
     void record_eager_fallback() noexcept {
         ++eager_fallbacks_;
     }
@@ -1274,7 +1278,7 @@ template <typename ExecHandle, typename DestroyFn>
 using SpeculativeDecodeGraphCacheT = DecodeGraphCacheT<ExecHandle, DestroyFn, DecodeAdmission::Speculative>;
 
 // ============================================================================
-// Pass 17H.4: DSpark Full-Graph Warmup-Gated LRU Cache (`64` entries)
+// DSpark Full-Graph Warmup-Gated LRU Cache (`64` entries)
 //   - Canonical neural batch sizes `B_neural in {1, 2, 4, 8, 12, 16}` capture on 1st miss.
 //   - Non-canonical drain shapes (e.g. B=3,5,6,7,9,10,11,13,14,15) require `>= 2` hits
 //     before capture so transient C16 drain steps NEVER incur capture stalls!
@@ -1442,7 +1446,7 @@ private:
 };
 
 // ============================================================================
-// Pass 17H.5: Flat Slot-Indexed `h_win_prev` Builder (replaces M > 96 unordered_map)
+// Flat Slot-Indexed `h_win_prev` Builder (replaces M > 96 unordered_map)
 //   Groups rows per slot into reusable CSR buckets and sweeps a flat L1-cache
 //   position LUT (O(M * min(win, slot_len)), zero hash-table allocations!).
 //   Supports arbitrary multi-slot prefill batches AND active fork prefix visibility.
@@ -1594,7 +1598,7 @@ inline void fill_swa_win_prev_flat(
 }
 
 // ============================================================================
-// Pass 17H.2: Zero-Copy In-Place Resident Finish (`ckpt 1`) Checkpoint Guard
+// Zero-Copy In-Place Resident Finish (`ckpt 1`) Checkpoint Guard
 //
 // Tracks `(slot_id, reset_epoch, committed_len, comp_len[])` metadata for a
 // parked slot whose full permanent GPU buffers (`d_win_ring`, `d_carry_*`,
@@ -1614,12 +1618,12 @@ struct ResidentSlotCheckpointMeta {
 
     static bool env_enabled() noexcept {
         const char* e = std::getenv("DS41_RESIDENT_CKPT1");
-        if (!e || e[0] == '\0') return true; // Pass 17H.2: ON by default!
+        if (!e || e[0] == '\0') return true; // ON by default!
         return std::atoi(e) != 0;
     }
 
     static bool should_copy_prompt_ckpt0(int32_t prompt_sz, int32_t min_prefix_tokens) noexcept {
-        // Pass 17H.2: Skip expensive 45 MB copied ckpt 0 if prompt_sz < 512 (zero-copy ckpt 1 still parks!).
+        // Skip expensive 45 MB copied ckpt 0 if prompt_sz < 512 (zero-copy ckpt 1 still parks!).
         return prompt_sz >= std::max<int32_t>(512, min_prefix_tokens);
     }
 

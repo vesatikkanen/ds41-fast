@@ -27,7 +27,13 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
+
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <unistd.h>
 
 namespace {
 
@@ -323,6 +329,106 @@ private:
     std::atomic<bool>                      w2_released_{false};
 };
 
+// Aligned reads are the default on one node, but only for a file that lies on a drive like the measured one. Everything
+// else gets the plain reads and a reason for the log. The drives are made of files, laid out as the kernel shows them.
+void test_aligned_reads_choice() {
+    namespace fs = std::filesystem;
+    char name[] = "/tmp/ds41_sys_XXXXXX";
+    URING_CHECK(::mkdtemp(name) != nullptr);
+    const fs::path sys = name;
+    fs::create_directories(sys / "dev/block");
+    unsigned next = 0u;
+    const auto drive = [&](const std::string& disk, const std::string& partition, const std::string& max_kib, const std::string& start,
+                           const std::string& transport = "pcie") { // an empty text: the system has no such file
+        const fs::path dir = sys / "devices" / disk;
+        const auto put = [](const fs::path& file, const std::string& text) { if (!text.empty()) std::ofstream(file) << text << "\n"; };
+        fs::create_directories(dir / "queue");
+        fs::create_directories(dir / "device");
+        put(dir / "queue/max_sectors_kb", max_kib);
+        put(dir / "device/transport", transport);
+        if (!partition.empty()) {
+            fs::create_directories(dir / partition);
+            put(dir / partition / "partition", "2");
+            put(dir / partition / "start", start);
+        }
+        fs::create_directory_symlink(fs::path("../../devices") / disk / partition, sys / "dev/block" / ("259:" + std::to_string(next)));
+        DriveCommandMap map{};
+        const uint64_t at = read_block_device(sys.string(), 259u, next++, map);
+        map.blocks_fit = file_blocks_fit({{0u, 131072u * 5u, 1u << 20}}, at, 1u << 20);
+        return map;
+    };
+    const auto reason = [](const DriveCommandMap& map) {
+        const char* why = nullptr;
+        const uint32_t align = resolve_aligned_reads(1, nullptr, map, &why);
+        URING_CHECK(align == (why == nullptr ? kAlignedReadBytes : 0u));
+        URING_CHECK(resolve_aligned_reads(1, "", map) == align);
+        for (const int world : {1, 2, 3, 4}) { // a value decides alone; without one, one and two nodes are on
+            const char* also = "";
+            URING_CHECK(resolve_aligned_reads(world, nullptr, map, &also) == (world <= 2 ? align : 0u) && also == (world <= 2 ? why : nullptr));
+            URING_CHECK(resolve_aligned_reads(world, "1", map) == kAlignedReadBytes);
+            for (const char* off : {"0", "10", "-1", "1x", "on"}) URING_CHECK(resolve_aligned_reads(world, off, map) == 0u);
+        }
+        return std::string(why == nullptr ? "" : why);
+    };
+    const auto has = [](const std::string& text, const char* part) { return text.find(part) != std::string::npos; };
+
+    // A Spark: partition 2 of an NVMe drive, on a whole 128 KiB of it. And a file system on the whole drive.
+    URING_CHECK(reason(drive("nvme0n1", "nvme0n1p2", "128", "612352")).empty());
+    URING_CHECK(reason(drive("nvme1n1", "", "128", "")).empty());
+    // A partition that starts at 4 KiB times an odd number: no block of the file is a block of the drive.
+    URING_CHECK(has(reason(drive("nvme2n1", "nvme2n1p1", "128", "2056")), "whole 128 KiB"));
+    // Commands of another size.
+    const DriveCommandMap large = drive("nvme3n1", "nvme3n1p1", "512", "2048");
+    URING_CHECK(large.command_bytes == 512u * 1024u && has(reason(large), "commands of 128 KiB"));
+    const DriveCommandMap small = drive("nvme4n1", "nvme4n1p1", "64", "2048");
+    URING_CHECK(small.command_bytes == 64u * 1024u && has(reason(small), "commands of 128 KiB"));
+    // The system does not say how large a command is, or where the partition starts: nothing is assumed.
+    URING_CHECK(has(reason(drive("nvme5n1", "nvme5n1p1", "", "2048")), "does not say how"));
+    URING_CHECK(has(reason(drive("nvme6n1", "nvme6n1p1", "128", "")), "does not say how"));
+    URING_CHECK(has(reason(drive("nvme7n1", "", "0", "")), "does not say how"));
+    // NVMe over a network, or a kernel that does not name the transport.
+    for (const char* transport : {"tcp", "rdma", "fc", "loop", ""}) {
+        URING_CHECK(has(reason(drive(std::string("nvme8") + transport, "", "128", "", transport)), "local NVMe"));
+    }
+    // RAID, LVM or encryption, SATA or USB, a file system in a file.
+    for (const char* disk : {"md0", "dm-0", "sda", "loop0"}) URING_CHECK(has(reason(drive(disk, "", "128", "")), "local NVMe"));
+    // A network share, FUSE or btrfs: the device number of the file has no entry.
+    DriveCommandMap share{};
+    URING_CHECK(read_block_device(sys.string(), 0u, 45u, share) == 0u && share.command_bytes == kMdtsBytes);
+    share.blocks_fit = true;
+    URING_CHECK(has(reason(share), "local NVMe"));
+    fs::remove_all(sys);
+
+    // How much of the file has to fit, and a file system that does not say where the file lies.
+    URING_CHECK(!file_blocks_fit({}, 0u, 0u) && !file_blocks_fit({}, 0u, 1u << 20));
+    URING_CHECK(file_blocks_fit({{0u, 0u, 3u << 20}, {3u << 20, (9u << 20) + kPageBytes, 1u << 20}}, 0u, 4u << 20));
+    URING_CHECK(!file_blocks_fit({{0u, 0u, 1u << 20}, {1u << 20, (9u << 20) + kPageBytes, 3u << 20}}, 0u, 4u << 20));
+    URING_CHECK(file_blocks_fit({{kPageBytes, 7u * 131072u, 1u << 20}}, kPageBytes, 1u << 20)); // the partition makes up for it
+    URING_CHECK(!file_blocks_fit({{0u, 0u, 1u << 20, false}}, 0u, 1u << 20));
+    // Extents smaller than a block: each half lies right, but no whole block of the file is a block of the drive ...
+    std::vector<FileExtent> halves, joined;
+    for (uint64_t i = 0u; i < 16u; ++i) {
+        halves.push_back({i * 65536u, i * 65536u + (i % 2u) * 131072u, 65536u});
+        joined.push_back({i * 65536u, (1u << 20) + i * 65536u, 65536u});
+    }
+    URING_CHECK(!file_blocks_fit(halves, 0u, 1u << 20));
+    URING_CHECK(file_blocks_fit(joined, 0u, 1u << 20)); // ... unless they follow each other on the drive
+    joined[8].known = false; // seven of eight blocks are still whole: 4 before it, 3 behind it
+    URING_CHECK(file_blocks_fit(joined, 0u, 1u << 20));
+    // A hole in the file ends a run.
+    URING_CHECK(!file_blocks_fit({{0u, 0u, 65536u}, {131072u, 65536u, 65536u}}, 0u, 196608u));
+    // The parts of a run in front of its first and behind its last whole block do not count.
+    URING_CHECK(!file_blocks_fit({{65536u, 65536u, 3u * 65536u}, {1u << 20, 65536u, 65536u}}, 0u, (1u << 20) + 65536u));
+    // Holes count as bytes that do not fit: here half of the file, then a little less.
+    const std::vector<FileExtent> sparse = {{0u, 0u, 131072u}, {3u * 131072u, 5u * 131072u, 131072u}};
+    URING_CHECK(!file_blocks_fit(sparse, 0u, 4u * 131072u));
+    URING_CHECK(file_blocks_fit({sparse[0], {131072u, 7u * 131072u, 131072u}, sparse[1]}, 0u, 4u * 131072u));
+    // Extents reach behind the end of the file; what lies there does not count.
+    URING_CHECK(file_blocks_fit({{0u, 0u, 1u << 20}}, 0u, 131072u));
+    URING_CHECK(!file_blocks_fit({{0u, 0u, 1u << 20}}, 0u, 65536u));
+    URING_CHECK(!file_blocks_fit({{0u, kPageBytes, 131072u}, {131072u, 0u, 1u << 20}}, 0u, 2u * 131072u));
+}
+
 void test_suite_1_large_role_and_env_override() {
     std::printf("[Suite 1] StripePolicy::LargeRole default, kRingEntries=1024 & env override...\n");
 
@@ -354,11 +460,12 @@ void test_suite_1_large_role_and_env_override() {
 
     std::vector<UringReadSqe> sqes;
     uint32_t real_cnt = 0u, pad_cnt = 0u;
+    const DriveCommandMap drive{};
 
     // 1x6 MiB W13
     ExpertReadOp w13_op{kTmaAlignBytes, slab.data(), static_cast<uint32_t>(kExpbTp2W13BlockBytes), 0u, 0u};
     URING_CHECK(plan_expert_read_sqes(&w13_op, 1u, 11u, StripePolicy::LargeRole, kMdtsBytes,
-                                      /*pad_mod8_enabled=*/true, pad.data(), 1u, kRingEntries,
+                                      &drive, pad.data(), 1u, kRingEntries,
                                       sqes, &real_cnt, &pad_cnt));
     URING_CHECK(real_cnt == 1u && pad_cnt == 0u && sqes.size() == 1u);
     URING_CHECK(sqes[0].len == kExpbTp2W13BlockBytes);
@@ -369,7 +476,7 @@ void test_suite_1_large_role_and_env_override() {
     ExpertReadOp w2_op{kTmaAlignBytes + kExpbTp2W13BlockBytes, slab.bytes_ptr() + kExpbTp2W13BlockBytes,
                        static_cast<uint32_t>(kExpbTp2W2BlockBytes), 0u, 0u};
     URING_CHECK(plan_expert_read_sqes(&w2_op, 1u, 12u, StripePolicy::LargeRole, kMdtsBytes,
-                                      /*pad_mod8_enabled=*/true, pad.data(), 1u, kRingEntries,
+                                      &drive, pad.data(), 1u, kRingEntries,
                                       sqes, &real_cnt, &pad_cnt));
     URING_CHECK(real_cnt == 1u && pad_cnt == 0u && sqes.size() == 1u);
     URING_CHECK(sqes[0].len == kExpbTp2W2BlockBytes);
@@ -383,7 +490,7 @@ void test_suite_1_large_role_and_env_override() {
         pf_ops[i].buf_index   = 0u;
     }
     URING_CHECK(plan_expert_read_sqes(pf_ops, 3u, 13u, StripePolicy::LargeRole, kMdtsBytes,
-                                      /*pad_mod8_enabled=*/true, pad.data(), 1u, kRingEntries,
+                                      &drive, pad.data(), 1u, kRingEntries,
                                       sqes, &real_cnt, &pad_cnt));
     URING_CHECK(real_cnt == 3u && pad_cnt == 0u && sqes.size() == 3u);
     for (uint32_t i = 0u; i < 3u; ++i) {
@@ -397,27 +504,102 @@ void test_suite_1_large_role_and_env_override() {
     for (uint32_t n = 1u; n <= 3u; ++n) {
         for (uint32_t i = 0u; i < n; ++i) pf_ops[i].byte_len = static_cast<uint32_t>(compact.w13_block_bytes);
         URING_CHECK(plan_expert_read_sqes(pf_ops, n, 13u, StripePolicy::LargeRole, kMdtsBytes,
-                                          true, pad.data(), 1u, kRingEntries, sqes, &real_cnt, &pad_cnt));
+                                          &drive, pad.data(), 1u, kRingEntries, sqes, &real_cnt, &pad_cnt));
         URING_CHECK(real_cnt == n && pad_cnt == n && sqes.size() == 2u * n && (47u * n + pad_cnt) % 8u == 0u);
         for (uint32_t i = 0u; i < 2u * n; ++i) {
             URING_CHECK(sqes[i].is_pad == (i >= n));
             if (i >= n) URING_CHECK(sqes[i].len == kPageBytes && sqes[i].dst == pad.data() && sqes[i].user_data == kPadTag);
         }
         sqes.resize(n);
-        URING_CHECK(append_irq_pads(sqes, kMdtsBytes, kRingEntries, pad.data(), 1u, /*ahead_commands=*/n) == 0u);
-        URING_CHECK(append_irq_pads(sqes, kMdtsBytes, kRingEntries, pad.data(), 1u, n + 1u) == 7u && sqes.size() == n + 7u);
+        URING_CHECK(append_irq_pads(sqes, drive, kRingEntries, pad.data(), 1u, /*ahead_commands=*/n) == 0u);
+        URING_CHECK(append_irq_pads(sqes, drive, kRingEntries, pad.data(), 1u, n + 1u) == 7u && sqes.size() == n + 7u);
         sqes.resize(n);
-        URING_CHECK(append_irq_pads(sqes, kMdtsBytes, 2u * n - 1u, pad.data(), 1u) == 0u && sqes.size() == n); // full ring
-        URING_CHECK(append_irq_pads(sqes, kMdtsBytes, kRingEntries, nullptr, 1u) == 0u);
+        URING_CHECK(append_irq_pads(sqes, drive, 2u * n - 1u, pad.data(), 1u) == 0u && sqes.size() == n); // full ring
+        URING_CHECK(append_irq_pads(sqes, drive, kRingEntries, nullptr, 1u) == 0u);
     }
     for (auto& op : pf_ops) op.byte_len = static_cast<uint32_t>(kExpertSlotBytes);
 
+    // Without borders and at 128 KiB per command the count is the plain division, at any place of the file.
+    for (uint64_t off = 0ULL; off < 40ULL * kPageBytes; off += 3ULL * kPageBytes) {
+        for (uint32_t len = kPageBytes; len < 70u * kPageBytes; len += kPageBytes) {
+            URING_CHECK(drive.commands(off, len) == nvme_commands(len, kMdtsBytes));
+        }
+    }
+    // A border inside a read ends a command there; one at its start or end does not. Larger commands: fewer of them.
+    {
+        constexpr uint64_t kBorder = 128ULL << 20;
+        DriveCommandMap cut{};
+        cut.borders = {kBorder, 2ULL * kBorder, 2ULL * kBorder + kPageBytes};
+        URING_CHECK(cut.commands(kBorder - 2ULL * kMdtsBytes, 4u * kMdtsBytes) == 4u);
+        URING_CHECK(cut.commands(kBorder - kPageBytes, 4u * kMdtsBytes) == 5u);
+        URING_CHECK(cut.commands(kBorder, 4u * kMdtsBytes) == 4u);
+        URING_CHECK(cut.commands(kBorder - 4ULL * kMdtsBytes, 4u * kMdtsBytes) == 4u);
+        URING_CHECK(cut.commands(2ULL * kBorder - kPageBytes, 3u * kPageBytes) == 3u);
+        URING_CHECK(cut.commands(kBorder + kPageBytes, 4u * kMdtsBytes) == 4u);
+        DriveCommandMap large{};
+        large.command_bytes = 1024u * 1024u;
+        URING_CHECK(large.commands(kBorder - kPageBytes, 9u * 1024u * 1024u) == 9u);
+        large.borders = {kBorder};
+        URING_CHECK(large.commands(kBorder - kPageBytes, 9u * 1024u * 1024u) == 10u);
+    }
+    // The engine counts that way too: for a demand read of compact experts, and with a read-ahead chunk in flight.
+    for (const bool ahead : {false, true}) {
+        const auto pads = [&](const DriveCommandMap& map, uint64_t offset) {
+            const uint32_t w13 = static_cast<uint32_t>(compact.w13_block_bytes), w2 = static_cast<uint32_t>(compact.w2_block_bytes);
+            auto sim = std::make_unique<SimUringBackend>([](uint64_t, void*, uint32_t) { return true; });
+            NvmeArbiter arb;
+            const std::vector<RegisteredBufDesc> bufs = {{slab.data(), slab.alloc_bytes()}, {pad.data(), pad.alloc_bytes()}};
+            Tp2NvmeEngineConfig cfg{};
+            cfg.drive = map;
+            Tp2NvmeUringEngine eng;
+            URING_CHECK(eng.init(cfg, std::move(sim), bufs, 1u, pad.data(), -1, -1, &arb));
+            const ExpertReadOp chunk{offset, slab.bytes_ptr() + 16u * 1024u * 1024u, kReadAheadChunkBytes, 0u, 0u};
+            if (ahead) URING_CHECK(eng.try_read_ahead(chunk));
+            const ExpertReadOp op{offset, slab.data(), w13 + w2, 0u, 0u};
+            URING_CHECK(eng.read_experts_role_major_sync(&op, 1u, {}, w13, w2));
+            return static_cast<uint32_t>(eng.stats().pad_sqes_submitted);
+        };
+        const uint32_t chunk_cmds = ahead ? 4u : 0u; // 47 + 23 of the expert, 4 of the chunk
+        DriveCommandMap cut{};
+        cut.borders = {(1ULL << 30) + 25ULL * kPageBytes};
+        URING_CHECK(pads(drive, 1ULL << 30) == (8u - (70u + chunk_cmds) % 8u) % 8u);
+        URING_CHECK(pads(cut, 1ULL << 31) == (8u - (70u + chunk_cmds) % 8u) % 8u);
+        const uint32_t w13_cut = cut.commands(1ULL << 30, static_cast<uint32_t>(compact.w13_block_bytes));
+        const uint32_t cut_cmds = w13_cut + 23u + (ahead ? 5u : 0u);
+        URING_CHECK(pads(cut, 1ULL << 30) == (8u - cut_cmds % 8u) % 8u);
+        DriveCommandMap large{};
+        large.command_bytes = 512u * 1024u;
+        URING_CHECK(pads(large, 1ULL << 30) == (8u - (12u + 6u + (ahead ? 1u : 0u)) % 8u) % 8u);
+    }
+    // What the kernel says about a file here: borders in order and inside it, or none.
+    {
+        char name[] = "/tmp/ds41_command_map_XXXXXX";
+        const int fd = ::mkstemp(name);
+        URING_CHECK(fd >= 0);
+        const std::vector<char> data(1u << 20, 'x');
+        URING_CHECK(::write(fd, data.data(), data.size()) == static_cast<ssize_t>(data.size()));
+        const DriveCommandMap found = read_drive_command_map(fd);
+        URING_CHECK(found.command_bytes >= kPageBytes && found.command_bytes % 1024u == 0u);
+        URING_CHECK(std::is_sorted(found.borders.begin(), found.borders.end()));
+        for (const uint64_t b : found.borders) URING_CHECK(b > 0ULL && b < data.size());
+        const DriveCommandMap none = read_drive_command_map(-1);
+        URING_CHECK(none.command_bytes == kMdtsBytes && none.borders.empty() && !none.one_nvme && !none.known && !none.blocks_fit);
+        // Whatever drive or share this machine has: a clear answer, and with plain reads a reason.
+        const char* why = nullptr;
+        const uint32_t align = resolve_aligned_reads(1, nullptr, found, &why);
+        URING_CHECK(align == (found.one_nvme && found.known && found.blocks_fit && found.command_bytes == kMdtsBytes ? kMdtsBytes : 0u));
+        URING_CHECK((why == nullptr) == (align > 0u));
+        ::close(fd);
+        ::unlink(name);
+    }
+    test_aligned_reads_choice();
+
     // Backwards compatibility: Mdts128K (3 x 72 = 216 SQEs) & Adaptive (3 x 8 = 24 SQEs)
     URING_CHECK(plan_expert_read_sqes(pf_ops, 3u, 14u, StripePolicy::Mdts128K, kMdtsBytes,
-                                      true, pad.data(), 1u, kRingEntries, sqes, &real_cnt, &pad_cnt));
+                                      &drive, pad.data(), 1u, kRingEntries, sqes, &real_cnt, &pad_cnt));
     URING_CHECK(real_cnt == 216u && pad_cnt == 0u);
     URING_CHECK(plan_expert_read_sqes(pf_ops, 3u, 15u, StripePolicy::Adaptive, kMdtsBytes,
-                                      true, pad.data(), 1u, kRingEntries, sqes, &real_cnt, &pad_cnt));
+                                      &drive, pad.data(), 1u, kRingEntries, sqes, &real_cnt, &pad_cnt));
     URING_CHECK(real_cnt == 24u && pad_cnt == 0u);
 
     std::printf("  PASS Suite 1\n");
@@ -805,42 +987,47 @@ void test_suite_4_lba_sqe_coalescing() {
     }
 
     // End-to-end submit_experts_async: 6 contiguous 9 MiB ops -> 1 single 54 MiB SQE!
-    auto sim = std::make_unique<SimUringBackend>(
-        [](uint64_t off, void* dst, uint32_t len) -> bool {
-            fill_pattern(off, dst, len);
-            return true;
-        });
-    SimUringBackend* sim_raw = sim.get();
+    // With aligned reads one more: the piece up to the first whole block of the drive.
+    for (const uint32_t align : {0u, kAlignedReadBytes}) {
+        auto sim = std::make_unique<SimUringBackend>(
+            [](uint64_t off, void* dst, uint32_t len) -> bool {
+                fill_pattern(off, dst, len);
+                return true;
+            });
+        SimUringBackend* sim_raw = sim.get();
 
-    Tp2NvmeEngineConfig cfg{};
-    cfg.stripe_policy = StripePolicy::LargeRole;
-    cfg.enable_apst_keepalive = false;
-    std::vector<RegisteredBufDesc> bufs = {
-        {slab.data(), slab.requested_bytes()},
-        {pad.data(),  pad.requested_bytes()},
-    };
-    Tp2NvmeUringEngine eng;
-    URING_CHECK(eng.init(cfg, std::move(sim), bufs, 1u, pad.data(), /*data_fd=*/10));
-
-    std::vector<ExpertReadOp> run(6);
-    for (uint32_t i = 0u; i < 6u; ++i) {
-        run[i] = {
-            kTmaAlignBytes + static_cast<uint64_t>(i) * kSlotBytes,
-            slab.bytes_ptr() + static_cast<size_t>(i) * kSlotBytes,
-            kSlotBytes, 0u, i
+        Tp2NvmeEngineConfig cfg{};
+        cfg.stripe_policy = StripePolicy::LargeRole;
+        cfg.enable_apst_keepalive = false;
+        cfg.align_bytes = align;
+        std::memset(slab.data(), 0, 6u * kSlotBytes);
+        std::vector<RegisteredBufDesc> bufs = {
+            {slab.data(), slab.requested_bytes()},
+            {pad.data(),  pad.requested_bytes()},
         };
+        Tp2NvmeUringEngine eng;
+        URING_CHECK(eng.init(cfg, std::move(sim), bufs, 1u, pad.data(), /*data_fd=*/10));
+
+        std::vector<ExpertReadOp> run(6);
+        for (uint32_t i = 0u; i < 6u; ++i) {
+            run[i] = {
+                kTmaAlignBytes + kPageBytes + static_cast<uint64_t>(i) * kSlotBytes,
+                slab.bytes_ptr() + static_cast<size_t>(i) * kSlotBytes,
+                kSlotBytes, 0u, i
+            };
+        }
+        URING_CHECK(eng.submit_experts_async(run.data(), 6u, IoPriority::PrefillSweep));
+        bool completed = false;
+        URING_CHECK(eng.poll_or_wait_async(/*blocking=*/true, &completed));
+        URING_CHECK(completed && !eng.is_faulted());
+        URING_CHECK(sim_raw->total_sqes_submitted() - eng.stats().pad_sqes_submitted == (align == 0u ? 1ULL : 2ULL));
+        URING_CHECK(eng.stats().experts_read == 6ULL);
+        URING_CHECK(eng.stats().bytes_read == 6ULL * kSlotBytes);
+        for (uint32_t i = 0u; i < 6u; ++i) {
+            URING_CHECK(verify_pattern(run[i].file_offset, run[i].dst, kSlotBytes));
+        }
+        eng.shutdown();
     }
-    URING_CHECK(eng.submit_experts_async(run.data(), 6u, IoPriority::PrefillSweep));
-    bool completed = false;
-    URING_CHECK(eng.poll_or_wait_async(/*blocking=*/true, &completed));
-    URING_CHECK(completed && !eng.is_faulted());
-    URING_CHECK(sim_raw->total_sqes_submitted() == 1ULL);
-    URING_CHECK(eng.stats().experts_read == 6ULL);
-    URING_CHECK(eng.stats().bytes_read == 6ULL * kSlotBytes);
-    for (uint32_t i = 0u; i < 6u; ++i) {
-        URING_CHECK(verify_pattern(run[i].file_offset, run[i].dst, kSlotBytes));
-    }
-    eng.shutdown();
 
     std::printf("  PASS Suite 4\n");
 }
@@ -855,6 +1042,8 @@ public:
     Order    order    = Order::Fifo;
     Fault    fault    = Fault::None;
     uint32_t fault_at = 0u; // number of the read, in the order of submission
+    Fault    pad_fault = Fault::None;
+    bool     lose_read = false, lose_pad = false; // read `fault_at`, or every pad, never lands
     uint64_t hold_off = UINT64_MAX; // the read of this file offset lands after all others
 
     uint32_t reads = 0u, pads = 0u, submits = 0u, landed = 0u, cancels = 0u;
@@ -895,7 +1084,15 @@ public:
             out_fault = NvmeFaultCode::Timeout;
             return false;
         }
-        while (out.size() < want) land(out);
+        while (out.size() < want) {
+            const auto lost = [&](const Entry& e) { return e.sqe.is_pad ? lose_pad : lose_read && e.number == fault_at; };
+            if (std::all_of(queue_.begin(), queue_.end(), lost)) { // only what never comes is left
+                out_fault = NvmeFaultCode::Timeout;
+                return false;
+            }
+            while (lost(queue_.front())) std::rotate(queue_.begin(), queue_.begin() + 1, queue_.end());
+            land(out);
+        }
         return true;
     }
     bool poll_cqes(uint32_t max_count, std::vector<UringCqe>& out, NvmeFaultCode& out_fault) override {
@@ -915,7 +1112,11 @@ private:
         const Entry e = queue_[at];
         queue_.erase(queue_.begin() + static_cast<std::ptrdiff_t>(at));
         UringCqe cqe{e.sqe.user_data, static_cast<int32_t>(e.sqe.len)};
-        if (!e.sqe.is_pad) {
+        if (e.sqe.is_pad) {
+            if (pad_fault == Fault::Eio) cqe.res = -EIO;
+            if (pad_fault == Fault::Cancelled) cqe.res = -ECANCELED;
+            if (pad_fault == Fault::Short) cqe.res = 512;
+        } else {
             inflight_bytes -= e.sqe.len;
             ++landed;
             const bool bad = fault != Fault::None && e.number == fault_at;
@@ -932,6 +1133,78 @@ private:
     uint32_t           entries_ = 0u;
     uint32_t           rng_     = 12345u;
     std::vector<Entry> queue_;
+};
+
+// A drive with a clock that works like the real one: one command after the other, 10 us each, and it reports them in groups:
+// after every eighth, or 100 us after the first of a group. Once in a read it makes a pause, before command `pause_at`.
+class GroupingDrive final : public INvmeUringBackend {
+public:
+    uint32_t pause_at = UINT32_MAX;
+    uint32_t group    = kIrqModulus; // 1: a drive that reports every command by itself
+    double   last_read_done = 0., last_read_seen = 0.;
+    uint32_t pads = 0u, commands = 0u;
+    std::vector<uint32_t> batches; // requests per submission
+
+    bool init(const UringBackendConfig& cfg, const std::vector<RegisteredBufDesc>&, int) override {
+        entries_ = cfg.ring_entries;
+        return open_ = true;
+    }
+    void close_ring() noexcept override { open_ = false; }
+    bool is_open() const noexcept override { return open_; }
+    bool has_registered_files() const noexcept override { return true; }
+    uint32_t ring_entries() const noexcept override { return entries_; }
+    bool submit_sqes(const UringReadSqe* sqes, uint32_t count, NvmeFaultCode& fault) override {
+        fault = NvmeFaultCode::None;
+        batches.push_back(count);
+        for (uint32_t i = 0u; i < count; ++i) {
+            const UringReadSqe& s = sqes[i];
+            if (!s.is_pad) fill_pattern(s.file_offset, s.dst, s.len);
+            pads += s.is_pad ? 1u : 0u;
+            for (uint32_t left = nvme_commands(s.len, kMdtsBytes); left > 0u; --left) {
+                const Command c{{s.user_data, static_cast<int32_t>(s.len)}, left == 1u, s.is_pad};
+                queue_.insert(s.is_pad ? queue_.begin() : queue_.end(), c); // a small read overtakes the large ones
+            }
+        }
+        return true;
+    }
+    bool wait_cqes(uint32_t, bool, std::vector<UringCqe>& out, NvmeFaultCode& fault) override {
+        out.clear();
+        fault = NvmeFaultCode::None;
+        while (out.empty()) {
+            if (queue_.empty()) { fault = NvmeFaultCode::Timeout; return false; }
+            uint32_t n = 0u;
+            double first = 0., seen = 0.;
+            for (; n < std::min<size_t>(queue_.size(), group); ++n) {
+                double next = std::max(now_, ready_) + (queue_[n].pad ? 1. : 10.);
+                if (commands == pause_at) next += 170.;
+                if (n > 0u && next > first + 100.) break;
+                ++commands;
+                ready_ = next;
+                if (n == 0u) first = next;
+                if (!queue_[n].pad) last_read_done = next;
+            }
+            seen = n == group ? ready_ : first + 100.;
+            for (uint32_t i = 0u; i < n; ++i) {
+                if (!queue_.front().pad) last_read_seen = seen;
+                if (queue_.front().last) out.push_back(queue_.front().cqe);
+                queue_.erase(queue_.begin());
+            }
+            now_ = ready_; // the drive works on while the group waits for the timer
+        }
+        return true;
+    }
+    bool poll_cqes(uint32_t, std::vector<UringCqe>& out, NvmeFaultCode& fault) override {
+        out.clear();
+        fault = NvmeFaultCode::None;
+        return true;
+    }
+
+private:
+    struct Command { UringCqe cqe; bool last; bool pad; };
+    std::vector<Command> queue_;
+    double   now_ = 0., ready_ = 0.;
+    bool     open_ = false;
+    uint32_t entries_ = 0u;
 };
 
 void test_suite_5_read_window() {
@@ -1019,6 +1292,123 @@ void test_suite_5_read_window() {
         }
     }
 
+    // Aligned reads (DS41_OFFLOAD_ALIGNED_READS): same bytes, W13 not reported too early, and every command of 128 KiB
+    // but the first and the last of a read is one whole block. Also with a part already read ahead, in the window, and
+    // in the single-phase reads of a prefill bank.
+    URING_CHECK(Tp2NvmeEngineConfig{}.align_bytes == 0u); // the runtime sets it
+    for (const uint64_t slot : {kW1Slot, kW2Slot}) {
+        for (const uint32_t n : {1u, 2u, 3u, kMax}) {
+            for (const uint32_t ready : {0u, 512u * 1024u, 3u * kPageBytes, static_cast<uint32_t>(slot) - kPageBytes}) {
+                for (const bool phases : {true, false}) {
+                    if (!phases && ready > 0u) continue;
+                    Tp2NvmeEngineConfig cfg{};
+                    cfg.align_bytes = kAlignedReadBytes;
+                    std::vector<std::pair<uint64_t, uint32_t>> sent;
+                    Run r;
+                    start(r, n, slot, true, cfg);
+                    r.eng.shutdown();
+                    URING_CHECK(r.eng.init(cfg, std::make_unique<SimUringBackend>([&](uint64_t off, void* dst, uint32_t len) {
+                        fill_pattern(off, dst, len);
+                        if (off >= kTmaAlignBytes) sent.push_back({off, len});
+                        return true;
+                    }), bufs, 1u, pad.data(), -1, -1, &r.arb));
+                    if (ready > 0u) {
+                        fill_pattern(r.ops[0].file_offset, r.ops[0].dst, ready);
+                        r.ops[0].ready_bytes = ready;
+                    }
+                    if (phases) {
+                        URING_CHECK(r.read());
+                        r.check_all_read();
+                    } else {
+                        URING_CHECK(r.eng.read_experts_sync(r.ops.data(), n, IoPriority::DemandMiss));
+                        for (const ExpertReadOp& op : r.ops) URING_CHECK(verify_pattern(op.file_offset, op.dst, op.byte_len));
+                    }
+                    uint64_t bytes = 0u;
+                    if (phases) URING_CHECK(r.eng.stats().bytes_read == n * slot - ready && !r.eng.is_faulted());
+                    for (const auto& [off, len] : sent) {
+                        bytes += len;
+                        const bool first = std::any_of(r.ops.begin(), r.ops.end(), [&, off = off](const ExpertReadOp& op) {
+                            return off == op.file_offset + op.ready_bytes;
+                        });
+                        const bool last = std::any_of(r.ops.begin(), r.ops.end(), [&, end = off + len](const ExpertReadOp& op) {
+                            return end == op.file_offset + op.byte_len;
+                        });
+                        URING_CHECK(off % kPageBytes == 0u && len % kPageBytes == 0u); // also right for a drive with 4 KiB sectors
+                        URING_CHECK(first || off % kAlignedReadBytes == 0u);
+                        URING_CHECK(last || (off + len) % kAlignedReadBytes == 0u);
+                        URING_CHECK(off % kAlignedReadBytes == 0u || len <= kAlignedReadBytes - off % kAlignedReadBytes);
+                    }
+                    URING_CHECK(bytes == n * slot - ready && sent.size() <= 3u * n + kReadTailCommands + 1u);
+                    r.eng.shutdown();
+                }
+            }
+        }
+    }
+
+    // A pause in the drive cuts a group of eight short. Today the last commands then wait for the drive's timer. With
+    // aligned reads the engine sees it and sends more pads, unless the pause comes in the last groups.
+    for (const uint64_t slot : {kW1Slot, kW2Slot}) {
+        for (const uint32_t n : {1u, 2u, 3u}) {
+            uint32_t late[2] = {}, refilled[2] = {};
+            for (const uint32_t align : {0u, kAlignedReadBytes}) {
+                const uint32_t total = n * nvme_commands(slot, kMdtsBytes);
+                for (uint32_t pause = 1u; pause + 40u < total; ++pause) {
+                    Tp2NvmeEngineConfig cfg{};
+                    cfg.align_bytes = align;
+                    Run r;
+                    start(r, n, slot, true, cfg);
+                    r.eng.shutdown();
+                    auto drive = std::make_unique<GroupingDrive>();
+                    GroupingDrive* const d = drive.get();
+                    d->pause_at = pause;
+                    URING_CHECK(r.eng.init(cfg, std::move(drive), bufs, 1u, pad.data(), -1, -1, &r.arb));
+                    URING_CHECK(r.read());
+                    r.check_all_read();
+                    late[align > 0u] += d->last_read_seen - d->last_read_done > 30. ? 1u : 0u;
+                    refilled[align > 0u] += static_cast<uint32_t>(r.eng.stats().late_pad_reads);
+                    URING_CHECK(r.eng.stats().pad_sqes_submitted == d->pads && r.eng.stats().bytes_read == n * slot);
+                    URING_CHECK(align > 0u ? d->batches.size() >= 2u && d->batches[0] <= 2u : d->batches.size() == 1u);
+                    r.eng.shutdown();
+                }
+            }
+            URING_CHECK(refilled[0] == 0u && late[0] > 0u);
+            URING_CHECK(refilled[1] > 0u && late[1] == 0u);
+            Tp2NvmeEngineConfig cfg{};
+            cfg.align_bytes = kAlignedReadBytes;
+            Run r;
+            start(r, n, slot, true, cfg);
+            r.eng.shutdown();
+            auto drive = std::make_unique<GroupingDrive>();
+            drive->group = 1u;
+            URING_CHECK(r.eng.init(cfg, std::move(drive), bufs, 1u, pad.data(), -1, -1, &r.arb));
+            URING_CHECK(r.read() && r.eng.stats().late_pad_reads == 0u);
+            r.check_all_read();
+        }
+    }
+
+    // W13 that the read ahead has brought in full is reported at once, before anything lands; also when a bit of W2 is there.
+    for (const uint64_t slot : {kW1Slot, kW2Slot}) {
+        for (const uint32_t align : {0u, kAlignedReadBytes}) {
+            for (const uint32_t more : {0u, kPageBytes, 512u * 1024u}) {
+                for (const uint32_t at : {0u, 1u, 2u, 3u}) { // experts that end W13 at other places of a block
+                    Tp2NvmeEngineConfig cfg{};
+                    cfg.align_bytes = align;
+                    Run r;
+                    start(r, 4u, slot, true, cfg);
+                    r.ops = {r.ops[at]};
+                    ExpertReadOp& op = r.ops[0];
+                    op.ready_bytes = static_cast<uint32_t>(r.form.w13_block_bytes) + more;
+                    fill_pattern(op.file_offset, op.dst, op.ready_bytes);
+                    int calls_before_first = -1;
+                    r.drive->before_landing = [&]() { if (calls_before_first < 0) calls_before_first = r.w13_calls; };
+                    URING_CHECK(r.read());
+                    r.check_all_read();
+                    URING_CHECK(calls_before_first == 1 && r.eng.stats().bytes_read == slot - op.ready_bytes);
+                }
+            }
+        }
+    }
+
     // 5b. A read that fits is sent as before: the same requests in the same single submission. A larger one without the
     //     window still goes in two phases.
     for (const bool window : {false, true}) {
@@ -1056,6 +1446,51 @@ void test_suite_5_read_window() {
                 URING_CHECK(r.w13_calls == (order == Order::Fifo ? (at >= 8u ? 1 : 0) : r.w13_calls));
                 URING_CHECK(r.arb.total_inflight_bytes() == 0ULL && !r.arb.is_expert_demand_active());
                 URING_CHECK(!r.read()); // and it stays closed
+            }
+        }
+    }
+
+    // The same for aligned reads: a bad or lost read among the first MiB, the rest or the small ones at the end, and a bad
+    // or lost pad, end as they do without the switch. The bytes of a pad are not used, so a bad one changes nothing.
+    for (const uint64_t slot : {kW1Slot, kW2Slot}) {
+        for (const uint32_t n : {1u, 3u, 8u}) {
+            const auto run = [&](uint32_t align, Fault fault, bool lose_read, uint32_t at, Fault pad_fault, bool lose_pad) {
+                Tp2NvmeEngineConfig cfg{};
+                cfg.align_bytes = align;
+                Run r;
+                start(r, n, slot, true, cfg);
+                r.drive->fault     = fault;
+                r.drive->fault_at  = at;
+                r.drive->pad_fault = pad_fault;
+                r.drive->lose_read = lose_read;
+                r.drive->lose_pad  = lose_pad;
+                const bool ok = r.read();
+                URING_CHECK(ok == !r.eng.is_faulted() && r.arb.total_inflight_bytes() == 0ULL && !r.arb.is_expert_demand_active());
+                if (ok) r.check_all_read();
+                else URING_CHECK(!r.read() && r.drive->cancels >= 1u);
+                return std::make_tuple(ok, r.eng.last_fault_code(), r.drive->reads, r.drive->pads);
+            };
+            const auto same = [](const auto& a, const auto& b) { return std::get<0>(a) == std::get<0>(b) && std::get<1>(a) == std::get<1>(b); };
+            const uint32_t today = std::get<2>(run(0u, Fault::None, false, 0u, Fault::None, false));
+            const auto     good  = run(kAlignedReadBytes, Fault::None, false, 0u, Fault::None, false);
+            const uint32_t reads = std::get<2>(good);
+            URING_CHECK(std::get<0>(good) && today == 2u * n && reads > today);
+            for (uint32_t at = 0u; at < reads; at += at < 4u || at + 4u > reads ? 1u : 3u) {
+                for (const Fault fault : {Fault::Eio, Fault::Cancelled, Fault::Short, Fault::Foreign}) {
+                    const auto got = run(kAlignedReadBytes, fault, false, at, Fault::None, false);
+                    URING_CHECK(!std::get<0>(got) && same(got, run(0u, fault, false, at % today, Fault::None, false)));
+                }
+                const auto got = run(kAlignedReadBytes, Fault::None, true, at, Fault::None, false);
+                URING_CHECK(!std::get<0>(got) && std::get<1>(got) == NvmeFaultCode::Timeout);
+                URING_CHECK(same(got, run(0u, Fault::None, true, at % today, Fault::None, false)));
+            }
+            for (const Fault fault : {Fault::Eio, Fault::Cancelled, Fault::Short}) {
+                URING_CHECK(std::get<0>(run(0u, Fault::None, false, 0u, fault, false)));
+                URING_CHECK(std::get<0>(run(kAlignedReadBytes, Fault::None, false, 0u, fault, false)));
+            }
+            for (const uint32_t align : {0u, kAlignedReadBytes}) { // eight experts of one node need no pad today
+                const auto lost = run(align, Fault::None, false, 0u, Fault::None, true);
+                URING_CHECK(std::get<1>(lost) == (std::get<3>(lost) > 0u ? NvmeFaultCode::Timeout : NvmeFaultCode::None));
             }
         }
     }

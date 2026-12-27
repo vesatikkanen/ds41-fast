@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_prefill_w2_cdfp16_plan.hpp — Pass 16L Strict 0-ULP Piggyback
+// include/ds41_prefill_w2_cdfp16_plan.hpp — Strict 0-ULP Piggyback
 //   Certified Direct-MR CDFP-16 W2 Wire Compressor (Plan, ABI, & Host Sim)
 //
 // Architecture (Design D2 — Strict 0-ULP Piggyback Certified Hybrid):
@@ -110,7 +110,7 @@ struct alignas(128) P16lPiggybackHeader {
     uint32_t total_bytes;        // Exact wire bytes for this peer slice (16B-aligned, >= 128, <= max_slice_bytes)
     uint32_t flags;              // P16lHeaderFlags bitmask (RingVarSliceHeader::meta0)
     uint32_t band_idx;           // Current band index 0..B-1 (RingVarSliceHeader::meta1)
-    // --- Bytes 16..63: Pass 16L piggyback section metadata ---
+    // --- Bytes 16..63: piggyback section metadata ---
     uint32_t magic2;             // Must equal kP16lHeaderMagic2 ("P16L")
     uint32_t q_elems;            // Elements per peer for each band
     uint32_t curr_payload_bytes; // 128B-aligned byte length of current band payload starting at offset 128

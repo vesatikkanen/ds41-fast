@@ -33,14 +33,16 @@ int main() {
         s.emitted = {4};
         t.write(s, 100, 10, 2000000);
         t.write(s, 150, 12, 3000000);
+        t.first_token(11, 7, 9, 1, 2.5);
         assert(t.root_depth(11) == 7 && t.root_depth(12) == 5);
     }
     std::ifstream f(path);
     const std::string all((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    assert(std::count(all.begin(), all.end(), '\n') == 3);
+    assert(std::count(all.begin(), all.end(), '\n') == 4);
     assert(all.find("{\"req\":10,\"T\":0.000,\"seed\":7,\"root\":5,\"prompt\":[1,2,3]}") == 0);
     assert(all.find("\"d\":[4,5],\"c\":[0.5,0]") != std::string::npos);
     assert(all.find("\"lk\":50,\"ms\":2,\"nw\":1.000") != std::string::npos); // differences, not totals
+    assert(all.find("{\"first\":11,\"tok\":[7,9],\"rd\":[1,2.500]}\n") != std::string::npos);
     std::remove(path.c_str());
     std::cout << "spec_trace: all tests passed\n";
     return 0;

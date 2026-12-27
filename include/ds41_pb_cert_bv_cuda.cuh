@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_pb_cert_bv_cuda.cuh — Pass 15N `PB-Cert-BV` Blackwell sm_121a
+// include/ds41_pb_cert_bv_cuda.cuh — `PB-Cert-BV` Blackwell sm_121a
 //   CUDA Kernels for Rateless Progressive-Bitplane Exact 0-ULP `BlockVerify`
 //   & Gumbel-Max Target LM Head (`Block-32 INT8 + Outlier-64 BF16`, 8.36 b/w)
 //
@@ -1099,7 +1099,7 @@ __global__ void pb_cert_select_active_hist_kernel(
             d_row_cut_tie[m]    = INFINITY;
             d_row_tie_budget[m] = 0;
         } else if (deterministic_active) {
-            // Pass 19A (BINV=1): Zero atomicAdd race inside tie-bin!
+            // (BINV=1): Zero atomicAdd race inside tie-bin!
             // If bins 0..b_star-1 already hold >= 32 tokens, take them strictly deterministically;
             // otherwise (rare flat distribution in bin 0), take bin b_star completely deterministically.
             if (acc >= 32u) {
@@ -1691,7 +1691,7 @@ __global__ void pb_cert_interval_res_gumbel_part_kernel(
     constexpr double kPruneGuard  = 1e-6; // strict margin so pruned v can NEVER challenge best_lb!
 
     if (skind == 2u) {
-        // Pass 19A: Exact Point-Mass SAM interval residual (`q(s_tok) = 1`, `q(v != s_tok) = 0`, TVD = 0):
+        // Exact Point-Mass SAM interval residual (`q(s_tok) = 1`, `q(v != s_tok) = 0`, TVD = 0):
         //   - Strictly skips `igid == s_tok` (residual = 0)
         //   - For `igid != s_tok`: `r(v) = w * p(v)` enclosed in `[exp(a_lo), exp(a_hi)]`!
         const double lw_lo  = log_w_lo_arr[r];

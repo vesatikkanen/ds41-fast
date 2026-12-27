@@ -1,9 +1,9 @@
 #pragma once
 // ============================================================================
-// ds41_prefill_w1w3_tiled.cuh — Pass 24D: Blackwell sm_121a 96x192x128 TMA +
+// ds41_prefill_w1w3_tiled.cuh — Blackwell sm_121a 96x192x128 TMA +
 //   `setmaxnreg` Warp-Specialized Prefill MoE W1W3 Kernel
 //
-//   Pass 30C keeps one CTA per (expert, N tile) when
+//   keeps one CTA per (expert, N tile) when
 //   DS41_P24D_MTILE_REUSE=1. The default is one CTA per M tile.
 //   DS41_W1W3_P24D_GRP=3 bounds persistence at three M tiles per CTA
 //   and takes precedence over full-expert reuse. All schedules use the
@@ -11,7 +11,7 @@
 //
 //   Architecture (GB10 sm_121a, 48 SMs, 4 warp schedulers/SM, 99 KiB SMEM):
 //     - Tile shape: `96x192x128` (2x less X_fp8 traffic & 1.5x less W1/W3
-//       traffic vs Pass 18C `64x96x128`, reusing existing per-expert and
+//       traffic vs `64x96x128`, reusing existing per-expert and
 //       contiguous-stack `box=(64B, 96) SWIZZLE_64B` TMA descriptors!).
 //     - Full-tile (`m_sub_act == 3`) branchless interleaved `A-held / B-streamed`
 //       inner MMA loop (149 TF compute ceiling on GB10!).
@@ -23,10 +23,10 @@
 //           `ScaleRowCompact` in WS, hoisted `ScaleRowCompact` in 384T)
 //         * Per-expert `d_w1_tmaps`/`d_w3_tmaps` AND `__grid_constant__` stacked
 //           `w1_stack_tmap`/`w3_stack_tmap`
-//         * Pass 21B Zero-Unpack direct `moe_ag_buf` (`x_fp8_b`, `ag_split_m`,
+//         * Zero-Unpack direct `moe_ag_buf` (`x_fp8_b`, `ag_split_m`,
 //           `ag_row_stride`) resolved once into `sm_xptr[96]`/`sm_xscptr[96]`
 //         * Hardware TMA OOB-safe for any `I_rank % 32 == 0` (both `576` & `512`!)
-//     - Original Pass 24D benchmark results before persistent M tiling:
+//     - Original benchmark results before persistent M tiling:
 //         1) `rt_prefill_moe_w1w3_p24d_ws_kernel` (512T = 4 Producer warps @
 //            `setmaxnreg.dec(32)` + 12 Consumer warps `2x6` @ `setmaxnreg.inc(160)`,
 //            sizeof(SmemW1W3P24dWs) dynamic SMEM): fastest at large `M >= 12000`

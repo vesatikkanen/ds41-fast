@@ -414,8 +414,52 @@ static void test_loan() {
     CHECK(b.result == R::Declined && b.digest() == before);
 }
 
+// The way back: the chunks run whole, whatever stops the pass was to make, and the mask is back behind them on every way out.
+static void test_one_by_one() {
+    for (const uint32_t mask : {0u, 1u << sp::kMinCut, 1u << ps::kMaxCutLayer, ps::kCutMaskAll}) {
+        for (const int ends_at : {-1, 0, 1, 2}) { // the chunk that fails
+            for (const bool throws : {false, true}) {
+                uint32_t        of_pass = mask;
+                const uint32_t* cuts = &of_pass;
+                int ran = 0;
+                bool ok = false, thrown = false, dropped = false;
+                try {
+                    ok = sp::one_by_one(cuts, 3, [&] { CHECK(!dropped && ran == 0); dropped = true; }, [&](int s) {
+                        CHECK(dropped && s == ran++); // the events are gone before the first chunk
+                        CHECK(cuts != nullptr); // still a chunk that could be suspended: the runtime chooses its paths by that
+                        for (int l = 0; l < ds41::kNumLayers; ++l) CHECK(!ps::cut_before(*cuts, l));
+                        if (s == ends_at && throws) throw 1;
+                        return s != ends_at;
+                    });
+                } catch (int) { thrown = true; }
+                CHECK(cuts == &of_pass && of_pass == mask);
+                CHECK(ok == (ends_at < 0) && thrown == (throws && ends_at >= 0) && ran == (ends_at < 0 ? 3 : ends_at + 1));
+            }
+        }
+    }
+    const uint32_t* none = nullptr;
+    CHECK(sp::one_by_one(none, 2, [] {}, [&](int) { return none == nullptr; }) && none == nullptr);
+
+    // Rank 0 has created its events for the pass, rank 1 has declined before that. The next chunk with stops must ask the
+    // other rank on both or on neither, or one waits for an answer that never comes.
+    struct Rank { bool events; int asked = 0; };
+    const uint32_t stop = 1u << sp::kMinCut;
+    const auto chunk = [&](Rank& r, const uint32_t* c) { // the start of forward_tokens()
+        if (c != nullptr && *c != 0u && !r.events) { r.events = true; ++r.asked; }
+        return true;
+    };
+    Rank ranks[2] = {{true}, {false}};
+    for (Rank& r : ranks) {
+        const uint32_t* cuts = &stop;
+        CHECK(sp::one_by_one(cuts, 2, [&] { r.events = false; }, [&](int) { return !r.events && chunk(r, cuts); }));
+        CHECK(r.asked == 0 && chunk(r, cuts));
+    }
+    CHECK(ranks[0].asked == ranks[1].asked && ranks[0].events && ranks[1].events);
+}
+
 int main() {
     test_switch();
+    test_one_by_one();
     test_pick();
     test_cuts();
     test_pass();

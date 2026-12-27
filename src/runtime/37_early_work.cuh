@@ -110,6 +110,8 @@ bool Ds41Tp4Runtime::init_early_work(std::string* err_out) {
             dev(reinterpret_cast<void**>(&d_early_act_fp8_), rows * kEngramFlatDim, "d_early_act_fp8") &&
             dev(reinterpret_cast<void**>(&d_early_act_sc_), rows * (kEngramFlatDim / 32), "d_early_act_sc") &&
             dev(reinterpret_cast<void**>(&d_engram_kv_l14_), rows * kEngramKvOutDim * sizeof(__nv_bfloat16), "d_engram_kv_l14") &&
+            (ew::engram_in_wait_level(world, early_mask_, std::getenv("DS41_TP2_ENGRAM_IN_WAIT")) != 2 ||
+             dev(reinterpret_cast<void**>(&d_engram_kv_l1_), rows * kEngramKvOutDim * sizeof(__nv_bfloat16), "d_engram_kv_l1")) &&
             dev(reinterpret_cast<void**>(&d_seed_stage_), kDsparkLayers * static_cast<size_t>(ew::kSeedMaxRows) * kHeadDim * sizeof(__nv_bfloat16), "d_seed_stage") &&
             host(reinterpret_cast<void**>(&h_early_tx_), rows * l14_slot * sizeof(__nv_bfloat16), "h_early_tx") &&
             host(reinterpret_cast<void**>(&h_early_rx_), rows * l14_slot * static_cast<size_t>(world) * sizeof(__nv_bfloat16), "h_early_rx") &&
@@ -182,7 +184,7 @@ bool Ds41Tp4Runtime::init_tp3_qtail(std::string* err_out) {
         const auto& lw = weights_->layer(L);
         // Rank 2 reads rows of the others, so it needs all 64 heads.
         if (!lw.wq_b.valid() || lw.attn_sharded_in_pack || lw.wq_b.rows != kNumHeads * kHeadDim || lw.wq_b.cols != kQLoraRank ||
-            (reinterpret_cast<uintptr_t>(lw.wq_b.weight) & 15u) != 0u || lw.q_norm.dtype != ds41::pack::DTYPE_BF16) {
+            (ds41::dense_one::bits(lw.wq_b.weight) & 15u) != 0u || lw.q_norm.dtype != ds41::pack::DTYPE_BF16) {
             off = "needs a pack with the whole wq_b on every rank";
         }
     }
@@ -351,7 +353,7 @@ void Ds41Tp4Runtime::destroy_early_work() noexcept {
     }
     auto d = [](auto*& p) { if (p) (void)cudaFree(p); p = nullptr; };
     auto h = [](auto*& p) { if (p) (void)cudaFreeHost(p); p = nullptr; };
-    d(d_early_act_fp8_); d(d_early_act_sc_); d(d_engram_kv_l14_); d(d_seed_stage_);
+    d(d_early_act_fp8_); d(d_early_act_sc_); d(d_engram_kv_l14_); d(d_engram_kv_l1_); d(d_seed_stage_);
     d(d_router_r2_tx_); d(d_router_r2_rx_); d(d_qtail_stage_);
     tp3_qtail_ = {};
     h(h_early_tx_); h(h_early_rx_); h(h_early_stop_);
@@ -406,7 +408,11 @@ bool Ds41Tp4Runtime::start_seam_prefetch(std::string* err_out) {
     ew::PfSpan s[3];
     if (lw.wq_a.valid() && lw.wq_a.rows == kQLoraRank) s[0] = shard_span(lw.wq_a, ds41::tp::q_lora_range(R, W));
     if (lw.wkv.valid() && lw.wkv.rows == kHeadDim) s[1] = shard_span(lw.wkv, ds41::tp::kv_latent_range(R, W));
-    if (lw.wq_b.valid() && off_b + rows_b <= lw.wq_b.rows)
+    const void* packed = nullptr;
+    size_t packed_bytes = 0u;
+    if (z2b_bridge_ && z2b_bridge_->wq_b_prefetch_span(0, 1, rows_b, kQLoraRank, off_b, packed, packed_bytes))
+        s[2] = ew::pf_span(packed, 0, static_cast<int>(packed_bytes / 128u), 128, SIZE_MAX);
+    else if (lw.wq_b.valid() && !lw.wq_b.packed_only && off_b + rows_b <= lw.wq_b.rows)
         s[2] = ew::pf_span(lw.wq_b.weight, off_b, rows_b, lw.wq_b.cols, SIZE_MAX);
     return start_early_prefetch(s, err_out);
 }
@@ -472,6 +478,29 @@ bool Ds41Tp4Runtime::run_engram_l14_early(int M, std::string* err_out) {
     return check_cuda(cudaGetLastError(), "run_engram_l14_early", err_out) &&
            check_cuda(cudaEventRecord(ev_early_join_, s_early_), "early L14 join", err_out) &&
            check_cuda(cudaStreamWaitEvent(stream_, ev_early_join_, 0), "early L14 join wait", err_out);
+}
+
+// The same for layer 1 on one rank, beside layer 0. `d_engram_rows_` was filled on `s_early_` too. Its output has memory of
+// its own: `d_engram_kv_` shares its bytes with Q of the attention and with the experts, which layer 0 still uses.
+bool Ds41Tp4Runtime::run_engram_l1_early(int M, std::string* err_out) {
+    launch_linear_fp8(d_engram_rows_, d_early_act_fp8_, d_early_act_sc_, weights_->layer(ds41::kEngramLayers[0]).engram.wkv,
+                      d_engram_kv_l1_, true, M, kEngramKvOutDim, kEngramFlatDim, 0, 0, s_early_, force_prefill_class_active_);
+    return check_cuda(cudaGetLastError(), "run_engram_l1_early", err_out) &&
+           check_cuda(cudaEventRecord(ev_early_out_, s_early_), "early L1 join", err_out) &&
+           check_cuda(cudaStreamWaitEvent(stream_, ev_early_out_, 0), "early L1 join wait", err_out);
+}
+
+// Holds back the forward, which has nothing else to queue, until the proxy has opened a layer behind request `after_seq` that
+// `starts` accepts. The proxy never waits for this thread. After 200 ms the work starts anyway: so it must be right at any
+// time, beside everything the layers in between use.
+template <class F>
+void Ds41Tp4Runtime::wait_for_opened_layer(uint32_t after_seq, F starts) const noexcept {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+    while (!tp2_proxy_.is_faulted() && std::chrono::steady_clock::now() < until) {
+        const auto o = tp2_proxy_.opened_layer();
+        if (static_cast<int32_t>(o.seq - after_seq) > 0 && starts(o.layer, o.missing)) return;
+        for (int i = 0; i < 32; ++i) ds41::tp2::cpu_relax();
+    }
 }
 
 // Window KV of every verify row into `d_seed_stage_`. Reads `d_batch_taps_` and the positions the

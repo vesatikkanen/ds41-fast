@@ -5,6 +5,7 @@
 #include "ds41_dspark_svd_head.cuh"
 #include "ds41_decode_m192_fast.hpp"
 #include "ds41_decode_m32_fast.hpp"
+#include "ds41_grammar_mask.hpp"
 #include "ds41_lmhead_g16_rt.hpp"
 #include "ds41_pdl_fused_epilogue.cuh"
 #include "ds41_predraft_compact.hpp"
@@ -39,7 +40,7 @@ static ds41::StartupAgreement make_valid_base(bool with_glp = true) {
                           ds41::STARTUP_FLAG_PREFILL_REPL |
                           ds41::STARTUP_FLAG_SHARDED_EMBED |
                           (with_glp ? ds41::STARTUP_FLAG_GLP_ENABLED : 0u);
-    a.reserved          = 0ULL;
+    a.settings          = 0u;
     a.pack_digest_u64   = 0x1122334455667788ULL;
     a.glp_digest_u64    = with_glp ? 0xAABBCCDDEEFF0011ULL : 0ULL;
     a.binary_digest_u64 = 0xCAFEBABE12345678ULL;
@@ -175,8 +176,22 @@ int main() {
     }
     {
         auto c = make_cluster(true);
-        c[2].reserved = 1ULL;
-        assert_fails_with(c, "rank 2", "reserved");
+        c[2].settings = ds41::STARTUP_SETTING_ATTN_DECODER_WHOLE;
+        assert_fails_with(c, "rank 2 and rank 0 have different values of DS41_SHARD_ATTN_DECODER: set it");
+        c[2].settings = ds41::STARTUP_SETTING_DEC_CQSP64_OFF;
+        assert_fails_with(c, "rank 2 and rank 0 have different values of DS41_DEC_CQSP64: set it");
+        c[0].settings = ds41::STARTUP_SETTING_DEC_CQSP64_TP2; // the name comes once
+        assert_fails_with(c, "rank 2 and rank 0 have different values of DS41_DEC_CQSP64: set it");
+        c[0].settings |= ds41::STARTUP_SETTING_ATTN_DECODER_WHOLE;
+        assert_fails_with(c, "different values of DS41_SHARD_ATTN_DECODER, DS41_DEC_CQSP64: set it");
+        c[0].settings |= ds41::STARTUP_SETTING_DENSE_RAW;
+        assert_fails_with(c, "different values of DS41_SHARD_ATTN_DECODER, DS41_DEC_CQSP64, DS41_DENSE_ONE_COPY: set it");
+        c = make_cluster(true); // DS41_BATCH_INVARIANT_EXACT=0 and DS41_TC_DECODE_GEMV=0 on rank 0 only
+        c[0].settings = ds41::grammar::startup_settings(true);
+        c[1].settings = ds41::grammar::startup_settings(false);
+        assert_fails_with(c, "rank 1 and rank 0 have different values of DS41_BATCH_INVARIANT_EXACT or DS41_TC_DECODE_GEMV: set it");
+        for (auto& r : c) r.settings = ds41::kStartupSettingsValidMask; // the same on all ranks
+        CHECK(ds41::verify_cluster_agreement(c.data(), 4, nullptr));
     }
 
     // 5. Every single feature flag bit mismatch fails closed and names the exact flag
@@ -247,8 +262,8 @@ int main() {
     }
     {
         auto c = make_cluster(true);
-        for (auto& r : c) r.reserved = 0xDEADBEEFULL;
-        assert_fails_with(c, "non-zero reserved");
+        for (auto& r : c) r.settings = 0xDEADBEEFu;
+        assert_fails_with(c, "unknown settings bits");
     }
     {
         auto c = make_cluster(true);
@@ -275,7 +290,7 @@ int main() {
         ++g_tests_run;
     }
 
-    // 8. Pass 9D runtime config digest catches DS41_SHARD_* and exact DS41_SPEC_GCOUPLE mismatches
+    // 8. runtime config digest catches DS41_SHARD_* and exact DS41_SPEC_GCOUPLE mismatches
     {
         const uint64_t d_base = ds41::startup_runtime_config_digest_u64(true, true, true, 32, 1.0);
         CHECK(d_base == ds41::startup_runtime_config_digest_u64(true, true, true, 32, 1.0));
@@ -295,7 +310,7 @@ int main() {
     }
 
     // 9. Pass 13/14D/15: bv_gpu_merge, w2_l2_budget_mib, engram_prio_l1, draft_dyn, draft_max_k,
-    //    batch_invariant_exact, sp_wo_a2a, sp_min_m, decode_rsag_min_bytes, Pass 15 flags, and proto_rev fail closed!
+    //    batch_invariant_exact, sp_wo_a2a, sp_min_m, decode_rsag_min_bytes, flags, and proto_rev fail closed!
     {
         static_assert(ds41::kStartupProtocolRev >= 21ULL, "the RSAG threshold per site needs protocol revision 21");
         const uint64_t d_ref = ds41::startup_runtime_config_digest_u64(
@@ -341,7 +356,7 @@ int main() {
             assert_fails_with(c, "rank 2", "binary_digest_u64");
         }
 
-        // P0-3: Mixed Pass 14D (proto_rev=14) vs Pass 15 (proto_rev=15) binary fails closed
+        // P0-3: Mixed (proto_rev=14) vs (proto_rev=15) binary fails closed
         const uint64_t d_rev14 = ds41::startup_runtime_config_digest_u64(
             true, true, true, 96, 1.0, true, true, true, 4096,
             true, 0, true, true, 7, 1, /*proto_rev=*/14ULL, true, 640, 65536ULL);
@@ -352,8 +367,19 @@ int main() {
             c[3].binary_digest_u64 = d_rev14;
             assert_fails_with(c, "rank 3", "binary_digest_u64");
         }
+        // v0.19.0 (22) takes back 8 drafts, this build 15.
+        const uint64_t d_rev22 = ds41::startup_runtime_config_digest_u64(
+            true, true, true, 96, 1.0, true, true, true, 4096,
+            true, 0, true, true, 7, 1, /*proto_rev=*/22ULL, true, 640, 65536ULL);
+        CHECK(d_ref != d_rev22);
+        {
+            auto c = make_cluster(true);
+            for (auto& r : c) r.binary_digest_u64 = d_ref;
+            c[1].binary_digest_u64 = d_rev22;
+            assert_fails_with(c, "rank 1", "binary_digest_u64");
+        }
 
-        // Pass 15 Grand Wire collective/spec flags fail closed on any rank mismatch
+        // Grand Wire collective/spec flags fail closed on any rank mismatch
         const uint64_t d_pdl_off = ds41::startup_runtime_config_digest_u64(
             true, true, true, 96, 1.0, true, true, true, 4096,
             true, 0, true, true, 7, 1, ds41::kStartupProtocolRev, true, 640, 65536ULL,
@@ -485,7 +511,7 @@ int main() {
         ++g_tests_run;
     }
 
-    // Pass 15S: DS41SVD2 header validation, fast-head digest, DsparkFullGraphKey & startup agreement flags
+    // DS41SVD2 header validation, fast-head digest, DsparkFullGraphKey & startup agreement flags
     {
         namespace svd = ds41::runtime::dspark_svd;
         svd::Svd256FileHeader hdr{};
@@ -816,6 +842,27 @@ int main() {
         check_mutation_rejects([](auto& s) { s.min_m = 4096; }, 2);
         check_mutation_rejects([](auto& s) { s.min_k = 2048; }, 3);
         ++g_tests_run;
+    }
+
+    // A rank with the files of an older protocol revision is refused with two, three and four Sparks, whichever rank it is.
+    {
+        const auto digest = [](uint64_t rev) {
+            return ds41::startup_runtime_config_digest_u64(
+                true, true, true, 96, 1.0, true, true, true, 4096, true, 0, true, true, 7, 1, rev, true, 640, 65536ULL);
+        };
+        for (uint32_t world = 2u; world <= 4u; ++world) {
+            for (uint32_t old_rank = 0u; old_rank <= world; ++old_rank) { // == world: none is old
+                auto c = make_cluster(true);
+                for (uint32_t r = 0u; r < world; ++r) {
+                    c[r].world_size = world;
+                    c[r].binary_digest_u64 = digest(ds41::kStartupProtocolRev - (r == old_rank ? 1ULL : 0ULL));
+                }
+                std::string err;
+                CHECK(ds41::verify_cluster_agreement(c.data(), static_cast<int>(world), &err) == (old_rank == world));
+                CHECK(old_rank == world || err.find("binary_digest_u64") != std::string::npos);
+                ++g_tests_run;
+            }
+        }
     }
 
     std::printf("PASS: test_startup_agree_host (%d test cases, sizeof(StartupAgreement)=%zu)\n",

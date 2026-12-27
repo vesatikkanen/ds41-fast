@@ -1,13 +1,13 @@
 #pragma once
 // ============================================================================
-// include/ds41_ot_fork_exact.hpp — Pass 15N / Pass 19D Exact Lossless (TVD = 0)
+// include/ds41_ot_fork_exact.hpp — Exact Lossless (TVD = 0)
 //   Sparse-Support Sequential OT-ForkVerify (Top-16/32, ZERO Round-3 RoCE, F = 1/2)
 //   + Legacy Internal Stage-2 Maximal Coupling + Exact-Convex-SAM Optimal Alpha
 //
 // Namespace: ds41::ot_fork
 //
 // Mathematical Guarantees (100% Strictly Lossless, TVD = 0.0000000000000000):
-//   1. Pass 19D Sparse-Support Sequential OT-ForkVerify (`|L| <= 32`, `F in {1, 2}`):
+//   1. Sparse-Support Sequential OT-ForkVerify (`|L| <= 32`, `F in {1, 2}`):
 //      - Primary `BlockVerify` (or `TokenVerify`) runs unchanged on rows 0..K,
 //        yielding stopping depth tau and exact Stage-1 residual
 //          r_1(v) = [w_{j*} p_{j*}(v) - q_{j*}(v)]_+,   Z_1 = S_1 = sum_v r_1(v),
@@ -28,10 +28,10 @@
 //          plus the exact final residual draw in O(|L|) with ZERO Round-3 hops!
 //      - Exact marginal proof (recursive for any F >= 1):
 //          min(R_k, g_k) + (R_k - g_k)_+ == R_k   identically for every token v!
-//   2. Note on retired Pass 15N `K2-OT`:
+//   2. Note on retired `K2-OT`:
 //      - Wave 5A proved `K2-OT` is NOT globally optimal (`p=(0.4,0.4,0.2), q=(0.6,0.2,0.2)`
 //        achieves 0.984155 vs 1.000000 feasible LP transport) and required O(V log V)
-//        `std::sort`. Retired in Pass 19D in favor of exact O(|L|) Sparse-Support
+//        `std::sort`. Retired in favor of exact O(|L|) Sparse-Support
 //        Sequential OT-ForkVerify above.
 //   3. Exact-Convex-SAM Optimal Mixture Weight:
 //      - Closed-form concave maximizer alpha* = (p_sam_hat - q_D(s))_+ / (1 - q_D(s))
@@ -69,7 +69,7 @@ static constexpr uint32_t kDomainOtSibU          = 0x4F545532u; // "OTU2" Stage-
 static constexpr uint32_t kDomainOtSibR          = 0x4F545232u; // "OTR2" Stage-2 residual Gumbel
 static constexpr uint32_t kDomainOtSibB          = 0x4F544232u; // "OTB2" Stage-2 sibling bonus Gumbel
 static constexpr uint32_t kDomainOtSibDraft      = 0x4F544432u; // "OTD2" Sharpened sibling draft q_2^(gamma)
-// Pass 19D: Disjoint Philox4x32-10 Domains for Sparse-Support Sequential OT-ForkVerify
+// Disjoint Philox4x32-10 Domains for Sparse-Support Sequential OT-ForkVerify
 static constexpr uint32_t kDomainSparseSib1Draft = 0x534F4431u; // "SOD1" Sparse-L sibling 1 draft x_1 ~ g_1
 static constexpr uint32_t kDomainSparseSib2Draft = 0x534F4432u; // "SOD2" Sparse-L sibling 2 draft x_2 ~ g_2
 static constexpr uint32_t kDomainSparseSib1U     = 0x534F5531u; // "SOU1" Sparse-L sibling 1 accept uniform
@@ -735,10 +735,10 @@ inline DistributedOtForkResult verify_ot_fork_distributed_cpu(
 }
 
 // ============================================================================
-// Pass 19D: Sparse-Support Sequential `OT-ForkVerify` (`|L| <= 32`, `F = 1/2`,
+// Sparse-Support Sequential `OT-ForkVerify` (`|L| <= 32`, `F = 1/2`,
 //           ZERO Round-3 RoCE Hops, Exact `TVD = 0.0`, O(|L|) Resolution!)
 //
-// Replaces retired Pass 15N `K2-OT` (which Wave 5A proved non-optimal on
+// Replaces retired `K2-OT` (which Wave 5A proved non-optimal on
 // `p=(0.4,0.4,0.2), q=(0.6,0.2,0.2)` [0.984155 vs 1.000 LP] and O(V log V)).
 // ============================================================================
 

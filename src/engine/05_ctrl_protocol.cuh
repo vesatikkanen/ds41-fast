@@ -34,19 +34,19 @@ enum StepCmdOp : uint32_t {
     CMD_EVICT_PARKED       = 9,
     CMD_SAMPLE_FROM_HIDDEN = 10,
     CMD_BLOCK_VERIFY       = 11,
-    CMD_PREPARE_FORK       = 12, // Pass 15G: Lockstep 1-row COW fork slot prepare (B == 1, M = K + 2)
-    CMD_FINISH_FORK        = 13, // Pass 15G: Lockstep 1-row fork commit/rollback & COW page release
-    CMD_CTRL_TCP_SYNC      = 14, // Pass 16J: Strict FIFO ordering / credit-window drain barrier between RDMA & TCP ctrl
-    CMD_EVAL_DSPARK_PROBS  = 15, // Pass 19A: Exact distributed FP64 r_j(mix_tok) query for causal optimal_alpha
-    CMD_TRACE_GATHER_TOP32 = 16, // Pass 23A: Opt-in global 4-rank Top-32 + exact LSE gather for DS41TRC2 (OFF by default)
-    CMD_DSPARK_FORK_CONT   = 17, // Pass 28A: Zero-extra-layer Markov-head Y-Tree fork continuation (B == 1, L_cont in 1..2)
+    CMD_PREPARE_FORK       = 12, // Lockstep 1-row COW fork slot prepare (B == 1, M = K + 2)
+    CMD_FINISH_FORK        = 13, // Lockstep 1-row fork commit/rollback & COW page release
+    CMD_CTRL_TCP_SYNC      = 14, // Strict FIFO ordering / credit-window drain barrier between RDMA & TCP ctrl
+    CMD_EVAL_DSPARK_PROBS  = 15, // Exact distributed FP64 r_j(mix_tok) query for causal optimal_alpha
+    CMD_TRACE_GATHER_TOP32 = 16, // Opt-in global 4-rank Top-32 + exact LSE gather for DS41TRC2 (OFF by default)
+    CMD_DSPARK_FORK_CONT   = 17, // Zero-extra-layer Markov-head Y-Tree fork continuation (B == 1, L_cont in 1..2)
     CMD_VISION_CHUNK       = 18, // v0.7 Native Vision: rank-0 -> workers VL chunk BF16 embeddings over TCP ctrl
     CMD_NVME_KV            = 19, // DS41_NVME_KV: spill a parked slot to / restore it from the local NVMe file
     CMD_PREFILL_RESUME     = 20, // DS41_PREFILL_SLICE: count = chunk generation, flags = remaining cut mask
     CMD_KV_VMM_SYNC              = 21, // DS41_KV_VMM: lockstep slab map (with cross-rank vote) or cold-slab unmap
     CMD_SAMPLE_FROM_HIDDEN_BATCH = 22, // A8 (DS41_SYNC_BATCH_PREFIX_SAMPLE=1): batched exact-prefix hit sampling
     CMD_PROMPT_LOGPROBS          = 23, // Exact chunked distributed FP64 prompt logprobs from last forward hidden states
-    CMD_GRAMMAR_MASK             = 24, // Constrained JSON-schema per-row vocab bitmasks staged for next forward/sample
+    CMD_GRAMMAR_MASK             = 24, // count = rows whose token a JSON schema refused, flags = words per mask: draw them again. flags = 0: bring their logits to rank 0
     CMD_VISION_ENCODE            = 25, // DS41_VISION_TP: lockstep 4-rank TP4 ViT + 3x3 aligner image encoding
     CMD_VISION_ENCODE_DP         = 26, // DS41_VISION_DP: each rank encodes whole images of one request (2 to 4 ranks)
 };
@@ -54,7 +54,6 @@ enum StepCmdOp : uint32_t {
 constexpr uint32_t kKvVmmOpGrow          = 1u;
 constexpr uint32_t kKvVmmOpShrink        = 2u;
 constexpr uint32_t kKvVmmOpProbe         = 3u;
-constexpr uint32_t kKvVmmOpProbeRing     = 4u; // the probe while a request runs: RDMA control + ring votes, no TCP
 // Distinct named CMD_EVICT_PARKED flags (single source of truth in ds41::ctrl):
 constexpr uint32_t kEvictFlagVmmAck       = ds41::ctrl::kEvictFlagVmmAck;
 constexpr uint32_t kEvictFlagVerifiedVote = ds41::ctrl::kEvictFlagVerifiedVote;
@@ -98,20 +97,20 @@ static_assert(sizeof(WireNvmeKvCmd) == 96u && std::is_trivially_copyable<WireNvm
 using WireNvmeKvLive = ds41::nvme_kv::Store::Live;
 static_assert(sizeof(WireNvmeKvLive) == 16u && std::is_trivially_copyable<WireNvmeKvLive>::value);
 
-// Pass 12J: Lockstep CmdForward flag for batched multi-request prefill DSpark SWA-128 seeding.
+// Lockstep CmdForward flag for batched multi-request prefill DSpark SWA-128 seeding.
 constexpr uint32_t kFwdFlagSeedPrefillDsparkWin = 32u;
-// Pass 15L: Lockstep CmdForward flag for batched prefill tail-row-only LM head gather.
+// Lockstep CmdForward flag for batched prefill tail-row-only LM head gather.
 constexpr uint32_t kFwdFlagLmHeadSliceTails     = 64u;
-// Pass 15M: Lockstep CmdForward flag fusing snapshot_spec metadata into CmdForward
+// Lockstep CmdForward flag fusing snapshot_spec metadata into CmdForward
 // (eliminates 1 serial control broadcast + starts Ranks 1..3 Engram L1 prefetch before snapshot!).
 constexpr uint32_t kFwdFlagInlineSnapshotSpec = 128u;
-// Pass 15P: Lockstep CmdForward flag disabling PB-Cert-BV Stage 1 on SAM/Fork/Token steps.
+// Lockstep CmdForward flag disabling PB-Cert-BV Stage 1 on SAM/Fork/Token steps.
 constexpr uint32_t kFwdFlagDisablePbCert        = 256u;
-// Pass 16J: Lockstep CmdForward flag fusing WireForkCmd prepare_fork inline into CmdForward!
+// Lockstep CmdForward flag fusing WireForkCmd prepare_fork inline into CmdForward!
 constexpr uint32_t kFwdFlagInlinePrepareFork  = 512u;
-// Pass 18B: Lockstep CmdForward flag piggybacking next-chunk Engram lookahead tokens (32K-128K)!
+// Lockstep CmdForward flag piggybacking next-chunk Engram lookahead tokens (32K-128K)!
 constexpr uint32_t kFwdFlagInlineEngramLookahead = 1024u;
-// Pass 27D: Lockstep flags piggybacking deferred prior-step truncate_slots (+ optional finish_fork)
+// Lockstep flags piggybacking deferred prior-step truncate_slots (+ optional finish_fork)
 // onto the next step's CmdForward or CmdDraftDspark!
 constexpr uint32_t kFwdFlagInlineTruncate        = 2048u;
 // v0.7 Native Vision: bit 20 (bits 12..19 are ds41::c1_pipe::kCommandMask) marks a vision-bearing

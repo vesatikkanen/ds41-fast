@@ -109,7 +109,7 @@ inline bool env_cert_p17c_enabled() {
     return env_flag_default_on("DS41_CERT_P17C");
 }
 inline bool env_cert_split_nibble() {
-    // Pass 17C Stage 17C-2 (2-Plane Split-Nibble hi4/lo4, 0 B extra RAM; Kill/Auto Gate controlled!)
+    // Stage 17C-2 (2-Plane Split-Nibble hi4/lo4, 0 B extra RAM; Kill/Auto Gate controlled!)
     const char* v = std::getenv("DS41_CERT_SPLIT_NIBBLE");
     if (!v || !*v) return false;
     return std::atoi(v) != 0;
@@ -122,7 +122,7 @@ inline bool env_cert_split_nibble_lo4_refine() {
     return std::atoi(v) != 0;
 }
 inline bool env_cert_hi4_low_m() {
-    // Pass 27C: Decoupled low-M hi4 plane (`82.7 MB/rank`) keeping flat INT8 intact for Pass 25A M32!
+    // Decoupled low-M hi4 plane (`82.7 MB/rank`) keeping flat INT8 intact for M32!
     const char* v = std::getenv("DS41_CERT_HI4_LOW_M");
     if (!v || !*v) return false;
     return std::atoi(v) != 0;
@@ -161,11 +161,11 @@ inline bool env_gate_sep() noexcept {
 }
 static __global__ void rt_gate_sep_nop_kernel() {}
 inline bool env_attn_fuse_ring_commit() {
-    // Pass 27C: Fuse SWA ring commit into `lctx_csa2_flash_split_merge_kernel` (`hd == 0`, 0-ULP exact!)
+    // Fuse SWA ring commit into `lctx_csa2_flash_split_merge_kernel` (`hd == 0`, 0-ULP exact!)
     return env_flag_default_on("DS41_ATTN_FUSE_RING_COMMIT");
 }
 inline bool env_attn_serial3_m16() {
-    // Pass 27C: Opt-in Single-CTA Serial 3-Split + Exact Merge for `M >= 16` (`num_splits == 3`, 0-ULP `BINV=1` exact!).
+    // Opt-in Single-CTA Serial 3-Split + Exact Merge for `M >= 16` (`num_splits == 3`, 0-ULP `BINV=1` exact!).
     // Default OFF (0): GB10 silicon A/B proved 3-CTA split+merge is 0.69-2.10 ms/32L faster (`split_o` is 3.1-9.4 MB < 24 MB L2,
     // and 3-CTA keeps 2 CTAs/SM + 3x K-dimension MLP vs 1 CTA/SM in serial3).
     const char* v = std::getenv("DS41_ATTN_SERIAL3_M16");
@@ -173,12 +173,12 @@ inline bool env_attn_serial3_m16() {
     return std::atoi(v) != 0;
 }
 inline bool env_dspark_mtp2_demand_prune() {
-    // Pass 27C: Exact Level-2 final-layer (`mtp.2`) demand pruning (keeps full `blk` K/V, prunes Q/wo/MoE/head!)
+    // Exact Level-2 final-layer (`mtp.2`) demand pruning (keeps full `blk` K/V, prunes Q/wo/MoE/head!)
     return env_flag_default_on("DS41_DSPARK_MTP2_DEMAND_PRUNE");
 }
 inline bool env_ring_wait_l2pf_skip_when_mhc_deferred() {
-    // Pass 27C: Opt-in knob to skip arming `ring_wait_l2pf` when Pass 17B deferred mHC already fills AR window.
-    // Note: `ds41_engine.cu` already runs Pass 17B `ar_overlap_fn` strictly before `ds41_ring_wait_*` on all paths.
+    // Opt-in knob to skip arming `ring_wait_l2pf` when deferred mHC already fills AR window.
+    // Note: `ds41_engine.cu` already runs `ar_overlap_fn` strictly before `ds41_ring_wait_*` on all paths.
     const char* v = std::getenv("DS41_RING_WAIT_L2PF_SKIP_WHEN_MHC_DEFERRED");
     if (!v || !*v) return false;
     return std::atoi(v) != 0;
@@ -222,18 +222,18 @@ inline bool env_pp_fuse_p43b() noexcept {
     return enabled;
 }
 inline bool env_prefill_w2_l2pin() noexcept {
-    // Pass 15Q GB10 silicon receipt: isolated W2 saves -3.1 ms/20L at M=16384, but cross-layer
+    // GB10 silicon receipt: isolated W2 saves -3.1 ms/20L at M=16384, but cross-layer
     // cudaLimitPersistingL2CacheSize=16 MiB starves Attention/mHC of 2/3 L2 (+201 ms/20L Wall4L)
     // and per-layer toggling costs +88 ms/20L. Wired & 0-ULP verified; default OFF (opt-in =1).
     return env_flag_with_alias("DS41_PREFILL_W2_L2PIN", nullptr, false);
 }
 inline bool env_prefill_w1w3_m96() noexcept {
-    // Pass 15Q GB10 silicon receipt: M_TILE=96 splits 97..128-row experts (+33% cold DRAM reads
+    // GB10 silicon receipt: M_TILE=96 splits 97..128-row experts (+33% cold DRAM reads
     // across 384 experts -> +2.0..+47.4 ms/20L). Wired & 0-ULP verified; default OFF (opt-in =1).
     return env_flag_with_alias("DS41_PREFILL_W1W3_M96", nullptr, false);
 }
 inline bool env_prefill_w1w3_p16a() noexcept {
-    // Pass 16M real-weight GB10 silicon receipt (`rank0.ds41` L0..L16, real hybrid compressed scales
+    // real-weight GB10 silicon receipt (`rank0.ds41` L0..L16, real hybrid compressed scales
     // + real Zipf routing @ M=16384): `a4_opt` = 11.936 ms/L (97.2 TF) beats `p16a` = 13.737 ms/L
     // (84.4 TF) by -1.801 ms/L (-36.0 ms/20L)! Keep `p16a` 0-ULP verified & opt-in via =1.
     return env_flag_with_alias("DS41_PREFILL_W1W3_P16A", nullptr, false);
@@ -244,12 +244,12 @@ inline bool env_prefill_w1w3_p16a() noexcept {
     return env_flag_with_alias("DS41_PREFILL_HYBRID_16K_W1W3", nullptr, true);
 }
 inline bool env_prefill_discard_l2() noexcept {
-    // Pass 15Q GB10 silicon receipt: p13e W2 already runs INPLACE_DST=true with L2::evict_first
+    // GB10 silicon receipt: p13e W2 already runs INPLACE_DST=true with L2::evict_first
     // on slot 5, so end-to-end 4L Wall costs +1.5..+2.3 ms/20L. Wired & 0-ULP verified; default OFF (opt-in =1).
     return env_flag_with_alias("DS41_PREFILL_DISCARD_L2", "DS41_PF_DISCARD_L2", false);
 }
 inline int env_strided_enc_indexer_mode() noexcept {
-    // Pass 16E: Zero-Copy Fused Direct-MR 1-Hop A2A Strided Causal Encoder Indexer.
+    // Zero-Copy Fused Direct-MR 1-Hop A2A Strided Causal Encoder Indexer.
     //   - 0: force OFF, 1: force ON (>=4K c_len), unset (-1): auto ON only when zero-copy
     //     Direct-MR Ring A2A is active AND silicon-verified net-win regime holds!
     return ds41::csa2_prune::parse_env_tristate("DS41_STRIDED_ENC_INDEXER", "DS41_PF_IDX_STRIDE");
@@ -263,7 +263,7 @@ inline int env_strided_enc_indexer_min_clen() noexcept {
     return -1;
 }
 inline bool env_w2_zipf_interleave() noexcept {
-    // Pass 15Q GB10 silicon receipt: front/back Zipf tile interleaving on zero-ticket W1W3 (with
+    // GB10 silicon receipt: front/back Zipf tile interleaving on zero-ticket W1W3 (with
     // canonical ascending-ei rebuild for ticket-ordered W2) wins -5.11 ms/20L @ 4K, -2.90 ms/20L
     // @ 8K, -11.50 ms/20L @ 16K cold-L2 MoE, 0 bit diffs! Default ON.
     // Live 4-Spark A/B proved Zipf W1W3-only re-ordering regresses PF_16K by +66 ms (W1W3->W2 L2 handoff).
@@ -286,14 +286,14 @@ inline bool env_l39_prefill_tail_trim(){ return env_flag_default_on("DS41_L39_PR
 inline int env_sp_min_m() noexcept { return ds41::prefix_resume::sp_min_rows_from_env(/*binv=*/false, kWorldSize); } // any world size
 inline bool env_cert_int8_in_binv() noexcept {
     const char* v = std::getenv("DS41_CERT_INT8_IN_BINV");
-    if (!v || v[0] == '\0') return true; // Pass 15M: default ON for M <= 16 (0-ULP batch-invariant across M=1..16; bypassed whenever keep_full_logits=true!)
+    if (!v || v[0] == '\0') return true; // default ON for M <= 16 (0-ULP batch-invariant across M=1..16; bypassed whenever keep_full_logits=true!)
     return std::atoi(v) != 0;
 }
 inline bool env_pb_cert_bv() noexcept {
     return env_flag_with_alias("DS41_PB_CERT_BV", nullptr, false); // Default OFF (opt-in =1; GB10 TP4 uses Shared-Gumbel gsample_top8/bayes16)
 }
 
-// Pass 15P: Strided DSpark-batched HFD key projection (100% CUDA-Graph capturable).
+// Strided DSpark-batched HFD key projection (100% CUDA-Graph capturable).
 // Reads `d_prev_toks[bi]`, optional `mk_embed`, and strided `d_head_in[(bi * K + j) * H]`
 // -> writes contiguous `d_keys_step[bi, :]` AND scatters into `d_keys_all[(b0 + bi) * K + j, :]`!
 template <int R>
@@ -334,7 +334,7 @@ __global__ void rt_hfd_compute_keys_strided_kernel(
     }
 }
 
-// Pass 15P: Zero-sync GPU bridge from certified `PB-Cert-BV` R1/Result -> `DeviceBlockVerifyR1Slot` / `Result`
+// Zero-sync GPU bridge from certified `PB-Cert-BV` R1/Result -> `DeviceBlockVerifyR1Slot` / `Result`
 // so `launch_hfd_update_from_block_verify_device` works identically whether PB-Cert-BV or full BF16 ran!
 __global__ void rt_pbc_to_hfd_bv_bridge_kernel(
     const ds41::pb_cert::DevicePbCertR1Slot* __restrict__ pbc_r1,
@@ -356,7 +356,7 @@ __global__ void rt_pbc_to_hfd_bv_bridge_kernel(
         : ((src_r1.k_slot > ds41::bverify::kBvMaxK) ? ds41::bverify::kBvMaxK : src_r1.k_slot);
 
     if (lane == 0) {
-        // Pass 19A (Fix 2c): Both certified AND bonus_only_uncert (1=primary bonus, 2=fork bonus)
+        // (Fix 2c): Both certified AND bonus_only_uncert (1=primary bonus, 2=fork bonus)
         // have 100% certified primary draft rows 0..k_b-1 -> NEVER skip HFD update on bonus-only fallback!
         const bool primary_cert = (src_res.certified != 0) || (src_res.bonus_only_uncert != 0);
         dst_r1.k_slot = k_b;
@@ -389,7 +389,7 @@ __global__ void rt_pbc_to_hfd_bv_bridge_kernel(
     }
 }
 
-// Pass 25B: Tiny GPU helpers for causal per-depth SAM/TAGE soft-prior logit boost
+// Tiny GPU helpers for causal per-depth SAM/TAGE soft-prior logit boost
 // and per-slot OCO inv_tau proposal scale composition (0 extra RoCE hops, Graph-safe!).
 __global__ void rt_p25b_sam_soft_prior_init_ctx_kernel(
     const ds41::p25b::DeviceSamSoftPriorTable* __restrict__ tbls,
@@ -473,12 +473,12 @@ __global__ void rt_p25b_combine_scales_kernel(
 inline int env_batch_invariant_exact() {
     if (g_tl_batch_invariant_exact_active) return g_tl_batch_invariant_exact_val;
     const char* v = std::getenv("DS41_BATCH_INVARIANT_EXACT");
-    if (!v || !*v) return 1; // Pass 12H: default ON (0-ULP batch-invariant M=1..1024!)
+    if (!v || !*v) return 1; // default ON (0-ULP batch-invariant M=1..1024!)
     return std::atoi(v);
 }
 inline int env_w2_l2_budget_mib() {
     const char* v = std::getenv("DS41_W2_L2_BUDGET_MIB");
-    if (!v || !*v) return 0; // Pass 13A: 4-band default (live 4-Spark A/B: +12.7% on PF_16K vs 10-band; set =16 to opt in)
+    if (!v || !*v) return 0; // 4-band default (live 4-Spark A/B: +12.7% on PF_16K vs 10-band; set =16 to opt in)
     int mb = std::atoi(v);
     if (mb < 0) mb = 0;
     return mb;

@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_smdp_rls_control.hpp — Pass 15N SMDP-RLS-Control:
+// include/ds41_smdp_rls_control.hpp — SMDP-RLS-Control:
 //   Exact Infinite-Horizon Renewal Bellman Policy
 //   + 4-State Coupon-Collector RLS Step-Time Filter (M = 1..64)
 //   + Global O(BK log(BK)) Polymatroid + Pontryagin/HJB Makespan Allocator (C1..C16)

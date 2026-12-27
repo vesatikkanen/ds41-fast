@@ -3,9 +3,10 @@
 //   make test-decode-evict-first-gpu
 //   build/test_decode_evict_first_gpu [--no-timing]
 //
-// 1. Bytes. Every launcher the flag touches (wo_b, the BF16 router, shared W2) with mask 0 against 1, 2
-//    and 3, on both sides of the row limits, with the weight shards of four ranks and of three (wo_b is
-//    then half as wide again, shared W2 a third). Outputs are poisoned first. All bytes must match.
+// 1. Bytes. Every launcher the flag touches (wo_b, the BF16 router, shared W2) with mask 0 against 1, 2,
+//    3, 4 and 7, on both sides of the row limits, with the weight shards of four ranks, of three (wo_b is
+//    then half as wide again, shared W2 a third), and all columns of one rank. Outputs are poisoned
+//    first. All bytes must match.
 // 2. Time. 40 layers with cold weights as one CUDA graph per mask. Each layer reads a hot set twice,
 //    before the weights and between wo_b and the MoE part. It stands for KV and activations: the same
 //    lines every time, 0, 4 or 8 MiB. Masks alternate, a delta is the median of the differences
@@ -42,7 +43,7 @@ using Bytes = std::vector<uint8_t>;
 
 constexpr int H = kHiddenSize, L = kNumLayers, E = kNumRoutedExperts, Inter = kMoeInterPerRank * 4;
 constexpr int Mmax = 128, Samples = 41, Warmup = 3;
-constexpr int ParityMs[] = {1, 8, 16, 32, 33, 48, 49, 50, 56, 63, 64, 65, 96, 128};
+constexpr int ParityMs[] = {1, 2, 6, 8, 9, 16, 17, 32, 33, 48, 49, 50, 56, 63, 64, 65, 96, 128};
 constexpr int BenchMs[] = {48, 49, 56, 64, 128};
 constexpr int HotMiB[] = {0, 4, 8};
 cudaStream_t S{};
@@ -132,7 +133,7 @@ struct Rig {
     uint32_t* sum = mem.alloc<uint32_t>(size_t(192) * 256);
     uint4* hot = reinterpret_cast<uint4*>(mem.bytes(size_t(16) << 20, 121, 1));
 
-    explicit Rig(int ranks) : WoK(ranks == 3 ? 3072 : 2048), I(Inter / ranks) { GPU(cudaStreamSynchronize(S)); }
+    explicit Rig(int ranks) : WoK(ranks == 3 ? 3072 : 8192 / ranks), I(Inter / ranks) { GPU(cudaStreamSynchronize(S)); }
 
     void launch_wo_b(unsigned mask, int m, int l, int pdl) {
         GPU(df::launch_wo_b_p12(mid, mid_s, wo_b.weight(l), wo_b.scale(l), attn, m, H, WoK, 0, WoK, S, pdl, {}, mask));
@@ -188,7 +189,7 @@ void parity(const char* name, int ranks, int min_m, Run run, Read read, Poison p
             const Bytes ref = bytes(0u, 0x41);
             require(std::any_of(ref.begin(), ref.end(), [](uint8_t v) { return (v & 127) != 0; }), name, m, -1);
             require(bytes(0u, 0x52) == ref, (std::string(name) + ": an output byte was not written").c_str(), m);
-            for (unsigned mask : {1u, 2u, 3u}) {
+            for (unsigned mask : {1u, 2u, 3u, 4u, 7u}) {
                 require(bytes(mask, 0x63) == ref, (std::string(name) + ": bytes differ from mask 0").c_str(), m, int(mask));
                 ++cases;
             }
@@ -258,7 +259,7 @@ int run(int argc, char** argv) {
     if (prop.major != 12 || prop.minor != 1) { std::fprintf(stderr, "Requires sm_121a\n"); return 2; }
     std::printf("%s, %d SMs, L2 %.0f MiB\n", prop.name, prop.multiProcessorCount, prop.l2CacheSize / 1048576.0);
     GPU(cudaStreamCreateWithFlags(&S, cudaStreamNonBlocking));
-    for (int ranks : {4, 3}) {
+    for (int ranks : {4, 3, 1}) {
         Rig g(ranks);
         const auto fill = [](float* p, int cols, int v) { GPU(cudaMemsetAsync(p, v, size_t(Mmax) * cols * sizeof(float), S)); };
         parity("wo_b", ranks, 1, [&](unsigned k, int m, int pdl) { g.launch_wo_b(k, m, 1, pdl); },
@@ -271,6 +272,12 @@ int run(int argc, char** argv) {
 
     std::puts("\nRegisters and stack, plain and hinted");
     using df::DenseLoad;
+    describe("wo_b, 8 rows", df::rt_linear_mxfp8_tc_decode_p12_kernel<false, 1, 2, 16, 2, 0, 512, true, 8, DenseLoad::P12>,
+             df::rt_linear_mxfp8_tc_decode_p12_kernel<false, 1, 2, 16, 2, 0, 512, true, 8, DenseLoad::P12Once>, 64);
+    describe("wo_b, 16 rows", df::rt_linear_mxfp8_tc_decode_p12_kernel<false, 1, 2, 16, 2, 0, 512, true, 16, DenseLoad::P12>,
+             df::rt_linear_mxfp8_tc_decode_p12_kernel<false, 1, 2, 16, 2, 0, 512, true, 16, DenseLoad::P12Once>, 64);
+    describe("wo_b, 32 rows", df::rt_linear_mxfp8_tc_decode_p12_kernel<false, 2, 2, 16, 2, 0, 512, false, 32, DenseLoad::P12>,
+             df::rt_linear_mxfp8_tc_decode_p12_kernel<false, 2, 2, 16, 2, 0, 512, false, 32, DenseLoad::P12Once>, 128);
     describe("wo_b, 64 rows", df::rt_linear_mxfp8_tc_decode_p12_kernel<false, 4, 2, 8, 2, 0, 512, false, 64, DenseLoad::P12>,
              df::rt_linear_mxfp8_tc_decode_p12_kernel<false, 4, 2, 8, 2, 0, 512, false, 64, DenseLoad::P12Once>, 256);
     describe("shared W2, 64 rows", df::rt_linear_mxfp8_tc_decode_p12_kernel<false, 4, 2, 6, 2, 0, 512, false, 64, DenseLoad::P12>,

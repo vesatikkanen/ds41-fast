@@ -17,17 +17,19 @@ static void parser() {
         m = 9u;
         CHECK(ef::parse_into(off, m) && m == 0u);
     }
-    for (unsigned v = 1; v <= 3; ++v) CHECK(ef::parse_into(std::to_string(v).c_str(), m) && m == v);
-    for (const char* bad : {"4", "5", "7", "9", "-1", "+1", " 1", "1 ", "01", "10", "1,2", "0x1", "on", "true", "/", ":"}) {
+    for (unsigned v = 1; v <= 7; ++v) CHECK(ef::parse_into(std::to_string(v).c_str(), m) && m == v);
+    for (const char* bad : {"8", "9", "-1", "+1", " 1", "1 ", "01", "10", "1,2", "0x1", "on", "true", "/", ":"}) {
         m = 9u;
         CHECK(!ef::parse_into(bad, m) && m == 0u);
     }
 }
 
 static void row_limits() {
-    static_assert((ef::kAttention & ef::kMoe) == 0u && ef::kKnown == 3u);
+    static_assert((ef::kAttention ^ ef::kMoe ^ ef::kSmallWoB) == 7u && ef::kKnown == 7u);
     for (unsigned mask = 0; mask <= ef::kKnown; ++mask) for (unsigned bit : {ef::kAttention, ef::kMoe})
         for (int M = -1; M <= 200; ++M) CHECK(ef::applies(mask, bit, M) == ((mask & bit) != 0u && M >= 49 && M <= 64));
+    for (unsigned mask = 0; mask <= ef::kKnown; ++mask) for (int M = -1; M <= 200; ++M)
+        CHECK(ef::applies_wo_b(mask, M) == (((mask & 4u) && M >= 1 && M <= 48) || ((mask & 1u) && M >= 49 && M <= 64)));
     // Up to 48 rows other kernels run. From 65 rows on a second row tile reads the weights again.
     for (int M : {1, 8, 32, 48, 65, 96, 128, 192}) CHECK(!ef::applies(ef::kKnown, ef::kAttention, M) && !ef::applies(ef::kKnown, ef::kMoe, M));
 }

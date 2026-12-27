@@ -77,7 +77,10 @@ public:
             const uint64_t id = plan[0].request_id;
             auto together = s_.prompts < 2 ? std::vector<uint64_t>{}
                 : shared_prefill::pick_prompts(items, id, s_.prompts, s_.chunk, s_.short_rows, s_.fairness, s_.order,
-                                               [&](uint64_t i) { return !at(i)->alone; });
+                                               [&](uint64_t i) {
+                                                   const Prompt& q = *at(i);
+                                                   return !q.alone && next_chunk_is_usual(q.item.remaining_tokens, s_.chunk, q.item.chunks);
+                                               });
             const Prompt& p = *at(id);
             const int left = p.item.remaining_tokens, chunks = (left + s_.chunk - 1) / s_.chunk;
             if (static_cast<int>(together.size()) > std::max(1, std::min(chunks, s_.own))) {

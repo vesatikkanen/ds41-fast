@@ -395,10 +395,14 @@ void test_k8_reachable_at_three_ranks_only() {
                 old.k8, now.k8, now.first_k8);
     assert(now.k8 > 380 && now.first_k8 < 10);
 
-    // Confident drafts get there too. Ordinary ones stay where they were, step for step.
+    // Confident drafts get there too. Ordinary ones never do: the switch alone leaves them where they were, step for step
+    // (two nodes without offload have the table of four), and with the step times of three nodes at most one row less is verified on average, never more.
     assert(run_ladder(0.98, three).k8 > 100);
+    const auto mean = [](const LadderRun& r) { double s = 0.0; for (int k : r.verified) s += k; return s / double(r.verified.size()); };
     for (double conf : {0.50, 0.60, 0.70, 0.80}) {
-        assert(run_ladder(conf, three).verified == run_ladder(conf, four).verified);
+        const LadderRun at_four = run_ladder(conf, four), at_three = run_ladder(conf, three);
+        assert(run_ladder(conf, prices(2)).verified == at_four.verified);
+        assert(at_three.k8 == 0 && mean(at_three) <= mean(at_four) && mean(at_three) >= mean(at_four) - 1.01);
     }
     for (double conf : {0.50, 0.70, 0.80, 0.90, 0.95, 0.98, 0.99}) {
         assert(run_ladder(conf, four).k8 == 0 && run_ladder(conf, three_off).k8 == 0);
@@ -415,8 +419,8 @@ void test_k8_gates_at_three_ranks() {
     assert(ds41::c1::select_verify_k_linear(8, sure, three) == 8);
     assert(ds41::c1::select_verify_k_linear(8, tail, three) == 7); // the eighth token has to be good itself
     assert(!ds41::c1::should_choose_linear_k8(p1, 8, 7.75, 34.87, four));
-    assert(ds41::c1::should_choose_linear_k8(p1, 8, 7.75, 34.87, three));
-    assert(!ds41::c1::should_choose_linear_k8(p1, 7, 7.75, 34.87, three));
+    assert(ds41::c1::should_choose_linear_k8(p1, 8, 7.75, three.step_ms[8], three));
+    assert(!ds41::c1::should_choose_linear_k8(p1, 7, 7.75, three.step_ms[8], three));
 
     C1AdaptiveDepthState st{};
     st.reset(5);
@@ -432,7 +436,7 @@ void test_k8_gates_at_three_ranks() {
     assert(st.select_neural_width(cfg, three, 5, 3) == 3);
     // An expensive measured ninth row keeps K=8 away, also without the 5%.
     TreeCostV2Config dear = three;
-    assert(dear.apply_step_ms_spec("9:41.00"));
+    assert(dear.apply_step_ms_spec("9:55.50"));
     assert(!st.m9_passes_profitability_gate(dear) && ds41::c1::select_verify_k_linear(8, sure, dear) == 7);
 }
 
@@ -457,8 +461,8 @@ void test_k8_unlock_drops_the_margin() {
     for (const bool tested : {false, true}) {
         assert(ds41::c1::select_verify_k_linear(8, conf, shut, 0.0, nullptr, tested) == (tested ? 8 : 7));
         assert(ds41::c1::select_verify_k_linear(8, conf, open, 0.0, nullptr, tested) == 8);
-        assert(ds41::c1::should_choose_linear_k8(p1, 8, e7, 34.87, shut, 0.0, nullptr, tested) == tested);
-        assert(ds41::c1::should_choose_linear_k8(p1, 8, e7, 34.87, open, 0.0, nullptr, tested));
+        assert(ds41::c1::should_choose_linear_k8(p1, 8, e7, shut.step_ms[8], shut, 0.0, nullptr, tested) == tested);
+        assert(ds41::c1::should_choose_linear_k8(p1, 8, e7, open.step_ms[8], open, 0.0, nullptr, tested));
     }
 }
 

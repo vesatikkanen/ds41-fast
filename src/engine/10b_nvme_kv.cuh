@@ -106,7 +106,8 @@ inline bool nvme_kv_identity(ds41_engine_t* engine, nvk::Digest* out, std::strin
     for (char** e = ::environ; e && *e; ++e) {
         const std::string s(*e);
         if (s.rfind("DS41_", 0) == 0 && s.rfind("DS41_NVME_KV", 0) != 0 && s.rfind("DS41_LAUNCH_GEN_ID=", 0) != 0 &&
-            (engine->kv_vmm_enabled || s.rfind("DS41_KV_VMM", 0) != 0)) env.push_back(s);
+            (engine->kv_vmm_enabled || s.rfind("DS41_KV_VMM", 0) != 0) &&
+            (engine->cfg.world_size <= 2u || s.rfind("DS41_DENSE_ONE_COPY=", 0) != 0)) env.push_back(s); // no effect there
     }
     std::sort(env.begin(), env.end());
     for (const auto& s : env) str(s);
@@ -612,7 +613,7 @@ inline bool nvme_kv_expire_locked(ds41_engine_t* engine) {
             abort_cluster_fatal_locked(engine);
             return false;
         }
-        if (!kv_vmm_apply_sync_locked(engine, probe, empty_slabs, nullptr, dl)) {
+        if (!kv_vmm_apply_sync_locked(engine, probe, empty_slabs)) {
             return false;
         }
     }

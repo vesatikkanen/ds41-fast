@@ -51,6 +51,8 @@ bool Ds41Tp4Runtime::try_reuse_c1_draft(int slot, int token, int anchor, int k, 
         dspark_win_last_pos_[slot] != anchor || kv_pool_.slot_seq_len(slot) != anchor + 1 ||
         !pipe->matches_draft(slot, token, anchor, k, kv_pool_.slot_reset_epoch(slot),
                              sp, coupling, dspark_win_valid_count_[slot])) return true;
+    // Queued before the token was known: a new draft if the small vocabulary turns out to be the wrong one.
+    if (draft_vocab_.rows > 0 && last_draft_vocab_rows_ == draft_vocab_.rows && !draft_vocab_fits(slot, token, anchor)) return true;
 
     // This path is strictly local. No graph launch, collective, or eager fallback.
     InflightDsparkWinGuard inflight_win_guard{this, true};
@@ -209,7 +211,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         ((reinterpret_cast<uintptr_t>(eff_mk_embed.data) & 15u) == 0u) &&
         ((reinterpret_cast<uintptr_t>(eff_mk_head.data) & 15u) == 0u);
 
-    // Pass 15Q: L2-resident CausalDsparkRefiner (K = 1..8) runs DSpark body & LM head on ONLY
+    // L2-resident CausalDsparkRefiner (K = 1..8) runs DSpark body & LM head on ONLY
     // `blk = kDsparkBlockSize (5)` slots regardless of K <= 8 (zero extra LM-head GEMM!).
     const bool use_causal_refiner =
         causal_refiner_w_.valid &&
@@ -221,7 +223,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         (B * kDsparkBlockSize <= cfg_.max_batch_tokens) &&
         (K <= causal_refiner_w_.k_max);
 
-    // Match Pass 27D on every rank before staging metadata or building graph keys.
+    // Match on every rank before staging metadata or building graph keys.
     // A small K alone does not imply short-block eligibility. Exact Block/Token
     // verification must see the same bidirectional draft context as a solo slot.
     static_assert(kDsparkBlockSize == ds41::predraft_p27d::kStandardDsparkBlk);
@@ -313,7 +315,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
 
     prep_mark(p38a::MissDone);
     // Stage window metadata + parallel draft block into persistent pinned host buffers.
-    // Pass 17F.2 defers the actual H2D into ONE single `DsparkCoalescedMetaSlab` transfer on the single-graph path!
+    // defers the actual H2D into ONE single `DsparkCoalescedMetaSlab` transfer on the single-graph path!
     for (int b = 0; b < B; ++b) {
         const int sid = slot_ids[b];
         const int apos = anchor_positions[b];
@@ -384,7 +386,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     }
 
     const int B_chunk = dspark_draft_chunk(n_base);
-    // Pass 23A (P0-A fix): Split `capture_trace_draft_logits` from `save_draft_logits` so
+    // (P0-A fix): Split `capture_trace_draft_logits` from `save_draft_logits` so
     // `DS41_TRACE_DUMP_PATH` allocates/writes `d_draft_logits_local_` WITHOUT disabling `use_gumbel_top8`!
     const bool need_draft_logits_buf = save_draft_logits || capture_trace_draft_logits;
     if (need_draft_logits_buf) {
@@ -416,7 +418,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         (d_sample_top_ps_ != nullptr) &&
         (h_dspark_top_ps_ != nullptr) &&
         (single_rank || use_tp4_ring_graph || static_cast<bool>(comm_.allgather_host_small));
-    // Pass 19D: Zero-extra-sync Top-16/32 sparse support extraction for BlockVerify B == 1!
+    // Zero-extra-sync Top-16/32 sparse support extraction for BlockVerify B == 1!
     // Piggybacks onto the EXISTING single DSpark sync -> ZERO `extract_dspark_top2_for_fork` host syncs!
     const bool extract_sparse_support =
         save_draft_logits &&
@@ -569,7 +571,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         return true;
     };
 
-    // Pass 9C / 15S: Optional per-group-32 symmetric INT4 proposal head across ALL M >= 1 (`C1–C16`)!
+    // Optional per-group-32 symmetric INT4 proposal head across ALL M >= 1 (`C1–C16`)!
     dspark_int8::DsparkInt4HeadView int4_head{};
     if (int8_head && env_dspark_int4_head()) {
         if (!ensure_raw_proposal()) return false;
@@ -584,7 +586,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         }
     }
 
-    // Pass 15S: Optional L2-resident Rank-256 INT8 SVD proposal head (`DS41_DSPARK_SVD_HEAD=1`)
+    // Optional L2-resident Rank-256 INT8 SVD proposal head (`DS41_DSPARK_SVD_HEAD=1`)
     const dspark_svd::DsparkSvdHeadView* svd_head = nullptr;
     int svd_rescore_k = 0;
     if (dspark_svd::env_dspark_svd_head_enabled() && weights_->has_dspark_svd_head()) {
@@ -767,7 +769,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         (B <= ds41::engram_dpf::kMaxDraftBatch) && (B <= B_chunk) &&
         (K <= ds41::engram_dpf::kMaxDraftDepth);
 
-    // Pass 20A: Ensure MXFP4 DSpark dense weights, L2-resident INT8 Markov-256 head, and optional
+    // Ensure MXFP4 DSpark dense weights, L2-resident INT8 Markov-256 head, and optional
     // 1-AllGather shortlist scratch are ready before CUDA Graph capture.
     const bool p20a_dense_fp4_want = dspark_cfg_.dense_fp4;
     // Multi-rank TP4 (and A1/M3 PDL) freeze dense-FP4 readiness at StartupAgreement so a post-boot
@@ -813,6 +815,29 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         use_gumbel_top8, need_draft_logits_buf, use_tp4_ring_graph, use_fused_markov_argmax_eff_r16,
         use_causal_refiner, hfd_active || p25b_oco_scale_eff || p25b_sp_eff,
         res16_active, gumbel_top8_cfg_.hybrid_toprace, B, K, D_mk, V_local);
+    // Single-Graph 0-Sync Full DSpark Draft (`3L body + proposal head + ALL K Markov/argmax
+    // + TP4 1-CTA ring allgather_decode_bytes + reduce4_argmax` captured in ONE single CUDA Graph!).
+    // Active for single-chunk (`B <= B_chunk`) whenever `single_rank` (with `DS41_DSPARK_RING_GRAPH=1`)
+    // OR TP4 Direct-MR Ring (`use_tp4_ring_graph == true`).
+    const bool use_full_single_graph_path =
+        (B <= B_chunk) &&
+        (use_tp4_ring_graph || (single_rank && effective_dspark_ring_graph()));
+    // DS41_DRAFT_VOCAB: head and Markov scan over the kept rows only. Their scores and candidates count these rows; the
+    // final pack writes token ids again, so everything behind it is the same.
+    const bool small_vocab = use_full_single_graph_path && use_g16_head && bf16_refine && use_gumbel_top8 && p17f_on &&
+        use_fused_markov_argmax_eff_r16 && mk_i8_w != nullptr && mk_i8_w == d_dspark_mk_i8_w_ && hybrid_k_race == 0 &&
+        !need_draft_logits_buf && !use_causal_refiner && !use_mk_shortlist_1ag && !use_gumbel_1ag &&
+        !res16_active && !hfd_active && !p25b_sp_eff &&
+        draft_vocab_small(slot_ids, input_tokens, anchor_positions, sample_params, B);
+    if (small_vocab) {
+        mk_i8_w  = draft_vocab_.mk_w;
+        mk_i8_sc = draft_vocab_.mk_sc;
+    }
+    const int V_draft   = small_vocab ? draft_vocab_.rows : V_local;
+    last_draft_vocab_rows_ = V_draft;
+    count_draft_vocab(small_vocab);
+    const int draft_off = small_vocab ? 0 : vocab_off; // the partial records count from 0, see RowMap
+    const ds41::dspark_p17f::RowMap draft_rows{weights_->lmhead_g16().row_ids, vocab_off};
     const bool mtp2_prune_active =
         will_use_p15d_body && dspark_cfg_.mtp2_demand_prune &&
         (dsp.num_layers >= 2) && (n_base > 0 && n_base < blk) &&
@@ -861,11 +886,13 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     auto launch_proposal_int8 = [&](const __nv_bfloat16* input, int rows) {
         if (use_g16_head) {
             g16d::Head h;
-            h.coarse    = weights_->lmhead_g16().coarse;
+            const auto& plane = weights_->lmhead_g16();
+            h.coarse    = plane.coarse;
             h.packed    = head_state->packed7;
             h.bf16      = bf16_refine ? static_cast<const __nv_bfloat16*>(hw.data) : nullptr;
-            h.vocab_local = V_local;
-            h.row_scale = int8_head->row_scale;
+            h.vocab_local = V_draft;
+            (small_vocab ? h.row_ids : h.plane_order) = plane.row_ids;
+            h.row_scale = small_vocab ? draft_vocab_.row_scale : int8_head->row_scale;
             h.cand      = d_dspark_g16_cand_;
             h.sms       = sm_count_;
             return g16d::launch(h, input, d_logits_local_, rows, stream_) == cudaSuccess;
@@ -962,7 +989,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         }
 
         stamp(3);
-        // Pass 19C: Batched causal raw-entropy H(B_v) -> 5x4 (c_B, c_M)[j][H] + BF16 B_v snapshot
+        // Batched causal raw-entropy H(B_v) -> 5x4 (c_B, c_M)[j][H] + BF16 B_v snapshot
         // (1 single batched pass + 1 tiny 120 B AllGather BEFORE the j = 0..K-1 loop!)
         __nv_bfloat16* d_p19c_base_b_chunk = p19c_online_eff
             ? (d_p19c_base_b_ + static_cast<size_t>(b0 * K) * static_cast<size_t>(V_local))
@@ -1016,7 +1043,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             }
         }
 
-        // Pass 20A: 1-AllGather Top-128 Shortlist Rollout (GCOUPLE=0, B=1, TP4 Ring).
+        // 1-AllGather Top-128 Shortlist Rollout (GCOUPLE=0, B=1, TP4 Ring).
         // Replaces K=5 serial RoCE barriers with 1x Top-128 AllGather + 1x 0-barrier GPU rollout!
         if (use_mk_shortlist_1ag && b0 == 0 && bc == 1 && tp4_ring_mode) {
             auto* d_sl_loc = static_cast<ds41::dspark_diet_p20a::ShortlistCandI8*>(d_dspark_sl_local_);
@@ -1136,7 +1163,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                                 static_cast<const __nv_bfloat16*>(eff_mk_embed.data), eff_mk_embed.rows,
                                 static_cast<const __nv_bfloat16*>(eff_mk_head.data), eff_mk_head.rows,
                                 d_sample_temps_, d_part_top12,
-                                histories, K, j, V_local, vocab_off, D_mk, n_ctas, asym_k_local, stream_,
+                                histories, K, j, V_draft, draft_off, D_mk, n_ctas, asym_k_local, stream_,
                                 d_draft_out_chunk,
                                 step_bs, step_ms,
                                 paired ? 0 : -1, -1, step_cB,
@@ -1145,10 +1172,10 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                                 use_r16_u ? res16_scratch_.d_lam    : nullptr,
                                 mk_i8_w, mk_i8_sc, step_cM,
                                 d_sample_seeds_, d_sample_pos_, hybrid_k_race,
-                                ds41::dspark_p17f::mk_keep_rows(V_local, D_mk, n_ctas, dspark_cfg_.mk_l2_keep_mib));
+                                ds41::dspark_p17f::mk_keep_rows(V_draft, D_mk, n_ctas, dspark_cfg_.mk_l2_keep_mib));
                             ds41::dspark_p17f::launch_dspark_asym_lse_final_pack_p17f(
                                 d_part_top12, d_top12_local, histories, n_ctas, 0, asym_k_local, stream_,
-                                d_sample_seeds_, d_sample_pos_, d_sample_temps_, j, hybrid_k_race);
+                                d_sample_seeds_, d_sample_pos_, d_sample_temps_, j, hybrid_k_race, small_vocab ? &draft_rows : nullptr);
                         } else {
                             dspark_int8::launch_dspark_markov_asym_lse_clean_batched(
                                 d_logits_local_, d_dspark_prev_toks_,
@@ -1424,7 +1451,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                 return false;
             }
         }
-        // Pass 19D: Extract Top-12/rank sparse support L (up to 32 global tokens) right inside
+        // Extract Top-12/rank sparse support L (up to 32 global tokens) right inside
         // the DSpark draft graph while `d_draft_logits_local_` is L2-hot (ZERO extra host sync!).
         if (extract_sparse_support && b0 == 0 && bc == 1) {
             auto* d_sp_loc = static_cast<ds41::gumbel_top8::RankTop12LseCand*>(d_dspark_sparse_local_);
@@ -1444,13 +1471,6 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         return check_cuda(cudaGetLastError(), "run_chunk_head_and_rollout", step_err);
     };
 
-    // Pass 12B: Single-Graph 0-Sync Full DSpark Draft (`3L body + proposal head + ALL K Markov/argmax
-    // + TP4 1-CTA ring allgather_decode_bytes + reduce4_argmax` captured in ONE single CUDA Graph!).
-    // Active for single-chunk (`B <= B_chunk`) whenever `single_rank` (with `DS41_DSPARK_RING_GRAPH=1`)
-    // OR TP4 Direct-MR Ring (`use_tp4_ring_graph == true`).
-    const bool use_full_single_graph_path =
-        (B <= B_chunk) &&
-        (use_tp4_ring_graph || (single_rank && effective_dspark_ring_graph()));
     const bool use_p17f_coalesced_meta =
         p17f_on &&
         use_full_single_graph_path &&
@@ -1527,6 +1547,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             ctx.dspark_mk_scale      = dspark_mk_scale;
             ctx.mk_i8_w              = mk_i8_w;
             ctx.mk_i8_sc             = mk_i8_sc;
+            ctx.small_vocab          = small_vocab;
             last_dspark_cont_ctx_    = ctx;
         }
     };
@@ -1699,7 +1720,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             fkey.B            = B;
             fkey.K            = K;
             fkey.blk          = blk;
-            fkey.use_int8      = use_g16_head ? 3u : (use_packed7 ? 2u : (int8_head ? 1u : 0u));
+            fkey.use_int8      = small_vocab ? 4u : use_g16_head ? 3u : (use_packed7 ? 2u : (int8_head ? 1u : 0u));
             fkey.use_int4      = int4_head.valid() ? 1u : 0u;
             fkey.use_svd       = (svd_head != nullptr) ? 1u : 0u;
             fkey.svd_rescore_k = (svd_head != nullptr) ? static_cast<uint16_t>(svd_rescore_k) : 0u;
@@ -1721,7 +1742,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                 fkey.base_scale_bits = 0xCA5A1000u | (causal_refiner_w_.use_int8 ? 1u : 0u);
                 std::memcpy(&fkey.mk_scale_bits, &causal_refiner_w_.h_logit_scale[0], sizeof(uint32_t));
             } else if (p19c_5x4_eff || p19c_qmix_eff) {
-                // Pass 19C: 5x4 tables & suffix tables live in device PODs -> 0 extra CUDA graph variants!
+                // 5x4 tables & suffix tables live in device PODs -> 0 extra CUDA graph variants!
                 const uint32_t p19c_tag = 0x19C00000u |
                     (p19c_5x4_eff ? 1u : 0u) |
                     (p19c_online_eff ? 2u : 0u) |
@@ -2588,7 +2609,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
 }
 
 // ============================================================================
-// Pass 28A: Zero-Extra-Layer Multi-Token Y-Tree Fork Continuation (`B == 1`)
+// Zero-Extra-Layer Multi-Token Y-Tree Fork Continuation (`B == 1`)
 //   Reuses ALREADY-COMPUTED `d_logits_local_` (`base_logits[jd+1 .. jd+L_cont]`)
 //   from the immediately preceding `draft_dspark_block` call, running ONLY 1..2
 //   Markov-head + Asym12+2+1+1 Top-16 Bayes steps starting from `prev_tok = alt_0`
@@ -2638,8 +2659,9 @@ bool Ds41Tp4Runtime::draft_dspark_fork_continuation(
         return false;
     }
 
-    const int V_local   = hw.rows;
-    const int vocab_off = weights_->head_vocab_offset();
+    const int V_local   = ctx.small_vocab ? draft_vocab_.rows : hw.rows;
+    const int vocab_off = ctx.small_vocab ? 0 : weights_->head_vocab_offset();
+    const ds41::dspark_p17f::RowMap draft_rows{weights_->lmhead_g16().row_ids, weights_->head_vocab_offset()};
     const int D_mk      = eff_mk_embed.cols;
     const int H         = kHiddenSize;
     const int conf_proj_len = eff_conf_proj.valid()
@@ -2750,7 +2772,7 @@ bool Ds41Tp4Runtime::draft_dspark_fork_continuation(
                 d_sample_seeds_, d_sample_pos_, ctx.hybrid_k_race);
             ds41::dspark_p17f::launch_dspark_asym_lse_final_pack_p17f(
                 d_part_top12, d_top12_local, 1, ctx.n_ctas, 0, ctx.asym_k_local, stream_,
-                d_sample_seeds_, d_sample_pos_, d_sample_temps_, j_blk, ctx.hybrid_k_race);
+                d_sample_seeds_, d_sample_pos_, d_sample_temps_, j_blk, ctx.hybrid_k_race, ctx.small_vocab ? &draft_rows : nullptr);
         } else {
             dspark_int8::launch_dspark_markov_asym_lse_clean_batched(
                 d_logits_local_, d_dspark_prev_toks_,

@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -232,9 +233,16 @@ static void test_default_class() {
     unsetenv("DS41_PREFIX_CLASS_MIN_M");
     const pr::DispatchThresholds th = pr::with_class_min({}, pr::class_min_override_from_env());
     REQUIRE(th.kernel_min_m == 1025 && th.pp_min_m == 1025 && pr::class_min_rows(C, th) == 1025);
+    REQUIRE(pr::one_class(th)); // DS41_PREFILL_LONG_ROWS needs it, also from thresholds above a full chunk
+    for (const int32_t sp : {2048, 16384, 17000, 20000, std::numeric_limits<int32_t>::max()}) {
+        auto other = th;
+        other.sp_min_m = sp;
+        REQUIRE(!pr::one_class(other));
+    }
     setenv("DS41_PREFIX_CLASS_MIN_M", "0", 1);
     const pr::DispatchThresholds old = pr::with_class_min({}, pr::class_min_override_from_env());
     unsetenv("DS41_PREFIX_CLASS_MIN_M");
+    REQUIRE(!pr::one_class(old));
     REQUIRE(pr::class_min_rows(C, old) == K && old.pp_min_m == pr::DispatchThresholds{}.pp_min_m);
     // Exactly the chunks above the BINV small-M regime are in the class of a full chunk.
     for (int32_t m = 1; m <= C; ++m) REQUIRE((pr::dispatch_class(m, th) == pr::dispatch_class(C, th)) == (m > 1024));

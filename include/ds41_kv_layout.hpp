@@ -70,8 +70,10 @@ namespace ds41::kv_layout {
 inline constexpr int   kMaxForkBranches        = c1::TreeBudget::max_forks;
 inline constexpr int   kKvPageTokens           = 64;
 inline constexpr int   kMaxSpecK               = 8;    // Max draft tokens K per decode step (DS41_SPEC_K in 1..8)
-inline constexpr int   kMaxSpecSnapRing        = kMaxSpecK + 1; // 9 ring slots snapshotted per slot before verify
-inline constexpr int   kMaxSpecEvenSlots       = 8;    // Up to 8 even positions recorded per verify pass
+inline constexpr int   kMaxCopyK               = 15;   // The same for a copy, which needs no drafter (DS41_EDIT_COPY)
+inline constexpr int   kMaxSpecSnapRing        = kMaxCopyK + 1; // ring slots snapshotted per slot before verify
+inline constexpr int   kMaxSpecEvenSlots       = (kMaxCopyK + 1) / 2; // even positions recorded per verify pass
+static_assert(kMaxCopyK % 2 == 1 && kMaxCopyK >= kMaxSpecK);
 
 DS41_KV_INLINE void store_index_lane(longctx::PackedIndexPage& page, int row, int d,
                                      uint32_t nib, uint32_t odd, uint8_t sc) {

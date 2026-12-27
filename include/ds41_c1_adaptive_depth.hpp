@@ -42,7 +42,11 @@ enum class DraftSource : uint8_t {
     Neural     = 0u,
     LegacyCopy = 1u,
     PLD        = 2u,
+    EditCopy   = 3u, // DS41_EDIT_COPY
 };
+inline constexpr char copy_letter(DraftSource s) noexcept { // in DS41_SPEC_TRACE
+    return s == DraftSource::PLD ? 'p' : s == DraftSource::EditCopy ? 'e' : 'c';
+}
 
 enum class PldDecisionKind : uint8_t {
     Miss               = 0u,
@@ -396,6 +400,12 @@ struct C1AdaptiveDepthState {
         return std::clamp(static_cast<int>(cand.count), neural_k, cfg.pld_max_k);
     }
 
+    // Tokens per ms of the steps with the drafter, a guess before the first one.
+    double neural_rate(int k, const TreeCostV2Config& cost_v2, double kv_delta_ms) const noexcept {
+        if (neural_steps > 0u && neural_rate_ema > 0.0) return neural_rate_ema;
+        return neural_surv.expected_emit(k, kNeuralPriorP, kPriorWeight) / modeled_primary_ms(cost_v2, k, kv_delta_ms);
+    }
+
     // §4.3: Choose between PLD and Neural drafting using frozen cost tables and
     // request-local survival history.
     PldSelection select_pld_draft(
@@ -429,11 +439,7 @@ struct C1AdaptiveDepthState {
 
         const double d_saved = (std::isfinite(draft_ms_saved) && draft_ms_saved > 0.0) ? draft_ms_saved : 0.0;
         const double t_pld = std::max(5.0, modeled_primary_ms(cost_v2, m, kv_delta_ms) - d_saved);
-        const double t_neural = modeled_primary_ms(cost_v2, k_target, kv_delta_ms);
-
-        const double rate_neural = (neural_steps > 0u && neural_rate_ema > 0.0)
-            ? neural_rate_ema
-            : (neural_surv.expected_emit(k_target, kNeuralPriorP, kPriorWeight) / t_neural);
+        const double rate_neural = neural_rate(k_target, cost_v2, kv_delta_ms);
 
         const int match_bonus = std::clamp(static_cast<int>(cand.match_len) - 4, 0, 10);
         const double pld_prior_p = std::clamp(0.84 + 0.01 * static_cast<double>(match_bonus), 0.84, 0.94);
@@ -734,7 +740,7 @@ struct C1SpecStats {
             ++pld_k_hist[k_bin];
             pld_drafted  += static_cast<uint64_t>(std::max(0, k_verified));
             pld_accepted += static_cast<uint64_t>(std::max(0, accepted));
-        } else if (src == DraftSource::LegacyCopy) {
+        } else if (src == DraftSource::LegacyCopy || src == DraftSource::EditCopy) {
             ++legacy_copy_steps;
         } else {
             ++neural_steps;

@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-// include/ds41_spec_memory.hpp — Pass 16B: Persistent Cross-Session Speculative
+// include/ds41_spec_memory.hpp — Persistent Cross-Session Speculative
 //                                Phrase/Suffix Memory (100% Lossless / 0-ULP)
 //
 // Namespace: ds41::spec_mem

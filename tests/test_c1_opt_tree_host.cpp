@@ -289,6 +289,60 @@ void test_lossless_and_request_local() {
     CHECK(sibling_hits > 100 && longest > 4, "the walk used siblings and deep chains");
 }
 
+// DS41_GREEDY_LONG_DRAFTS: more drafts of the same block behind a plan that takes the first five.
+void test_long_drafts() {
+    using ds41::c1::extend_full_draft;
+    for (const int world : {1, 2, 3, 4}) {
+        for (const char* v : {"", "0", "2", "true", "1"}) {
+            setenv("DS41_GREEDY_LONG_DRAFTS", v, 1);
+            const auto cfg = OptTreeConfig::from_env(world);
+            const bool want = world <= 2 && (!*v || std::string(v) == "1");
+            CHECK(cfg.long_drafts == want, "on with one and two ranks");
+            CHECK((cfg.digest_u64() != OptTreeConfig{true}.digest_u64()) == want, "off leaves the startup digest unchanged");
+        }
+    }
+    CHECK(!OptTreeConfig::from_env().long_drafts, "never without a rank count");
+    setenv("DS41_C1_OPT_TREE", "0", 1);
+    CHECK(!OptTreeConfig::from_env(2).long_drafts, "it needs the tree planner");
+    unsetenv("DS41_C1_OPT_TREE");
+    unsetenv("DS41_GREEDY_LONG_DRAFTS");
+
+    const TreeCostV2Config cost = cost_on();
+    std::mt19937_64 g(26u);
+    std::uniform_real_distribution<double> u(0.0, 1.0);
+    int sizes[4]{};
+    for (int it = 0; it < 20000; ++it) {
+        float conf[kN];
+        for (float& c : conf) c = static_cast<float>(1.0 - 0.6 * u(g) * u(g));
+        const int drafted = 5 + static_cast<int>(g() % 4u), room = static_cast<int>(g() % 5u);
+        const double reach = u(g), tps = 20.0 + 100.0 * u(g);
+        const auto x = extend_full_draft(5, drafted, room, conf, reach, tps, cost);
+        double best = 0.0, r = reach, e = 0.0, e_at = 0.0;
+        int add = 0;
+        for (int d = 5; d < std::min(drafted, 5 + room); ++d) {
+            r *= conf[d];
+            e += r;
+            const double v = e - tps * 0.001 * (cost.step_ms[d + 2] - cost.step_ms[6]);
+            if (v > best) { best = v; add = d - 4; e_at = e; }
+        }
+        CHECK(x.add == add && std::fabs(x.emit - e_at) < 1e-12 &&
+              std::fabs(x.ms - (cost.step_ms[6 + add] - cost.step_ms[6])) < 1e-12, "the best number of further drafts");
+        ++sizes[x.add];
+    }
+    CHECK(sizes[0] > 100 && sizes[1] > 100 && sizes[2] > 100 && sizes[3] > 100, "every length occurs");
+    float sure[kN];
+    std::fill(sure, sure + kN, 0.999f);
+    CHECK(extend_full_draft(5, 8, 4, sure, 0.99, 60.0, cost).add == 3, "a certain draft uses the whole block");
+    CHECK(extend_full_draft(5, 5, 4, sure, 0.99, 60.0, cost).add == 0, "nothing was drafted behind the plan");
+    CHECK(extend_full_draft(5, 8, 0, sure, 0.99, 60.0, cost).add == 0, "no room");
+    CHECK(extend_full_draft(5, 8, 4, sure, 0.0, 60.0, cost).add == 0, "no plan of the tree planner");
+    CHECK(extend_full_draft(5, 8, 4, nullptr, 0.99, 60.0, cost).add == 0, "no confidences");
+    for (const double bad : {std::numeric_limits<double>::quiet_NaN(), 0.0, -1.0})
+        CHECK(extend_full_draft(5, 8, 4, sure, 0.99, bad, cost).add == 0, "no usable rate");
+    sure[6] = std::numeric_limits<float>::quiet_NaN();
+    CHECK(extend_full_draft(5, 8, 4, sure, 0.99, 60.0, cost).add == 1, "stops before an unusable confidence");
+}
+
 void test_monte_carlo_gain() {
     const TreeCostV2Config cost = cost_on();
     const auto curve = ds41::MeasuredStepCurve::gb10_default(2.0f);
@@ -469,6 +523,7 @@ int main() {
     test_exact_against_enumeration();
     test_limits_and_invalid_inputs();
     test_lossless_and_request_local();
+    test_long_drafts();
     test_monte_carlo_gain();
     test_structured_keeps_shipped_plan();
     if (g_failures) {

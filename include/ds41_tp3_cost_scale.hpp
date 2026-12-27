@@ -5,12 +5,13 @@
 // The built-in step times of the draft planners were measured on four ranks. On three, a rank holds
 // 4/3 of the experts and the vocabulary and up to 3/2 of the attention heads, so a row costs more in
 // proportion than the fixed part of a step. The factors below come from scaling the four-rank stage
-// medians by those widths. They are an estimate: no three-rank step has been timed yet.
+// medians by those widths. They are an estimate. The step of one stream has been timed since: kThreeRankStream below is
+// the default and replaces them there. With DS41_TP3_COST_SCALE=1 the factors apply to the planners of several streams, and
+// for one stream to its first guess of the speed and to the prices of experts and long contexts.
 //
-// Once it has, the measured values belong in DS41_C1_TREE_COST_V2_MS, DS41_C1_TREE_V2_SIBLING_MS,
-// DS41_C1_TREE_V2_CONT_MS, DS41_C1_TREE_FLOOR_MS and its neighbours, and DS41_PROFILED_BUDGET_TABLE.
-// Those replace a scaled price just as they replace a built-in one. Prices only choose which drafts to
-// verify, so they change the speed and never a token.
+// DS41_C1_TREE_COST_V2_MS, DS41_C1_TREE_V2_SIBLING_MS, DS41_C1_TREE_V2_CONT_MS, DS41_C1_TREE_FLOOR_MS and its
+// neighbours, and DS41_PROFILED_BUDGET_TABLE replace any of these prices. Prices only choose which drafts to verify, so
+// they change the speed and never a token.
 
 #include "ds41_nvme_offload_spec.hpp"
 
@@ -32,6 +33,20 @@ struct Scale {
 };
 
 inline constexpr Scale kThreeRanks{1.2, 1.4, 4.0 / 3.0, 1.5};
+
+// What the planner of ONE stream expects a step to cost on three ranks, by its number of rows, in ms. From two starts on three
+// Sparks at 2,200 MHz, 26 December 2026: whole steps without a fork and without graph work, 280 to 3,200 for each number of
+// rows. The values are within 0.2 ms of the medians, except at seven and nine rows (medians 44.6 and 50.9). A third start was
+// 0.4 to 1.1 ms slower than the table. `sibling_ms` is what a fork adds (medians 2.4 and 2.5). `cont_ms`, the row behind it,
+// is a rough value: 1.5 to 2.8 measured, few steps.
+// Only rows and times went in, not which drafts were accepted. The steps come from our own prompts, and with equal rows the
+// kinds of text lie up to 6 % apart. The gain was measured with exactly these values, so measure again before changing one.
+struct StreamSteps {
+    double step_ms[10];
+    double sibling_ms;
+    double cont_ms;
+};
+inline constexpr StreamSteps kThreeRankStream{{0.0, 23.6, 27.0, 30.4, 33.6, 36.9, 40.4, 43.8, 47.1, 50.4}, 2.4, 2.3};
 
 // Planner prices for the worlds that keep a part of the routed experts on NVMe (one or two ranks).
 //
@@ -133,8 +148,9 @@ inline Scale from_env(int world) noexcept {
 //
 // K=8 has to beat K=7 by 5% until one K=8 step has run, and only a K=8 step counts as that trial. The
 // built-in M=9 price is a cautious guess that caps the gain near 1-2%, so the trial never comes. At two
-// or three ranks M=9 costs 3.5% more than M=8, so K=8 competes with K=7 on equal terms. Four ranks keep
-// the guess and the 5%. A price in DS41_C1_TREE_COST_V2_MS wins.
+// or three ranks K=8 competes with K=7 on equal terms. M=9 then costs 3.5% more than M=8, unless the
+// step times of one stream are known: kThreeRankStream, and stream_scale() with NVMe offload on two ranks.
+// Four ranks keep the guess and the 5%. A price in DS41_C1_TREE_COST_V2_MS wins.
 inline constexpr double kM9OverM8 = 36.10 / 34.87;
 
 inline bool k8_unlock_from_env(int world) noexcept {

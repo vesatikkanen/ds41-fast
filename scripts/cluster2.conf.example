@@ -1,7 +1,7 @@
 # Two Sparks (TP=2 Native Lossless + NVMe Offload). Copy to cluster.conf and start with scripts/cluster_start.sh.
 # Keep hosts, peers and rank files in the same order.
 DS41_HOSTS=(spark-01 spark-02)
-# Management-LAN (or direct RoCE) IPv4 addresses for out-of-band QP handshake and health control.
+# IPv4 addresses of the cable, one per Spark, for the handshake and control messages. Management-LAN addresses work too.
 # Replace these RFC 5737 placeholders before launching.
 DS41_PEERS=198.51.100.11:29610,198.51.100.12:29610
 # 1-cable 200G dual-rail direct QSFP DAC (port 0 <-> port 0).
@@ -23,7 +23,7 @@ DS41_ENGRAM_SAFETY_FLOOR_MIB=3072
 DS41_MIN_FREE_MIB=3072
 DS41_PREBOOT_COMPACT=1
 DS41_HEALTH_TIMEOUT=300
-# Native Vision is ON by default; set DS41_VISION=0 for text-only serving (+211 MiB workspace saved).
+# Images are on. They take no memory until the first one arrives. DS41_VISION=0 is for text only.
 DS41_VISION=1
 
 # Keep the array on one line.

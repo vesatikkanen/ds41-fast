@@ -31,7 +31,7 @@
 #define DS41_RING_HD
 #endif
 
-// Pass 9B/11A/11C/14A feature-detection macros for engine & microbench integration.
+// feature-detection macros for engine & microbench integration.
 #define DS41_RING_HAS_1THREAD_WAIT 1
 #define DS41_RING_HAS_ALLGATHER_BYTES 1
 #define DS41_RING_HAS_SEQ_LAG 1
@@ -110,7 +110,7 @@ inline uint64_t parse_rsag_helper_spin_ns_env(
 }
 inline constexpr size_t   kGpuDirectRingWoA2aRowBytes     = 2112u; // wo_a FP8 (2048) + UE8M0 scales (64)
 inline constexpr size_t   kGpuDirectRingMoeAgRowBytes     = 5280u; // MoE x_fp8 (5120) + UE8M0 scales (160)
-// Pass 14A: 12 MiB per-slot RX capacity (1-chunk 10 MiB 4-band W2 RS & 10.4 MiB packed MoE AG!),
+// 12 MiB per-slot RX capacity (1-chunk 10 MiB 4-band W2 RS & 10.4 MiB packed MoE AG!),
 // 32 KiB 1-CTA byte AllGather cap (BlockVerify 6 KiB & TP4 Indexer 24 KiB), and wait-warp L2 prefetch bounds.
 inline constexpr size_t   kRingSlotTxBytes                = 36u * 1024u * 1024u; // 36 MiB/slot (3 x 12 MiB RS or 4 x 9 MiB A2A!)
 inline constexpr size_t   kRingSlotRxBytes                = 12u * 1024u * 1024u; // 12 MiB/peer/slot (single-chunk 4-band W2 & packed MoE AG!)
@@ -118,14 +118,14 @@ inline constexpr size_t   kRingSlotAuxBytes               = 3u * 1024u * 1024u; 
 inline constexpr size_t   kGpuDirectRing1CtaBytesMax      = 32768u;              // 32 KiB 1-CTA byte AllGather fast-path cap
 inline constexpr size_t   kGpuDirectRingWaitL2PfMaxBytes  = 8u * 1024u * 1024u;  // 8 MiB per wait-warp L2 prefetch span (<= 16 MiB across 2 spans)
 inline constexpr uint32_t kGpuDirectRingWaitL2PfPollLines = 64u;                 // Check wait flag every 64 cache lines (8 KiB) per warp
-// Pass 15Q: Native 4-Wave Cut-Through Wormhole RoCE geometry on H = 5120.
+// Native 4-Wave Cut-Through Wormhole RoCE geometry on H = 5120.
 inline constexpr uint32_t kRingWormholeHiddenSize         = 5120u;
 inline constexpr uint32_t kRingWormholeNumWaves           = 4u;
 inline constexpr uint32_t kRingWormholeWaveCols           = 1280u;
 inline constexpr uint32_t kRingWormholeSubQuarterCols     = 320u;
 inline constexpr uint32_t kRingWormholeLowMMaxM           = 8u;
 inline constexpr uint32_t kRingWormholeHighMMaxM          = 192u; // == ds41::kMaxVerifyRows, slot capacity checked in ds41_wormhole_roce.hpp
-// Pass 17D-B: 2-Wave LPT-1K Cut-Through Wormhole RoCE geometry on H = 5120.
+// 2-Wave LPT-1K Cut-Through Wormhole RoCE geometry on H = 5120.
 //   - Symmetric 2560 + 2560 (subq = 640 + 640 cols): default for M = 9..32
 //   - Asymmetric 4096 + 1024 (subq = 1024 + 256 cols): optional for M = 6..8 (Wave-0 RS = 24..32 KiB dual-rail!)
 inline constexpr uint32_t kRingWormhole2WaveNumWaves      = 2u;
@@ -236,21 +236,21 @@ enum class GpuDirectRingOp : uint32_t {
     // Proxy broadcasts `tx_buf` to all 3 peers and receives peer `p`'s slice into
     // `rx_buf[ring_peer_index(rank, p)]`.
     ALLGATHER_FP8_1HOP    = 5u,
-    // Pass 6E Async GPU-Polled Overlapped Prefill FP32 ReduceScatter -> RNE BF16:
+    // Async GPU-Polled Overlapped Prefill FP32 ReduceScatter -> RNE BF16:
     // `elem_count` = FP32 elements per quarter in this chunk (`dtype_bytes = 4`).
     // `tx_buf` holds 3 contiguous peer quarters indexed by `k = 0..2` (`peer = rank^(k+1)`),
     // skipping own quarter `Q_rank` (read directly from HBM by the reduce kernel!).
     // Proxy transfers `tx_buf + k*q_bytes` -> peer's `rx_buf[k]` using pairwise 1-factorization
     // pacing when `q_bytes > pairwise_min_bytes` (zero CRS812 incast!).
     PREFILL_RS_F32_TO_BF16 = 6u,
-    // Pass 8B TP4 Sharded Replicated Reads 1-Hop BF16 AllGather (0-ULP exact, CUDA-Graph-capturable):
+    // TP4 Sharded Replicated Reads 1-Hop BF16 AllGather (0-ULP exact, CUDA-Graph-capturable):
     // `elem_count` = BF16 elements per rank (`dtype_bytes = 2`, wire = `elem_count * 2` B/peer).
     // `tx_buf` holds local rank's `elem_count` BF16 slice. Proxy issues staggered 1-hop Direct-MR
     // RDMA_WRITE from `tx_buf` to peers' `rx_buf[pidx]` + inline `peer_rx_flag[pidx][rail]`.
     // GPU polls `peer_rx_flag[0..2]` directly and unpacks all 4 ranks' slices into `[4, elem_count]`
     // or `[rows, 4 * cols_per_rank]` BF16 with 0 bit diffs!
     ALLGATHER_BF16_1HOP   = 7u,
-    // Pass 9B Async 0-Drop Direct-MR 1-Hop Byte AllGather for Prefill (CUDA-Graph-capturable):
+    // Async 0-Drop Direct-MR 1-Hop Byte AllGather for Prefill (CUDA-Graph-capturable):
     // `elem_count` = `chunk_bytes` (`dtype_bytes = 1`).
     // `tx_buf` holds local rank's `chunk_bytes` byte slice.
     // Direct-MR path:
@@ -260,7 +260,7 @@ enum class GpuDirectRingOp : uint32_t {
     //   - `chunk_bytes <= pairwise_min_bytes`: single-shot staggered `(rank+1)%4, +2, +3` with
     //     zero CPU RX wait.
     ALLGATHER_BYTES_1HOP  = 8u,
-    // Pass 15M Variable-Length 4-Rank Peer-to-Peer All-to-All (for CDFP-16 Round-2 Sparse Patches):
+    // Variable-Length 4-Rank Peer-to-Peer All-to-All (for CDFP-16 Round-2 Sparse Patches):
     // `elem_count` = `max_slice_bytes` (fixed stride in `tx_buf` between the 3 peer slices `k=0..2`,
     // where `peer = self_rank ^ (k + 1)`, and max byte capacity per peer, `dtype_bytes = 1`).
     // Each outgoing slice `tx_buf + k * max_slice_bytes` starts with a 16-byte `RingVarSliceHeader`
@@ -270,7 +270,7 @@ enum class GpuDirectRingOp : uint32_t {
     //            0 `packet_seq_err`, 0 deadlock even for 16B..12MiB asymmetric payloads!
     // Legacy/Sim: 16B header exchange followed by symmetric `max(tx_body, rx_body)` chunked exchange!
     ALLTOALL_VAR_BYTES_1HOP = 9u,
-    // Pass 15Q: Native 4-Wave Cut-Through Wormhole RoCE Decode AllReduce (0-ULP canonical):
+    // Native 4-Wave Cut-Through Wormhole RoCE Decode AllReduce (0-ULP canonical):
     //   - WORMHOLE_LOW_M_1HOP_AR (M <= 8, C1 decode):
     //     `tx_buf` holds [4 waves][M][1280] FP32. Producer GPU kernel releases `gpu_wave_ready_seq[w]`
     //     as each 1280-col wave finishes (~25/50/75/100%). Proxy immediately posts staggered cyclic
@@ -282,7 +282,7 @@ enum class GpuDirectRingOp : uint32_t {
     //     0-ULP NEON `((r0+r1)+(r2+r3))` + RNE BF16 pack into `aux_buf` -> Round-2 BF16 AG!
     WORMHOLE_LOW_M_1HOP_AR         = 10u,
     WORMHOLE_HIGH_M_RS_F32_AG_BF16 = 11u,
-    // Pass 17D-B: 2-Wave LPT-1K Cut-Through Wormhole RoCE (0-ULP canonical RS_F32 + AG_BF16):
+    // 2-Wave LPT-1K Cut-Through Wormhole RoCE (0-ULP canonical RS_F32 + AG_BF16):
     //   Supports symmetric 2560+2560 (w0_cols=2560, subq=640+640; M=9..32) and optional
     //   asymmetric 4096+1024 (w0_cols=4096, subq=1024+256; M=6..8, Wave-0 RS >= 24 KiB dual-rail).
     //   w0_cols=3840 (M=4..8) sends wave 1 as one FP32 hop instead, see kRingWormhole2WaveStripeW0Cols.
@@ -461,7 +461,7 @@ inline constexpr const char* ring_status_name(uint32_t code) noexcept {
 }
 
 // ============================================================================
-// Pass 6A/6B P0-1: Cluster-Wide Collective & Ring Capability Agreement
+// P0-1: Cluster-Wide Collective & Ring Capability Agreement
 //   Exchanged over TCP AFTER GpuDirectRingProxy initialization and BEFORE
 //   marking ClusterMesh connected so all ranks execute the EXACT same
 //   collective schedule even if one rank fails proxy init or differs in env!
@@ -613,7 +613,7 @@ inline bool agree_cluster_collective_caps(
 // ClusterMesh Ring Direct-4 Dispatch Policy (shared by ds41_engine.cu & host tests)
 // ============================================================================
 enum class RingDispatchMode : uint32_t {
-    FALLBACK_HOST_SYNC  = 0u, // Pass 5B host-sync Rabenseifner / Direct 2-Round / Hypercube
+    FALLBACK_HOST_SYNC  = 0u, // host-sync Rabenseifner / Direct 2-Round / Hypercube
     RING_ALLREDUCE_F32  = 1u, // GPU-polled 1-hop FP32 AllReduce (M <= 8 or !bf16_ag_exact)
     RING_RS_F32_AG_BF16 = 2u, // GPU-polled 2-round 1.125*S FP32-RS + BF16-AG (M = 9..96, exact 0-ULP)
 };
@@ -1196,14 +1196,14 @@ struct alignas(kGpuDirectRingCacheLine) GpuDirectRingSlot {
     //   - peer_rx_flag[k][r]:    1-hop AR/AG, Round-2 BF16-AG, PREFILL_RS_F32_TO_BF16, ALLGATHER_BYTES_1HOP
     //   - peer_rx_flag_r1[k][r]: Round-1 FP32-RS inside RS_F32_AG_BF16_2ROUND
     //   - phase_ready_flag[k]:   receive credit from peer k (see ring_uses_rx_credit), and with four ranks
-    //                            Pass 15 P1-1 Global 4-Rank Phase Isolation 8-byte inline phase_ack
+    //                            P1-1 Global 4-Rank Phase Isolation 8-byte inline phase_ack
     //                            written by phase-k peer `rank ^ (k + 1)` once its prior-phase RX
     //                            (and pre-Phase-0 drain) completes -> 0% CRS812 2-to-1 switch incast!
     alignas(kGpuDirectRingCacheLine) RingPeerRxFlag peer_rx_flag[kGpuDirectRingPeers][2];
     alignas(kGpuDirectRingCacheLine) RingPeerRxFlag peer_rx_flag_r1[kGpuDirectRingPeers][2];
     alignas(kGpuDirectRingCacheLine) RingPeerRxFlag phase_ready_flag[kGpuDirectRingPeers];
 
-    // Pass 15Q Wormhole 4-Wave Cut-Through RoCE isolated cache lines (zero false sharing across waves):
+    // Wormhole 4-Wave Cut-Through RoCE isolated cache lines (zero false sharing across waves):
     //   - gpu_wave_ready_seq[w]:       GPU -> CPU proxy per-wave completion doorbell (waves 0..3)
     //   - local_wave_aux_ready_seq[w]: CPU proxy -> local GPU per-wave BF16 aux readiness (High-M)
     //   - peer_wave_rx_flag[k][w][r]:    Low-M 1-Hop AR & High-M Round-2 BF16 AG NIC flags
@@ -1378,11 +1378,11 @@ DS41_RING_HD inline constexpr size_t ring_slab_bytes(
     return ctrl_bytes + static_cast<size_t>(kGpuDirectRingSlots) * (tx_stride + num_peers * rx_stride + aux_stride);
 }
 
-// Pass 11C: GPU-HBM (cudaMalloc) mirror of hot ring control metadata & slot pointers.
+// GPU-HBM (cudaMalloc) mirror of hot ring control metadata & slot pointers.
 // Keeps ALL multi-CTA stage/reduce/unpack kernels 100% on GPU-L2-cached HBM so ONLY
 // single-thread (`<<<1, 1>>>` / `threadIdx.x == 0`) kernels touch `HOST_NUMA` `ctrl`
 // over NVLink-C2C!
-// Pass 16B: Producer-to-NIC Direct-MR W2 Slot-5 TX descriptor in GPU HBM.
+// Producer-to-NIC Direct-MR W2 Slot-5 TX descriptor in GPU HBM.
 // Populated by `ds41_ring_reserve_tx_slot_kernel` on `comm_stream_` and read-only
 // in `rt_prefill_moe_w2_p16b_kernel` on `stream_` (zero HOST_NUMA reads in W2!).
 #define DS41_RING_HAS_W2_DIRECT_MR_TX 1
@@ -1426,18 +1426,18 @@ struct alignas(64) GpuRingDevState {
     uint32_t rsbal_enabled;
     uint32_t slot_op[kGpuDirectRingSlots];
     uint32_t slot_flags[kGpuDirectRingSlots];
-    // Pass 15Q: Wormhole active op mirror in GPU-HBM (zero HOST_NUMA reads in multi-CTA W2/wo_b/unpack!).
+    // Wormhole active op mirror in GPU-HBM (zero HOST_NUMA reads in multi-CTA W2/wo_b/unpack!).
     uint64_t active_seq;
     uint32_t active_slot_idx;
     uint32_t active_op;
     uint32_t active_M;
     uint32_t slot_M[kGpuDirectRingSlots];
-    // Pass 17D: HBM-cached multi-CTA send-credit verification + 2-wave split metadata!
+    // HBM-cached multi-CTA send-credit verification + 2-wave split metadata!
     uint64_t direct_mr_credit_seq;
     uint64_t direct_mr_credit_claim;
     uint32_t active_w0_cols;
     uint32_t slot_w0_cols[kGpuDirectRingSlots];
-    // Pass 16B: Direct-MR W2 Slot-5 TX reserved slot descriptors (indexed by desc_idx % 3).
+    // Direct-MR W2 Slot-5 TX reserved slot descriptors (indexed by desc_idx % 3).
     GpuRingDirectTxSlot direct_tx_slot[kGpuDirectRingSlots];
 
     // Device-local diagnostics and scheduling. No mapped slab changes.
@@ -1596,7 +1596,7 @@ public:
     // Posts up to 3 simultaneous full-duplex peer transfers and waits for all to finish.
     virtual bool exchange_round(const RingPeerTransfer* xfers, size_t count) = 0;
 
-    // Optional Pass 6E Zero-Copy Direct-MR RDMA-Write + inline flag interface.
+    // Optional Zero-Copy Direct-MR RDMA-Write + inline flag interface.
     virtual bool supports_direct_mr() const noexcept { return false; }
     // True for 4-node switchless rings (0-1-2-3-0) where rank^1 and rank^3 are
     // disjoint 1-hop physical neighbors and rank^2 is the 2-hop opposite rank.
@@ -2140,7 +2140,7 @@ private:
     bool                     slot_posting_complete_[kGpuDirectRingSlots]{true, true, true};
     uint32_t                 peer_rail_pending_[kGpuDirectRingPeers][2]{{0u, 0u}, {0u, 0u}, {0u, 0u}};
     uint32_t                 total_pending_sends_ = 0u;
-    // Pass 15 P1-1: Inter-op pairwise Phase 2 RX tracking (owned exclusively by proxy worker thread)
+    // P1-1: Inter-op pairwise Phase 2 RX tracking (owned exclusively by proxy worker thread)
     bool                     has_prev_pairwise_      = false;
     uint32_t                 prev_pairwise_slot_idx_ = 0u;
     uint64_t                 prev_pairwise_seq_      = 0ull;
@@ -2589,7 +2589,7 @@ inline void ring_host_unpack_alltoall_bytes(
 }
 
 // ============================================================================
-// Pass 15Q: Host-Side Wormhole 4-Wave Producer/Consumer Helpers on GpuDirectRing
+// Host-Side Wormhole 4-Wave Producer/Consumer Helpers on GpuDirectRing
 // ============================================================================
 inline bool ring_host_wormhole_begin_op(
     GpuDirectRingControl* ctrl,
@@ -2682,7 +2682,7 @@ inline bool ring_host_wormhole_wait_waves(
 }
 
 // ============================================================================
-// Pass 16E: Fused Zero-Copy Direct-MR 1-Hop Strided Indexer All-to-All Sizing
+// Fused Zero-Copy Direct-MR 1-Hop Strided Indexer All-to-All Sizing
 //   Host-visible single source of truth shared by CUDA launchers, engine
 //   pipeline gating, and host unit tests.
 // ============================================================================
@@ -3012,7 +3012,7 @@ __device__ __forceinline__ bool ds41_ring_wait_send_credit_warp_device(
     }
 }
 
-// Pass 17D: Single-elected-CTA HBM-cached Direct-MR send-credit check (called by warp 0 of ANY CTA!).
+// Single-elected-CTA HBM-cached Direct-MR send-credit check (called by warp 0 of ANY CTA!).
 // Fast-path hits GPU-L2 `ds->direct_mr_credit_seq >= next_seq` in ~15 cycles (ZERO C2C traffic!).
 // On a miss, `atomicMax(&ds->direct_mr_credit_claim, next_seq)` elects EXACTLY ONE CTA to poll
 // `slot->send_done_seq` over NVLink-C2C while all other CTAs wait strictly on L2-resident
@@ -3103,7 +3103,7 @@ __device__ __forceinline__ bool ds41_ring_wait_send_credit_multi_cta_warp_device
     return ok_res;
 }
 
-// Pass 11C: Dedicated 1-warp (or 1-thread) Direct-MR send-credit wait (`<<<1, 32>>>` or `<<<1, 1>>>`).
+// Dedicated 1-warp (or 1-thread) Direct-MR send-credit wait (`<<<1, 32>>>` or `<<<1, 1>>>`).
 // Reads `next_seq = ds->gpu_seq_counter + 1`, polls `slot->send_done_seq` + `ctrl->fault` in parallel
 // across warp 0, and caches fault status into GPU-HBM `ds->fault_cached` so subsequent multi-CTA
 // staging kernels never touch `HOST_NUMA` `ctrl`!
@@ -3141,7 +3141,7 @@ static __global__ void ds41_ring_wait_send_credit_1thread_kernel(
     }
 }
 
-// Pass 16B: Dedicated 1-warp Direct-MR TX slot reservation (`<<<1, 32>>>`).
+// Dedicated 1-warp Direct-MR TX slot reservation (`<<<1, 32>>>`).
 // Waits for send-credit on `next_seq = ds->gpu_seq_counter + 1` (WITHOUT advancing
 // `gpu_seq_counter`!), publishes `tx_base / self_rank / slot_idx / ok` into GPU-HBM
 // `ds->direct_tx_slot[desc_idx % 3]`, and when `pad_zero_count > 0` (`M % 4 != 0`)
@@ -3356,7 +3356,7 @@ static __global__ void ds41_ring_signal_ready_decoupled_kernel(
 // Graph-capturable multi-CTA FP32 TX staging kernel:
 //   Copies `src_f32[0..elem_count)` into the NEXT rotating ring slot's `dev_tx_buf`
 //   using cache-global (`__stcg`) 128-bit `float4` stores.
-//   Pass 11C: When `ds != nullptr`, reads ONLY GPU-L2-cached `ds` (ZERO `HOST_NUMA`
+//   When `ds != nullptr`, reads ONLY GPU-L2-cached `ds` (ZERO `HOST_NUMA`
 //   `ctrl` reads, ZERO `ld.acquire.sys`, ZERO `volatile` — caller launches
 //   `ds41_ring_wait_send_credit_1thread_kernel<<<1, 1>>>` immediately before!).
 static __global__ void ds41_ring_stage_tx_f32_kernel(
@@ -3503,10 +3503,10 @@ inline bool ring_p41a_staged_epilogue(
         kind == GpuDirectRingOp::RS_F32_AG_BF16_2ROUND, site, stream);
 }
 
-// Pass 6E/11C Prefill ReduceScatter TX staging kernel:
+// Prefill ReduceScatter TX staging kernel:
 //   Copies ONLY the 3 remote peers' quarters `Q_{self_rank ^ (k+1)}[chunk_off .. chunk_off + chunk_cnt)`
 //   into `slot->dev_tx_buf + k * chunk_cnt * sizeof(float)` (skipping own quarter `Q_self`!).
-//   Pass 11C: Zero `HOST_NUMA` `ctrl` reads when `ds != nullptr`!
+//   Zero `HOST_NUMA` `ctrl` reads when `ds != nullptr`!
 //   With three ranks (`W == 3`) there are two peers, in the order of ring_peer_rank(self, k, 3).
 template <int W = 4>
 static __global__ void ds41_ring_stage_prefill_rs_f32_kernel(
@@ -3689,7 +3689,7 @@ __device__ __forceinline__ bool ds41_ring_wait_peer_flags_device(
 }
 
 // ============================================================================
-// Pass 14A: Kimi-Fast `KIMI_L2_PF_WIDE` Wait-Warp L2 Prefetch Primitives
+// Kimi-Fast `KIMI_L2_PF_WIDE` Wait-Warp L2 Prefetch Primitives
 //   Pure hardware L2 cache hints (`prefetch.global.L2::evict_normal`) — 0-ULP!
 //   While warp 0 polls NIC-written `peer_rx_flag` during ~35-40 us RoCE RTT,
 //   idle warps 1..W-1 (or lanes 8..31 in 1-warp waits) stream up to 8 MiB/span
@@ -3828,7 +3828,7 @@ __device__ __forceinline__ bool ds41_ring_wait_l2_prefetch_hold(const uint32_t* 
     }
 }
 
-// Pass 11C/14A: Warp-0 parallel Direct-MR peer-flag wait!
+// Warp-0 parallel Direct-MR peer-flag wait!
 // Lanes 0..6 each poll their OWN dedicated 128B cache-line flag via `ld.acquire.sys`
 // simultaneously in ONE NVLink-C2C RTT while lane 7 polls `ctrl->fault` (zero serialized
 // C2C stalls, zero cross-SM snoop contention!). When `pf_ptr0`/`pf_ptr1` are provided
@@ -3954,7 +3954,7 @@ __device__ __forceinline__ bool ds41_ring_wait_prefill_rs3_device(
 // 1-warp (or 1-thread) wait kernel for overlapped prefill `PREFILL_RS_F32_TO_BF16`:
 //   Uses ONLY 1 warp on 1 SM so 47/48 SMs stay 100% free for concurrent W2 Tensor Core GEMMs!
 //   `seq_lag` supports 2-stage 3-slot software pipelining (`seq = gpu_seq_counter - seq_lag`).
-//   Pass 11C: caches fault status into GPU-HBM `ds->fault_cached` + parallel warp-0 polling!
+//   caches fault status into GPU-HBM `ds->fault_cached` + parallel warp-0 polling!
 template <int W = 4>
 static __global__ void ds41_ring_wait_ready_1thread_kernel(
     GpuDirectRingControl* __restrict__ ctrl,
@@ -4097,7 +4097,7 @@ __device__ __forceinline__ void ring_start_pdl_consumer(uint32_t flags) {
 #endif
 }
 
-// Pass 9B/11A/11C/14A: Dedicated 1-warp (or multi-warp w/ wait-warp L2 prefetch) wait kernel
+// Dedicated 1-warp (or multi-warp w/ wait-warp L2 prefetch) wait kernel
 // (1 SM — ZERO C2C/PCIe snoop contention across the other 47 SMs!).
 // Works for `ALLREDUCE_F32_1HOP`, `ALLREDUCE_BF16_1HOP`, `ALLTOALL_FP8_1HOP`,
 // `ALLGATHER_BF16_1HOP`, `ALLGATHER_BYTES_1HOP`, `PREFILL_RS_F32_TO_BF16`, AND handles
@@ -4210,7 +4210,7 @@ static __global__ void ds41_ring_wait_peer_flags_1thread_kernel(
     if (ds) ds->fault_cached = ok ? 0u : 1u;
 }
 
-// Pass 9B/11A/11C/14A: Dedicated 1-warp (or multi-warp w/ wait-warp L2 prefetch) wait kernel
+// Dedicated 1-warp (or multi-warp w/ wait-warp L2 prefetch) wait kernel
 // for 2-round `RS_F32_AG_BF16_2ROUND`! Handles per-peer dual-rail quarter thresholds +
 // `require_local_aux=true` + legacy fallback + optional Kimi-Fast wait-warp L2 prefetch.
 // `L2pfAfterR1` keeps the prefetch warps idle until the first round is received and reduced. Before that the proxy
@@ -4378,11 +4378,11 @@ __device__ __forceinline__ float ds41_ring_canonical_sum(float r0, float r1, flo
     else return __fadd_rn(r0, r1);
 }
 
-// Pass 6E/11A/11C Overlapped Prefill RS Reduce + RNE BF16 Pack kernel (launched right after 1-thread wait!):
+// Overlapped Prefill RS Reduce + RNE BF16 Pack kernel (launched right after 1-thread wait!):
 //   Reads own quarter straight from HBM (`d_in + self_rank * q_elems + chunk_off`) and
 //   3 peer quarters via `__ldcv` from coherent `HOST_NUMA` `rx_buf[0..2]`,
 //   computes exact canonical `((r0+r1)+(r2+r3))` via `__fadd_rn`, and writes `__float2bfloat16_rn`!
-//   Pass 11C: Zero `HOST_NUMA` `ctrl` reads when `ds != nullptr`!
+//   Zero `HOST_NUMA` `ctrl` reads when `ds != nullptr`!
 template <int W = 4>
 static __global__ void ds41_ring_reduce_rs_f32_to_bf16_kernel(
     GpuDirectRingControl* __restrict__ ctrl,
@@ -4469,7 +4469,7 @@ static __global__ void ds41_ring_reduce_rs_f32_to_bf16_kernel(
     }
 }
 
-// Pass 16B: Direct-MR Prefill RS Reduce + Stitch-Free RNE BF16 Pack kernel!
+// Direct-MR Prefill RS Reduce + Stitch-Free RNE BF16 Pack kernel!
 //   - Reads own quarter directly from compact `d_local_q_f32[0..q_elems)` (1/4 size!)
 //     and 3 remote quarters from `ds->rx_buf[sidx][0..2]` via `__ldcv`.
 //   - Exact 0-ULP canonical FP32 `((r0 + r1) + (r2 + r3))` -> `__floats2bfloat162_rn`.
@@ -4841,9 +4841,9 @@ __device__ __forceinline__ uint4 ds41_ring_sum4_f32x8_to_bf16(
     return make_uint4(w[0], w[1], w[2], w[3]);
 }
 
-// Pass 9B/11A/11C: Post-wait vectorized 128-bit `float4` 4-way FP32 AllReduce kernel (ZERO polling!).
+// Post-wait vectorized 128-bit `float4` 4-way FP32 AllReduce kernel (ZERO polling!).
 // Launch right after `ds41_ring_wait_peer_flags_1thread_kernel<<<1, 1>>>` on the same stream.
-// Pass 11C: When `ds != nullptr`, reads ONLY GPU-L2-cached `ds` (ZERO `HOST_NUMA` `ctrl` reads!).
+// When `ds != nullptr`, reads ONLY GPU-L2-cached `ds` (ZERO `HOST_NUMA` `ctrl` reads!).
 template <int W = 4>
 static __global__ void ds41_ring_reduce4_f32_vec_kernel(
     GpuDirectRingControl* __restrict__ ctrl,
@@ -4879,7 +4879,7 @@ static __global__ void ds41_ring_reduce4_f32_vec_kernel(
         static_cast<int>(ctrl->self_rank), out_f32, out_bf16, elem_count);
 }
 
-// Pass 11C/14A: Ultra-low-latency 1-CTA fused wait + vectorized float4 4-way FP32 AllReduce kernel
+// Ultra-low-latency 1-CTA fused wait + vectorized float4 4-way FP32 AllReduce kernel
 // for small decode (`M <= 6`, `elem_count <= 30720`): launch as `<<<1, 512>>>`!
 // ONLY warp 0 polls `peer_rx_flag` (parallel across 8 lanes = 1 RTT, ZERO C2C contention!),
 // while warps 1..15 optionally stream `prefetch.global.L2` across `(pf_ptr0, pf_ptr1)` (0-ULP!),
@@ -5174,9 +5174,9 @@ __device__ __forceinline__ void ds41_ring_unpack_bf16ag_body(
         self_rank, out_f32, out_bf16, elem_count);
 }
 
-// Pass 9B/11A/11C: Post-wait vectorized 128-bit `uint4` 4-quarter BF16-AG unpack kernel (ZERO polling!).
+// Post-wait vectorized 128-bit `uint4` 4-quarter BF16-AG unpack kernel (ZERO polling!).
 // Launch right after `ds41_ring_wait_bf16ag_1thread_kernel<<<1, 1>>>` on the same stream.
-// Pass 11C: Zero `HOST_NUMA` `ctrl` reads when `ds != nullptr`!
+// Zero `HOST_NUMA` `ctrl` reads when `ds != nullptr`!
 template <int W = 4>
 static __global__ void ds41_ring_unpack_bf16ag_vec_kernel(
     GpuDirectRingControl* __restrict__ ctrl,
@@ -5287,10 +5287,10 @@ static __global__ void ds41_ring_wait_and_unpack_bf16ag_kernel(
     ds41_ring_unpack_bf16ag_body<W>(slot, self_rank, out_f32, out_bf16, elem_count);
 }
 
-// Pass 8B/11C: Graph-capturable multi-CTA BF16 TX staging kernel (`ALLGATHER_BF16_1HOP`):
+// Graph-capturable multi-CTA BF16 TX staging kernel (`ALLGATHER_BF16_1HOP`):
 //   Copies `src_bf16[0..elem_count)` into the NEXT rotating ring slot's `dev_tx_buf`
 //   using cache-global (`__stcg`) 128-bit `uint4` stores.
-//   Pass 11C: Zero `HOST_NUMA` `ctrl` reads when `ds != nullptr`!
+//   Zero `HOST_NUMA` `ctrl` reads when `ds != nullptr`!
 static __global__ void ds41_ring_stage_tx_bf16_kernel(
     GpuDirectRingControl* __restrict__ ctrl,
     const __nv_bfloat16* __restrict__ src_bf16,
@@ -5338,10 +5338,10 @@ static __global__ void ds41_ring_stage_tx_bf16_kernel(
     }
 }
 
-// Pass 8B/11C: Graph-capturable 1-CTA fused BF16 stage + system-fence + signal kernel
+// Graph-capturable 1-CTA fused BF16 stage + system-fence + signal kernel
 // for small payloads (`elem_count <= 20480`, <= 40 KiB: covers wq_a+wkv M<=45, main_proj M<=16,
 // engram.wkv M<=3 in ONE kernel launch!).
-// Pass 11C: ONLY `threadIdx.x == 0` checks credit/reads `next_seq` & broadcasts `s_dst` & `s_ok`!
+// ONLY `threadIdx.x == 0` checks credit/reads `next_seq` & broadcasts `s_dst` & `s_ok`!
 static __global__ void ds41_ring_stage_and_signal_bf16_kernel(
     GpuDirectRingControl* __restrict__ ctrl,
     const __nv_bfloat16* __restrict__ src_bf16,
@@ -5526,9 +5526,9 @@ __device__ __forceinline__ void ds41_ring_unpack_allgather_bf16_body(
         self_rank, out_bf16, elem_count, rank_stride, rows, cols_per_rank);
 }
 
-// Pass 9B/11A/11C: Post-wait vectorized 128-bit `uint4` 1-hop BF16 AllGather unpack kernel (ZERO polling!).
+// Post-wait vectorized 128-bit `uint4` 1-hop BF16 AllGather unpack kernel (ZERO polling!).
 // Launch right after `ds41_ring_wait_peer_flags_1thread_kernel<<<1, 1>>>` on the same stream.
-// Pass 11C: Zero `HOST_NUMA` `ctrl` reads when `ds != nullptr`!
+// Zero `HOST_NUMA` `ctrl` reads when `ds != nullptr`!
 template <int W = 4>
 static __global__ void ds41_ring_unpack_allgather_bf16_vec_kernel(
     GpuDirectRingControl* __restrict__ ctrl,
@@ -5562,7 +5562,7 @@ static __global__ void ds41_ring_unpack_allgather_bf16_vec_kernel(
         slot, static_cast<int>(ctrl->self_rank), out_bf16, elem_count, rank_stride, rows, cols_per_rank);
 }
 
-// Pass 11C/14A: Ultra-low-latency 1-CTA fused wait + vectorized uint4 1-hop BF16 AllGather unpack kernel
+// Ultra-low-latency 1-CTA fused wait + vectorized uint4 1-hop BF16 AllGather unpack kernel
 // for small payloads (`elem_count <= 20480`): launch as `<<<1, 512>>>`!
 // Warp 0 polls `peer_rx_flag` in parallel while warps 1..15 optionally stream `prefetch.global.L2`
 // across `(pf_ptr0, pf_ptr1)` (0-ULP!), broadcasts canonical rank-ordered pointers `s_r[0..3]` + `s_ok`
@@ -5649,7 +5649,7 @@ static __global__ void ds41_ring_wait_and_unpack_allgather_bf16_1cta_kernel(
         out_bf16, elem_count, rank_stride, rows, cols_per_rank);
 }
 
-// Pass 8B/14A: Graph-capturable fused wait + 1-hop BF16 AllGather unpack kernel (`ALLGATHER_BF16_1HOP`):
+// Graph-capturable fused wait + 1-hop BF16 AllGather unpack kernel (`ALLGATHER_BF16_1HOP`):
 //   - Direct-MR path: polls NIC-written `slot->peer_rx_flag[0..2]` directly (zero CPU RX wait!)
 //   - Fallback path:  polls `slot->cpu_done_seq >= seq`
 //   - Uses L1-bypassing `__ldcv` 128-bit `uint4` loads so 3-slot wraparound never reads stale L1!
@@ -5852,10 +5852,10 @@ static __global__ void ds41_ring_root_release_kernel(
     ds41_ring_release_prev_slot<W>(ctrl, &ctrl->slots[ring_slot_index(seq, ds->initial_seq)], seq);
 }
 
-// Pass 9B/11C: Graph-capturable multi-CTA raw byte TX staging kernel (`ALLGATHER_BYTES_1HOP`):
+// Graph-capturable multi-CTA raw byte TX staging kernel (`ALLGATHER_BYTES_1HOP`):
 //   Copies `src_bytes[0..byte_count)` into the NEXT rotating ring slot's `dev_tx_buf`
 //   using 128-bit `uint4` `__stcg` stores + byte tail.
-//   Pass 11C: Zero `HOST_NUMA` `ctrl` reads when `ds != nullptr`!
+//   Zero `HOST_NUMA` `ctrl` reads when `ds != nullptr`!
 static __global__ void ds41_ring_stage_tx_bytes_kernel(
     GpuDirectRingControl* __restrict__ ctrl,
     const uint8_t* __restrict__ src_bytes,
@@ -5903,7 +5903,7 @@ static __global__ void ds41_ring_stage_tx_bytes_kernel(
     }
 }
 
-// Pass 9B/11A/11C: Post-wait vectorized 128-bit `uint4` `__ldcv` raw byte AllGather unpack kernel
+// Post-wait vectorized 128-bit `uint4` `__ldcv` raw byte AllGather unpack kernel
 // (`ALLGATHER_BYTES_1HOP`, ZERO polling!):
 //   Copies all 4 ranks' (or 3 peer ranks' when `skip_self != 0`, saving -25% DRAM traffic!)
 //   `[0..chunk_bytes)` into `out_full + r * r_stride + chunk_off`
@@ -6078,11 +6078,11 @@ static __global__ void ds41_ring_unpack_bcast_root0_bytes_kernel(
     }
 }
 
-// Pass 12B/14A: Ultra-low-latency 1-CTA fused raw-byte TX stage + system-fence + signal kernel
+// Ultra-low-latency 1-CTA fused raw-byte TX stage + system-fence + signal kernel
 // (`ALLGATHER_BYTES_1HOP`) for decode/small payloads (`byte_count <= kGpuDirectRing1CtaBytesMax` = 32 KiB,
 // covering DSpark 16B-256B, BlockVerify 6 KiB, and TP4 64K-256K Indexer 24 KiB!):
 // launch as `<<<1, ring_1cta_bytes_threads(byte_count)>>>` (32 <= 512 B, 256 <= 4 KiB, 512 <= 32 KiB)!
-// Uses Pass 11C GPU-HBM `GpuRingDevState` (ZERO multi-CTA `HOST_NUMA` reads, graph-capturable!).
+// Uses GPU-HBM `GpuRingDevState` (ZERO multi-CTA `HOST_NUMA` reads, graph-capturable!).
 static __global__ void ds41_ring_stage_and_signal_bytes_1cta_kernel(
     GpuDirectRingControl* __restrict__ ctrl,
     const uint8_t* __restrict__ src_bytes,
@@ -6146,7 +6146,7 @@ static __global__ void ds41_ring_stage_and_signal_bytes_1cta_kernel(
     }
 }
 
-// Pass 12B/14A: Ultra-low-latency 1-CTA fused peer-flag wait + vectorized raw-byte AllGather unpack kernel
+// Ultra-low-latency 1-CTA fused peer-flag wait + vectorized raw-byte AllGather unpack kernel
 // (`ALLGATHER_BYTES_1HOP`) for decode/small payloads (`chunk_bytes <= kGpuDirectRing1CtaBytesMax` = 32 KiB):
 // launch as `<<<1, ring_1cta_bytes_threads(chunk_bytes)>>>` (32 <= 512 B, 256 <= 4 KiB, 512 <= 32 KiB)!
 // Warp 0 polls all peer flags in parallel while warps 1..W-1 optionally stream `prefetch.global.L2`
@@ -6292,7 +6292,7 @@ static __global__ void ds41_ring_wait_and_unpack_allgather_bytes_1cta_kernel(
     }
 }
 
-// Pass 14A: 1-CTA Byte AllGather Launch Helper (up to `kGpuDirectRing1CtaBytesMax` = 32 KiB:
+// 1-CTA Byte AllGather Launch Helper (up to `kGpuDirectRing1CtaBytesMax` = 32 KiB:
 // covers DSpark <= 256 B, BlockVerify 6 KiB, and TP4 64K-256K Indexer 24 KiB!).
 inline cudaError_t launch_gpu_direct_ring_allgather_bytes_1cta(
     GpuDirectRingControl* d_ctrl,
@@ -6327,7 +6327,7 @@ inline cudaError_t launch_gpu_direct_ring_allgather_bytes_1cta(
 }
 
 // ============================================================================
-// Pass 14A: Direct-MR 1-Factorization Pairwise All-to-All (`ALLTOALL_FP8_1HOP`)
+// Direct-MR 1-Factorization Pairwise All-to-All (`ALLTOALL_FP8_1HOP`)
 //   CUDA Stage, Unpack & Chunked Launch Helpers (0-ULP, CUDA-Graph-Capturable!)
 //
 //   For `wo_a -> wo_b` at M=8192: each rank stages 3 peer quarters of
@@ -6525,7 +6525,7 @@ static __global__ void ds41_ring_unpack_alltoall_bytes_kernel(
     }
 }
 
-// Pass 14A: CUDA-side Launch Helper for 1-Factorization Pairwise Direct-MR All-to-All (`ALLTOALL_FP8_1HOP`).
+// CUDA-side Launch Helper for 1-Factorization Pairwise Direct-MR All-to-All (`ALLTOALL_FP8_1HOP`).
 //   - Input `d_in_4q`:  W contiguous destination parts `[dst=0..W-1]` of `quarter_bytes` each (stride `in_rank_stride`).
 //   - Output `d_out_4q`: W contiguous source parts `[src=0..W-1]` of `quarter_bytes` each (stride `out_rank_stride`).
 //   - Automatically chunks cleanly over `max_chunk_bytes` (default `min(kRingSlotRxBytes, kRingSlotTxBytes / W)`).
@@ -6666,7 +6666,7 @@ inline cudaError_t launch_gpu_direct_ring_alltoall_bytes(
 }
 
 // ============================================================================
-// Pass 16E: Fused Zero-Copy Direct-MR 1-Hop Strided Indexer All-to-All
+// Fused Zero-Copy Direct-MR 1-Hop Strided Indexer All-to-All
 //   Eliminates intermediate HBM `q_tx`/`q_rx` and `tk_tx`/`tk_rx` pack/unpack
 //   buffers (-2x HBM traffic, -4 kernel launches per layer!) by staging
 //   directly from `(iq_packed, iw)` / `(topk, topk_n)` into Direct-MR `tx_buf`

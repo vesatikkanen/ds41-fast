@@ -26,7 +26,7 @@ Usage examples:
 
   # Fully automated sweep using a restart command (receives DS41_* env vars):
   python3 tools/calibrate_dspark_proposal.py --url http://127.0.0.1:8199 \\
-      --restart-cmd "./scripts/restart_cluster.sh" \\
+      --restart-cmd "<your command that restarts the server with these variables>" \\
       --output-json build/ds41_cal_sweep.json
 """
 

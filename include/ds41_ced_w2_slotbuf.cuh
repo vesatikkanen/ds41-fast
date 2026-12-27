@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_ced_w2_slotbuf.cuh — Pass 18B 0-ULP Expert-Adaptive Zero-Ticket
+// include/ds41_ced_w2_slotbuf.cuh — 0-ULP Expert-Adaptive Zero-Ticket
 //   L2 Slot-Buffer Hybrid W2 for CED L20..L39 (Blackwell GB10 sm_121a)
 //
 // Physics (GB10: 48 SMs, 100 KiB SMEM/SM, 24 MiB L2, ~245 GB/s LPDDR5X):
@@ -447,7 +447,7 @@ __global__ __maxnreg__(112) void rt_ced_w2_dense_slot_p18b_kernel(
     const int base_row  = p0 + m_off;
     const uint64_t ef   = evict_first_pol();
     const uint64_t el   = evict_last_pol();
-    // Pass 18B: Keep W2 weight tile in L2 (`el`) when a hot Zipf expert has multiple
+    // Keep W2 weight tile in L2 (`el`) when a hot Zipf expert has multiple
     // M-tiles (`m_cnt > M_TILE`), so all M-tiles share 1 single DRAM read of `w2_e`!
     const uint64_t w_pol = (m_cnt > M_TILE && (m_off + M_TILE < m_cnt)) ? el : ef;
 

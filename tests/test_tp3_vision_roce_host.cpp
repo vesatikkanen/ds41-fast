@@ -1,7 +1,7 @@
-// DS41_TP3_VISION_ROCE: image features from rank 0 to ranks 1 and 2 over the triangle, one hop each, instead of
-// management TCP. Runs shipped code on three ring proxies: ClusterMesh::ring_bcast_root0_bytes, the gate around
-// it and its kernels are cut out of the CUDA sources (tests/extract_methods.py). Only the kernels that need a
-// whole warp, the two waits, are written again here.
+// DS41_TP3_VISION_ROCE and DS41_TP2_VISION_ROCE: image features from rank 0 to ranks 1 and 2 over the triangle, or to
+// rank 1 over one or two cables, one hop each, instead of management TCP. Runs shipped code on the ring proxies:
+// ClusterMesh::ring_bcast_root0_bytes, the gate around it and its kernels are cut out of the CUDA sources
+// (tests/extract_methods.py). Only the kernels that need a whole warp, the two waits, are written again here.
 
 #include "ring3_fabric.hpp"
 
@@ -48,6 +48,12 @@ void __threadfence_system() { std::atomic_thread_fence(std::memory_order_seq_cst
 
 int wait_timeout_ms = 1500; // ring_host_spin_until counts spins in 32 bits, which a fast host uses up in 4 s
 std::atomic<int> root_releases{0};
+std::atomic<int> unpack_delay_us{0}; // a worker that is slow to read the slot, so that rank 0 runs ahead
+
+// main() runs the tests on every kind of cluster.
+int world = 3;
+bool two_cables = false;
+const char* cluster() { return world == 3 ? "three ranks" : two_cables ? "two ranks, two cables" : "two ranks"; }
 
 } // namespace
 
@@ -81,6 +87,7 @@ template <class... A> void ds41_ring_signal_ready_kernel(A... a) {
     every_thread([&] { device::ds41_ring_signal_ready_kernel(a...); });
 }
 template <int W, class... A> void ds41_ring_unpack_bcast_root0_bytes_kernel(A... a) {
+    if (const int us = unpack_delay_us) std::this_thread::sleep_for(std::chrono::microseconds(us));
     every_thread([&] { device::ds41_ring_unpack_bcast_root0_bytes_kernel<W>(a...); });
 }
 template <int W, class... A> void ds41_ring_root_release_kernel(A... a) {
@@ -109,9 +116,10 @@ void ds41_ring_wait_one_peer_kernel(GpuDirectRingControl* ctrl, uint64_t bytes, 
     GpuDirectRingSlot& slot = ctrl->slots[s];
     device::ds41_ring_release_prev_slot<W>(ctrl, &slot, seq);
     const bool dual = ring_use_dual_rail(size_t(bytes), ds->slot_flags[s], ds->rsbal_enabled != 0u, size_t(ds->rsbal_min_bytes));
+    const bool quad = W == 2 && k == 0 && ring_use_quad_rail(size_t(bytes), ds->slot_flags[s], ds->rsbal_enabled, size_t(ds->rsbal_min_bytes));
+    const auto there = [&](int peer, int rail) { return ring_seq_reached(ring_host_load_acquire(&slot.peer_rx_flag[peer][rail].seq), seq); };
     const bool ok = ring_host_spin_until(ctrl, uint32_t(wait_timeout_ms), [&] {
-        return ring_seq_reached(ring_host_load_acquire(&slot.peer_rx_flag[k][0].seq), seq) &&
-               (!dual || ring_seq_reached(ring_host_load_acquire(&slot.peer_rx_flag[k][1].seq), seq));
+        return there(k, 0) && (!(dual || quad) || there(k, 1)) && (!quad || (there(1, 0) && there(1, 1)));
     });
     if (!ok) ds->fault_cached = 1u;
 }
@@ -144,11 +152,11 @@ struct Mesh {
         bool direct = true;
         bool direct_mr_active() const { return direct; }
     } ring_proxy_;
-    int world_size_ = 3, rank_ = 0;
+    int world_size_ = world, rank_ = 0;
     std::atomic<bool> poisoned_{false};
     bool ring_direct_ = true, rsbal_enabled_ = true, ring4_ = false;
     bool vision_roce_bcast_requested_ = true, ring4_vision_roce_requested_ = false, vision_roce_bcast_enabled_ = true;
-    ds41::tp::TpFeaturePolicy tp_policy_ = ds41::tp::tp_feature_policy(3);
+    ds41::tp::TpFeaturePolicy tp_policy_ = ds41::tp::tp_feature_policy(world);
     size_t roce_chunk_bytes_ = 0, kRingSlotTxBytes = 0, kRingSlotRxBytes = 0;
     int pending_streams = 0;
 
@@ -169,19 +177,19 @@ struct Rig {
     size_t slot;
 
     explicit Rig(size_t slot_bytes, uint64_t initial_seq = 0, bool rsbal = true, bool shared_port = false)
-        : c(true, slot_bytes, slot_bytes, 1u << 16, initial_seq, 65536, shared_port), slot(slot_bytes) {
-        for (int r = 0; r < 3; ++r) {
+        : c(true, slot_bytes, slot_bytes, 1u << 16, initial_seq, 65536, shared_port, world, two_cables), slot(slot_bytes) {
+        for (int r = 0; r < world; ++r) {
             GpuDirectRingControl* ctrl = c.ctrl(r);
-            ctrl->rsbal_enabled = rsbal;
+            ctrl->rsbal_enabled = !rsbal ? 0u : two_cables ? 2u : 1u;
             GpuRingDevState& d = ds[size_t(r)];
             d.gpu_seq_counter = d.initial_seq = initial_seq;
             d.self_rank = uint32_t(r);
             d.direct_mr_enabled = 1u;
-            d.rsbal_enabled = rsbal;
+            d.rsbal_enabled = ctrl->rsbal_enabled;
             d.rsbal_min_bytes = ctrl->rsbal_min_bytes;
             for (uint32_t s = 0; s < kGpuDirectRingSlots; ++s) {
                 d.tx_buf[s] = ctrl->slots[s].tx_buf;
-                for (int k = 0; k < 2; ++k) d.rx_buf[s][k] = ctrl->slots[s].rx_buf[k];
+                for (int k = 0; k < world - 1; ++k) d.rx_buf[s][k] = ctrl->slots[s].rx_buf[k];
             }
             Mesh& m = mesh[size_t(r)];
             m.ring_alloc_ = {ctrl, &d};
@@ -201,7 +209,9 @@ struct Rig {
         launch(1, 1, 0, kStream), ds41_ring_signal_ready_kernel(ctrl, op, uint64_t(elems), dtype, uint32_t(kRingFlagRsbalDualRail), &d);
         const uint64_t seq = d.gpu_seq_counter;
         GpuDirectRingSlot& slot_ref = ctrl->slots[ring_slot_index(seq, d.initial_seq)];
-        device::ds41_ring_release_prev_slot<3>(ctrl, &slot_ref, seq);
+        ring_dispatch_world(world, [&](auto w) {
+            if constexpr (ring_uses_rx_credit(decltype(w)::value)) device::ds41_ring_release_prev_slot<decltype(w)::value>(ctrl, &slot_ref, seq);
+        });
         CHECK(ring_host_wait_slot(ctrl, seq), "rank %d op %u fault %u", r, unsigned(op), ctrl->fault);
         read(slot_ref);
     }
@@ -211,10 +221,10 @@ struct Rig {
                  [&](const GpuDirectRingSlot& s) {
                      std::vector<float> out(n);
                      ring_host_reduce4_f32(s, r, out.data(), nullptr, n);
-                     for (size_t i = 0; i < n; ++i) CHECK(bits(out[i]) == bits(ref_sum(seed, i)), "sum rank %d i %zu", r, i);
+                     for (size_t i = 0; i < n; ++i) CHECK(bits(out[i]) == bits(ref_sum(seed, i, world)), "sum rank %d i %zu", r, i);
                  });
     }
-    // DS41_TP3_MOE_2WAVE_AR next to it: both waves of one op.
+    // DS41_TP3_MOE_2WAVE_AR next to it, with three ranks: both waves of one op.
     void two_waves(int r, int M, uint64_t seed) {
         namespace tw = ds41::tp3_moe_2wave;
         GpuDirectRingControl* ctrl = c.ctrl(r);
@@ -251,25 +261,28 @@ struct Result {
 constexpr uint8_t kOld = 0xA5; // what the slab held before
 constexpr size_t kGuard = 64;
 
-// One broadcast as the engine does it. `shift` moves source and target off their alignment.
-Result broadcast(Rig& g, const std::vector<uint8_t>& img, size_t cap, uint32_t vseq, size_t shift = 0) {
-    Result out;
-    std::vector<uint8_t> src(img.size() + shift + 16);
-    uint8_t* const s = src.data() + (16 - reinterpret_cast<uintptr_t>(src.data()) % 16) % 16 + shift;
-    std::memcpy(s, img.data(), img.size());
-    on_ranks([&](int r) {
-        Mesh& m = g.mesh[size_t(r)];
-        std::vector<uint8_t> dst(img.size() + 2 * kGuard + shift, kOld);
-        if (r == 0) {
-            out.ok[0] = m.ring_bcast_root0_bytes(s, nullptr, img.size(), cap, kStream, vseq, nullptr);
-            return;
-        }
-        out.ok[size_t(r)] = m.ring_bcast_root0_bytes(nullptr, dst.data() + kGuard + shift, img.size(), cap, kStream, vseq,
-                                                     &out.comp[size_t(r)]);
-        for (size_t i = 0; i < kGuard + shift; ++i) CHECK(dst[i] == kOld, "wrote before the slab");
-        for (size_t i = 0; i < kGuard; ++i) CHECK(dst[dst.size() - 1 - i] == kOld, "wrote behind the slab");
-        out.rx[size_t(r)].assign(dst.begin() + long(kGuard + shift), dst.begin() + long(kGuard + shift + img.size()));
-    });
+// One broadcast as the engine does it, the part of rank r. `shift` moves source and target off their alignment. A second one
+// into the same `out` finds what the first one left: the worker has one buffer and one completion record.
+void broadcast_on(Rig& g, int r, Result& out, const std::vector<uint8_t>& img, size_t cap, uint32_t vseq, size_t shift = 0) {
+    Mesh& m = g.mesh[size_t(r)];
+    if (r == 0) {
+        std::vector<uint8_t> src(img.size() + shift + 16);
+        uint8_t* const s = src.data() + (16 - reinterpret_cast<uintptr_t>(src.data()) % 16) % 16 + shift;
+        std::memcpy(s, img.data(), img.size());
+        out.ok[0] = m.ring_bcast_root0_bytes(s, nullptr, img.size(), cap, kStream, vseq, nullptr);
+        return;
+    }
+    std::vector<uint8_t> dst(img.size() + 2 * kGuard + shift, kOld);
+    std::copy_n(out.rx[size_t(r)].begin(), std::min(out.rx[size_t(r)].size(), img.size()), dst.begin() + long(kGuard + shift));
+    out.ok[size_t(r)] = m.ring_bcast_root0_bytes(nullptr, dst.data() + kGuard + shift, img.size(), cap, kStream, vseq,
+                                                 &out.comp[size_t(r)]);
+    for (size_t i = 0; i < kGuard + shift; ++i) CHECK(dst[i] == kOld, "wrote before the slab");
+    for (size_t i = 0; i < kGuard; ++i) CHECK(dst[dst.size() - 1 - i] == kOld, "wrote behind the slab");
+    out.rx[size_t(r)].assign(dst.begin() + long(kGuard + shift), dst.begin() + long(kGuard + shift + img.size()));
+}
+
+Result broadcast(Rig& g, const std::vector<uint8_t>& img, size_t cap, uint32_t vseq, size_t shift = 0, Result out = {}) {
+    on_ranks([&](int r) { broadcast_on(g, r, out, img, cap, vseq, shift); }, world);
     return out;
 }
 
@@ -284,8 +297,8 @@ bool completed(const Result& res, int r, uint32_t vseq) {
 }
 
 void check_exact(const Result& res, const std::vector<uint8_t>& img, uint32_t vseq) {
-    for (int r = 0; r < 3; ++r) CHECK(res.ok[size_t(r)], "rank %d failed", r);
-    for (int r = 1; r < 3; ++r) {
+    for (int r = 0; r < world; ++r) CHECK(res.ok[size_t(r)], "rank %d failed", r);
+    for (int r = 1; r < world; ++r) {
         CHECK(completed(res, r, vseq), "rank %d has no completion", r);
         CHECK(res.rx[size_t(r)] == img, "rank %d got other bytes, %zu in all", r, img.size());
     }
@@ -310,27 +323,34 @@ void check_injection(const Result& res, int r, const std::vector<uint8_t>& img, 
 }
 
 void test_switch() {
-    for (const char* name : {"DS41_TP3_VISION_ROCE", "DS41_VISION_ROCE_BCAST", "DS41_RING4_VISION_ROCE"}) unsetenv(name);
-    CHECK(!vr::env_tp3_vision_roce(), "off unless asked for");
-    for (const char* v : {"", "0", "2", "on", "true", " 1", "1 "}) {
-        setenv("DS41_TP3_VISION_ROCE", v, 1);
-        CHECK(!vr::env_tp3_vision_roce(), "only a plain 1 turns it on, not '%s'", v);
+    const std::array<const char*, 4> names{"DS41_TP2_VISION_ROCE", "DS41_TP3_VISION_ROCE", "DS41_VISION_ROCE_BCAST", "DS41_RING4_VISION_ROCE"};
+    for (const char* name : names) unsetenv(name);
+    CHECK(vr::env_vision_roce_mesh(2) && vr::env_vision_roce_mesh(3), "on by default with two and three ranks");
+    CHECK(!vr::env_vision_roce_mesh(4) && !vr::env_vision_roce_mesh(1), "and with no others");
+    for (const int w : {2, 3}) {
+        const char* const name = names[size_t(w - 2)];
+        for (const char* v : {"0", "false", "no", "off", "2"}) {
+            setenv(name, v, 1);
+            CHECK(!vr::env_vision_roce_mesh(w), "%s='%s' turns it off", name, v);
+        }
+        for (const char* v : {"", "1", "on", "true"}) {
+            setenv(name, v, 1);
+            CHECK(vr::env_vision_roce_mesh(w), "%s='%s' leaves it on", name, v);
+        }
     }
-    // Every combination of the three switches, on every kind of cluster.
-    for (int bits3 = 0; bits3 < 8; ++bits3) {
-        const bool tp3 = bits3 & 1, bcast = bits3 & 2, ring4 = bits3 & 4;
-        setenv("DS41_TP3_VISION_ROCE", tp3 ? "1" : "0", 1);
-        setenv("DS41_VISION_ROCE_BCAST", bcast ? "1" : "0", 1);
-        setenv("DS41_RING4_VISION_ROCE", ring4 ? "1" : "0", 1);
-        const auto wants = [&](int world, bool is_ring4) {
-            return vr::vision_roce_requested(vr::env_vision_roce_mesh(world), vr::env_ring4_vision_roce(), is_ring4);
+    // Every combination of the four switches, on every kind of cluster.
+    for (int bits4 = 0; bits4 < 16; ++bits4) {
+        const bool tp2 = bits4 & 1, tp3 = bits4 & 2, bcast = bits4 & 4, ring4 = bits4 & 8;
+        for (size_t i = 0; i < names.size(); ++i) setenv(names[i], (bits4 >> i) & 1 ? "1" : "0", 1);
+        const auto wants = [&](int w, bool is_ring4) {
+            return vr::vision_roce_requested(vr::env_vision_roce_mesh(w), vr::env_ring4_vision_roce(), is_ring4);
         };
-        CHECK(wants(3, false) == tp3, "three ranks follow their own switch only");
+        CHECK(wants(2, false) == tp2 && wants(3, false) == tp3, "two and three ranks follow their own switch only");
         CHECK(wants(4, false) == bcast && wants(4, true) == ring4, "four ranks do not see it");
         CHECK(vr::env_vision_local_staging(4) == bcast && vr::env_vision_local_staging(1) == bcast, "staging as before");
-        CHECK(!vr::env_vision_local_staging(3), "three ranks stage as before, whatever is set");
+        CHECK(!vr::env_vision_local_staging(2) && !vr::env_vision_local_staging(3), "two and three ranks never stage");
     }
-    for (const char* name : {"DS41_TP3_VISION_ROCE", "DS41_VISION_ROCE_BCAST", "DS41_RING4_VISION_ROCE"}) unsetenv(name);
+    for (const char* name : names) unsetenv(name);
 
     for (const uint64_t base : {0ull, 1ull, 0x123456789ABCDEF0ull, ~0ull}) {
         CHECK(ds41::fold_tp3_vision_roce_startup_agreement(base, false) == base, "off leaves the digest alone");
@@ -345,6 +365,7 @@ void test_switch() {
 }
 
 // The real vision_roce_transport_state(): TCP whenever one condition is missing, never TCP after a fault.
+// One rank alone cannot take the cable: the agreement at the start clears vision_roce_bcast_enabled_ on all of them.
 void test_gate() {
     Rig g(1u << 16);
     using S = vr::VisionTransportState;
@@ -392,7 +413,7 @@ void test_sizes() {
         }
         CHECK(g.c.direct_fabric.early_writes == 0u && g.c.direct_fabric.overwrites == 0u, "a payload came too early");
     }
-    std::printf("[PASS] test_sizes (%u broadcasts, with and without RSBAL)\n", vseq);
+    std::printf("[PASS] test_sizes (%s, %u broadcasts, with and without RSBAL)\n", cluster(), vseq);
 }
 
 // Every BF16 pattern: denormals, both zeros, infinities and NaNs with payloads. Bytes are moved, nothing is computed.
@@ -406,7 +427,7 @@ void test_every_bf16_value() {
     }
     const Result res = broadcast(g, img, 6 * kRow, 9);
     check_exact(res, img, 9);
-    for (int r = 1; r < 3; ++r) check_injection(res, r, img, 9, true);
+    for (int r = 1; r < world; ++r) check_injection(res, r, img, 9, true);
     std::printf("[PASS] test_every_bf16_value\n");
 }
 
@@ -424,30 +445,64 @@ void test_most_chunks() {
     const int before = root_releases;
     check_exact(broadcast(g, img, plan.chunk_cap_bytes, 3), img, 3);
     CHECK(root_releases - before == 64, "rank 0 releases a slot per chunk");
-    CHECK(g.c.direct_fabric.payload_bytes == 2 * img.size(), "two copies on the wire");
-    CHECK(g.c.direct_fabric.posts[1] + g.c.direct_fabric.posts[2] <= 64 * 2 * 2, "the workers send grants only");
+    CHECK(g.c.direct_fabric.payload_bytes == size_t(world - 1) * img.size(), "one copy on the wire for each worker");
+    CHECK(g.c.direct_fabric.posts[1] + g.c.direct_fabric.posts[2] <= 64 * 2 * (world - 1), "the workers send grants only");
     std::printf("[PASS] test_most_chunks\n");
 }
 
+// How many rails a payload takes: the limits of the shipped configuration, 4 KiB with two ranks and 24 KiB with three,
+// and 16 KiB for the second cable.
+void test_rails() {
+    Rig g(1u << 17);
+    auto& f = g.c.direct_fabric;
+    const auto used = [&](const std::function<void()>& op) {
+        std::array<int, DirectFabric::kRails> before{};
+        for (size_t i = 0; i < before.size(); ++i) before[i] = f.rail_payloads[i];
+        op();
+        int n = 0;
+        for (size_t i = 0; i < before.size(); ++i) n += f.rail_payloads[i] != before[i];
+        return n;
+    };
+    const auto want = [](size_t bytes) { return world == 3 ? (bytes >= 24576 ? 2 : 1) : bytes < 4096 ? 1 : bytes >= 16384 && two_cables ? 4 : 2; };
+    uint32_t vseq = 0;
+    for (const size_t n : {size_t(4095), size_t(4096), kRow, size_t(16383), size_t(16384), 2 * kRow, size_t(24575), size_t(24576), 12 * kRow}) {
+        const auto img = image(n, n);
+        ++vseq;
+        const int rails = used([&] { check_exact(broadcast(g, img, 1u << 17, vseq), img, vseq); });
+        CHECK(rails == want(n), "%zu bytes of pictures on %d rails, not %d", n, rails, want(n));
+    }
+    for (const size_t n : {size_t(5120), size_t(10240)}) { // a decode step of one and of two rows
+        const int rails = used([&] { on_ranks([&](int r) { g.allreduce(r, n, n); }, world); });
+        CHECK(rails == want(4 * n), "%zu bytes of a sum on %d rails, not %d", 4 * n, rails, want(4 * n));
+    }
+    std::printf("[PASS] test_rails (%s)\n", cluster());
+}
+
 // Broadcasts between decode ops, over the wrap of the 64-bit sequence. A slot that rank 0 kept would stop the
-// ring two ops later.
+// ring two ops later. No rank waits for the others between two ops, and the workers read their slots late.
 void test_between_other_ops(uint64_t initial_seq, bool shared_port) {
     Rig g(17 * 5120 * 4, initial_seq, true, shared_port);
     g.c.direct_fabric.start_async(initial_seq + 5);
-    uint32_t vseq = 0;
-    for (uint64_t i = 0; i < 60; ++i) {
-        const auto img = image(i, (1 + i % 9) * kRow + (i % 2));
-        ++vseq;
-        check_exact(broadcast(g, img, i % 3 == 0 ? size_t(1) << 18 : 2 * kRow, vseq), img, vseq);
-        on_ranks([&](int r) {
-            for (uint64_t k = 0; k < i % 5; ++k) g.allreduce(r, 5120 * (1 + k), i * 8 + k);
-            if (i % 4 == 1) g.two_waves(r, 17, i * 100);
-        });
-    }
-    for (int r = 0; r < 3; ++r) CHECK(g.c.ctrl(r)->fault == 0u && g.ds[size_t(r)].fault_cached == 0u, "fault rank %d", r);
-    CHECK(g.c.direct_fabric.early_writes == 0u && g.c.direct_fabric.overwrites == 0u, "a payload came too early");
-    std::printf("[PASS] test_between_other_ops (first seq %llu, %s)\n", (unsigned long long)initial_seq,
-                shared_port ? "one port" : "triangle");
+    unpack_delay_us = 400;
+    on_ranks([&](int r) {
+        for (uint64_t i = 0; i < 60; ++i) {
+            const auto img = image(i, (1 + i % 9) * kRow + (i % 2));
+            const uint32_t vseq = uint32_t(i + 1);
+            Result res;
+            broadcast_on(g, r, res, img, i % 3 == 0 ? size_t(1) << 18 : 2 * kRow, vseq);
+            CHECK(res.ok[size_t(r)] && (r == 0 || (completed(res, r, vseq) && res.rx[size_t(r)] == img)), "rank %d broadcast %u", r, vseq);
+            for (uint64_t k = 0; k < i % 5; ++k) g.allreduce(r, 5120 * (1 + k), i * 8 + k); // the first ones without credit
+            if (world == 3 && i % 4 == 1) g.two_waves(r, 17, i * 100);
+        }
+    }, world);
+    unpack_delay_us = 0;
+    for (int r = 0; r < world; ++r) CHECK(g.c.ctrl(r)->fault == 0u && g.ds[size_t(r)].fault_cached == 0u, "fault rank %d", r);
+    // Two ranks: a small AllReduce does not wait for the other rank to enter it (ring_uses_rx_credit_for_op), so it may
+    // come early, but never over a slot that is still read. That also holds for the first one behind a broadcast.
+    CHECK((g.c.direct_fabric.early_writes > 0u) == (world == 2), "%llu payloads came early", (unsigned long long)g.c.direct_fabric.early_writes);
+    CHECK(g.c.direct_fabric.overwrites == 0u, "a payload came over one that was still read");
+    std::printf("[PASS] test_between_other_ops (%s, first seq %llu%s)\n", cluster(), (unsigned long long)initial_seq,
+                shared_port ? ", one port" : "");
 }
 
 // A worker that comes late: rank 0 must not write into a slot that the worker still reads.
@@ -458,56 +513,58 @@ void test_late_worker() {
     std::array<std::vector<uint8_t>, 3> rx;
     std::array<ds41::vision::VisionRxCompletion, 3> comp{};
     on_ranks([&](int r) {
-        if (r == 2) std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        if (r == world - 1) std::this_thread::sleep_for(std::chrono::milliseconds(80));
         rx[size_t(r)].resize(img.size());
         ok[size_t(r)] = g.mesh[size_t(r)].ring_bcast_root0_bytes(r ? nullptr : img.data(), r ? rx[size_t(r)].data() : nullptr,
                                                                  img.size(), 4 * kRow, kStream, 1, r ? &comp[size_t(r)] : nullptr);
-    });
-    for (int r = 1; r < 3; ++r) CHECK(ok[size_t(r)] && rx[size_t(r)] == img, "rank %d", r);
+    }, world);
+    for (int r = 1; r < world; ++r) CHECK(ok[size_t(r)] && rx[size_t(r)] == img, "rank %d", r);
     CHECK(g.c.direct_fabric.early_writes == 0u && g.c.direct_fabric.overwrites == 0u, "written before the grant");
     std::printf("[PASS] test_late_worker\n");
 }
 
 // The second image fails while the slab still holds a mix. The worker behind the fault injects nothing.
 void test_faults() {
-    const auto img = image(1234, 16 * kRow);
+    const auto img = image(1234, 16 * kRow), before = image(4321, 16 * kRow);
     const size_t cap = 4 * kRow; // four chunks, two rails each
     wait_timeout_ms = 100;
     int cases = 0;
-    for (int worker = 1; worker < 3; ++worker) {
-        for (uint32_t rail = 0; rail < 2; ++rail) {
+    const uint32_t rails = two_cables ? 4 : 2;
+    for (int worker = 1; worker < world; ++worker) {
+        for (uint32_t rail = 0; rail < rails; ++rail) {
             for (uint64_t chunk = 1; chunk <= 4; ++chunk, ++cases) {
                 Rig g(1u << 16);
                 g.c.direct_fabric.lose = [=](const DirectFabric::Write& w) {
-                    return w.n > 0 && w.dst == worker && w.rail == rail && w.seq == chunk;
+                    return w.n > 0 && w.dst == worker && w.rail == rail && w.seq == 4 + chunk;
                 };
-                const Result res = broadcast(g, img, cap, 50);
+                const Result good = broadcast(g, before, cap, 49); // its rows and its record are still there
+                check_exact(good, before, 49);
+                const Result res = broadcast(g, img, cap, 50, 0, good);
                 CHECK(!completed(res, worker, 50), "worker %d missed rail %u of chunk %d", worker, rail, int(chunk));
                 CHECK(res.comp[size_t(worker)].status == ds41::vision::kVisionRxFault, "status");
                 check_injection(res, worker, img, 50, false);
-                const int other = 3 - worker;
-                check_injection(res, other, img, 50, completed(res, other, 50));
+                for (int r = 1; r < world; ++r) check_injection(res, r, img, 50, completed(res, r, 50));
                 CHECK(g.mesh[size_t(worker)].vision_roce_transport_state() == vr::VisionTransportState::Faulted, "sticky");
             }
         }
     }
     // Every post of rank 0 fails once: one flag and data write per rail and worker.
-    for (int nth = 0; nth < 16; ++nth, ++cases) {
+    for (int nth = 0; nth < 4 * int(rails) * (world - 1); ++nth, ++cases) {
         Rig g(1u << 16);
         g.c.direct_fabric.fail_at = nth;
         g.c.direct_fabric.fail_rank = 0;
         const Result res = broadcast(g, img, cap, 60);
         CHECK(g.c.ctrl(0)->fault != 0u, "rank 0 must notice post %d", nth);
-        CHECK(!completed(res, 1, 60) || !completed(res, 2, 60), "somebody misses post %d", nth);
-        for (int r = 1; r < 3; ++r) check_injection(res, r, img, 60, completed(res, r, 60));
+        CHECK(!completed(res, 1, 60) || (world == 3 && !completed(res, 2, 60)), "somebody misses post %d", nth);
+        for (int r = 1; r < world; ++r) check_injection(res, r, img, 60, completed(res, r, 60));
     }
     // A completion queue error on any rank.
-    for (int bad = 0; bad < 3; ++bad, ++cases) {
+    for (int bad = 0; bad < world; ++bad, ++cases) {
         Rig g(1u << 16);
         g.c.direct_fabric.cq_error_rank = bad;
         const Result res = broadcast(g, img, cap, 70);
         CHECK(g.c.ctrl(bad)->fault != 0u, "rank %d must notice", bad);
-        for (int r = 1; r < 3; ++r) check_injection(res, r, img, 70, completed(res, r, 70));
+        for (int r = 1; r < world; ++r) check_injection(res, r, img, 70, completed(res, r, 70));
     }
     // A fault that is there before: the kernels change nothing and the record says so.
     {
@@ -515,14 +572,54 @@ void test_faults() {
         for (auto& d : g.ds) d.fault_cached = 1u;
         const Result res = broadcast(g, img, cap, 80);
         CHECK(g.c.direct_fabric.payload_bytes == 0u, "nothing is sent");
-        for (int r = 1; r < 3; ++r) {
+        for (int r = 1; r < world; ++r) {
             CHECK(std::all_of(res.rx[size_t(r)].begin(), res.rx[size_t(r)].end(), [](uint8_t v) { return v == kOld; }), "untouched");
             check_injection(res, r, img, 80, false);
         }
         ++cases;
     }
     wait_timeout_ms = 1500;
-    std::printf("[PASS] test_faults (%d cases)\n", cases);
+    std::printf("[PASS] test_faults (%s, %d cases)\n", cluster(), cases);
+}
+
+// Ends the program if a test does not come back, from a thread of its own.
+struct Watchdog {
+    std::atomic<bool> done{false};
+    std::thread t;
+    Watchdog(const char* what, int limit_ms) : t([this, what, limit_ms] {
+        for (int i = 0; i < limit_ms / 10 && !done; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        if (done) return;
+        std::fprintf(stderr, "FAIL: %s (%s) hangs after %d ms\n", what, cluster(), limit_ms);
+        std::_Exit(1);
+    }) {}
+    ~Watchdog() { done = true, t.join(); }
+};
+
+// One rank stops for good. `ranks` start the broadcast, the others never come.
+void test_dead_rank(const std::vector<int>& ranks, size_t rows, int limit_ms) {
+    const Watchdog dog("test_dead_rank", 2 * limit_ms); // also while the rig goes away
+    Rig g(1u << 16);
+    const auto img = image(99, rows * kRow);
+    std::array<ds41::vision::VisionRxCompletion, 3> comp{};
+    std::vector<uint8_t> rx(img.size(), kOld);
+    wait_timeout_ms = 100; // in the engine the GPU gives up after 40 million polls
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto ms = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); };
+    for (const int r : ranks) { // one after the other is enough: none of them can finish
+        (void)g.mesh[size_t(r)].ring_bcast_root0_bytes(r ? nullptr : img.data(), r ? rx.data() : nullptr, img.size(), 4 * kRow, kStream, 7,
+                                                       r ? &comp[size_t(r)] : nullptr);
+        while (g.mesh[size_t(r)].vision_roce_transport_state() != vr::VisionTransportState::Faulted && ms() < limit_ms) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(ms() < limit_ms, "rank %d still waits for a dead rank after %.0f ms", r, ms());
+        CHECK(!ds41::vision::vision_rx_completion_valid(comp[size_t(r)], 7), "nothing arrived in full");
+        const auto next = vr::plan_vision_roce_bcast_rows_state(1, kRow, g.mesh[size_t(r)].vision_roce_chunk_cap_bytes(),
+                                                                g.mesh[size_t(r)].vision_roce_transport_state());
+        CHECK(next.is_fatal(), "rank %d goes on", r);
+    }
+    CHECK(std::all_of(rx.begin(), rx.end(), [](uint8_t v) { return v == kOld; }), "a worker without rank 0 writes nothing");
+    wait_timeout_ms = 1500;
+    std::printf("[PASS] test_dead_rank (%s, rank %d alone, %zu rows, stopped after %.0f ms)\n", cluster(), ranks[0], rows, ms());
 }
 
 void test_bad_arguments() {
@@ -537,18 +634,18 @@ void test_bad_arguments() {
     CHECK(!root.ring_bcast_root0_bytes(buf, nullptr, 32, 32, kStream), "one rank");
     root.world_size_ = 5;
     CHECK(!root.ring_bcast_root0_bytes(buf, nullptr, 32, 32, kStream), "five ranks");
-    root.world_size_ = 3;
+    root.world_size_ = world;
     CHECK(!root.poisoned_ && !worker.poisoned_ && root.pending_streams == 0, "refused before anything started");
     CHECK(!root.ring_bcast_root0_bytes(buf, nullptr, 32, (1u << 16) + 1, kStream) && root.poisoned_, "chunk above the slot");
     CHECK(!worker.ring_bcast_root0_bytes(nullptr, buf, 32, 0, kStream) && worker.poisoned_, "no chunk size");
-    for (int r = 0; r < 3; ++r) CHECK(g.c.ctrl(r)->gpu_seq_counter == 0u, "no op was opened");
+    for (int r = 0; r < world; ++r) CHECK(g.c.ctrl(r)->gpu_seq_counter == 0u, "no op was opened");
     std::printf("[PASS] test_bad_arguments\n");
 }
 
-// The host executor of the header knows three ranks as well.
+// The host executor of the header knows two and three ranks as well.
 void test_host_executor() {
     for (const bool pipeline : {false, true}) {
-        Cluster3 c(true, 1u << 16, 1u << 16, 1u << 16, ~0ull - 7);
+        Cluster3 c(true, 1u << 16, 1u << 16, 1u << 16, ~0ull - 7, 65536, false, world, two_cables);
         c.direct_fabric.start_async(3);
         for (uint32_t i = 1; i <= 40; ++i) {
             const auto img = image(i, i * 4001);
@@ -561,8 +658,8 @@ void test_host_executor() {
                                                       30001, kRingFlagDefault, 1500, &chunks, pipeline, r ? &comp[size_t(r)] : nullptr, i),
                       "rank %d broadcast %u fault %u", r, i, c.ctrl(r)->fault);
                 CHECK(chunks == (img.size() + 30000) / 30001, "chunks");
-            });
-            for (int r = 1; r < 3; ++r) CHECK(rx[size_t(r)] == img && ds41::vision::vision_rx_completion_valid(comp[size_t(r)], i), "rank %d", r);
+            }, world);
+            for (int r = 1; r < world; ++r) CHECK(rx[size_t(r)] == img && ds41::vision::vision_rx_completion_valid(comp[size_t(r)], i), "rank %d", r);
         }
     }
     std::printf("[PASS] test_host_executor\n");
@@ -573,16 +670,25 @@ void test_host_executor() {
 int main() {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     test_switch();
-    test_gate();
-    test_sizes();
-    test_every_bf16_value();
-    test_most_chunks();
-    test_between_other_ops(0, false);
-    test_between_other_ops(~0ull - 40, false);
-    test_between_other_ops(100, true);
-    test_late_worker();
-    test_faults();
-    test_bad_arguments();
-    test_host_executor();
+    struct { int world; bool two_cables; } const clusters[]{{3, false}, {2, false}, {2, true}};
+    for (const auto& k : clusters) {
+        world = k.world;
+        two_cables = k.two_cables;
+        test_gate();
+        test_sizes();
+        test_every_bf16_value();
+        test_most_chunks();
+        test_rails();
+        test_between_other_ops(0, false);
+        test_between_other_ops(~0ull - 40, false);
+        if (world == 3) test_between_other_ops(100, true);
+        test_late_worker();
+        test_faults();
+        test_dead_rank({0}, 24, 2000); // more ring chunks than slots: the GPU of rank 0 waits
+        test_dead_rank({world - 1}, 24, 2000);
+        test_bad_arguments();
+        test_host_executor();
+    }
+    test_dead_rank({0}, 4, 8000); // one ring chunk: only the proxy of rank 0 waits, for 5 s
     std::printf("ALL PASS\n");
 }

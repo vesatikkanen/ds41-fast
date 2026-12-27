@@ -107,7 +107,7 @@ ds41_status_t step_locked_bringup(ds41_engine_t* engine, std::vector<ds41_step_t
         for (int i = 0; i < kDemoVocab; ++i) {
             logits[i] = -2.0f + ((i == ((static_cast<int>(pos) % 90) + 32)) ? 6.0f : 0.0f);
         }
-        ds41::SampleParams sp{r.params.seed, r.params.temperature, r.params.top_p, r.params.top_k};
+        ds41::SampleParams sp{r.params.seed, r.params.temperature, r.filter.top_p, r.filter.top_k, r.filter.min_p};
         int32_t tok = ds41::sample_token_exact(logits, kDemoVocab, pos, sp);
         r.kv.append_token(tok, static_cast<uint64_t>(tok) * 11400714819323198485ULL);
         r.sam.append_tokens(&tok, 1);

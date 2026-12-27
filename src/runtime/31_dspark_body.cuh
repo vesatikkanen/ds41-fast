@@ -96,7 +96,7 @@ inline ds41::dspark_moe_m3::DsparkMoeM3DispatchParams build_dspark_moe_m3_layer_
 }
 } // namespace
 
-// The Pass 15D body embeds the B anchors and the noise token once each instead of all B * blk rows.
+// The body embeds the B anchors and the noise token once each instead of all B * blk rows.
 bool Ds41Tp4Runtime::dspark_body_dedups_embed(int B, int blk) const noexcept {
     const int M_d = B * blk;
     return dspark_cfg_.body_opt && blk >= 2 && M_d >= 2 && M_d <= kMaxVerifyRows &&
@@ -118,7 +118,7 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
     const int H4  = kHcMult * H;
     EmbedSource embed{}; // draft_dspark_block staged the rows if embed.weight is offloaded
 
-    // Pass 15D: Optimized 3-Layer DSpark Body (Layer-0 Noise-Row Dedup on B+1 rows,
+    // Optimized 3-Layer DSpark Body (Layer-0 Noise-Row Dedup on B+1 rows,
     // 192-CTA Split-8 mHC+Sinkhorn, fused post-update+norm+quant, fused Inv-RoPE+quant,
     // fused Shared + 255 GB/s TOPK=3 ticketed in-place Routed MoE -> 0-ULP, CUDA-Graph safe!).
     if (dspark_body_dedups_embed(B, blk)) {
@@ -165,8 +165,8 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
             bool kv_already_normed = false;
 
             // 1. QKV (`d_act_fp8_/d_act_scale_` is ALREADY quantized by embed/post-update!)
-            //    Pass 20A: MXFP4 dense weights + Direct-MR QKV AllGather (0-ULP bit-exact!).
-            //    Pass 27C: When `prune_mtp2` is active on final layer (`mtp.2`), keep ALL `blk`
+            //    MXFP4 dense weights + Direct-MR QKV AllGather (0-ULP bit-exact!).
+            //    When `prune_mtp2` is active on final layer (`mtp.2`), keep ALL `blk`
             //    bidirectional draft K/V slots (`M_d` rows), and prune Q/Attn/wo to `M_cur = B * cur_blk`!
             const bool use_shard_qkv = should_shard_dspark_qkv(M_pre);
             if (use_shard_qkv) {
@@ -181,8 +181,8 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                     dspark_cfg_.decode_fused && dspark_cfg_.tc_decode_gemv && (M_pre >= 1 && M_pre <= 128) &&
                     ((qr_local & 7) == 0) && ((kv_local & 7) == 0) && ((H & 31) == 0) &&
                     (lw.wq_a.cols == H) && (lw.wkv.cols == H) &&
-                    ((reinterpret_cast<uintptr_t>(lw.wq_a.weight) & 15u) == 0u) &&
-                    ((reinterpret_cast<uintptr_t>(lw.wkv.weight) & 15u) == 0u);
+                    ((ds41::dense_one::bits(lw.wq_a.weight) & 15u) == 0u) &&
+                    ((ds41::dense_one::bits(lw.wkv.weight) & 15u) == 0u);
                 const bool use_dmr_qkv =
                     (use_fp4_qkv || p12_qkv_ok) &&
                     ds41::dspark_diet_p20a::can_use_dspark_direct_mr_qkv(
@@ -304,7 +304,7 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                     ds41::dspark_body_opt::launch_dspark_dedup_scatter_rope_tail64_bf16(
                         d_o_local_, d_positions_, freqs32, d_q_local_, B, blk, H_local, kHeadDim, stream_);
                 } else if (M_ded <= 32 && ((H_local * kHeadDim) & 31) == 0 && (kQLoraRank & 255) == 0 &&
-                           ((reinterpret_cast<uintptr_t>(lw.wq_b.weight) & 15u) == 0u)) {
+                           ((ds41::dense_one::bits(lw.wq_b.weight) & 15u) == 0u)) {
                     ds41::dspark_body_opt::launch_dspark_dedup_wq_b_rope(
                         d_act_fp8_, d_act_scale_, lw.wq_b.weight, lw.wq_b.scale,
                         d_positions_, freqs32, d_q_local_, B, blk, H_local * kHeadDim, kQLoraRank, wqb_row_off, stream_);
@@ -329,12 +329,12 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                                pos_cur, freqs32,
                                dspark_pdl_for_m(M_cur),
                                ds41::decode_fused::decode_tide_enabled(), stream_)) {
-                    // Pass 27C: 0-ULP Z2B-MXFP8 DSpark wq_b + RoPE (`M_cur <= 48`, zero acceptance loss!)
+                    // 0-ULP Z2B-MXFP8 DSpark wq_b + RoPE (`M_cur <= 48`, zero acceptance loss!)
                 } else {
                     const bool p12_dspark_wqb_ok =
                         dspark_cfg_.decode_fused && dspark_cfg_.tc_decode_gemv && (M_cur >= 1 && M_cur <= 128) &&
                         (((H_local * kHeadDim) & 31) == 0) && (lw.wq_b.cols == kQLoraRank) &&
-                        ((reinterpret_cast<uintptr_t>(lw.wq_b.weight) & 15u) == 0u);
+                        ((ds41::dense_one::bits(lw.wq_b.weight) & 15u) == 0u);
                     if (p12_dspark_wqb_ok) {
                         ds41::decode_fused::launch_wq_b_rope_p12(
                             d_act_fp8_, d_act_scale_, lw.wq_b.weight, lw.wq_b.scale, d_q_local_,
@@ -378,8 +378,8 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                 dspark_cfg_.decode_fused && dspark_cfg_.tc_decode_gemv && (M_cur >= 1 && M_cur <= p12_wo_max_m) &&
                 (lw.wo_a.cols == 4096) && ((kOLoraRank & 31) == 0) && ((o_mid_local_dim & 31) == 0) &&
                 ((H & 15) == 0) &&
-                ((reinterpret_cast<uintptr_t>(lw.wo_a.weight) & 15u) == 0u) &&
-                ((reinterpret_cast<uintptr_t>(lw.wo_b.weight) & 15u) == 0u);
+                ((ds41::dense_one::bits(lw.wo_a.weight) & 15u) == 0u) &&
+                ((ds41::dense_one::bits(lw.wo_b.weight) & 15u) == 0u);
 
             bool dmr_wob_armed = false;
             bool dmr_wob_use_rsag = false;
@@ -579,7 +579,7 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                     use_pdl, stream_, w2_dmr_sink, draft_expert_wait(mtp_idx));
                 if (!check_cuda(m3_err, "run_dspark_moe_p15d_m3", err_out)) return false;
             } else if (use_z2b_sh2) {
-                // Pass 27C: 0-ULP Z2B-MXFP8 DSpark `shared_w2` (no edits needed to ds41_dspark_body_opt.cuh!)
+                // 0-ULP Z2B-MXFP8 DSpark `shared_w2` (no edits needed to ds41_dspark_body_opt.cuh!)
                 auto run_sh_z2b = [&](cudaStream_t st) -> cudaError_t {
                     cudaError_t serr = ds41::dspark_body_opt::launch_dspark_shared_w1w3_swiglu_quant(
                         d_act_fp8_, d_act_scale_,
@@ -744,7 +744,7 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
 
             // --- Attention sublayer (`h4_attn_in -> h4_attn_out`) ---
             if (use_p17f_fused_ar_mhc) {
-                // Pass 17F.1 + 20A: Run Attention (with Direct-MR 1-Wave wo_b when active!) WITHOUT prior
+                // Run Attention (with Direct-MR 1-Wave wo_b when active!) WITHOUT prior
                 // serialized mHC and WITHOUT separate AR; hide `mhc_project_sinkhorn` on `s_aux_` behind RoCE AR!
                 bool attn_dmr_armed = false, attn_dmr_rsag = false;
                 if (!run_dspark_attn_p15d(m, is_l0, prune_mtp2, cur_blk, M_cur, pos_cur,

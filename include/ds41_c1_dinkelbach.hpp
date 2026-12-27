@@ -1,17 +1,17 @@
 #pragma once
 // ============================================================================
-// include/ds41_c1_dinkelbach.hpp — Pass 15L Strictly Causal C1 Joint
+// include/ds41_c1_dinkelbach.hpp — Strictly Causal C1 Joint
 //   Dinkelbach Dynamic-K + Selective 1-Row Fork Planner (100% Lossless / TVD=0)
 //
 // Namespace: ds41::c1_dink
 //
 // This is the optional ConfHead controller, NOT the default C1 renewal
-// tree. Both can use the Pass 36C prose prices below. Keep the Pass 20C
+// tree. Both can use the prose prices below. Keep the older
 // factory for existing callers. BINV planning never consumes wall time.
 //
 // Lossless & Causality Guarantees:
 //   1. 100% Strictly Causal: consumes ONLY pre-target-forward inputs:
-//        - `draft_confs[0..K_max-1]` from Pass 15F ConfHead
+//        - `draft_confs[0..K_max-1]` from ConfHead
 //        - optional `(p1, p2, sib_tok)` from DSpark top-2 draft distribution
 //        - `C1StepTimeModel` calibrated from past completed steps only
 //      NEVER inspects target logits, target samples, or verification uniforms.
@@ -106,7 +106,7 @@ inline int32_t parse_env_int(
 // Real 4-Spark GB10 C1 Step-Time Model (`M = 1..10`) with Online EMA Calibration
 // ============================================================================
 
-// Pass 36C short-context TP4 prior. Treat the two no-fork K limits
+// short-context TP4 prior. Treat the two no-fork K limits
 // as nominal M=4,5 and solve the mixed M=6.1 point for a sibling.
 // These are aggregate anchors, not isolated per-kernel measurements.
 struct ProseCost {
@@ -220,7 +220,7 @@ inline MultiTreePlan select_multibranch(
 
 struct C1StepTimeModel {
     // Indexed by M in [1..kMaxStepM] (t_ms[0] is unused floor sentinel).
-    // Pass 20C: Recalibrated from stale Pass 15M (29.1 + 1.9*M) to the real live
+    // Recalibrated from stale (29.1 + 1.9*M) to the real live
     // 4-Spark GB10 TP4 curve: T(M) = 19.5 + 2.6*M ms (32.5 ms @ M=5, 35.1 ms @ M=6,
     // matching live 33.2 ms & true ~2.6 ms/row marginal expert cost):
     //   M=1: 22.1, M=2: 24.7, M=3: 27.3, M=4: 29.9, M=5: 32.5,
@@ -245,7 +245,7 @@ struct C1StepTimeModel {
     double   max_rel_step_up    = 2.00; // single observation clamped <= 2.00 * cur
     double   min_unobs_slope_ms = 0.25; // minimum spacing enforced on unobserved buckets
 
-    // Pass 20C reference curve.
+    // reference curve.
     static C1StepTimeModel gb10_4spark_live() noexcept {
         return C1StepTimeModel{};
     }

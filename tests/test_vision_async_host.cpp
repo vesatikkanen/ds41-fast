@@ -15,10 +15,11 @@
 //   9. a job that goes away while the GPU may still use its buffers leaks them; otherwise all memory comes back
 //  10. every job has a deadline, and a failed job is never retried
 //
-// The real attention kernel and the real encoder need a GPU: tests/test_v07_vision_gpu.cu.
+// The real attention kernel and the real encoder need a GPU: tests/test_vision_gpu.cu.
 // ============================================================================
 
 #include "ds41_fast.h"
+#include "ds41_sched.hpp"
 #include "ds41_startup_agree.hpp"
 #include "ds41_vision_job.hpp"
 #include "ds41_vision_tp.hpp"
@@ -94,7 +95,7 @@ void test_startup_agreement() {
         assert(vj::fold_startup_agreement(base, false, q) == base); // off: the digest of a build without the feature
         assert(seen.insert(vj::fold_startup_agreement(base, true, q)).second);
     }
-    static_assert(ds41::kStartupProtocolRev == 22ULL, "sliced vision sends nothing new between ranks");
+    static_assert(ds41::kStartupProtocolRev == 27ULL, "sliced vision sends nothing new between ranks");
 
     for (const int world : {3, 4}) {
         std::vector<ds41::StartupAgreement> ranks(static_cast<size_t>(world));
@@ -237,6 +238,36 @@ void test_quantum_turn_cost() {
     cost.note(first, first.at(2u), 1e12); // one stall
     assert(cost.attn_ns_per_pair() <= before + 0.25 * 8.0 * 3.5);
     std::printf("[PASS] quantum, turns with prefill, learned unit cost\n");
+}
+
+// Three and four nodes: images, short prompts and one long prompt wait all the time. An image step sees an empty queue.
+// The long prompt gets one prefill turn in four all the same. Without no_turn it never does.
+int long_turns(bool no_turn) {
+    vj::Turn turn;
+    ds41::PrefillFairness fairness;
+    ds41::PrefillOrder order;
+    order.srtf = true;
+    int n = 0;
+    for (uint64_t step = 0u; step < 80u; ++step) {
+        std::vector<ds41::PrefillQueueItem> queue;
+        order.no_turn = false;
+        if (turn.vision_next(true, true)) {
+            turn.note_vision();
+            order.no_turn = no_turn;
+        } else {
+            turn.note_prefill();
+            queue = {{1u, 100000, 100000}, {2u + step, 100, 100}};
+        }
+        const auto plan = ds41::plan_interleaved_prefill(queue, 16384, 512, 16, &fairness, order);
+        assert(plan.empty() == queue.empty());
+        n += !plan.empty() && !plan[0].is_short;
+    }
+    return n;
+}
+
+void test_images_keep_the_turn_of_a_long_prompt() {
+    assert(long_turns(true) == 10 && long_turns(false) == 0);
+    std::printf("[PASS] a long prompt keeps its turn between images and short prompts\n");
 }
 
 // ---- 7, 8, 10: job table --------------------------------------------------------------------------------------
@@ -826,7 +857,8 @@ void test_engine_order() {
              {"bool join() { return engine->tp4_runtime.join_early_work(); }", "mark_gpu_lost()", "terminal_fault = true"});
     in_order(source("src/runtime/37_early_work.cuh"), {"join_early_work(", "stop_early_prefetch()", "s_early_", "stream_"});
     in_order(source("src/engine/12_step_tp4.cuh"),
-             {"if (vision_step) {", "hold_prefill = true;", "publish_early_locked(engine", "run_vision_quantum_locked(engine)"});
+             {"if (vision_step) {", "hold_prefill = true;", "pf_order.no_turn = true;", "publish_early_locked(engine", "run_vision_quantum_locked(engine)",
+              "ds41::plan_interleaved_prefill(", "&engine->prefill_fairness,", "pf_order);"});
     const std::string api = source("src/engine/14_c_api.cuh");
     in_order(api, {"conflicts_with_tp(ds41::vision_job::env_enabled(), ds41::vision_tp::env_vision_tp())", "DS41_ERR_INVALID_ARG"});
     in_order(api, {"conflicts_with_tp(vis_async_req, eng->vision_tp_enabled)", "--shard-vision", "fold_startup_agreement"});
@@ -842,6 +874,7 @@ int main() {
     test_unit_plans();
     test_tickets();
     test_quantum_turn_cost();
+    test_images_keep_the_turn_of_a_long_prompt();
     test_job_table();
     test_quanta();
     test_interrupted_jobs();

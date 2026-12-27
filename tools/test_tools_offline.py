@@ -19,6 +19,7 @@ import io
 import json
 import os
 import runpy
+import shutil
 import socket
 import subprocess
 import sys
@@ -34,7 +35,7 @@ BENCH_SCRIPT = os.path.join(TOOLS_DIR, "bench_full_suite.py")
 CAL_SCRIPT = os.path.join(TOOLS_DIR, "calibrate_dspark_proposal.py")
 SCAN_SCRIPT = os.path.join(TOOLS_DIR, "scan_sm121_binary.py")
 PARITY_SCRIPT = os.path.join(TOOLS_DIR, "check_prefix_parity.py")
-CSUF_SCRIPT = os.path.join(TOOLS_DIR, "build_corpus_suffix_p28b.py")
+CSUF_SCRIPT = os.path.join(TOOLS_DIR, "build_corpus_suffix.py")
 MODEL_ID = "deepseek-v4.1-flash-1214"
 
 
@@ -578,33 +579,75 @@ def test_calibrate_dry_run_and_live_eval(srv: MockServerContext, tmpdir: str) ->
 
 
 def test_prefix_parity(srv: MockServerContext, tmpdir: str) -> None:
+    with patch.object(sys, "path", [TOOLS_DIR] + sys.path):
+        n = runpy.run_path(PARITY_SCRIPT)["pairs"]()
     proc = srv.run_cmd([sys.executable, PARITY_SCRIPT, "--url", srv.url])
-    assert "7 of 7 cases equal" in proc.stdout and proc.stdout.count(" turn ") == 2, proc.stdout
+    assert f"{n} of {n} cases equal" in proc.stdout and all(f" {k} " in proc.stdout for k in ("edit", "turn", "think")), proc.stdout
     with MockServerContext(force_nondet=True) as other:
         proc = other.run_cmd([sys.executable, PARITY_SCRIPT, "--url", other.url], expect_rc=1)
-    assert proc.stdout.count("FAIL: the answers differ") == 7, proc.stdout
+    assert proc.stdout.count("FAIL: the answers differ") == n, proc.stdout
 
     def digest(rank: int, seq: int, tail: str = "aa,bb,cc", rings: str = "01,02,03", ok: int = 1) -> str:
         return (f"[ds41_engine] prefix_digest rank={rank} seq={seq} ok={ok} last,taps,dspark={tail} dwin=9/128 "
                 f"carry_pos=1,2,3 rings={rings} comp=11,12;13; idx=;;\n")
 
+    def pairs(rank: int, count: int = n, **last: Any) -> str:
+        """Two equal lines for each of `count` prompts, `last` = what is different in the last line."""
+        return "".join(digest(rank, 900 + i) * 2 for i in range(1, count)) + digest(rank, 900) + digest(rank, 900, **last)
+
     resume = ("[ds41_engine] prefix_resume req=7 slot=1 donor=0 level=3 P=900 lcp=850 keep=768 replay_from=768 "
               "rows=132 first_chunk=132 live=0\n")
-    pair = digest(2, 900) + digest(2, 900)
-    for name, text, rc, expect in (
-        ("equal", digest(0, 800) + resume + digest(0, 900) + digest(0, 900) + pair, 0, "2 of 2 prompts equal, ranks [0, 2]"),
-        ("rings", resume + digest(0, 900) + digest(0, 900, rings="01,ff,03") + pair, 1, "DIFFERENT: rings at layer 1"),
-        ("last", digest(0, 900) + digest(0, 900, tail="ab,bb,cc"), 1, "DIFFERENT: last"),
-        ("drafts", digest(0, 900) + digest(0, 900, tail="aa,bb,cd"), 0, "equal, drafter state differs"),
-        ("unread", digest(0, 900, ok=0) + digest(0, 900, ok=0), 1, "DIFFERENT: read"),
-        ("alone", digest(0, 900), 1, "Nothing to compare"),
+    banner = "ds41-serve rank=0/3 listening on http://127.0.0.1:8199 (engine=x, abi=4, caps=0x1bff)\n"
+    worker = "ds41-serve worker rank=2 world_size=3 (no HTTP listener; abi=4, caps=0x1bff)\n"
+    for name, logs, rc, expect in (
+        ("equal", [digest(0, 800) + resume + pairs(0), pairs(1), pairs(2)], 0, f"{3 * n} of {3 * n} prompts equal, ranks [0, 1, 2]\n"),
+        ("one_file", [resume + pairs(0) + pairs(1)], 0, f"{2 * n} of {2 * n} prompts equal, ranks [0, 1]\n"),
+        ("silent", [pairs(0), pairs(1), "no hashes here\n"], 1, "No prefix_digest line in "),
+        ("gap", [pairs(0) + pairs(2)], 1, f"ranks [0, 2], {n} missing"),
+        ("last_node", [banner + pairs(0), pairs(1)], 1, f"ranks [0, 1], {n} missing"),
+        ("last_node_worker", [pairs(0) + pairs(1) + worker], 1, f"ranks [0, 1], {n} missing"),
+        ("all_nodes", [banner + pairs(0), pairs(1), worker + pairs(2)], 0, "ranks [0, 1, 2]\n"),
+        ("uneven", [pairs(0, n + 3), pairs(1, n - 3)], 1, "ranks [0, 1], 6 missing"),
+        ("other_prompt", [pairs(0), pairs(1, n - 1) + digest(1, 5000) * 2], 1, "ranks [0, 1], 2 missing"),
+        ("rings", [resume + pairs(0, rings="01,ff,03") + pairs(1)], 1, "DIFFERENT: rings at layer 1"),
+        ("last", [pairs(0, tail="ab,bb,cc")], 1, "DIFFERENT: last"),
+        ("drafts", [pairs(0, tail="aa,bb,cd")], 0, "equal, drafter state differs"),
+        ("unread", [digest(0, 900, ok=0) * 2], 1, "DIFFERENT: read"),
+        ("alone", [digest(0, 900)], 1, "Nothing to compare"),
+        ("bare_cr", [pairs(0) + digest(0, 5000).strip() + "\r" + digest(0, 5000, rings="01,ff,03")], 1, "DIFFERENT: rings at layer 1"),
     ):
-        log = os.path.join(tmpdir, f"parity_{name}.log")
-        with open(log, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        proc = srv.run_cmd([sys.executable, PARITY_SCRIPT, "--compare-logs", log], expect_rc=rc)
+        paths = [os.path.join(tmpdir, f"parity_{name}{i}.log") for i in range(len(logs))]
+        for path, text in zip(paths, logs):
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(text)
+        proc = srv.run_cmd([sys.executable, PARITY_SCRIPT, "--compare-logs", *paths], expect_rc=rc)
         assert expect in proc.stdout, (name, proc.stdout)
-        assert ("No layer-20 resume" in proc.stdout) == ("level=3" not in text and name != "alone"), (name, proc.stdout)
+        assert ("No layer-20 resume" in proc.stdout) == ("level=3" not in logs[0] and name != "alone"), (name, proc.stdout)
+    # One run without a second, cold one has nothing to compare. The same log given twice must not make up for it.
+    once = os.path.join(tmpdir, "parity_once.log")
+    with open(once, "w", encoding="utf-8") as fh:
+        fh.write("".join(digest(0, 900 + i) for i in range(n)))
+    link, copy, crlf = (os.path.join(tmpdir, f"parity_{k}.log") for k in ("link", "copy", "crlf"))
+    os.symlink(once, link)
+    shutil.copyfile(once, copy)
+    with open(once, "rb") as src, open(crlf, "wb") as dst:
+        dst.write(src.read().replace(b"\n", b"\r\n"))
+    for name, paths in (("path", [once, once]), ("link", [once, link]), ("copy", [copy, once]), ("crlf", [once, crlf])):
+        proc = srv.run_cmd([sys.executable, PARITY_SCRIPT, "--compare-logs", *paths], expect_rc=1)
+        assert f"FAIL: {paths[1]} has the same contents as {paths[0]}" in proc.stdout, (name, proc.stdout)
+    # A log that grows between the two reads has other contents, but it is still the same file.
+    with patch.object(sys, "path", [TOOLS_DIR] + sys.path):
+        compare_logs = runpy.run_path(PARITY_SCRIPT)["compare_logs"]
+
+    def grow_and_open(path: str, *args: Any, **kwargs: Any) -> Any:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write("another line\n")
+        return open(path, *args, **kwargs)
+
+    out = io.StringIO()
+    with patch.dict(compare_logs.__globals__, {"open": grow_and_open}), redirect_stdout(out):
+        assert compare_logs([once, once]) == 1
+    assert "is the same file as" in out.getvalue(), out.getvalue()
     print("[PASS] test_prefix_parity (reused against cold answers, and the prefix_digest log comparison)")
 
 
@@ -740,7 +783,7 @@ def test_scan_sm121_and_csuf_pack_sha(tmpdir: str) -> None:
         sys.path.insert(0, TOOLS_DIR)
     import ast
     import scan_sm121_binary as scan_mod
-    import build_corpus_suffix_p28b as csuf_mod
+    import build_corpus_suffix as csuf_mod
     import stat
     import struct
     import types
@@ -1002,7 +1045,7 @@ def test_scan_sm121_and_csuf_pack_sha(tmpdir: str) -> None:
         )
         assert r.returncode == expected_rc, (mode, r.returncode, r.stdout, r.stderr)
 
-    # 3. build_corpus_suffix_p28b --pack-rank0 extraction + validations (P2-8 regressions)
+    # 3. build_corpus_suffix --pack-rank0 extraction + validations (P2-8 regressions)
     pack_path = os.path.join(tmpdir, "rank0.ds41")
     fake_sha = bytes(range(1, 33))
     hdr = struct.pack("<8sIIIIQQQQ", b"DS41PACK", 1, 0, 4, 0, 0, 112, 112, 112) + fake_sha + (b"\x00" * 24)

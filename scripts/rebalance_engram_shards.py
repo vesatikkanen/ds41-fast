@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-scripts/rebalance_engram_shards.py — Pass 18B Zero-Loss Balanced Engram Shard Rebalancer
+scripts/rebalance_engram_shards.py — Zero-Loss Balanced Engram Shard Rebalancer
 
 Converts contiguous V1 `engram_L{lid}_rank{0..3}.bin` shards (4 KiB packed pages,
 15 x 264 B rows/page, headerless) into Balanced Head-to-Rank V2 (`DS41ENG2`) shards

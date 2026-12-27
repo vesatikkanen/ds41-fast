@@ -789,7 +789,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
             use_p13d_gemm(mb.m_sp, mb.m) && (mb.m_sp > 0) &&
             ((kQLoraRank & 127) == 0) && ((kHeadDim & 127) == 0) && ((H & 63) == 0) &&
             (lw.wq_a.cols == H) && (lw.wkv.cols == H) &&
-            (((reinterpret_cast<uintptr_t>(lw.wq_a.weight) | reinterpret_cast<uintptr_t>(lw.wkv.weight)) & 15u) == 0u) &&
+            (((ds41::dense_one::bits(lw.wq_a.weight) | ds41::dense_one::bits(lw.wkv.weight)) & 15u) == 0u) &&
             (((reinterpret_cast<uintptr_t>(sc_sp) | reinterpret_cast<uintptr_t>(lw.wq_a.scale) |
                reinterpret_cast<uintptr_t>(lw.wkv.scale)) & 1u) == 0u);
         if (p13d_qkv_ok &&
@@ -858,7 +858,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
             const bool p13d_wqb_ok =
                 use_p13d_gemm(mb.m_sp, mb.m) && ((wqb_n & 127) == 0) && ((kQLoraRank & 63) == 0) &&
                 (kHeadDim == 512) && (enc_lw.wq_b.cols == kQLoraRank) &&
-                ((reinterpret_cast<uintptr_t>(enc_lw.wq_b.weight) & 15u) == 0u) &&
+                ((ds41::dense_one::bits(enc_lw.wq_b.weight) & 15u) == 0u) &&
                 (((reinterpret_cast<uintptr_t>(qr_sc_sp) | reinterpret_cast<uintptr_t>(enc_lw.wq_b.scale)) & 1u) == 0u);
             rope_in_flash = p13d_wqb_ok &&
                 dense_p::try_wq_b_no_rope(dense, qr_fp8_sp, qr_sc_sp, enc_lw.wq_b.weight, enc_lw.wq_b.scale, d_q_local_,
@@ -1078,7 +1078,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
         PpScope sg_wob(pp_prof, L, PpStage::kWob, stream_, mb.mb4); // includes the GLP o_proj, if any
         const bool wob_c4_pp_ok =
             (mb.m_sp >= 16) && (H == 5120) && (lw.wo_b.cols == 8192) &&
-            ((reinterpret_cast<uintptr_t>(lw.wo_b.weight) & 15u) == 0u) &&
+            ((ds41::dense_one::bits(lw.wo_b.weight) & 15u) == 0u) &&
             (env_batch_invariant_exact() == 0 || mb.m > 1024);
         if (wob_c4_pp_ok && pp_prof.active()) pp_prof.gates().wob_c4_used = true;
         if (wob_c4_pp_ok &&
@@ -1487,7 +1487,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
         // shared_w2(A1), early TX credit reservation, and deferred A-reduction drain into B0!
         const bool h16_use_discard = env_prefill_opt_enabled() && env_prefill_discard_l2();
         const bool band_sh_inline = run_shared && ((I_sh & 31) == 0) &&
-                                    ((reinterpret_cast<uintptr_t>(lw.shared_w2.weight) & 15u) == 0u);
+                                    ((ds41::dense_one::bits(lw.shared_w2.weight) & 15u) == 0u);
 
         struct PendingH16DmrDrain {
             bool active = false;
@@ -1670,7 +1670,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
                         run_shared, half_sh_inline, (sh_ptr != nullptr), 0,
                         mb.m, H, I_sh, lw.shared_w2.rows, lw.shared_w2.cols,
                         reinterpret_cast<uintptr_t>(sh_fp8), reinterpret_cast<uintptr_t>(sh_sc),
-                        reinterpret_cast<uintptr_t>(lw.shared_w2.weight),
+                        ds41::dense_one::bits(lw.shared_w2.weight),
                         reinterpret_cast<uintptr_t>(lw.shared_w2.scale), I_rank);
                     const bool use_p24a_early_res = ds41::prefill_p24a::can_use_p24a_early_reserve(
                         ds41::prefill_p24a::env_w2_p24a_enabled(),

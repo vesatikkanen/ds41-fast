@@ -1,5 +1,5 @@
 // ============================================================================
-// Pass 15M Host Unit Tests:
+// Host Unit Tests:
 //   1. Cyclic-4 SP (`owner(m) = m & 3`, `local = m >> 2`) ownership, range,
 //      ±1-row load balance, and 0-byte per-layer CED trim across M=128..16384
 //      and L=20..39 lightcone W_in(L) = 128 + 127*(39-L).

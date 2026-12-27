@@ -18,7 +18,7 @@
 //
 // With --pack vision_1214.ds41: whole images through all 32 layers and the aligner, with the time per image. The
 // features must stay within 3 times the noise floor, which is what the scalar encoder itself does when one input
-// value per patch moves by one BF16 ULP (the rule of make test-v07-vision-gpu for DS41_VISION_TP).
+// value per patch moves by one BF16 ULP (the rule of make test-vision-gpu for DS41_VISION_TP).
 //
 // Exit 0: all checks pass and 1400x1400 is at least 8 times faster. Exit 1: a check failed. Exit 2: no GPU or bad
 // arguments. Exit 3: right but not 8 times faster.

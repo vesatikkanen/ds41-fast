@@ -17,7 +17,7 @@
 namespace ds41::ctrl {
 
 // ============================================================================
-// Pass 16J Target 2: Low-Latency Control-Plane Fastpath
+// Target 2: Low-Latency Control-Plane Fastpath
 //
 // 1. Dedicated one-sided RDMA Control Channel parameters (Rail 0 RC QP):
 //    - 64 x 320 KiB receive ring (20 MiB per link including optional draft tables).
@@ -488,7 +488,7 @@ inline TcpBufferedByteReader make_framed_tcp_reader(
 
 // Distinct named CMD_EVICT_PARKED flags + single shared wire validator used by both the
 // control-plane parser (`06_cluster_mesh.cuh`) and worker dispatcher (`11_worker_step.cuh`).
-inline constexpr uint32_t kEvictFlagVmmAck       = 1u << 0; // forced-TCP VMM eviction requiring nonzero monotonic tx_id + ACK
+inline constexpr uint32_t kEvictFlagVmmAck       = 1u << 0; // VMM eviction with a nonzero monotonic tx_id, confirmed by two ring votes
 inline constexpr uint32_t kEvictFlagVerifiedVote = 1u << 1; // verified eviction followed by cross-rank vote_all_ranks
 inline constexpr uint32_t kEvictFlagValidMask    = kEvictFlagVmmAck | kEvictFlagVerifiedVote;
 static_assert((kEvictFlagVmmAck & kEvictFlagVerifiedVote) == 0u, "CMD_EVICT_PARKED flags must be disjoint");
@@ -624,7 +624,7 @@ inline CtrlSendPlan plan_ctrl_send(
 }
 
 // ============================================================================
-// Pass 27D: Control-Plane Coalescing (`DS41_CTRL_COALESCE_TRUNC=1`, default ON)
+// Control-Plane Coalescing (`DS41_CTRL_COALESCE_TRUNC=1`, default ON)
 //
 // Piggybacks step t's pending `CMD_TRUNCATE_SLOT` (and optional inline
 // `finish_fork`) onto step t+1's `CMD_DRAFT_DSPARK` (or `CMD_FORWARD` when

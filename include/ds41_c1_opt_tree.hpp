@@ -74,10 +74,12 @@ inline constexpr double kKeepShippedReach = 0.4;
 
 struct OptTreeConfig {
     bool enabled = true; // DS41_C1_OPT_TREE (unset, empty or "1" = on, anything else = off)
+    bool long_drafts = false; // DS41_GREEDY_LONG_DRAFTS (unset, empty or "1" = on), one and two ranks: extend_full_draft() below
 
-    static OptTreeConfig from_env() noexcept {
+    static OptTreeConfig from_env(int world_size = 4) noexcept {
         OptTreeConfig cfg{};
         cfg.enabled = default_on(std::getenv("DS41_C1_OPT_TREE"));
+        cfg.long_drafts = cfg.enabled && world_size <= 2 && default_on(std::getenv("DS41_GREEDY_LONG_DRAFTS"));
         return cfg;
     }
 
@@ -100,6 +102,7 @@ struct OptTreeConfig {
         for (const double w : kOptTreeWeights.sibling) mix_w(w);
         mix(static_cast<uint64_t>(kKeepShippedFromK));
         mix_w(kKeepShippedReach);
+        if (long_drafts) mix(0x4C4F4E4744524654ULL); // "LONGDRFT"
         return h;
     }
 };
@@ -212,6 +215,39 @@ inline OptTreePlan plan_opt_tree(
     }
     plan.valid = true;
     return plan;
+}
+
+// DS41_GREEDY_LONG_DRAFTS: how many more drafts to verify behind a plan that takes a whole block of the drafter, when the
+// text offers no copy to put there or one that starts with another token. A longer draft starts with the same tokens and
+// the same confidences as a block of kDsparkBlockSize, so the plan of the first ones does not change. The drafter was not
+// trained on longer blocks. Their confidences are used as they are, and each draft must be worth its row at the prices of
+// this step.
+struct LongDraft {
+    int    add  = 0;
+    double emit = 0.0; // expected tokens and time of the added rows
+    double ms   = 0.0;
+};
+
+// `reach`: probability that the first `planned` drafts all hold. `conf`: confidences of all `drafted` ones.
+inline LongDraft extend_full_draft(
+    int planned, int drafted, int room, const float* conf, double reach, double hurdle_tps,
+    const TreeCostV2Config& cost, const double* plant_t_ms = nullptr) noexcept {
+    LongDraft best{};
+    if (!conf || planned < 0 || !(reach > 0.0) || !std::isfinite(hurdle_tps) || hurdle_tps <= 0.0) return best;
+    const double lambda = hurdle_tps * 0.001;
+    const int k_max = std::min({drafted, planned + std::max(0, room), OptTreePlan::kMaxK});
+    double emit = 0.0, top = 0.0;
+    for (int d = planned; d < k_max; ++d) {
+        if (!opt_tree_detail::is_prob(conf[d])) break;
+        reach *= conf[d];
+        emit += reach;
+        const double ms = cost.primary_ms(d + 1, plant_t_ms) - cost.primary_ms(planned, plant_t_ms);
+        if (emit - lambda * ms > top) {
+            top  = emit - lambda * ms;
+            best = {d + 1 - planned, emit, ms};
+        }
+    }
+    return best;
 }
 
 } // namespace ds41::c1

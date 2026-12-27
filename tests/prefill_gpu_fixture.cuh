@@ -55,7 +55,7 @@ void w1w3(int m, bool skew, bool ced, bool packed, int split = 0,
     std::vector<float> r(pairs);
     for (int i = 0; i < pairs; ++i) r[i] = (1 + i % 53) / 64.0f;
     rw.put(r.data());
-    constexpr int stride = 5376; // Pass 24C packed MoE AG row
+    constexpr int stride = 5376; // packed MoE AG row
     Buf<uint8_t> ag(packed ? m * stride : 1);
     if (packed) {
         CHECK_CUDA(cudaMemcpy2D(ag.p, stride, x.p, kH, kH, m, cudaMemcpyDeviceToDevice));

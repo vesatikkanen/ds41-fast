@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_spec_fork_exact.cpp — Pass 15G Comprehensive Host Verification
+// tests/test_spec_fork_exact.cpp — Comprehensive Host Verification
 //   for Exact Lossless Selective 1-Branch Fork-Verify & Online Scale Controller
 //
 // Proves:
@@ -1486,7 +1486,7 @@ static void test_online_proposal_scale_controller() {
 }
 
 // ============================================================================
-// Test 6: Pass 15J GPU-Native W=1/W=4 Zero-Extra-Hop 1-Row Fork Recovery Proof
+// Test 6: GPU-Native W=1/W=4 Zero-Extra-Hop 1-Row Fork Recovery Proof
 //   1. Exhaustive analytical TVD < 1e-14 across Token & Block, T=0.7/1.0,
 //      gcouple=0.80/1.0, fixed j*=0,1 (including j* == K-1!) & dynamic plan!
 //   2. W=1 == W=4 bit-for-bit parity over 4,000 stochastic steps across both
@@ -1649,7 +1649,7 @@ static ExactEnumResult enumerate_exact_distributed_fork_recovery(
                     continue;
                 }
 
-                // Pass 15J: Primary residual draw Y_sj ~ p_res is UNCHANGED!
+                // Primary residual draw Y_sj ~ p_res is UNCHANGED!
                 // Enumerate alt ~ q_2 = norm(q_1 \ {d[sj]}); whenever Y_sj == alt, emit bonus ~ P[alt]!
                 const double log_z_q2 = sf_logsumexp_f64(lm.q_row(st), V, inv_tq, d[sj]);
                 for (int alt = 0; alt < V; ++alt) {

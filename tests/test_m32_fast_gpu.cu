@@ -421,7 +421,7 @@ constexpr int Mesh3 = 3;
 constexpr int Sinks[] = {0, 1, moe_w2::wormhole_width(I) ? 2 : Mesh3};
 static_assert((I == 576 || I == 768) && E == 384);
 
-// Per 16 rows: 12 one-bit, 3 two-bit and 1 literal scale row, as in test_p34a_c1_decode_gpu.cu.
+// Per 16 rows: 12 one-bit, 3 two-bit and 1 literal scale row, as in test_c1_decode_gpu.cu.
 template<int N, int K>
 __global__ void init_scales(uint8_t* blob, uint32_t* offsets, uint32_t seed) {
     constexpr int blocks = K / 32, one = 2 + (blocks + 7) / 8, two = 2 + (blocks + 3) / 4;

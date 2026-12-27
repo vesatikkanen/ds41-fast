@@ -24,6 +24,14 @@ pub struct ToolCall {
     pub params: Vec<ToolParam>,
 }
 
+impl ToolCall {
+    /// About what it takes in memory, twice its place because a vector has spare room.
+    pub fn bytes(&self) -> usize {
+        let params = self.params.iter().map(|p| 2 * size_of::<ToolParam>() + p.name.capacity() + p.value.capacity());
+        2 * size_of::<Self>() + self.name.capacity() + params.sum::<usize>()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContentSegment {
     Text(String),
@@ -193,36 +201,49 @@ pub fn parse_completion(raw: &MarkedText, thinking_prefilled: bool, parse_tools:
     parsed
 }
 
-fn push_full_prose_segment(
-    text: &str,
-    emitted_prose: &mut bool,
-    pending_ws: &mut String,
-    content: &mut String,
-    segments: &mut Vec<ContentSegment>,
-) {
-    if text.is_empty() {
+/// The blanks at the ends of the prose belong to the answer, for example the indentation of code. Only beside a tool call they
+/// are the separator that the model writes: those between two parts of the prose stay, the others go.
+#[derive(Default)]
+struct Prose {
+    any: bool,
+    after_call: bool,
+    /// Blanks whose place is not known yet.
+    pending_ws: String,
+}
+
+impl Prose {
+    /// The next part of the prose, without the blanks at its end.
+    fn text(&mut self, text: &str) -> String {
+        let text = if self.after_call && !self.any { text.trim_start() } else { text };
+        let core = text.trim_end();
+        let mut s = String::new();
+        if !core.is_empty() {
+            (self.any, self.after_call) = (true, false);
+            s = std::mem::take(&mut self.pending_ws);
+            s.push_str(core);
+        }
+        self.pending_ws.push_str(&text[core.len()..]);
+        s
+    }
+
+    fn call(&mut self) {
+        self.after_call = true;
+        if !self.any {
+            self.pending_ws.clear();
+        }
+    }
+
+    /// The blanks at the end of the answer.
+    fn end(&mut self) -> String {
+        let ws = std::mem::take(&mut self.pending_ws);
+        if self.after_call { String::new() } else { ws }
+    }
+}
+
+fn push_full_prose_segment(emit: String, content: &mut String, segments: &mut Vec<ContentSegment>) {
+    if emit.is_empty() {
         return;
     }
-    let emit = if !*emitted_prose {
-        let s = text.trim_start();
-        let core = s.trim_end();
-        if core.is_empty() {
-            return;
-        }
-        *emitted_prose = true;
-        pending_ws.push_str(&s[core.len()..]);
-        core.to_string()
-    } else {
-        let core = text.trim_end();
-        if core.is_empty() {
-            pending_ws.push_str(text);
-            return;
-        }
-        let mut s = std::mem::take(pending_ws);
-        s.push_str(core);
-        pending_ws.push_str(&text[core.len()..]);
-        s
-    };
     content.push_str(&emit);
     if let Some(ContentSegment::Text(prev)) = segments.last_mut() {
         prev.push_str(&emit);
@@ -236,19 +257,13 @@ fn parse_dsml(raw: &MarkedText, thinking_prefilled: bool) -> ParsedCompletion {
     let mut content = String::new();
     let mut tool_calls = Vec::new();
     let mut segments = Vec::new();
-    let mut emitted_prose = false;
-    let mut pending_ws = String::new();
+    let mut prose = Prose::default();
     let mut truncated_tool_call = false;
     let mut cur = start;
 
     while let Some(open_pos) = raw.find_from(cur, &CALLS_OPEN) {
-        push_full_prose_segment(
-            &raw.text[cur..open_pos],
-            &mut emitted_prose,
-            &mut pending_ws,
-            &mut content,
-            &mut segments,
-        );
+        push_full_prose_segment(prose.text(&raw.text[cur..open_pos]), &mut content, &mut segments);
+        prose.call();
         let body_start = open_pos + CALLS_OPEN.text.len();
         let (block_end, next_cur) = match raw.find_from(body_start, &CALLS_CLOSE) {
             Some(close) => (close, close + CALLS_CLOSE.text.len()),
@@ -257,13 +272,8 @@ fn parse_dsml(raw: &MarkedText, thinking_prefilled: bool) -> ParsedCompletion {
         parse_complete_invokes_in_block(raw, body_start, block_end, &mut tool_calls, &mut segments, &mut truncated_tool_call);
         cur = next_cur;
     }
-    push_full_prose_segment(
-        &raw.text[cur..],
-        &mut emitted_prose,
-        &mut pending_ws,
-        &mut content,
-        &mut segments,
-    );
+    push_full_prose_segment(prose.text(&raw.text[cur..]), &mut content, &mut segments);
+    push_full_prose_segment(prose.end(), &mut content, &mut segments);
 
     ParsedCompletion {
         reasoning: reasoning_slice.to_string(),
@@ -497,8 +507,7 @@ pub struct StreamingDsmlSseState {
     buf: MarkedText,
     param_names: Vec<String>, // of the open invoke
     seen_reasoning_non_nl: bool,
-    emitted_prose: bool,
-    pending_ws: String,
+    prose: Prose,
     next_tool_index: usize,
     completed_tool_calls: usize,
     truncated_tool_call: bool,
@@ -518,8 +527,7 @@ impl StreamingDsmlSseState {
             buf: MarkedText::with_capacity(128),
             param_names: Vec::new(),
             seen_reasoning_non_nl: false,
-            emitted_prose: false,
-            pending_ws: String::new(),
+            prose: Prose::default(),
             next_tool_index: 0,
             completed_tool_calls: 0,
             truncated_tool_call: false,
@@ -541,28 +549,9 @@ impl StreamingDsmlSseState {
         self.parse_tools && self.truncated_tool_call
     }
 
-    fn emit_prose_segment(&mut self, text: &str, out: &mut Vec<StreamEvent>) {
-        if text.is_empty() {
-            return;
-        }
-        if !self.emitted_prose {
-            let s = text.trim_start();
-            let core = s.trim_end();
-            if !core.is_empty() {
-                self.emitted_prose = true;
-                push_coalesced_event(out, StreamEvent::TextDelta(core.to_string()));
-                self.pending_ws.push_str(&s[core.len()..]);
-            }
-        } else {
-            let core = text.trim_end();
-            if !core.is_empty() {
-                let mut s = std::mem::take(&mut self.pending_ws);
-                s.push_str(core);
-                push_coalesced_event(out, StreamEvent::TextDelta(s));
-                self.pending_ws.push_str(&text[core.len()..]);
-            } else {
-                self.pending_ws.push_str(text);
-            }
+    fn emit_prose(text: String, out: &mut Vec<StreamEvent>) {
+        if !text.is_empty() {
+            push_coalesced_event(out, StreamEvent::TextDelta(text));
         }
     }
 
@@ -646,16 +635,15 @@ impl StreamingDsmlSseState {
                     if let Some(open_pos) = self.buf.find(&CALLS_OPEN) {
                         let before = self.buf.text[..open_pos].to_string();
                         self.buf.drain_to(open_pos + CALLS_OPEN.text.len());
-                        self.emit_prose_segment(&before, out);
+                        Self::emit_prose(self.prose.text(&before), out);
+                        self.prose.call();
                         self.phase = DsmlStreamPhase::InCalls;
                         continue;
                     }
                     if is_done {
-                        if !self.buf.is_empty() {
-                            let tail = std::mem::take(&mut self.buf).text;
-                            self.emit_prose_segment(&tail, out);
-                        }
-                        self.pending_ws.clear();
+                        let tail = std::mem::take(&mut self.buf).text;
+                        Self::emit_prose(self.prose.text(&tail), out);
+                        Self::emit_prose(self.prose.end(), out);
                         break;
                     }
                     let hb = self.buf.holdback(&CALLS_OPEN);
@@ -663,7 +651,7 @@ impl StreamingDsmlSseState {
                     if safe_end > 0 {
                         let safe = self.buf.text[..safe_end].to_string();
                         self.buf.drain_to(safe_end);
-                        self.emit_prose_segment(&safe, out);
+                        Self::emit_prose(self.prose.text(&safe), out);
                     }
                     break;
                 }

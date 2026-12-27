@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_tage_ras.hpp — Pass 15N Grace L3-Resident
+// include/ds41_tage_ras.hpp — Grace L3-Resident
 //   8-Table Geometric Tagged TAGE + Structural-RAS + Path-Hashed Speculative
 //   Predictor (`< 3.5 MiB`, `~0.005–0.03 ms`, Strictly 100% Lossless TVD = 0)
 //

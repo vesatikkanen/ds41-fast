@@ -116,7 +116,7 @@ DS41_CDFP16_HD size_t patch_low11_bytes(size_t n_uncert) {
     return patch_low11_words(n_uncert) * sizeof(uint32_t);
 }
 
-// Pass 15M RoCE Wire Layout Helpers (16B-aligned Round-1 + self-describing Round-2 variable patch)
+// RoCE Wire Layout Helpers (16B-aligned Round-1 + self-describing Round-2 variable patch)
 static constexpr uint32_t kWirePatchMagic         = 0x56415231u; // "VAR1" (matches kRingVarSliceMagic)
 static constexpr size_t   kWirePatchHeaderBytes   = 16u;
 static constexpr size_t   kMinElemsPerRankDefault = 65536u;      // Default DS41_CDFP16_RS activation threshold
@@ -421,7 +421,7 @@ DS41_CDFP16_HD float reconstruct_from_low11(uint16_t code16, uint8_t emax, uint3
     return u32_to_f32(sign << 31);
 }
 
-// Pass 16L: Tagged 16-bit residual encoder & bit-exact FP32 reconstructor.
+// Tagged 16-bit residual encoder & bit-exact FP32 reconstructor.
 //   - For delta <= 6 (11 missing bits), delta 7..13 (14 missing bits), and exact ±0.0:
 //       res16 = raw & 0x3FFFu  (bit 15 == 0, NO extra16 needed!)
 //   - For kMantBoundedTiny (0xE01) and kMantHardEscape (0xFFF) (sign already in code16):
@@ -467,7 +467,7 @@ DS41_CDFP16_HD uint32_t reconstruct_exact_u32_tagged(
     return sign << 31;
 }
 
-// Pass 16L: Exact 4-rank canonical tree certification when `self_rank` keeps exact FP32
+// Exact 4-rank canonical tree certification when `self_rank` keeps exact FP32
 // (`[x_self, x_self]` point interval) and the 3 remote peers send Round-1 CDFP-16!
 // Tightens the sum interval by ~25% vs 4-encoded ranks (~96.1% certified on realistic W2).
 DS41_CDFP16_HD bool certify_elem_self_f32_3peer(

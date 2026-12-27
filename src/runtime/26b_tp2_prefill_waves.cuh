@@ -402,6 +402,14 @@ bool Ds41Tp4Runtime::tp2_seeds_from(int rows) const noexcept {
                                           (forward_is_prefill_ && rows >= tp2_prefill_seed_rows_));
 }
 
+// Before a prefill chunk whose sweeps may keep experts: their counts, and whether a new conversation starts.
+void Ds41Tp4Runtime::tp2_begin_seed_chunk(const int32_t* slot_ids, const int32_t* positions, int rows) noexcept {
+    if (!tp2_seeds_from(rows)) return;
+    const bool fresh = tp2_prefill_hist_.begin_chunk(slot_ids[0], positions[0], slot_ids[rows - 1], positions[rows - 1],
+                                                     static_cast<uint64_t>(rows));
+    tp2_new_chat_.begin_chunk(fresh, positions[0], tp2_alone_, tp2_lone_id_);
+}
+
 // Makes a planned expert resident, from the slot `src` that a wave has just used. Runs behind the compute of that wave
 // and before the event that frees the slot.
 bool Ds41Tp4Runtime::tp2_admit_seed(const ds41::tp2::PrefillAdmitEntry& seed, const uint8_t* src, int bank,
@@ -439,9 +447,9 @@ bool Ds41Tp4Runtime::agree_tp2_one_w2(std::string* err_out) {
                     true, ds41::prefill_p24a::env_w2_p24a_fused_shared(), !w.shared_replicated,
                     ds41::prefill_p16b::env_prefill_inband_shared_w2(), false, 0, max_rows, kHiddenSize, w.shared_w1.rows,
                     w.shared_w2.rows, w.shared_w2.cols, reinterpret_cast<uintptr_t>(d_shared_act_fp8_),
-                    reinterpret_cast<uintptr_t>(d_shared_act_sc_), reinterpret_cast<uintptr_t>(w.shared_w2.weight),
+                    reinterpret_cast<uintptr_t>(d_shared_act_sc_), dense_address(w.shared_w2, ds41::dense_one::kSharedW2),
                     reinterpret_cast<uintptr_t>(w.shared_w2.scale), nvme_spec().inter_per_rank) ||
-                ((reinterpret_cast<uintptr_t>(w.shared_w1.weight) | reinterpret_cast<uintptr_t>(w.shared_w3.weight)) & 15u) != 0u) {
+                ((ds41::dense_one::bits(w.shared_w1.weight) | ds41::dense_one::bits(w.shared_w3.weight)) & 15u) != 0u) {
                 return false;
             }
         }
@@ -723,7 +731,7 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
     const auto resident = tp2_resident_mask(layer);
     std::array<bool, kNumRoutedExperts> active{};
     bool any_tma = false, any_scalar = false;
-    int rows = 0;
+    int rows = 0, most_rows = 0;
     tp2_pf_pipe_ = true; // one table serves all chunks
     for (int s = 0; s < n_chunks; ++s) {
         Tp2PrefillChunk& c = chunks[s];
@@ -733,6 +741,7 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
         if (c.M <= 0 || c.M > tp2_sweep_max_rows() - rows) return fail("TP=2 wave sweep: too many rows");
         c.first_row = rows;
         rows += c.M;
+        most_rows = std::max(most_rows, c.M);
         if (!wl::find_wave_csr_slice(c.active_exp.data(), c.n_act, 0, kNumRoutedExperts).valid) {
             return fail("TP=2 wave sweep: active experts are not ascending");
         }
@@ -742,6 +751,8 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
     if (one_w2 && (n_chunks != 1 || any_scalar || !tp2_pf_stream_.ready() || tp2_ws_owner_.lent)) { // lent: the stash holds experts
         return fail("TP=2 wave sweep: no single W2 pass");
     }
+    // The caller has waited for the CSR, so the GPU is idle until the first wave: this host work, often a read from the drive.
+    if (!dense_ahead(layer + 1, most_rows, err_out)) return false;
     const auto plan = wl::plan_ascending_eid_waves(resident, active, static_cast<int>(tp2_prefill_bank_slots_), bulk_cold);
     if (!plan.valid) return fail("TP=2 wave sweep: no plan");
     // A single wave of resident experts adds up in the L2 cache instead, one chunk after the other.
@@ -757,7 +768,8 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
     tp2_trace('C', layer, static_cast<int>(plan.waves.size()), rows, plan.total_active_cold, false);
     if (tp2_wave_trace_) {
         std::string& t = tp2_wave_trace_->text;
-        t += "{\"k\":\"X\",\"L\":" + std::to_string(layer) + ",\"M\":" + std::to_string(rows) + ",\"res\":\"";
+        t += "{\"k\":\"X\",\"L\":" + std::to_string(layer) + ",\"M\":" + std::to_string(rows) +
+             ",\"new_chat\":" + (tp2_seeds_from(rows) && tp2_new_chat_.active() ? "1" : "0") + ",\"res\":\"";
         for (int e = 0; e < kNumRoutedExperts; ++e) t += resident[static_cast<size_t>(e)] ? '1' : '0';
         t += "\",\"pairs\":[";
         std::array<int, kNumRoutedExperts> pairs{};
@@ -778,7 +790,8 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
             tp2_prefill_hist_.record_csr(l, chunks[s].active_exp.data(), chunks[s].expert_offs.data(), chunks[s].n_act);
         }
         const ds41::tp2::PrefillSweepOrder order{active.data(), plan.wave_of_eid.data()};
-        tp2_proxy_.plan_prefill_seeds(l, tp2_prefill_hist_, tp2_prefill_seed_max_, order, seeds);
+        tp2_proxy_.plan_prefill_seeds(l, tp2_prefill_hist_, tp2_prefill_seed_max_, order, seeds, tp2_new_chat_.active(),
+                                      tp2_new_chat_.take_first(l));
         // In the order of the planned waves, which is the same on both ranks, whatever waves run in the end.
         std::stable_sort(seeds.begin(), seeds.end(), [&](const auto& a, const auto& b) noexcept {
             return plan.wave_of_eid[a.expert_id] < plan.wave_of_eid[b.expert_id];
@@ -891,7 +904,7 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
         }
         tp2_pf_stream_.begin_layer(layer, needed);
         tp2_stream_guess(layer + 1);
-        const ds41::tp2::StreamWaveRule rule = wl::stream_wave_rule(static_cast<int>(tp2_prefill_bank_slots_));
+        const ds41::tp2::StreamWaveRule rule = wl::stream_wave_rule(static_cast<int>(tp2_prefill_bank_slots_), weights_->world_size());
         int e_lo = 0, idx = 0;
         for (size_t at = 0u; at < needed.size(); ++idx) {
             tp2_trace('w', layer, idx, 0, 0, false);

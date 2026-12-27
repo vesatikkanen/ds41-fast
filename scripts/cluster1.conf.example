@@ -17,7 +17,7 @@ DS41_ENGRAM_SAFETY_FLOOR_MIB=3072
 DS41_MIN_FREE_MIB=3072
 DS41_PREBOOT_COMPACT=1
 DS41_HEALTH_TIMEOUT=300
-# Native Vision is ON by default; set DS41_VISION=0 for text-only serving (+211 MiB workspace saved).
+# Images are on. They take no memory until the first one arrives. DS41_VISION=0 is for text only.
 DS41_VISION=1
 
 # Keep the array on one line.

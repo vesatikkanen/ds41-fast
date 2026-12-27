@@ -5,13 +5,17 @@
 #include "ds41_numeric_guard.hpp"
 #include "ds41_sampler.hpp"
 #include "ds41_spec_oracle.hpp"
+#include "ds41_startup_agree.hpp"
+#include "ds41_tp_layout.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <type_traits>
 #include <vector>
 
 #if defined(__CUDACC__)
@@ -26,8 +30,14 @@ inline constexpr int32_t kAdvanceContinue = 0;
 inline constexpr int32_t kAdvanceComplete = 1;
 inline constexpr int32_t kAdvanceDeadEnd  = -1;
 
+inline bool env_redraw_test() noexcept { const char* v = std::getenv("DS41_REDRAW_TEST"); return v && std::strcmp(v, "1") == 0; }
+
+// StartupAgreement::settings: every rank draws rows again and gathers their logits, so all of them or none must be able to
+// (row_logits_ready).
+inline constexpr uint32_t startup_settings(bool ready) noexcept { return ready ? 0u : STARTUP_SETTING_NO_ROW_LOGITS; }
+
 // Number of uint32_t bitmask words required for `vocab_size` tokens.
-DS41_GM_HD uint32_t vocab_words(int32_t vocab_size) noexcept {
+DS41_GM_HD constexpr uint32_t vocab_words(int32_t vocab_size) noexcept {
     if (vocab_size <= 0) return 0u;
     const uint32_t v = static_cast<uint32_t>(vocab_size);
     return (v >> 5) + ((v & 31u) != 0u ? 1u : 0u);
@@ -182,88 +192,231 @@ private:
     ds41_grammar_hooks_t hooks_{};
 };
 
-// Flat host-staged per-row bitmask batch `[num_rows x vocab_words]` with compact TP4 wire packing
-// (only rows with `row_active[r] != 0` are serialized on the wire).
-struct StagedGrammarMasks {
-    int32_t               num_rows    = 0;
-    uint32_t              v_words     = 0u;
-    std::vector<uint8_t>  row_active;
-    std::vector<uint32_t> masks;
+// The pass draws every token without a mask, with the recorded graph and the 4-bit head. The noise of a token depends only on
+// the seed, the position and the token id, and a mask only takes tokens out of the choice. So a winner that the grammar allows is
+// also the winner under the mask, with the same score. Rank 0 checks this, and only a row whose winner is refused is drawn again
+// under its mask, from the hidden state the pass has stored for it.
+struct MaskedRow {
+    uint64_t seed        = 0;
+    int32_t  batch_row   = -1; // row of the last pass, or -1: the last token of the slot
+    int32_t  slot        = -1;
+    int32_t  position    = 0;
+    float    temperature = 0.0f;
+};
+static_assert(sizeof(MaskedRow) == 24u && std::is_trivially_copyable_v<MaskedRow>, "travels as it is in CMD_GRAMMAR_MASK");
+inline constexpr int kMaxMaskedRows = 8; // of one draw
 
-    void clear() noexcept {
-        num_rows = 0;
-        v_words  = 0u;
-        row_active.clear();
-        masks.clear();
-    }
+// Payload of CMD_GRAMMAR_MASK: the rows, then one mask of `words` words for each. No words: the ranks do not draw, they bring
+// all logits of the rows to rank 0 (FilteredRedraw).
+constexpr size_t masked_rows_bytes(uint32_t rows, uint32_t words) noexcept {
+    return static_cast<size_t>(rows) * (sizeof(MaskedRow) + static_cast<size_t>(words) * sizeof(uint32_t));
+}
 
-    void reset(int32_t rows, uint32_t words) {
-        num_rows = rows;
-        v_words  = words;
-        row_active.assign(static_cast<size_t>(std::max(0, rows)), 0u);
-        masks.assign(static_cast<size_t>(std::max(0, rows)) * static_cast<size_t>(words), 0u);
-    }
+// The sampled rows of one request in one pass, in the order in which its tokens would be committed: row j + 1 counts only if
+// row j drew draft j. `Sample` has token_id and faulted().
+template <typename Sample>
+struct SampledPath {
+    uint64_t                 request  = 0;
+    const GrammarController* grammar  = nullptr;
+    const TokenFilter*       filter   = nullptr; // only for FilteredRedraw
+    Sample*                  rows     = nullptr;
+    const int32_t*           drafts   = nullptr; // num_rows - 1
+    int32_t                  num_rows = 0;       // that may be committed; 0 once every row is settled
+    MaskedRow                first;              // rows[0]; each further one is one batch row and one position on
+    int32_t                  checked  = 0;       // rows before this one hold their final token
+    bool                     failed   = false;   // the grammar gave no usable mask: the request ends
 
-    bool any_active() const noexcept {
-        for (uint8_t f : row_active) {
-            if (f != 0u) return true;
+    // The tokens of the rows that count as things stand now, in `tokens`.
+    void reachable(std::vector<int32_t>& tokens) const {
+        tokens.clear();
+        for (int32_t j = 0; j < num_rows && !rows[j].faulted(); ++j) {
+            tokens.push_back(rows[j].token_id);
+            if (j + 1 < num_rows && tokens.back() != drafts[j]) break;
         }
-        return false;
+    }
+    MaskedRow at(int32_t row) const noexcept {
+        MaskedRow r = first;
+        r.position += row;
+        if (r.batch_row >= 0) r.batch_row += row;
+        return r;
+    }
+    // Row `row` has its final token. Behind a token that is not the draft no row counts.
+    void settled(int32_t row) noexcept {
+        checked = row + 1;
+        if (rows[row].faulted() || checked >= num_rows || rows[row].token_id != drafts[row]) num_rows = 0;
+    }
+};
+
+template <typename Sample>
+struct MaskedRedraw {
+    std::vector<int32_t>   tokens;
+    std::vector<uint32_t>  path_masks, masks;
+    std::vector<uint8_t>   active;
+    std::vector<MaskedRow> rows;
+    std::vector<int32_t>   owner;
+    std::vector<Sample>    drawn;
+
+    void reserve(int32_t vocab, size_t slots, size_t max_rows) {
+        const size_t words = vocab_words(vocab);
+        tokens.reserve(max_rows);
+        path_masks.reserve(max_rows * words);
+        active.reserve(max_rows);
+        // Only the first refusal of each path goes to the draw.
+        masks.reserve(slots * words);
+        rows.reserve(slots);
+        owner.reserve(slots);
+        drawn.reserve(slots);
     }
 
-    int32_t active_row_count() const noexcept {
-        int32_t cnt = 0;
-        for (uint8_t f : row_active) {
-            if (f != 0u) ++cnt;
-        }
-        return cnt;
-    }
-
-    uint32_t* row_ptr(int32_t row) noexcept {
-        return masks.data() + static_cast<size_t>(row) * static_cast<size_t>(v_words);
-    }
-
-    const uint32_t* row_ptr(int32_t row) const noexcept {
-        return masks.data() + static_cast<size_t>(row) * static_cast<size_t>(v_words);
-    }
-
-    // Wire layout for CMD_GRAMMAR_MASK:
-    //   [row_active: num_rows bytes]
-    //   [active_row_masks: active_row_count() * v_words * sizeof(uint32_t) bytes]
-    // Header (`StepCmdHeader`) carries `count = num_rows`, `flags = v_words`.
-    size_t packed_wire_bytes() const noexcept {
-        return static_cast<size_t>(num_rows) +
-               static_cast<size_t>(active_row_count()) * static_cast<size_t>(v_words) * sizeof(uint32_t);
-    }
-
-    void pack_wire_payload(uint8_t* dst) const noexcept {
-        if (num_rows <= 0) return;
-        std::memcpy(dst, row_active.data(), static_cast<size_t>(num_rows));
-        dst += static_cast<size_t>(num_rows);
-        const size_t row_bytes = static_cast<size_t>(v_words) * sizeof(uint32_t);
-        for (int32_t r = 0; r < num_rows; ++r) {
-            if (row_active[static_cast<size_t>(r)] != 0u) {
-                std::memcpy(dst, row_ptr(r), row_bytes);
-                dst += row_bytes;
+    // Replaces each refused winner by the winner under the mask. `draw(rows, n, masks, out)` draws at most kMaxMaskedRows rows.
+    // A new token that equals the draft lets the path go on, so this repeats; every round settles at least one row per path.
+    // Returns false if a draw failed. `total` counts the rows drawn again.
+    template <typename Draw>
+    bool run(std::vector<SampledPath<Sample>>& paths, uint32_t words, Draw&& draw, int* total = nullptr) {
+        for (;;) {
+            rows.clear();
+            masks.clear();
+            owner.clear();
+            for (size_t p = 0; p < paths.size(); ++p) collect(paths[p], static_cast<int32_t>(p), words);
+            if (rows.empty()) return true;
+            const int n = static_cast<int>(rows.size());
+            drawn.assign(rows.size(), Sample{});
+            for (int off = 0; off < n; off += kMaxMaskedRows) {
+                if (!draw(rows.data() + off, std::min(kMaxMaskedRows, n - off), masks.data() + static_cast<size_t>(off) * words,
+                          drawn.data() + off)) {
+                    return false;
+                }
+            }
+            if (total) *total += n;
+            for (int i = 0; i < n; ++i) {
+                auto& path = paths[static_cast<size_t>(owner[static_cast<size_t>(i)])];
+                const int32_t row = rows[static_cast<size_t>(i)].position - path.first.position;
+                path.rows[row] = drawn[static_cast<size_t>(i)];
+                path.settled(row);
             }
         }
     }
 
-    bool unpack_wire_payload(int32_t rows, uint32_t words, const uint8_t* src, size_t len) {
-        if (rows <= 0 || words == 0u || !src) return false;
-        if (len < static_cast<size_t>(rows)) return false;
-        reset(rows, words);
-        std::memcpy(row_active.data(), src, static_cast<size_t>(rows));
-        size_t off = static_cast<size_t>(rows);
-        const size_t row_bytes = static_cast<size_t>(words) * sizeof(uint32_t);
-        for (int32_t r = 0; r < rows; ++r) {
-            if (row_active[static_cast<size_t>(r)] != 0u) {
-                if (off + row_bytes > len) return false;
-                std::memcpy(row_ptr(r), src + off, row_bytes);
-                off += row_bytes;
+private:
+    void collect(SampledPath<Sample>& path, int32_t index, uint32_t words) {
+        if (path.failed || path.num_rows <= 0) return;
+        path.reachable(tokens);
+        const size_t n = tokens.size();
+        if (n > static_cast<size_t>(path.checked)) {
+            path_masks.resize(n * words);
+            active.resize(n);
+            if (!path.grammar->build_verify_masks(tokens.data(), n - 1u, words, path_masks.data(), active.data())) {
+                path.failed = true;
+                return;
+            }
+            for (size_t j = static_cast<size_t>(path.checked); j < n; ++j) {
+                const uint32_t* mask = path_masks.data() + j * words;
+                if (active[j] == 0u || bit_allowed(mask, words, tokens[j])) continue;
+                rows.push_back(path.at(static_cast<int32_t>(j)));
+                masks.insert(masks.end(), mask, mask + words);
+                owner.push_back(index);
+                return;
             }
         }
-        return off == len;
+        path.num_rows = 0;
+    }
+};
+
+// Requests with top_p, top_k or min_p, with or without a grammar. The pass has drawn without the filters, and its token is the
+// answer if they keep it (ds41_sampler.hpp). To know that, rank 0 needs the whole row. So it gets all logits of every row that
+// counts, kMaxMaskedRows rows at a time, and settles them in the order of the path.
+template <typename Sample>
+struct FilteredRedraw {
+    // The memory for a pass of `max_rows` rows, written once so that it is there before the first request needs it.
+    void reserve(int32_t vocab, size_t max_rows) {
+        const auto take = [](auto& v, size_t n) {
+            v.assign(n, {});
+            v.clear();
+        };
+        take(kept, static_cast<size_t>(vocab));
+        take(masks, max_rows * vocab_words(vocab));
+        take(path_masks, max_rows * vocab_words(vocab));
+        take(todo, max_rows);
+        take(active, max_rows);
+        take(tokens, max_rows);
+    }
+
+    // `gather(rows, n)` gives the logits of n <= kMaxMaskedRows rows, `vocab` floats each, or nullptr if that failed; then this
+    // returns false. `total` counts the rows gathered. A new token that equals its draft makes more rows count, so this repeats.
+    template <typename Gather>
+    bool run(std::vector<SampledPath<Sample>>& paths, int32_t vocab, Gather&& gather, int* total = nullptr) {
+        const uint32_t words = vocab_words(vocab);
+        for (;;) {
+            todo.clear();
+            masks.clear();
+            for (size_t p = 0; p < paths.size(); ++p) collect(paths[p], static_cast<int32_t>(p), words);
+            if (todo.empty()) return true;
+            for (size_t next = 0; next < todo.size();) {
+                MaskedRow rows[kMaxMaskedRows];
+                Todo      group[kMaxMaskedRows];
+                int n = 0;
+                for (; next < todo.size() && n < kMaxMaskedRows; ++next) {
+                    const auto& path = paths[static_cast<size_t>(todo[next].path)];
+                    if (path.num_rows == 0) continue; // an earlier group ended it
+                    group[n]  = todo[next];
+                    rows[n++] = path.at(todo[next].row);
+                }
+                if (n == 0) break;
+                const float* logits = gather(rows, n);
+                if (!logits) return false;
+                if (total) *total += n;
+                for (int i = 0; i < n; ++i) {
+                    auto& path = paths[static_cast<size_t>(group[i].path)];
+                    if (path.num_rows == 0) continue;
+                    Sample& s = path.rows[group[i].row];
+                    const TokenRace race{rows[i].seed, static_cast<uint64_t>(rows[i].position), 1.0 / static_cast<double>(rows[i].temperature)};
+                    const FilteredDraw d = draw_filtered(
+                        logits + static_cast<size_t>(i) * static_cast<size_t>(vocab), vocab,
+                        group[i].mask < 0 ? nullptr : masks.data() + group[i].mask, race, *path.filter, {s.token_id, s.best_score, false}, kept);
+                    s.token_id   = std::max(0, d.token);
+                    s.best_score = d.bad ? numeric_guard::fault_score() : d.score; // -1e300: the grammar allows no token
+                    path.settled(group[i].row);
+                }
+            }
+        }
+    }
+
+private:
+    struct Todo {
+        int32_t   path = 0;
+        int32_t   row  = 0;
+        ptrdiff_t mask = -1; // place in `masks`, -1: every token is allowed
+    };
+    std::vector<Todo>        todo;
+    std::vector<int32_t>     tokens;
+    std::vector<uint32_t>    path_masks, masks;
+    std::vector<uint8_t>     active;
+    std::vector<RankedToken> kept;
+
+    void collect(SampledPath<Sample>& path, int32_t index, uint32_t words) {
+        if (path.failed || path.num_rows <= 0) return;
+        path.reachable(tokens);
+        const size_t n = tokens.size();
+        if (n <= static_cast<size_t>(path.checked)) {
+            path.num_rows = 0;
+            return;
+        }
+        active.assign(n, 0u);
+        path_masks.resize(path.grammar->active() ? n * words : 0u);
+        if (path.grammar->active() &&
+            !path.grammar->build_verify_masks(tokens.data(), n - 1u, words, path_masks.data(), active.data())) {
+            path.failed = true;
+            return;
+        }
+        for (size_t j = static_cast<size_t>(path.checked); j < n; ++j) {
+            Todo t{index, static_cast<int32_t>(j), -1};
+            if (active[j] != 0u) {
+                const uint32_t* mask = path_masks.data() + j * words;
+                t.mask = static_cast<ptrdiff_t>(masks.size());
+                masks.insert(masks.end(), mask, mask + words);
+            }
+            todo.push_back(t);
+        }
     }
 };
 
@@ -348,17 +501,16 @@ inline MaskedArgmaxResult sample_masked_token_exact(
     uint32_t words,
     int world_size = 1
 ) noexcept {
-    if (world_size <= 1 || world_size > ds41::kWorldSize || vocab_size < world_size || (vocab_size % world_size) != 0) {
+    if (world_size <= 1 || world_size > ds41::kWorldSize) {
         auto r = sample_masked_shard_exact(logits, vocab_size, 0, seq_pos, params, row_mask, words);
         if (ds41::numeric_guard::score_faulted(r.score)) r.faulted = true;
         return r;
     }
-    const int32_t v_local = vocab_size / world_size;
     MaskedArgmaxResult shards[ds41::kWorldSize]{};
     for (int r = 0; r < world_size; ++r) {
-        const int32_t off = r * v_local;
-        shards[r] = sample_masked_shard_exact(
-            logits + off, v_local, off, seq_pos, params, row_mask, words);
+        const auto part = ds41::tp::split_blocks(vocab_size, ds41::tp::kScaleBlock, r, world_size); // as tp::vocab_range()
+        shards[r] = sample_masked_shard_exact(logits + part.first, static_cast<int32_t>(part.size()), static_cast<int32_t>(part.first),
+                                              seq_pos, params, row_mask, words);
     }
     return reduce_masked_shards_exact(shards, world_size);
 }
@@ -372,6 +524,7 @@ inline MaskedArgmaxResult sample_masked_token_exact(
 //   - Never advances `grammar` on rejected drafts or trailing tokens past completion.
 struct SpecVerifyStepOutcome {
     std::vector<int32_t> emitted;
+    std::vector<double>  scores;               // of the emitted tokens
     int32_t              accepted_drafts = 0;
     bool                 finished        = false;
     uint8_t              finish_reason   = 0u; // 0=none, 1=eos/complete, 2=length, 4=fault
@@ -399,12 +552,11 @@ inline SpecVerifyStepOutcome run_spec_verify_step_reference(
     const int32_t m = k + 1;
     const uint32_t words = vocab_words(vocab_size);
 
-    StagedGrammarMasks staged;
-    staged.reset(m, words);
+    std::vector<uint32_t> masks(static_cast<size_t>(m) * words, 0u);
+    std::vector<uint8_t>  row_active(static_cast<size_t>(m), 0u);
     if (grammar.active()) {
         if (!grammar.build_verify_masks(
-                k > 0 ? drafts.data() : nullptr, static_cast<size_t>(k), words,
-                staged.masks.data(), staged.row_active.data())) {
+                k > 0 ? drafts.data() : nullptr, static_cast<size_t>(k), words, masks.data(), row_active.data())) {
             out.finished = true;
             out.finish_reason = ds41::numeric_guard::kFinishReasonFault;
             return out;
@@ -413,6 +565,7 @@ inline SpecVerifyStepOutcome run_spec_verify_step_reference(
 
     std::vector<int32_t> target_toks(static_cast<size_t>(m), eos_token_id);
     std::vector<bool>    row_faulted(static_cast<size_t>(m), false);
+    std::vector<double>  row_scores(static_cast<size_t>(m), 0.0);
     std::vector<float>   row_logits(static_cast<size_t>(vocab_size), 0.0f);
     std::vector<int32_t> seq = committed_prefix;
     // Production `forward_tokens` samples row `r` at anchor position `committed_prefix.size() - 1 + r`.
@@ -423,11 +576,12 @@ inline SpecVerifyStepOutcome run_spec_verify_step_reference(
     for (int32_t r = 0; r < m; ++r) {
         if (r > 0) seq.push_back(drafts[static_cast<size_t>(r - 1)]);
         logits_fn(seq, row_logits);
-        const uint32_t* mask_ptr = (staged.row_active[static_cast<size_t>(r)] != 0u) ? staged.row_ptr(r) : nullptr;
+        const uint32_t* mask_ptr = (row_active[static_cast<size_t>(r)] != 0u) ? masks.data() + static_cast<size_t>(r) * words : nullptr;
         const auto sampled = sample_masked_token_exact(
             row_logits.data(), vocab_size, base_pos + static_cast<uint64_t>(r), sp, mask_ptr, words, world_size);
         target_toks[static_cast<size_t>(r)] = sampled.token_id;
         row_faulted[static_cast<size_t>(r)] = sampled.faulted;
+        row_scores[static_cast<size_t>(r)]  = sampled.score;
     }
 
     int32_t a = 0;
@@ -453,6 +607,7 @@ inline SpecVerifyStepOutcome run_spec_verify_step_reference(
             break;
         }
         out.emitted.push_back(tok);
+        out.scores.push_back(row_scores[static_cast<size_t>(j)]);
         ++emitted_cnt;
         if (j < a) out.accepted_drafts++;
         if (tok == eos_token_id || g_rc == kAdvanceComplete) {

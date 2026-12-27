@@ -152,7 +152,7 @@ __global__ void ds41_ar_bf16_to_f32_kernel(
     }
 }
 
-// Pass 6B: Fused canonical FP32 add + exact IEEE RNE BF16 pack for SP ReduceScatter Step 1!
+// Fused canonical FP32 add + exact IEEE RNE BF16 pack for SP ReduceScatter Step 1!
 __global__ void ds41_ar_add_mapped_f32_to_bf16_kernel(
     uint16_t* __restrict__ dst_bf16,
     const float* __restrict__ a,
@@ -181,7 +181,7 @@ __global__ void ds41_ar_add_mapped_f32_to_bf16_kernel(
     }
 }
 
-// Pass 6B: Vectorized GPU-Direct byte copy to/from mapped RDMA MRs for SP AllGather!
+// Vectorized GPU-Direct byte copy to/from mapped RDMA MRs for SP AllGather!
 __global__ void ds41_ar_copy_bytes_kernel(
     uint8_t* __restrict__ dst,
     const uint8_t* __restrict__ src,

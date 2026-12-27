@@ -90,7 +90,7 @@ constexpr SwaSpan swa_span(int first_query, int queries) noexcept {
 namespace ds41::prefill_cqsp64 {
 
 inline int parse_prefill_cqsp64_qtiled_env(const char* v) noexcept {
-    if (!v || !*v) return 1; // Pass 18D: Default ON (silicon-proven faster, 0-ULP exact!)
+    if (!v || !*v) return 1; // Default ON (silicon-proven faster, 0-ULP exact!)
     return std::atoi(v);
 }
 

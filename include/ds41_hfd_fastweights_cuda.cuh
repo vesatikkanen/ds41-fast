@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-// include/ds41_hfd_fastweights_cuda.cuh — Pass 15N: HFD-1214 Blackwell sm_121a
+// include/ds41_hfd_fastweights_cuda.cuh — HFD-1214 Blackwell sm_121a
 //   L2-Resident Sharded Hippocampal Fast-Weights & Dopaminergic Online KD
 //
 // Kernels & Device Helpers (Zero RoCE, 0-ULP CPU==GPU, W=1 == W=4 Bit-Exact):
@@ -428,7 +428,7 @@ void rt_hfd_update_from_bv_device_kernel(
     float clamp_f,
     float surprise_min,
     float surprise_max,
-    const int32_t* __restrict__ slot_k_neural = nullptr // Pass 19A: optional per-slot neural prefix cap (hybrid SAM!)
+    const int32_t* __restrict__ slot_k_neural = nullptr // optional per-slot neural prefix cap (hybrid SAM!)
 ) {
     static_assert(R == 16 || R == 32, "HFD rank must be 16 or 32");
     constexpr int SUB = R >> 3;

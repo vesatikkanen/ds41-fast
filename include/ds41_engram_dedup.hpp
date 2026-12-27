@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// ds41_engram_dedup.hpp — Pass 24D: Exact 4-Gram Engram WKV Row Dedup
+// ds41_engram_dedup.hpp — Exact 4-Gram Engram WKV Row Dedup
 //   100% lossless (0-ULP bit-exact, BINV=1).
 //
 //   In DeepSeek-4.1 Engram (L=1 and L=14), all 24 hash heads of row `m`

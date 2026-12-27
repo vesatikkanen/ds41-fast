@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_propcal.hpp — Pass 19C Lossless Proposal Calibration
+// include/ds41_propcal.hpp — Lossless Proposal Calibration
 //   Natural 5x4 Depth-by-Entropy `(c_B, c_M)[j][H]` + Analytical Overlap/KL
 //   Online Update (0 Extra RoCE Hops) + Causal Multi-Depth `q_mix` (j=0..K-1)
 //
@@ -825,7 +825,7 @@ DS41_PC19_HD double compute_causal_qmix_alpha(
 }
 
 // Per-request causal Beta(a, b) confidence estimator for SAM / Suffix hits (`BINV = 1` safe!).
-// Separate from `ds41::ot_fork::BetaSamCalibrator` so Pass 19D header stays untouched.
+// Separate from `ds41::ot_fork::BetaSamCalibrator` so header stays untouched.
 struct PerRequestSamCalibrator {
     static constexpr int kNumOrderBuckets = 4; // 0: ord 3, 1: ord 4, 2: ord 5..6, 3: ord >= 7
     double alpha_post[2][kNumOrderBuckets]{};  // [cross_session][order_bucket]

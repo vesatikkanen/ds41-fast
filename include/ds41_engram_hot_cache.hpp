@@ -79,9 +79,9 @@ inline constexpr size_t kDefaultTier2BudgetBytes     = 192ull * 1024ull * 1024ul
 inline constexpr size_t kDefaultCombinedBudgetBytes  = 448ull * 1024ull * 1024ull; // 448 MiB (< 500 MiB/rank)
 inline constexpr size_t kMaxEntryBytes               = 1u << 24;                   // 16 MiB hard row bound
 
-// Pass 9D: Engine-side 4 GiB default hot-RAM Engram cache with MemAvailable safety clamp
+// Size of the hot-RAM Engram cache if the free memory is not known, with MemAvailable safety clamp
 // (never exceeds max(256 MiB, (MemAvailable - 16384 MiB) / 4), preserving >= 8 GiB RAM floor).
-inline constexpr size_t kDefaultEngineCacheMiB       = 4096u;  // 4 GiB default
+inline constexpr size_t kDefaultEngineCacheMiB       = 4096u;  // 4 GiB
 inline constexpr size_t kMinSafeEngineCacheMiB       = 256u;   // Lower safe cap under tight RAM
 inline constexpr size_t kMemAvailableReserveMiB      = 16384u; // 16 GiB safety reserve (8 GiB floor + 8 GiB margin)
 inline constexpr size_t kMaxEngineCacheMiB           = 16384u; // 16 GiB hard upper bound
@@ -609,7 +609,7 @@ public:
 
     // Initialize fixed-capacity flat pool bounded strictly by budget_bytes.
     // Optionally restrict capacity further with max_entries_override (> 0).
-    // Pass 18B: Uses 16-way layer+hash sharding (L1 -> shards 8..15, L14 -> shards 0..7)
+    // Uses 16-way layer+hash sharding (L1 -> shards 8..15, L14 -> shards 0..7)
     // whenever capacity >= 512 and max_entries_override == 0 so L1 deferred commit
     // NEVER blocks L14 lookup!
     bool init(size_t entry_bytes,
@@ -1295,7 +1295,7 @@ public:
             return false;
         }
 
-        // Pass 18B: Sharded lock-split resolve_batch!
+        // Sharded lock-split resolve_batch!
         //   - Tier-1 lookup runs 100% lock-free.
         //   - Tier-2 misses are grouped by shard (L1 -> shards 8..15, L14 -> shards 0..7)
         //     so L1 deferred commit NEVER blocks L14 lookup!
@@ -1416,7 +1416,7 @@ public:
         return true;
     }
 
-    // Pass 18E: 8-Way Parallel Sharded Resolve (0-ULP bit-exact canonical miss order!).
+    // 8-Way Parallel Sharded Resolve (0-ULP bit-exact canonical miss order!).
     // Exploits the 16 independent Tier-2 shards (L1 -> shards 8..15, L14 -> shards 0..7)
     // to run shard lookups in parallel across Grace cores with 4-ahead hash-bucket prefetch.
     // `parallel_for(size_t count, size_t min_chunk, Fn&& fn)` invokes `fn(size_t begin, size_t end)`.
@@ -1648,7 +1648,7 @@ public:
     }
 
     // Commit freshly read NVMe miss bytes into Tier 2 (after RawUringEngramReader::read_batch).
-    // Pass 18B: Sharded per-shard commit (in bounded 256-entry slices) so L1 deferred commit
+    // Sharded per-shard commit (in bounded 256-entry slices) so L1 deferred commit
     // NEVER blocks L14 resolve_batch and keeps intra-layer lock holds <= ~15 us!
     void commit_misses(const std::vector<EngramMiss>& misses) noexcept {
         if (!initialized_ || !cfg_.admit_misses_to_tier2 || misses.empty()) return;
@@ -2023,7 +2023,7 @@ private:
 };
 
 // ============================================================================
-// Pass 14B: Native 264 B MXFP8+UE8M0 Sparse Packed All-to-All Codec
+// Native 264 B MXFP8+UE8M0 Sparse Packed All-to-All Codec
 //
 // Wire entry format (268 B per locally-owned (m, head_idx) tuple):
 //   - Bytes [0..4):   uint32_t header = (local_m << 5) | (head_idx & 0x1F)
@@ -2128,12 +2128,12 @@ inline bool engram_lookahead_enabled_from_env() noexcept {
     return parse_engram_bool_env("DS41_ENGRAM_LOOKAHEAD", true);
 }
 
-// Pass 18E: 8-way parallel sharded HotCache resolve (`DS41_ENGRAM_PAR_CACHE`, default ON=1).
+// 8-way parallel sharded HotCache resolve (`DS41_ENGRAM_PAR_CACHE`, default ON=1).
 inline bool engram_par_cache_enabled_from_env() noexcept {
     return parse_engram_bool_env("DS41_ENGRAM_PAR_CACHE", true);
 }
 
-// Pass 18E: Zero-copy Direct-Destination Sparse A2A (`DS41_ENGRAM_DIRECT_DST`, default ON=1).
+// Zero-copy Direct-Destination Sparse A2A (`DS41_ENGRAM_DIRECT_DST`, default ON=1).
 // Eliminates intermediate `raw_rows` + `pack_chunk` 104 MB/step DRAM copy when GPU dequant is active.
 inline bool engram_direct_dst_enabled_from_env() noexcept {
     return parse_engram_bool_env("DS41_ENGRAM_DIRECT_DST", true);
@@ -2145,7 +2145,7 @@ inline bool engram_rowcache_4way_enabled_from_env(int world_size = 4) noexcept {
     return parse_engram_bool_env("DS41_ENGRAM_ROWCACHE_4WAY", ds41::tp::uses_nvme_offload(world_size));
 }
 
-// Pass 18B: L1 -> L14 NVMe pipeline release mode (`DS41_ENGRAM_PRIO_L1`):
+// L1 -> L14 NVMe pipeline release mode (`DS41_ENGRAM_PRIO_L1`):
 //   0 = immediate parallel (L1 and L14 race from t=0)
 //   1 = submit-pipelined (L1 submits its NVMe SQEs first, then L14 immediately overlaps)
 //   2 = strict serialize (default: L14 waits until L1 finishes NVMe + scatter + pack + dequant)
@@ -2172,7 +2172,7 @@ inline bool startup_pretouch_enabled_from_env() noexcept {
     return parse_engram_bool_env("DS41_STARTUP_PRETOUCH", true);
 }
 
-// Pass 22A: Async background prefill Engram sparse-A2A RoCE over isolated legacy `peer_links_::qp`.
+// Async background prefill Engram sparse-A2A RoCE over isolated legacy `peer_links_::qp`.
 // Default OFF (=0) after live 4-Spark A/B (task-10158) showed synchronous sparse-A2A beat async
 // across PF_4K (-64 ms), PF_64K (+290 tok/s -> 13,445), and PF_128K (+81 tok/s -> 13,687).
 // Opt-in via DS41_ENGRAM_ASYNC_ROCE_PREFILL=1.
@@ -2205,7 +2205,7 @@ inline bool should_use_async_prefill_engram_roce(
 }
 
 // ============================================================================
-// Pass 18B: Balanced Head-to-Rank Engram Shard Format V2 (`DS41ENG2`)
+// Balanced Head-to-Rank Engram Shard Format V2 (`DS41ENG2`)
 //
 // Solves the 4.85x Rank-3 NVMe straggler measured on live 4-Spark GB10 clusters
 // where contiguous row-sharding placed all 2-gram heads (0..5) on Rank 0 and

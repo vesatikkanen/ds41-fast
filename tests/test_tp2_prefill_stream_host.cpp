@@ -31,7 +31,7 @@ namespace wl = ds41::tp2_wave_lm;
 constexpr uint64_t kRaw     = kExpbTp2Geometry.slot_bytes;
 constexpr uint64_t kCompact = compact_slot_layout(kExpbTp2Geometry).stride_bytes;
 uint64_t           g_slot   = kRaw; // one expert in the file
-constexpr uint64_t kWord = 64u * 1024u;              // one word per 64 KiB says which byte of the file this is
+constexpr uint64_t kWord = kPageBytes;               // one word per page says which byte of the file this is
 
 uint64_t offset_of(uint32_t layer, uint16_t eid) {
     return kTmaAlignBytes + (static_cast<uint64_t>(layer) * 384u + (eid * 7u) % 384u) * g_slot;
@@ -43,6 +43,8 @@ public:
     explicit LazyDrive(uint32_t seed) : rng_(seed) {}
     std::atomic<int> fail_after{-1};
     uint32_t         asked = 0u; // requests so far
+    uint32_t         align = 0u; // aligned reads: every request ends on a whole block of the drive or with its expert
+    uint32_t         cuts  = 0u; // requests that end inside an expert
     bool             stuck = false;
 
     bool init(const UringBackendConfig& cfg, const std::vector<RegisteredBufDesc>& bufs, int) override {
@@ -61,6 +63,11 @@ public:
             const auto* base = static_cast<const uint8_t*>(bufs_[s[i].buf_index].base);
             const auto* dst  = static_cast<const uint8_t*>(s[i].dst);
             CHECK(dst >= base && dst + s[i].len <= base + bufs_[s[i].buf_index].bytes);
+            const uint64_t end = s[i].file_offset + s[i].len;
+            if ((end - kTmaAlignBytes) % g_slot != 0u) {
+                CHECK(align == 0u || end % align == 0u);
+                ++cuts;
+            }
             flying_.push_back(s[i]);
             ++asked;
         }
@@ -126,6 +133,8 @@ struct Rig {
         c.read_ahead_chunk_bytes = kStreamChunkBytes;
         c.read_ahead_chunks      = window;
         c.read_ahead_budget      = false;
+        c.align_bytes            = (seed & 1u) != 0u ? kAlignedReadBytes : 0u;
+        drive->align             = c.align_bytes;
         c.backend_cfg.enter_timeout_ms = timeout_ms;
         CHECK(engine.init(c, std::move(d), {{slab.data(), slab.alloc_bytes()}, {pad.data(), pad.alloc_bytes()}}, 1u, pad.data()));
         PrefillStream::Config s{};
@@ -220,6 +229,7 @@ void random_layers(uint32_t seed, uint32_t slots, bool thread) {
         CHECK(rig.stream.drain());
         CHECK(rig.drive->in_flight() == 0u);
     }
+    CHECK(rig.drive->cuts > 0u);
 }
 
 void a_right_guess_is_read_once() {
@@ -455,11 +465,12 @@ void waves_cover_every_expert() {
 
 // Larger banks read further ahead, in waves of the same size.
 static void large_banks_keep_the_wave_sizes() {
-    const auto is = [](int bank_slots, uint32_t full, uint32_t idle) {
-        const StreamWaveRule r = wl::stream_wave_rule(bank_slots);
+    const auto is = [](int bank_slots, uint32_t full, uint32_t idle, int world = 2) {
+        const StreamWaveRule r = wl::stream_wave_rule(bank_slots, world);
         return r.full == full && r.idle == idle;
     };
     CHECK(is(1, 1u, 1u) && is(24, 18u, 4u) && is(40, 30u, 8u) && is(80, 30u, 8u) && is(112, 30u, 8u));
+    CHECK(is(1, 1u, 1u, 1) && is(24, 18u, 4u, 1) && is(36, 18u, 4u, 1) && is(112, 18u, 4u, 1));
 }
 
 int main() {

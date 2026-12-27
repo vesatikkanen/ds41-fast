@@ -22,7 +22,6 @@
 
 #include "ds41_prefill_slice.hpp"
 #include "ds41_prefill_w2_direct_mr_plan.hpp"
-#include "ds41_tp2_prefill_plan.hpp"
 #include "ds41_tp2_prefill_wave_lm.cuh"
 #include "ds41_tp2_split_moe.cuh"
 
@@ -854,7 +853,6 @@ static void test_wave_b3_deterministic_bank0_prestream() {
 static void test_wave_b3_layer_major_superchunk_planner() {
     std::printf("[Suite 9] plan_tp2_layer_major_superchunk: S=2 32K, S=4 64K, Staggered C4 S=3, fail-closed...\n");
     namespace wl = ds41::tp2_wave_lm;
-    namespace pf = ds41::tp2_prefill;
 
     constexpr size_t kArenaBytes  = 1462590464ull;       // 1,394.835 MiB GB10 16K ScratchArena peak
     constexpr size_t kH4ABytes    = 640ULL << 20;        // 671,088,640 B (d_h4_a_)
@@ -964,7 +962,7 @@ static void test_wave_b3_layer_major_superchunk_planner() {
             32768, kSubM, kArenaBytes, kH4ABytes, kH4BBytes, 200ULL << 20, 0, true).valid);
     }
 
-    // 9f. Env helpers & ds41_tp2_prefill_plan.hpp SuperChunkSweepSummary integration
+    // 9f. Env helpers
     {
         CHECK(wl::parse_tp2_prefill_eid_wave_env(nullptr, true) == true);
         CHECK(wl::parse_tp2_prefill_eid_wave_env("0", true) == false);
@@ -976,14 +974,6 @@ static void test_wave_b3_layer_major_superchunk_planner() {
         setenv("DS41_TP2_PREFILL_BANK0_PRESTREAM", "1", 1);
         CHECK(wl::env_tp2_prefill_bank0_prestream());
         unsetenv("DS41_TP2_PREFILL_BANK0_PRESTREAM");
-
-        const auto sum64 = pf::plan_layer_major_superchunk_sweeps(65536u, 16384u, 0u, false);
-        CHECK(sum64.valid && sum64.subchunks_per_superchunk == 4u && sum64.num_superchunk_sweeps == 1u);
-        CHECK(sum64.encoder_sweeps_saved == 3u && sum64.ced_decoder_sweeps == 1u && sum64.extra_permanent_ram_bytes == 0ULL);
-
-        const auto sum_c4 = pf::plan_layer_major_superchunk_sweeps(46379u, 16384u, 1u, true);
-        CHECK(sum_c4.valid && sum_c4.subchunks_per_superchunk == 3u && sum_c4.num_superchunk_sweeps == 1u);
-        CHECK(sum_c4.compatible_with_slicing && sum_c4.encoder_sweeps_saved == 2u);
     }
 }
 

@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_request_spec_state.hpp — Pass 19A Per-Request Speculation State
+// include/ds41_request_spec_state.hpp — Per-Request Speculation State
 //   Strictly isolated per-request adaptive state for `BINV = 1` (`T = 1.0` 8/8
 //   and solo-vs-concurrent byte-identical determinism!).
 //
@@ -40,7 +40,7 @@
 namespace ds41 {
 
 // Static deterministic cost table for BINV=1 (zero wall-clock EMA ms dependence!)
-// Pass 26C + Pass 27A: Recalibrated to live 4-Spark GB10 measured Gumbel latency curve
+// Recalibrated to live 4-Spark GB10 measured Gumbel latency curve
 //   (`T(M_prim, F) = base_step_ms + per_row_ms * M_prim + fork_row_ms * F`):
 //   live M=4 -> 36.0 ms, M=6 -> 39.8 ms, M=8 -> 43.0 ms (floor ~29.0 ms, row ~1.75 ms),
 //   plus Wave 9A Golden Teacher Shared-KV sibling fork (U_sib(8) = 16.19 -> 1.11 ms -> ~1.20 ms),
@@ -163,8 +163,8 @@ struct RequestSpecStateSnapshot {
     float    mk_scale        = 1.0f;
     uint64_t prop_scales_u64 = 0ULL;
     bool     prop_step_active = false;
-    float    oco_inv_tau     = 1.0f; // Pass 25B: frozen per-request OCO proposal inv-temp
-    bool     hfd_allow       = true; // Pass 25B: frozen per-request HFD think-guard allow
+    float    oco_inv_tau     = 1.0f; // frozen per-request OCO proposal inv-temp
+    bool     hfd_allow       = true; // frozen per-request HFD think-guard allow
     bool     frozen          = false;
     uint64_t state_hash      = 0ULL;
 };
@@ -179,9 +179,9 @@ struct RequestSpecState {
     ds41::spec_fork::OnlineProposalScaleController proposal_scale_ctrl{};
     ds41::ot_fork::BetaSamCalibrator               beta_sam_cal{};
     std::unique_ptr<ds41::tage_ras::TageRasPredictor> local_tage_ras;
-    ds41::p25b::OcoGumbelCalibrator                oco_cal{};         // Pass 25B: Per-request Gumbel-Cal OCO
-    ds41::p25b::HfdThinkGuard                      hfd_guard{};       // Pass 25B: Per-request HFD <think> guard
-    ds41::moe_tetris::RequestExpertAffinity        expert_affinity{}; // Pass 27A: Per-request 384-bit MoE-TETRIS affinity
+    ds41::p25b::OcoGumbelCalibrator                oco_cal{};         // Per-request Gumbel-Cal OCO
+    ds41::p25b::HfdThinkGuard                      hfd_guard{};       // Per-request HFD <think> guard
+    ds41::moe_tetris::RequestExpertAffinity        expert_affinity{}; // Per-request 384-bit MoE-TETRIS affinity
     ds41::c1::TreeRenewalState                     tree_v2_state{};   // Opt-in DS41_C1_TREE_COST_V2 per-request renewal state
 
     RequestSpecStateSnapshot frozen_snap{};

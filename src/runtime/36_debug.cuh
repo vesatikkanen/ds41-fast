@@ -684,7 +684,7 @@ bool debug_verify_p17c_cert_head_gpu(
         return false;
     }
 
-    // Eager Pass 17C run
+    // Eager run
     if (!run_cert_once(stream)) {
         cleanup();
         return false;

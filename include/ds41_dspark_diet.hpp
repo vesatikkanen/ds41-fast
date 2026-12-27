@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-// include/ds41_dspark_diet.hpp — Pass 20A DSpark Diet Policy, Env Gates,
+// include/ds41_dspark_diet.hpp — DSpark Diet Policy, Env Gates,
 //   MSE-Optimal FP8->MXFP4 Weight Quantizer, Per-Row Symmetric INT8 Markov-256
 //   Quantizer, Direct-MR Body Gating, and 1-AllGather Shortlist Host Reference
 //

@@ -1003,7 +1003,11 @@ void test_wormhole_paired_rs() {
         const uint64_t seq = c.next_seq();
         // Rank 0 -> 1 is Step 1 (pair); rank 0 -> 3 is Step 2 (cross).
         const int bad_dst = step2 ? 3 : 1;
-        c.wire.fail = [&](const Post& p) { return p.src == 0 && p.dst == bad_dst; };
+        std::atomic<bool> peer_works{false};
+        c.wire.fail = [&](const Post& p) {
+            if (p.src == bad_dst) peer_works = true;
+            return p.src == 0 && p.dst == bad_dst;
+        };
         c.open([&](int r, GpuDirectRingSlot& s) { std::memset(s.tx_buf, 0x11 * (r + 1), kTxCap); poison(s, 0u, kRxCap / 4u); });
         for (int r = 0; r < 4; ++r) {
             GpuDirectRingSlot& s = c.slot(r, seq);
@@ -1016,10 +1020,12 @@ void test_wormhole_paired_rs() {
             c.ctrl(r)->gpu_seq_counter = seq;
             ring_host_store_release(&s.gpu_ready_seq, seq);
         }
-        for (int i = 0; i < 5000 && ring_host_load_acquire_u32(&c.ctrl(0)->fault) == 0u; ++i) {
+        // The peer has to be in the operation: one that is stopped before it begins ends without a fault.
+        for (int i = 0; i < 5000 && (ring_host_load_acquire_u32(&c.ctrl(0)->fault) == 0u || !peer_works); ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         CHECK(ring_host_load_acquire_u32(&c.ctrl(0)->fault) != 0u, "failed paired-RS step %d must fault rank 0", step2 ? 2 : 1);
+        CHECK(peer_works, "rank %d never began", bad_dst);
         for (auto& p : c.proxy) p.stop();
         CHECK(ring_host_load_acquire_u32(&c.ctrl(bad_dst)->fault) != 0u, "stopping after failed paired-RS must fault peer");
     }

@@ -1274,7 +1274,7 @@ static void test_pass12j_conf_gate_draft_already_paid_no_sunk_cost_hurdle() {
 }
 
 // ============================================================================
-// Pass 15B Unit Tests:
+// Unit Tests:
 //   1. GlobalScoredPrefixBudget (B18 Policy 3 + strict causality + env knob)
 //   2. BatchConfidenceSchedule (conf:0.1/4:0.25/8:0.1 + DS41_CONF_SCHED)
 //   3. DsparkMarginIrls (6-param zero-alloc Newton-IRLS) + TwoBandHorizonCost
@@ -1288,7 +1288,7 @@ static void test_pass15b_batch_confidence_schedule() {
     // Ensure clean default env state
     unsetenv("DS41_CONF_SCHED");
 
-    // 1. Default schedule: uniform 0.10f across all C (Pass 17H.1: C4 0.25 cliff removed!)
+    // 1. Default schedule: uniform 0.10f across all C (C4 0.25 cliff removed!)
     for (int c : {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 64}) {
         REQUIRE(std::fabs(batch_confidence_threshold(c) - 0.10f) < 1e-6f);
     }
@@ -1331,7 +1331,7 @@ static void test_pass15b_batch_confidence_schedule() {
 static void test_pass15b_global_scored_prefix_budget_and_causality() {
     using namespace ds41;
 
-    // 1. Exact anchors & intermediate interpolation (Pass 17H.3 canonical C2=12, C4=24, C8=32, C16=64)
+    // 1. Exact anchors & intermediate interpolation (canonical C2=12, C4=24, C8=32, C16=64)
     unsetenv("DS41_B18_BUDGET_C2");
     unsetenv("DS41_B18_BUDGET_C4");
     unsetenv("DS41_B18_BUDGET_C8");
@@ -1398,7 +1398,7 @@ static void test_pass15b_global_scored_prefix_budget_and_causality() {
             {0.40f, 0.22f, 0.10f, 0.05f, 0.02f},
             {0.18f, 0.08f, 0.03f, 0.01f, 0.01f},
         };
-        const float thr4 = batch_confidence_threshold(4); // 0.10f (Pass 17H.1 uniform!)
+        const float thr4 = batch_confidence_threshold(4); // 0.10f (uniform!)
         auto a4_scored = GlobalScoredPrefixBudget::allocate(c4, 3, thr4, 0, /*max_total_rows_override=*/16);
         auto a4_rr     = GlobalScoredPrefixBudget::allocate(c4, 6, 0.0f, 0, /*max_total_rows_override=*/16);
         int rows4 = 4;
@@ -1555,7 +1555,7 @@ static void test_pass15l_pb_b18_causality_straggler_and_c1_non_pruning() {
             eq4, 3, /*min_conf_threshold=*/0.25f, 5, 0, 0u, nullptr, nullptr, &rem4);
         int rows4 = 4;
         for (int k : pb4) rows4 += k;
-        // Pass 17H.1 smooth progressive lead cap (default lead_cutoff=16, smooth=1):
+        // smooth progressive lead cap (default lead_cutoff=16, smooth=1):
         //   slot 0 (lead=50) -> 0, slot 1 (lead=45) -> 0, slot 2 (lead=5 -> cap 3) -> 3, slot 3 (lead=0) -> 4!
         REQUIRE(rows4 == 11);
         REQUIRE(pb4[0] == 0 && pb4[1] == 0);

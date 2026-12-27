@@ -8,7 +8,7 @@ This guide builds the CUDA library and Rust frontend once, packs the model, and 
 | :--- | :--- |
 | Four Sparks with a switch | [tp4.md](tp4.md) |
 | Four Sparks in a cable ring | [switchless-ring.md](switchless-ring.md) |
-| Three Sparks (experimental) | [tp3.md](tp3.md) |
+| Three Sparks | [tp3.md](tp3.md) |
 | Two Sparks | [tp2.md](tp2.md) |
 | One Spark | [tp1.md](tp1.md) |
 
@@ -39,9 +39,9 @@ This guide builds the CUDA library and Rust frontend once, packs the model, and 
 
 **No repacking is needed.** Keep your existing packs and Engram tables. Only `ds41-serve` and `libds41_fast.so` change.
 
-**v0.19.0 has startup protocol revision 22.** Upgrade all ranks together: the launcher checks binary hashes across all nodes, and a cluster that mixes v0.19.0 with an older version refuses to start.
+**v0.20.2 has startup protocol revision 27, as v0.20.1.** Upgrade all ranks together: the launcher checks binary hashes across all nodes.
 
-**Always update both files together, on every node.** Nothing checks that the two match each other: an older `ds41-serve` starts with a newer library without any warning, but then lacks newer features such as the SSE keepalive and cached-token reporting. The launcher only compares each file across the nodes.
+**Always update both files together, on every node.** Since v0.20.0 the server and the library refuse to run with one of v0.19.0 or older. Two versions with the same number of the C interface, such as v0.18.0 and v0.19.0, can start together, and nothing says that they do not match. The launcher only compares each file across the nodes.
 
 1. Stop the cluster: `scripts/cluster_stop.sh --config cluster.conf`
 2. Check out the new release and run the [build step](#1-build-on-gb10) on rank 0 (four Sparks in a ring: rebuild with `SPARKNET_DIR`, see the [ring guide](switchless-ring.md#build)).
@@ -57,6 +57,23 @@ scripts/cluster_start.sh --config cluster.conf
 **Launcher scripts:** update the whole `scripts/` directory. `cluster_4x_start.sh`, `cluster_4x_stop.sh`, `cluster_3x_start.sh` and `cluster_3x_stop.sh` still work and call `cluster_start.sh` and `cluster_stop.sh`. The first start after the update reads both Engram tables of each node once to check them ([`DS41_VERIFY_ENGRAM`](tuning.md#1-operational-settings-scriptsclusterconfexample)).
 
 Native Vision (on by default since v0.10.1) binds the 266 vision tensors zero-copy from the `rank0.ds41` you already have; no repacking is needed. When upgrading from v0.10.0 to v0.10.1, update the launcher and `ds41-serve` together on all nodes (`libds41_fast.so` is unchanged).
+
+### Upgrading to v0.20.1 and v0.20.2
+
+From v0.20.0 or v0.20.1: replace `libds41_fast.so` on all Sparks and update `scripts/`. `ds41-serve` is the same file as in v0.20.0. Settings and packs stay as they are. From an older version, follow the steps below too.
+
+### Upgrading to v0.20.0
+
+- Update `ds41-serve` and `libds41_fast.so` together on all Sparks. v0.20.0 refuses older files (startup protocol 22 → **26**, C interface 3 → **4**).
+- **With sparknet**, as on a ring of four Sparks: remove `SPARKNET_ROCE_QP_TIMEOUT=10` from your `cluster.conf` ([why](#two-to-four-sparks-set-a-longer-network-limit)).
+- **Chat streams send the token counts only on request**, as OpenAI does. If your program reads `usage` from a stream, let it send `"stream_options": {"include_usage": true}`.
+- **Chat answers keep their spaces and new lines at both ends.** The generated tokens are the same. If your program compares whole answers, let it trim them.
+- **With `DS41_JSON_SCHEMA=1`:** a schema can no longer continue a text (`"wo_eos": true`) or answer a `task`. Such requests get HTTP `400`; before, the JSON could be broken.
+- **`/v1/messages` with `top_p` or `top_k` but no `temperature`** is now drawn at temperature 1, the default of that API. Before, the answer was the one of temperature 0. Send `"temperature": 0` to keep it.
+- **`top_p` and `top_k`** now take effect. The previous server rejected requests with active filters, so a program that used the error to detect support gets a sampled answer.
+- A positive temperature below 2<sup>−20</sup> (about 0.00000095) is rounded up to that value, so the seed can still break ties.
+- A `min_p` outside the range 0 to 1 or of the wrong type gets HTTP `400`. The previous server ignored `min_p`.
+- Programs that use the C interface with grammars: [what changes](tuning.md#ds41_json_schema).
 
 ## From Hugging Face to the first request
 
@@ -213,7 +230,7 @@ Copy the template once and set `DS41_HOSTS`, `DS41_PEERS` and `DS41_VERBS`. What
 | :--- | :--- | :--- | :--- |
 | [Four, switched](tp4.md#network-settings) | RoCE addresses | Two devices | |
 | [Four in a ring](switchless-ring.md#configure-and-launch) | Management-LAN addresses | Leave as it is | `DS41_SPARKNET_MAP` in `DS41_ENV` |
-| [Three in a ring](tp3.md#settings) | Management-LAN addresses | Four devices | |
+| [Three in a ring](tp3.md#settings) | [Tailscale](tp3.md#control-traffic-over-the-cables) or management-LAN addresses | Four devices | |
 | [Three, switched](tp3.md#behind-a-switch) | RoCE addresses | Two devices | `DS41_TP3_SWITCHED=1` |
 | [Two, one cable](tp2.md#configure-and-start) | Cable or management-LAN addresses | Two devices, four with a second cable | |
 | [One](tp1.md#configure-and-start) | None | None | |
@@ -230,7 +247,7 @@ scripts/cluster_start.sh --config cluster.conf
 curl -fsS http://127.0.0.1:8199/health_generate
 curl -fsS http://127.0.0.1:8199/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"Say hello."}],"temperature":0,"max_tokens":64}'
+  -d '{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"Say hello."}],"reasoning_effort":"none","temperature":0,"max_tokens":64}'
 ```
 
 <a id="fast-profile-the-readme-numbers"></a>
@@ -291,6 +308,10 @@ scripts/cluster_start.sh --config cluster.conf --glp /path/to/vector.gguf --glp-
 
 A follow-up turn reuses the KV state of the conversation so far instead of prefilling it again. Prefix caching (`DS41_PREFIX_PARK`) and prefix resume (`DS41_PREFIX_RESUME=2`) are on by default since v0.7.6. Keep `DS41_BATCH_INVARIANT_EXACT=1`, the setting they were verified with.
 
+**Tool lists.** If the same tools are available on the next turn, send their definitions in the same order. Swapping two definitions can change the start of the rendered prompt, so even a long, unchanged message after them has to be processed again. Check `usage.prompt_tokens_details.cached_tokens` on the follow-up. Keep intentional priority order and apply permission changes immediately. Leave tool calls and results in conversation order.
+
+If your client treats the tools as an unordered set, the [Python example](../tools/stable_tool_order.py) shows how to sort ordinary function definitions by name. Call `stable_tool_order(tools)` on the current authorized list on **every** turn, including the first. Skip this step if you use position to indicate priority or set cache boundaries.
+
 Cached state is shared across requests, so turn caching off for multi-tenant serving: the time to the first token and `cached_tokens` show whether someone else has sent the same beginning. `DS41_PREFIX_SPLIT=1` extends this to beginnings from 512 tokens on. To measure cold prefill, add `DS41_PREFIX_PARK=0` to the `DS41_ENV` array of your `cluster.conf` and relaunch:
 
 ```bash
@@ -319,7 +340,7 @@ Prefix resume is the part of caching that handles a prompt which diverges from a
 A cached prefix is reused only where every recomputed row runs in the same kernel class as in a cold prefill:
 
 - **The identical prompt again** reuses the checkpoint at the end of that prompt. Nothing is recomputed.
-- **A text turn of 1 to 1,024 new tokens** continues from its checkpoint (`DS41_PREFIX_MICRO_CONT`, on by default since v0.13.0, with three nodes only if set to `1`), also when the cold run's final chunk has at most 1,024 rows. Its rows run in the kernel class of the cold chunk that covers them.
+- **A text turn of 1 to 1,024 new tokens** continues from its checkpoint (`DS41_PREFIX_MICRO_CONT`, on by default since v0.13.0, with three nodes since v0.20.0), also when the cold run's final chunk has at most 1,024 rows. Its rows run in the kernel class of the cold chunk that covers them.
 - **A longer continuation after a checkpoint** needs at least 1,025 rows in every chunk (`DS41_PREFIX_CLASS_MIN_M`, 4,096 before v0.12.0). The cold run's final chunk must be in the same class, and so must the chunks that wrote the cached rows below the hit.
 - **A text prompt that leaves the cached one in its last 2,176 tokens** can continue from a layer-20 checkpoint below that point (`DS41_L20_CKPT=1`, off by default). The rows below it run layers 20 to 39 again in the prefill kernel class, and the rows after it follow the two rules above.
 - **Anything else**, for example a short follow-up turn in a prompt with images, goes to prefix resume (at least about 5.1K rows recomputed) or to a cold prefill. Prefix resume needs `DS41_BATCH_INVARIANT_EXACT=1` (default); with `0`, short follow-up turns are prefilled cold.
@@ -382,13 +403,17 @@ Before v0.12.0 the minimum was 4,096 rows. It was set after a 4,077-row continua
 ### What the cache reports and where it stops
 
 - Usage: OpenAI responses report the reused prompt tokens in `usage.prompt_tokens_details.cached_tokens`; Anthropic responses move them from `input_tokens` to `cache_read_input_tokens` (`cache_creation_input_tokens` is 0). `/v1/chat/completions` also reports `usage.completion_tokens_details.reasoning_tokens`: the part of `completion_tokens` up to and including `</think>`, the same count as in the [Responses API](#input-and-output). `/v1/completions` does not separate reasoning and leaves the field out. `/metrics` counts `ds41_prefix_requests_total{outcome="exact|checkpoint|resume|miss"}`, the reused and prefilled tokens, cancel parks and shared adoptions.
-- Streams send a keepalive while no token has arrived for `DS41_SSE_KEEPALIVE_SECS` (default 10, `0` = off): an Anthropic `ping` event or an SSE comment line for OpenAI clients. A long cold prefill no longer looks idle to client or proxy timeouts.
+- Streams send a keepalive when they have sent nothing for `DS41_SSE_KEEPALIVE_SECS` (default 10, `0` = off): an Anthropic `ping` event or an SSE comment line for OpenAI clients. So a long cold prefill does not look idle to client or proxy timeouts, and neither does a long list or object as a tool argument, which is sent in one piece.
 - A cancelled request (Esc, disconnect, timeout) keeps its cached prefix (`DS41_PREFIX_CANCEL_PARK`), and a checkpoint hit no longer takes the parked conversation away from other requests (`DS41_PREFIX_SHARE`).
-- Requests that arrive together with a shared uncached prefix of at least 8,192 tokens prefill it once (`DS41_PREFIX_INFLIGHT_SHARE`): the first one computes it, the others wait and resume from it while it keeps running. The engine logs `prefix_inflight hold` for a waiting request, then `prefix_resume ... live=1 held_ms=...` when it resumes, or `prefix_inflight release` when it has to prefill cold. `/metrics` counts the final outcome, but the usage fields of a request that waited report 0 reused tokens, because they are filled in at admission. The same holds for the conversations that wait for a shared beginning with `DS41_PREFIX_SPLIT=1`.
+- Requests that arrive together with a shared uncached prefix of at least 8,192 tokens prefill it once (`DS41_PREFIX_INFLIGHT_SHARE`): the first one computes it, the others wait and resume from it while it keeps running.
+
+  The engine logs `prefix_inflight hold` for a waiting request, then `prefix_resume ... live=1 held_ms=...` when it resumes, or `prefix_inflight release` when it has to prefill cold. `/metrics` counts the final outcome, but the usage fields of a request that waited report 0 reused tokens, because they are filled in at admission. The same holds for the conversations that wait for a shared beginning with `DS41_PREFIX_SPLIT=1`.
 - Any change at the head of the prompt is a full miss: another reasoning-effort bucket, thinking on/off, or a changed tool list (tools render into the system block). The prompt text decides the model's output, so the server does not rewrite it to improve caching.
 - Images (Native Vision, on by default): text and image requests reuse each other's prefix, up to the first image that differs. See [vision.md](vision.md#prefix-reuse-and-feature-cache).
 - The previous answer is normally prefilled again on the next turn: clients send back trimmed or re-rendered text that does not tokenize to the generated tokens, so the match ends at the previous prompt end.
-- Prefix resume (an edit before the last prompt end) reuses KV only up to the end of the last contiguous run of prefill chunks in the class of a full chunk, starting at position 0 (`resume_end=` in the `prefix_park_hit` log line). Those are chunks of at least 1,025 rows and, with `DS41_PREFIX_MICRO_CONT=1` (default), single text prompts' chunks of any size. Small chunks with images, short prompts prefilled in a batch, and decode do not extend it: every later row depends on that KV. With `DS41_PREFIX_MICRO_CONT=0` small text turns do not extend it either, so a long conversation that grew in them replays most of the prompt after such an edit. Checkpoint hits (appending to the conversation) are not affected.
+- Prefix resume (an edit before the last prompt end) reuses KV only up to the end of the last contiguous run of prefill chunks in the class of a full chunk, starting at position 0 (`resume_end=` in the `prefix_park_hit` log line). Those are chunks of at least 1,025 rows and, with `DS41_PREFIX_MICRO_CONT=1` (default), single text prompts' chunks of any size.
+
+  Small chunks with images, short prompts prefilled in a batch, and decode do not extend it: every later row depends on that KV. With `DS41_PREFIX_MICRO_CONT=0` small text turns do not extend it either, so a long conversation that grew in them replays most of the prompt after such an edit. Checkpoint hits (appending to the conversation) are not affected.
 
 ## Prompt format
 
@@ -402,7 +427,7 @@ Prompts are byte-identical, control tokens included, to the official DeepSeek-V4
 | `user` message with tool results and `<system-reminder>` text only | Treated as a tool-loop continuation rather than a new user turn, so active reasoning and KV prefix continuity are preserved even when tools are omitted; blank text or any non-reminder user text still starts a new user turn |
 | `tool_choice` `required` / `any` / a named tool | One instruction line after the tool schemas; a named tool also hides the other schemas. This guides the model and is not enforced: no token mask is built for tools, with any `tool_choice` and with any value of `DS41_JSON_SCHEMA`. So a reply can come without a call, or with arguments that do not fit the tool's schema, and the client has to check them. The engine decodes such a request like any other |
 | Conversation ends with an assistant message (or holds only a system message) | A new assistant turn is opened after it. To continue the message instead, set `"wo_eos": true` on it (OpenAI endpoint) |
-| OpenAI `response_format` at the top level | With `DS41_JSON_SCHEMA=0` (default): ignored on `/v1/chat/completions`, and a `text.format` other than `text` is rejected with HTTP `400` on `/v1/responses`. With `DS41_JSON_SCHEMA=1`: `json_schema` and `json_object` are enforced during decoding. Such a request takes its whole batch out of the captured CUDA graph, so it also slows down normal chats in the same step ([details](tuning.md#server-api)). The official format also takes `response_format` as a field of a system message, which is supported |
+| OpenAI `response_format` at the top level | With `DS41_JSON_SCHEMA=0` (default): ignored on `/v1/chat/completions`, and a `text.format` other than `text` is rejected with HTTP `400` on `/v1/responses`. With `DS41_JSON_SCHEMA=1`: `json_schema` and `json_object` are enforced during decoding, at nearly the speed of an answer without a schema ([details](tuning.md#server-api)). The schema covers a whole answer: if the prompt ends with a `task`, or with a text to continue (`"wo_eos": true`), the request gets HTTP `400`. The official format also takes `response_format` as a field of a system message, which is supported |
 | Anthropic `input_schema` tools | Written as an OpenAI function: `name`, `description`, `parameters`. Other tool fields are dropped |
 | Anthropic text after a `tool_use` block | All text first, then the calls |
 | Anthropic `redacted_thinking`, `is_error` | Dropped |
@@ -419,6 +444,11 @@ Prompts are byte-identical, control tokens included, to the official DeepSeek-V4
 | `POST /v1/completions` | OpenAI text completion of a raw `prompt` (string or token IDs), streaming and not. `n` and `best_of` must be `1` |
 | `echo: true, logprobs: 1` | Prompt scoring on `/v1/completions`: returns the log probability of every prompt token. Non-streaming, `max_tokens` `0` or `1`. A scoring request waits until running generations finish, and new requests queue behind it until it has run |
 | `logprobs` on `/v1/chat/completions` | Not supported: the field is ignored, and the answer has no log probabilities |
+| Turn thinking off | On `/v1/chat/completions`, any of: `reasoning_effort: "none"`, `enable_thinking: false`, `thinking: false`, `thinking: {"type": "disabled"}`. `chat_template_kwargs` takes the last three too, and `thinking_mode: "chat"` |
+| `temperature` | Zero selects the most likely token. Positive values below 2<sup>−20</sup> are rounded up to 2<sup>−20</sup>. |
+| `top_p`, `top_k`, `min_p` | Served exactly, also together ([order and speed](tuning.md#top_p-top_k-and-min_p)). `/v1/responses` takes only `top_p`. Without `temperature`, it is 1. At `temperature: 0` and for prompt scoring they change nothing. |
+| `frequency_penalty`, `presence_penalty`, `repetition_penalty` on `/v1/chat/completions` | Not supported: the fields are ignored |
+| `stream_options: {"include_usage": true}` | On `/v1/chat/completions` and `/v1/completions`: a stream ends with one more chunk that has the token usage and an empty `choices` list, as in the OpenAI API. Without it a stream has no usage |
 | `POST /tokenize` | `{"prompt": "...", "add_special_tokens": false}` returns `tokens`, `count` and `max_model_len` |
 | `POST /detokenize` | `{"tokens": [...]}` returns the text as `prompt` |
 | `cache_salt` | String up to 4,096 bytes. Requests with different salts never share a cached prefix. OpenAI endpoints only |
@@ -426,11 +456,11 @@ Prompts are byte-identical, control tokens included, to the official DeepSeek-V4
 
 ## Numerical faults
 
-If NaN or Inf appears in a request's hidden state, logits or KV state, the engine stops that request instead of sampling from it. Other requests continue.
+If NaN or Inf appears in a request's hidden state, logits or KV state, or its last hidden state is all zeros, the engine stops that request instead of sampling from it. Other requests continue.
 
 - **OpenAI:** HTTP 500 with `error.code = "numerical_fault"`. In a stream: an `error` event and no `[DONE]`.
 - **Anthropic:** HTTP 500 or an `error` event of type `api_error` whose message starts with `numerical fault`.
-- The slot is reset on all ranks and never enters the prefix cache, so a retry starts from clean state.
+- The slot is reset on all ranks and never enters the prefix cache, so a retry starts from clean state. Exception: with `DS41_NVME_KV=1`, a prefix that was restored from the SSD stays there and can be restored again. If a retry fails too, change the beginning of the prompt or restart with `DS41_NVME_KV=0`.
 - `/metrics` counts these requests in `ds41_numerical_faults_total`. Rank 0 logs `numerical fault rank=0 req=...`.
 - Every rank logs what it saw: `numerical fault rank=R` with the slot or row and the check (`kv-latent`, `head`, `router`). Lines marked `log-only` never end a request. At startup each rank prints `fault reporting on rank=R`.
 
@@ -479,7 +509,7 @@ As in the OpenAI API, `instructions`, `tools` and `reasoning` apply to one reque
 
 | Handling | Parameters |
 | :--- | :--- |
-| Rejected with HTTP `400` and the parameter name | `background`, `conversation`, `prompt`, `max_tool_calls`, `context_management`, `truncation: "auto"`, `text.format` other than `text`, `text.verbosity` other than `medium`, log probabilities, `service_tier` other than `auto` or `default`, hosted tools such as `web_search`, `allowed_tools`, `item_reference` and file inputs, `file_id`, and any unknown parameter |
+| Rejected with HTTP `400` and the parameter name | `background`, `conversation`, `prompt`, `max_tool_calls`, `context_management`, `truncation: "auto"`, `text.format` other than `text` (allowed with `DS41_JSON_SCHEMA=1`), `text.verbosity` other than `medium`, log probabilities, `service_tier` other than `auto` or `default`, hosted tools such as `web_search`, `allowed_tools`, `item_reference` and file inputs, `file_id`, and any unknown parameter |
 | No effect; listed in `ds41.ignored_parameters` | `user`, `safety_identifier`, `prompt_cache_key`, `prompt_cache_retention`, `client_metadata`, `reasoning.summary`, `include: ["reasoning.encrypted_content"]`, a tool's `strict`, image `detail` |
 | Given to the model as an instruction, not enforced; listed in `ds41.advisory_parameters` | `tool_choice` `required` or a named tool, a custom tool's grammar |
 
@@ -494,10 +524,12 @@ An ID only finds the stored items. Every request renders and tokenizes the whole
 | Variable | Default | Effect |
 | :--- | ---: | :--- |
 | `DS41_RESPONSES_STORE_MAX` | `512` | Stored responses; the least recently used goes first. `0` disables storage |
-| `DS41_RESPONSES_STORE_MIB` | `256` | Memory for stored items and responses on rank 0, shared history counted once |
+| `DS41_RESPONSES_STORE_MIB` | `256` | Memory for stored items and responses on rank 0, shared history counted once. While `MemAvailable` is below `DS41_MIN_FREE_MIB`, a store above a quarter of this keeps its size: a new response is always stored, and the oldest ones make room |
 | `DS41_RESPONSES_TTL_SECS` | `3600` | Idle time before a response is dropped. `0` disables expiry |
 
-**Privacy:** the server has no authentication, and clients are not isolated from each other. Any client that can reach the port and has a response ID can read, continue or delete that conversation. IDs are 128-bit random values, so treat them as secrets and keep them out of shared logs. `store` defaults to `true`, as in the OpenAI API. Send `"store": false` to keep a single response out of the store, or set `DS41_RESPONSES_STORE_MAX=0` to turn storage off. Deleting a response leaves its items in memory while a stored descendant still uses them; delete the descendants too. The store is never written to disk and is lost on restart.
+**Privacy:** the server has no authentication, and clients are not isolated from each other. Any client that can reach the port and has a response ID can read, continue or delete that conversation. IDs are 128-bit random values, so treat them as secrets and keep them out of shared logs.
+
+`store` defaults to `true`, as in the OpenAI API. Send `"store": false` to keep a single response out of the store, or set `DS41_RESPONSES_STORE_MAX=0` to turn storage off. Deleting a response leaves its items in memory while a stored descendant still uses them; delete the descendants too. The store is never written to disk and is lost on restart.
 
 ### NVMe tier (optional)
 
@@ -517,7 +549,11 @@ Settings are in [tuning.md](tuning.md).
 
 ## What to check before measuring
 
-The launcher compares SHA-256 digests of the executable, library, pack manifest and tokenizer across all ranks. Each rank must have a readable, nonempty `engram_hash_meta_1214.bin` and both L1 and L14 tables. The launcher compares the two tables with the SHA-256 in `engram_manifest.json`, but it skips this check with `DS41_VERIFY_ENGRAM=0`, without a manifest in the pack directory, and for tables from `scripts/rebalance_engram_shards.py`. For those tables the engine checks only the header (layer, rank, world size) and the file size, not the data. A table that has not changed since its last check is not read again. All other rank-specific files, and tables whose check was skipped, are only verified by the per-rank checksums above. Keep those checksum lists and the revision files with the run.
+The launcher compares SHA-256 digests of the executable, library, pack manifest and tokenizer across all ranks. Each rank must have a readable, nonempty `engram_hash_meta_1214.bin` and both L1 and L14 tables.
+
+The launcher compares the two tables with the SHA-256 in `engram_manifest.json`, but it skips this check with `DS41_VERIFY_ENGRAM=0`, without a manifest in the pack directory, and for tables from `scripts/rebalance_engram_shards.py`. For those tables the engine checks only the header (layer, rank, world size) and the file size, not the data.
+
+A table that has not changed since its last check is not read again. All other rank-specific files, and tables whose check was skipped, are only verified by the per-rank checksums above. Keep those checksum lists and the revision files with the run.
 
 Inspect the logs of all ranks before collecting results.
 
@@ -553,7 +589,13 @@ The launcher defaults to a preflight and watchdog floor of 3072 MiB available RA
 
 The GPU driver asks Linux for memory in pages of 2&nbsp;MiB. After days of use, free memory can be cut into smaller pieces. Linux then has to compact memory for every such page, which takes from a tenth of a second to several seconds, and answers and prompts pause meanwhile. `MemAvailable` looks normal. Two signs show it: `sudo journalctl -k | grep NV_ERR_NO_MEMORY` lists many lines from the time of the pause, and lines with `grow +` in the log of the engine end with thousands of `ms` instead of a few.
 
-The server sets aside the pages that it needs later (`DS41_TP2_HOLD_MIB` in [tuning.md](tuning.md)), so on one or two Sparks with little of such memory the start takes a few seconds longer instead of the first long prompts. When a prompt needs more context memory and a Spark cannot get it within 5&nbsp;s, all Sparks take the step back, and the server tries once more, now only for what the prompt needs. Other answers wait during these two tries, about 10&nbsp;s together and at worst about 17 to 20&nbsp;s (calculated, with the slowest page seen so far at the end of each), and a client that disconnects meanwhile is only noticed afterwards. If the second try fails too, the context memory does not grow for 30&nbsp;s. Running answers go on in that time, and prompts that fit into the memory that is already there are served as usual. For a longer one the server drops idle conversations from its prefix cache. If that is not enough, this one request gets HTTP 503 (529 on `/v1/messages`) with the text `try again in a minute`. After the 30&nbsp;s the server tries to grow again; it does not need a restart for that. An image on one or two Sparks can need the two tries twice. In the log these tries have the word `REJECTED` and 5000&nbsp;`ms` or more, followed by a line with `free memory may be in small pieces`. If they come back often, restart as described below. Three and four Sparks have much more free memory, so this should be rare there.
+The server sets aside the pages that it needs later (`DS41_TP2_HOLD_MIB` in [tuning.md](tuning.md)), so on one or two Sparks with little of such memory the start takes a few seconds longer instead of the first long prompts.
+
+When a prompt needs more context memory and a Spark cannot get it within 5&nbsp;s, all Sparks take the step back, and the server tries once more, now only for what the prompt needs. Other answers wait during these two tries, about 10&nbsp;s together and at worst about 17 to 20&nbsp;s (calculated, with the slowest page seen so far at the end of each), and a client that disconnects meanwhile is only noticed afterwards.
+
+If the second try fails too, the context memory does not grow for 30&nbsp;s. Running answers go on in that time, and prompts that fit into the memory that is already there are served as usual. For a longer one the server drops idle conversations from its prefix cache. If that is not enough, this one request gets HTTP 503 (529 on `/v1/messages`) with the text `try again in a minute`. After the 30&nbsp;s the server tries to grow again; it does not need a restart for that.
+
+An image on one or two Sparks can need the two tries twice. In the log these tries have the word `REJECTED` and 5000&nbsp;`ms` or more, followed by a line with `free memory may be in small pieces`. If they come back often, restart as described below. Three and four Sparks have much more free memory, so this should be rare there.
 
 If pauses remain, stop the server and run this on every node before the next start:
 
@@ -607,7 +649,9 @@ scripts/cluster_stop.sh --config cluster.conf
 
 Compare with the [published results](tp4.md#results) only after qualification passes. Require all requests to succeed and zero `packet_seq_err` deltas. Without the host list, the RDMA check is skipped. The full suite includes the long-context cases. To rerun those alone, use `--mode longctx` with a separate output file.
 
-The C1 harness uses T=1, thinking enabled, a 256-token limit and seeds 42–49 for prose and 142–145 for code. The full suite salts cold prompts on each run. Its solo and C8 determinism checks compare response digests. For an exactness comparison, restart with `DS41_SPEC_K=0` in the template and compare identical prompts and seeds against K=5. Verifying target logits and committed KV requires separate runtime captures.
+The C1 harness uses T=1, thinking enabled, a 256-token limit and seeds 42–49 for prose and 142–145 for code. The full suite salts cold prompts on each run. `--mode qualify` compares eight answers at once with each other at temperature 0, and with the same answer alone at temperature 1.
+
+Neither tool compares two starts, for example with and without `DS41_SPEC_K=0`: the full suite changes its prompts on every run, and the C1 harness does not save the answers. Send your own fixed prompts and seeds to both starts and compare the text.
 
 Keep configs, logs and raw receipts private. They may contain paths, SSH aliases, URLs and prompt data. Review and sanitize any excerpts before sharing.
 
@@ -622,3 +666,31 @@ cargo run --manifest-path front/Cargo.toml -- --allow-scaffold \
 ```
 
 Use the mock only for frontend checks. It provides no model performance results.
+
+## Fixes in v0.20.1
+
+- **Two to four Sparks, a late command could stop the engine.** Commands for pictures and for the log probabilities of a prompt go over the network of `DS41_PEERS`. When such a command reached some of the Sparks more than 5&nbsp;s after the others, for example over Wi-Fi, the engine stopped and had to be started again. Now all Sparks first wait for each other over the cables. A command that is late by less than 15&nbsp;s (pictures: mostly 30&nbsp;s) only costs that time. Later than that, the engine still stops. Also in v0.19.0 and older.
+
+Checked with commands that came 8&nbsp;s late on two of four Sparks: v0.20.0 stops, v0.20.1 answers all requests. Load tests: 486 requests on two Sparks and 854 on four, no errors. On three Sparks only the tests without hardware ran.
+
+## Fixes in v0.20.0
+
+- **Stopping the server** gives it up to half a second to send the last replies, including HTTP 503 for a prompt it stopped scoring. Queued requests also get an error if the engine thread crashes during shutdown.
+- **HEAD replies** have no body. A wrong method on a known address still gets the same plain 404. Unknown API addresses get a JSON error.
+- **On one or two Sparks**, raising `DS41_MIN_FREE_MIB` now leaves more RAM free when the server chooses how many experts to keep. With the default the choice is the same as before.
+- **Temperatures below 0.000001** could give the wrong token. The answer of a seed can change there.
+- **Spaces and new lines at both ends of an answer** arrive now. Before, the server cut them, so pasted code lost the indentation of its first line.
+- **Many large requests with new pictures at once:** a request that waits for the picture decoder no longer keeps the decoded file of that picture, and such requests have a common memory limit. Above it a request gets HTTP 503 or 529 and can be sent again. Before, 80 of them with 15&nbsp;MiB each could take more than 4&nbsp;GiB on the first Spark. Requests that are still arriving do not count yet.
+- **Long lists and objects as tool arguments** are sent in one piece. While the model wrote them, a stream was silent, so a program or proxy could give up. Now it gets a sign of life every 10&nbsp;s by default.
+- **Two to four Sparks, a short pause of the network** could stop the engine. The network card now keeps trying several times longer. Since v0.6.0.
+- **Three Sparks, long pauses with `DS41_PEERS` on Wi-Fi:** running chats no longer wait for that network when a conversation leaves the memory, the context memory grows or a picture is shared. With four long prompts 7 of 8 rounds had a pause above 1.6&nbsp;s, now none ([table](tp3.md#control-traffic-over-the-cables)).
+- **Three and four Sparks, a long prompt that never started:** from about 17,000 tokens on (25,000 on three) it could wait without end while short prompts kept coming next to running answers. Now at most three rounds of short prompts go first. In v0.12.0 to v0.19.0, on three Sparks since v0.16.0.
+- **A full drive** could stop the engine while `/health` still said `ok`, because the log could not be written. Now the server goes on without that line. If its engine thread ends for another reason, `/health` turns to `503` and all requests get an error at once. A server can now also be stopped while the drive is full. Also in v0.19.0.
+- **Three Sparks, many long chats:** the context memory could grow until the watchdog stopped the server. It now stops growing 512&nbsp;MiB earlier, as on one and two Sparks.
+- **Three and four Sparks, too little free memory:** if the pack cannot fit, the start says so before it loads the model. If only the larger prompt chunks do not fit, it uses smaller ones and logs a warning.
+- **An interrupted start** no longer blocks the next one while it reads new Engram files.
+- **A drive that hangs** while the server stops can no longer write into memory that was already freed. Very unlikely, and also in v0.19.0.
+- **One Spark, memory runs out while a draft is prepared:** the engine now always stops with a final error, as the server already did. Before, a program that calls the library itself could try the step again and get other tokens.
+- **A [numerical fault](#numerical-faults)** during an answer ends the request at once also with `DS41_END_EARLY=0`. If the cleanup after a fault fails halfway, the engine stops instead of going on.
+- **A [numerical fault](#numerical-faults)** also removes the cached prompt it may have come from. A second chat that had started from the same prompt and was still running could bring it back into the cache. Very unlikely, and also in v0.19.0. A copy on the SSD (`DS41_NVME_KV=1`, off by default) is not removed yet.
+- **Turning thinking off:** `"thinking": {"type": "disabled"}` and `chat_template_kwargs: {"thinking_mode": "chat"}` were ignored in chat completions and now work.

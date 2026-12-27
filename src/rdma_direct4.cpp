@@ -156,7 +156,7 @@ struct DualRailRoceLink::RailState {
     size_t       slab_remote_bytes = 0;
     uint32_t     slab_remote_rkey = 0;
     uint32_t     ring_max_inline = 64;
-    // Pass 16J: Dedicated Rail-0 one-sided RDMA control channel (isolated from data QPs/CQs)
+    // Dedicated Rail-0 one-sided RDMA control channel (isolated from data QPs/CQs)
     ibv_comp_channel* ctrl_comp_ch = nullptr;
     ibv_cq*      ctrl_cq = nullptr;
     ibv_qp*      ctrl_qp = nullptr;
@@ -1179,7 +1179,7 @@ bool DualRailRoceLink::wait_exchange_full_duplex() {
     const std::chrono::steady_clock::time_point* post_ptr = profile_skew_ ? &post_tp_ : nullptr;
     if (!dual) {
         HopSkewSample s0{};
-        if (!r0_->wait_both(gen, nbytes, nbytes, false, 5000, post_ptr, profile_skew_ ? &s0 : nullptr)) {
+        if (!r0_->wait_both(gen, nbytes, nbytes, false, wait_ms_, post_ptr, profile_skew_ ? &s0 : nullptr)) {
             poisoned_ = true;
             return false;
         }
@@ -1189,8 +1189,8 @@ bool DualRailRoceLink::wait_exchange_full_duplex() {
         const size_t rem  = nbytes - half;
         HopSkewSample s0{};
         HopSkewSample s1{};
-        if (!r0_->wait_both(gen, half, nbytes, true, 5000, post_ptr, profile_skew_ ? &s0 : nullptr) ||
-            !r1_->wait_both(gen, rem, nbytes, true, 5000, post_ptr, profile_skew_ ? &s1 : nullptr)) {
+        if (!r0_->wait_both(gen, half, nbytes, true, wait_ms_, post_ptr, profile_skew_ ? &s0 : nullptr) ||
+            !r1_->wait_both(gen, rem, nbytes, true, wait_ms_, post_ptr, profile_skew_ ? &s1 : nullptr)) {
             poisoned_ = true;
             return false;
         }

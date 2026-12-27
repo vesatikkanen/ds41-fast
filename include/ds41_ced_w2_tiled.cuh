@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_ced_w2_tiled.cuh — Pass 24B 0-ULP 3-CTA/SM Direct-MR Banded
+// include/ds41_ced_w2_tiled.cuh — 0-ULP 3-CTA/SM Direct-MR Banded
 //   CED W2 Kernel + Policy (Blackwell GB10 sm_121a)
 //
 // Physics (GB10: 48 SMs, 100 KiB SMEM/SM, 24 MiB L2, ~245 GB/s LPDDR5X):
@@ -11,7 +11,7 @@
 //       80 launches/layer with 6x slot_buf traffic (177..207 GB/s).
 //     - L35..L36 (M = 509, 382): fell out of Direct-MR into `p13c` + pack + exposed RS!
 //
-//   Pass 24B replaces ALL THREE with ONE 3-CTA/SM (128T, 32.3 KiB SMEM, 0 dyn SMEM)
+//   replaces ALL THREE with ONE 3-CTA/SM (128T, 32.3 KiB SMEM, 0 dyn SMEM)
 //   Direct-MR Banded Ticket-Ordered W2 kernel (`M_TILE=32`, `N_CTA=64`, `N_LOOPS=2`):
 //     1. Single `shared_w2` per 1024-col band directly into L2-hot `d_moe_out_band_`
 //        (<= 9.43 MiB @ M=2414 -> 100% resident in 24 MiB L2!).

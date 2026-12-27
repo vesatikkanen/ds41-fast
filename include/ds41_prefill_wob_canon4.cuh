@@ -360,7 +360,7 @@ __global__ __launch_bounds__(256, 2) void rt_prefill_wob_canon4_128x128_persist_
             }
 
             // Lane-coalesced L2-resident checkpoint (computed on demand -> 0 extra live regs!)
-            // Pass 16C: Explicit L2::evict_last on slice_r 0..2 stores/loads and L2::evict_first
+            // Explicit L2::evict_last on slice_r 0..2 stores/loads and L2::evict_first
             // on final slice_r==3 read cuts Persist2CTA by -0.35 ms on GB10 silicon!
             float2* slot_base = reinterpret_cast<float2*>(l2_scratch + static_cast<size_t>(cta_id) * 2u * kPersistSlotFloats)
                               + warp_id * (32 * 32) + lane;
@@ -735,7 +735,7 @@ inline void launch_prefill_wob_canon4(
     static_assert(W == 2 || W == 3 || W == 4, "wob_canon4 supports W in {2, 3, 4}");
     if (M <= 0 || N <= 0 || K_slice <= 0) return;
     if (allow_tma && variant == TileVariant::Auto) {
-        // Pass 16I GB10 silicon receipt: Warp-Specialized TMA 128x128x128 3S (6 MiB L2 scratch)
+        // GB10 silicon receipt: Warp-Specialized TMA 128x128x128 3S (6 MiB L2 scratch)
         // hits 109-120.5 TF (-3.0..-17.7 ms/20L, 1.14-1.31x, 0 bit diffs); zero-workspace TMA
         // fallback hits 105-109 TF (-3.3..-8.7 ms/20L, 0 bit diffs) when d_l2_scratch == nullptr!
         if (ds41::prefill_tma::try_launch_wob_canon4_tma<W>(
@@ -747,7 +747,7 @@ inline void launch_prefill_wob_canon4(
         }
     }
     if (variant == TileVariant::Auto) {
-        // Pass 16C GB10 silicon receipt: L2-hinted Persist2CTA beats Smem2S at M_sp <= 1024
+        // GB10 silicon receipt: L2-hinted Persist2CTA beats Smem2S at M_sp <= 1024
         // (0.542 vs 0.583 ms @ 512; 0.870 vs 0.907 ms @ 1024 = PF_4K & 8K ping-pong halves!),
         // while zero-workspace Smem2S wins at M_sp >= 2048 (1.770 vs 1.782 ms @ 2048; 3.446 vs 3.669 ms @ 4096).
         variant = (d_l2_scratch != nullptr && M < 2048) ? TileVariant::T128x128_Persist2CTA

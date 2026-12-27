@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-// include/ds41_res16_adapter.hpp — Pass 19E / Pass 23A:
+// include/ds41_res16_adapter.hpp — 
 //   Frozen-DSpark Residual Logit Calibrator (`DS41R16A` v1 + `DS41R16B` v2 FiLM)
 //   + Unbiased Global 4-Rank Live Trace Format (`DS41TRC2`)
 //
@@ -12,7 +12,7 @@
 //       a1     = SiLU(W1_x @ c_proj + W1_cond[j] @ cond + b1[j]) ([64] FP32)
 //       h_j    = W2[j] @ a1 + b2[j]                             ([16] FP32)
 //       z'_v   = z_v + lambda_j * tanh(dot16(U_rank[v], h_j))
-//   - Pass 23A `DS41R16B` (`< 7.0 MB`, `5.56 MB` at R=16, `1.034 MB/rank` TP4):
+//   - `DS41R16B` (`< 7.0 MB`, `5.56 MB` at R=16, `1.034 MB/rank` TP4):
 //       1. FiLM autoregressive `prev_tok` conditioning using resident `e_j = E_mk[prev_tok]` (R^256)
 //          + recurrent coupling `W_r @ h_{j-1}`:
 //            a_j = W1_x @ c_proj                               ([64] FP32)
@@ -77,7 +77,7 @@ inline constexpr uint32_t kFlagIdentityInit       = 1u << 1;
 inline constexpr uint32_t kFlagHasFiLM            = 1u << 2;
 inline constexpr uint32_t kFlagHasDepthConfScales = 1u << 3;
 
-// Legacy trace format `DS41TRC1` (v1) + Pass 23A global 4-rank format `DS41TRC2` (v2)
+// Legacy trace format `DS41TRC1` (v1) + global 4-rank format `DS41TRC2` (v2)
 inline constexpr char     kTraceMagic[8]        = {'D', 'S', '4', '1', 'T', 'R', 'C', '1'};
 inline constexpr uint32_t kTraceVersion         = 1u;
 inline constexpr char     kTraceMagicV2[8]      = {'D', 'S', '4', '1', 'T', 'R', 'C', '2'};
@@ -389,7 +389,7 @@ inline std::string env_trace_dump_path() {
 }
 
 // ============================================================================
-// Pass 23A: Deterministic Global 4-Rank Top-32 + Exact FP64 LSE Merger (`DS41TRC2`)
+// Deterministic Global 4-Rank Top-32 + Exact FP64 LSE Merger (`DS41TRC2`)
 // ============================================================================
 
 inline double compute_local_lse_f64(const float* logits, int n) noexcept {
@@ -1203,7 +1203,7 @@ inline void compute_latent_host(
     compute_latent_from_ctx_host(a, c_proj, d, conf_raw, entropy_raw, mk_agree, h_out, lam_out);
 }
 
-// Pass 23A: Exact DS41R16B FiLM + recurrent + per-depth x conf-quartile host step!
+// Exact DS41R16B FiLM + recurrent + per-depth x conf-quartile host step!
 inline void compute_latent_step_v2_host(
     const Res16HostAdapter& a,
     const float c_proj[kDefaultProjDim],
@@ -1664,7 +1664,7 @@ __device__ __forceinline__ float res16_apply_rank_f32(
 }
 
 // Kernel 1: Context projection `c_proj[m, p] = W_ctx[p] @ x_norm[m] + b_ctx[p]`
-// Pass 23A: 128 CTAs x 4 warps (split-K) x up to 8 rows/CTA so `W_ctx` (1.25 MiB)
+// 128 CTAs x 4 warps (split-K) x up to 8 rows/CTA so `W_ctx` (1.25 MiB)
 // saturates GB10 HBM/L2 bandwidth in ~6-8 us while staying 100% BINV=1 batch-invariant!
 template <int = 0>
 __global__ __launch_bounds__(128, 4)

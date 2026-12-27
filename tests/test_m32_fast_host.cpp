@@ -145,7 +145,8 @@ static void wo_a_dispatch() {
     const std::string gate =
         "constboolp12_woa_ok=(!force_prefill_kernels)&&ds41::decode_fused::wo_a_in_p12(M_q,sp_active,"
         "ds41::decode_fused::wo_a_load_for(ds41::decode_fused::dense_load_mode(),ds41::m32_fast::mask(),M_q,kOLoraRank,4096,"
-        "group_base*kOLoraRank,d_act_fp8_,d_act_scale_,lw.wo_a.weight,lw.wo_a.scale))&&";
+        "group_base*kOLoraRank,d_act_fp8_,d_act_scale_,"
+        "lw.wo_a.packed_only?nullptr:static_cast<constuint8_t*>(lw.wo_a.weight),lw.wo_a.scale))&&";
     const std::string launch =
         "ds41::decode_fused::launch_wo_a_fp8_p12(d_act_fp8_,d_act_scale_,lw.wo_a.weight,lw.wo_a.scale,mid_fp8,mid_sc,M_q,"
         "kOLoraRank,4096,o_groups_local,group_base*kOLoraRank,stream_)";

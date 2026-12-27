@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_hybrid_toprace.hpp — Pass 23B (Wave 7B Actions 2 & 4)
+// include/ds41_hybrid_toprace.hpp — (Wave 7B Actions 2 & 4)
 //   Action 2: Hybrid `TopClean U TopRace(z'/T + G)` inside existing 448 B
 //             `RankTop12LseCand` wire packets (0 extra RoCE bytes, T=0 0-ULP
 //             identity, TVD=0.0, BINV=1).
@@ -49,7 +49,7 @@ inline bool env_hybrid_toprace_enabled() noexcept {
 }
 
 inline bool env_wpr_v2_enabled() noexcept {
-    // Pass 23B Action 4: Multi-depth stale target recycling (`DS41_WPR_V2`, default 1;
+    // Action 4: Multi-depth stale target recycling (`DS41_WPR_V2`, default 1;
     // =0 reverts cleanly to legacy depth-0-only WPR).
     if (const char* v = std::getenv("DS41_WPR_V2"); v && v[0] != '\0') {
         return std::atoi(v) != 0;

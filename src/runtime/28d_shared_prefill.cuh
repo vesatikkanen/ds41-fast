@@ -199,7 +199,7 @@ const char* Ds41Tp4Runtime::share_reject_reason(const std::vector<SharedPrefillP
     const bool alone  = parts.size() == 1u;
     const bool images = vision_enabled_ && (pending_vision_inject_.num_embeds > 0u || pending_vision_class_);
     if (images && !alone) return "image rows";
-    if (pending_force_prefill_class_ || pending_grammar_active_) return "forced class or grammar";
+    if (pending_force_prefill_class_) return "forced class";
     if (kv_pool_.has_active_fork()) return "fork";
     for (int l = 0; l < kNumLayers; ++l) {
         if (glp_post_layer_active(l) || glp_hc_fold_layer_active(l)) return "GLP";
@@ -474,14 +474,12 @@ bool Ds41Tp4Runtime::forward_tokens_shared(const std::vector<SharedPrefillPart>&
             std::fprintf(stderr, "[ds41_share] %zu chunks run one after the other: %s (count=%llu)\n",
                          in.size(), reason, static_cast<unsigned long long>(n));
         }
-        for (size_t s = 0u; s < in.size(); ++s) {
-            const auto& p = in[s];
-            if (!forward_tokens(p.slot_ids, p.token_ids, p.positions, p.M, p.sample_params, p.out, nullptr, nullptr,
-                                err_out, p.prompt_total_len)) {
-                return s == 0u ? false : fail();
-            }
-        }
-        return true;
+        const auto drop_events = [&] { destroy_prefill_slice_events(); }; // every stream is idle here
+        return ds41::shared_prefill::one_by_one(prefill_slice_cuts_, static_cast<int>(in.size()), drop_events, [&](int s) {
+            const auto& p = in[static_cast<size_t>(s)];
+            return forward_tokens(p.slot_ids, p.token_ids, p.positions, p.M, p.sample_params, p.out, nullptr, nullptr,
+                                  err_out, p.prompt_total_len) || (s == 0 ? false : fail());
+        });
     };
 
     // The checks of forward_tokens() before the first launch.

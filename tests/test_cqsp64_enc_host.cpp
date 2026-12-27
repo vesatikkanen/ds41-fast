@@ -1,4 +1,4 @@
-// tests/test_cqsp64_enc_host.cpp — Pass 15M Host Unit Tests for Encoder-Only
+// tests/test_cqsp64_enc_host.cpp — Host Unit Tests for Encoder-Only
 //   L0..L19 CQSP-64 Attention, 528 B MXFP8 kv_win Wire, and 356 B Local-Pair comp_kv.
 
 #include "ds41_prefill_cqsp64_enc.cuh"

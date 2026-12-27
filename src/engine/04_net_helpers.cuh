@@ -265,6 +265,20 @@ inline bool closed_by_peer(int fd) noexcept {
     return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
 }
 
+// Connects one link. The server waits for its client once. The client tries up to 20 times (a wrong device fails at once, a
+// refused connection takes 5 s), but not again after `until`, and not when rank 0 is gone (`rank0_fd`).
+template <class Attempt>
+bool connect_link(bool server, int rank0_fd, std::chrono::steady_clock::time_point until, Attempt&& attempt) {
+    for (int i = 0; i < (server ? 1 : 20); ++i) {
+        if (i > 0) {
+            ::usleep(100000);
+            if (std::chrono::steady_clock::now() >= until || (rank0_fd >= 0 && closed_by_peer(rank0_fd))) return false;
+        }
+        if (attempt()) return true;
+    }
+    return false;
+}
+
 // recv_all_deadline() with a line in the log every `note_sec` while nothing comes, and the reason if it fails.
 inline bool recv_startup(
     int rank,

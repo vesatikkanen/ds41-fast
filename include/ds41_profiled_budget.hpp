@@ -330,6 +330,49 @@ inline float accept_probability(float pi, float conf, float temperature, int dep
     return 1.0f / (1.0f + std::exp(-x));
 }
 
+// P(the second candidate is right | the first is wrong, all drafts before are right), from its share of what the first
+// one leaves, the confidence and the temperature. The share alone compares only the few candidates of the drafter and
+// promises too much: on prose at temperature 0.7 it says 0.47 where 0.31 are right. Logistic fit for temperatures of 0.5
+// to 1.2, beyond them as at the nearest end: tools/fit_draft_sibling.py.
+inline double sibling_probability(double share, double conf, double temperature) noexcept {
+    constexpr double kSibling[4]{-0.473, 0.745, 0.307, -0.636};
+    const auto logit = [](double p) noexcept {
+        const double q = std::clamp(p, 1e-4, 1.0 - 1e-4);
+        return std::log(q / (1.0 - q));
+    };
+    const double x = kSibling[0] + kSibling[1] * logit(share) + kSibling[2] * logit(conf) +
+                     kSibling[3] * (1.0 / std::clamp(temperature, 0.5, 1.2) - 1.0);
+    return 1.0 / (1.0 + std::exp(-x));
+}
+
+// The same estimate for the draft tree of one sampled request: p1 becomes accept_probability(), and the two runner-ups
+// keep their shares of what p1 leaves. In place; a draft without a usable input stays as it is. So do the drafts behind
+// the drafter's block: the fit has none of them, and there it is too sure of itself (seventh draft: 0.94, right 0.72).
+// `fit_sibling` (DS41_SAMPLED_SIBLING): p2 becomes sibling_probability() of that rest, p3 keeps its ratio to p2.
+// This is the last step before the planner. A change to the drafter's scores comes before p1 to p3 exist, so the numbers
+// of both fits belong to those scores and have to be fitted again with it.
+inline void blend_tree_probs(int k, float temperature, const float* conf, double* p1, double* p2, double* p3,
+                             bool fit_sibling = false) noexcept {
+    if (!conf || !p1) return;
+    for (int j = 0; j < std::min(k, kDsparkBlockSize); ++j) {
+        const double p = p1[j];
+        if (!std::isfinite(p) || p < 0.0 || !std::isfinite(conf[j]) || conf[j] < 0.0f) continue;
+        const double q    = accept_probability(static_cast<float>(p), conf[j], temperature, j);
+        const double left = 1.0 - q;
+        const double part = left / std::max(1e-6, 1.0 - p);
+        double       s    = p2 ? std::min(left, std::max(0.0, p2[j]) * part) : 0.0;
+        double       t    = p3 ? std::max(0.0, p3[j]) * part : 0.0;
+        if (fit_sibling && s > 0.0) {
+            const double fitted = left * sibling_probability(s / left, conf[j], temperature);
+            t = fitted * (t / s);
+            s = fitted;
+        }
+        if (p2) p2[j] = s;
+        if (p3) p3[j] = std::min(left - s, t);
+        p1[j] = q;
+    }
+}
+
 struct Plan {
     std::vector<int> drafts;       // rows to verify per request, beyond its root
     int   rows     = 0;            // Q

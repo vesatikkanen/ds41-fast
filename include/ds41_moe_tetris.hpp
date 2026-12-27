@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_moe_tetris.hpp — Pass 27A: `MoE-TETRIS`
+// include/ds41_moe_tetris.hpp — `MoE-TETRIS`
 //   384-Bit Expert-Affinity Marginal Union Budgeting + Multi-User `PB-B18`
 //   & `SMDP-RLS` Submodular Optimizer (100% Lossless: BINV=1 & TVD=0.0!)
 //

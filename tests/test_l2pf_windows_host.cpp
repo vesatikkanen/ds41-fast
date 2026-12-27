@@ -10,6 +10,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 #include <vector>
 
 namespace {
@@ -217,6 +218,41 @@ void test_post_cursor() {
             for (uint32_t w = 0; w < 8; ++w) CHECK(pf_chunk(s, total, w).bytes == 0u && pf_chunk(s, total + 1000u, w).bytes == 0u);
         }
     }
+}
+
+// DS41_GAP_L2PF: both parts unless asked for otherwise, small passes only.
+void test_gap() {
+    for (int M = 0; M <= 64; ++M) {
+        for (unsigned bit : {kGapExperts, kGapAttn}) {
+            CHECK(!gap_on(0u, bit, M) && !gap_on(3u & ~bit, bit, M));
+            CHECK(gap_on(3u, bit, M) == (M >= 1 && M <= 16));
+        }
+    }
+    for (int w = 1; w <= 4; ++w) CHECK(ds41::tp::tp_feature_policy(w).gap_l2pf_no_miss == (w == 1));
+    for (bool one : {false, true}) {
+        CHECK(parse_gap(nullptr, one) == (one ? 1u : 3u) && parse_gap("", one) == (one ? 1u : 3u));
+        for (unsigned n = 0; n <= 3; ++n) {
+            const char v[2] = {char('0' + n), '\0'};
+            CHECK(parse_gap(v, one) == n);
+        }
+        for (const char* v : {"4", "-1", "a", "1 ", "03", "33"}) CHECK(parse_gap(v, one) == 0u);
+    }
+    // A second start in the same process sees the environment of that moment.
+    const char* const old = std::getenv("DS41_GAP_L2PF");
+    const std::string keep = old != nullptr ? old : "";
+    unsetenv("DS41_GAP_L2PF");
+    CHECK(gap_mask(1) == 1u && gap_mask(2) == 3u && gap_mask(3) == 0u && gap_mask(4) == 0u);
+    setenv("DS41_GAP_L2PF", "0", 1);
+    for (int w = 1; w <= 4; ++w) CHECK(gap_mask(w) == 0u);
+    setenv("DS41_GAP_L2PF", "2", 1);
+    for (int w = 1; w <= 4; ++w) CHECK(gap_mask(w) == (w <= 2 ? 2u : 0u));
+    if (old != nullptr) setenv("DS41_GAP_L2PF", keep.c_str(), 1); else unsetenv("DS41_GAP_L2PF");
+    // The gate comes whole or not at all.
+    const int gate = 0;
+    CHECK(gate_span(&gate, 384, 5120, 384, 5120).ptr == &gate && gate_span(&gate, 384, 5120, 384, 5120).bytes == 384u * 5120u * 2u);
+    CHECK(gate_span(&gate, 400, 5120, 384, 5120).bytes == 384u * 5120u * 2u);
+    CHECK(!gate_span(&gate, 383, 5120, 384, 5120).valid() && !gate_span(&gate, 384, 4096, 384, 5120).valid());
+    CHECK(!gate_span(nullptr, 384, 5120, 384, 5120).valid() && !gate_span(&gate, 0, 0, 384, 5120).valid());
 }
 
 // DS41_L2PF_W1_WQB_TAIL: gate, spans and their order, on the TP4 shapes.
@@ -428,6 +464,7 @@ int main() {
     test_bulk_chunks();
     test_attn_l2pf_clamp();
     test_post_cursor();
+    test_gap();
     test_w1_tail();
     test_wqb_full();
     test_dspark_wait();

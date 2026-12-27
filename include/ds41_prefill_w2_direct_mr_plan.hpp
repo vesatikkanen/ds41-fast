@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_prefill_w2_direct_mr_plan.hpp — Pass 16B Direct-MR W2 Slot-5 TX &
+// include/ds41_prefill_w2_direct_mr_plan.hpp — Direct-MR W2 Slot-5 TX &
 //   In-Band Shared-W2 Planning, Env Gates, and Token->Quarter Mapping Helpers
 //
 // 100% host+device C++17 (zero CUDA-only dependencies) so host unit tests
@@ -71,7 +71,7 @@ inline int env_w2_direct_mr_bands() noexcept {
     return (parsed > 0 && parsed <= kMaxDirectMrSpW2Bands) ? parsed : 0;
 }
 
-// Pass 21A: Mode-4 (H16=1) explicit Direct-MR W2 band count override (0 = auto:
+// Mode-4 (H16=1) explicit Direct-MR W2 band count override (0 = auto:
 // 20x256 in Unified-16K W2 for 5% last-band tail, 10x512 in Split W2).
 inline int env_h16_w2_bands() noexcept {
     const char* v = std::getenv("DS41_H16_W2_BANDS");
@@ -80,7 +80,7 @@ inline int env_h16_w2_bands() noexcept {
     return (parsed > 0 && parsed <= kMaxDirectMrSpW2Bands) ? parsed : 0;
 }
 
-// Pass 21A: Mode-4 (H16=1) Unified 16K Split-AB Direct-MR W2 (default OFF = 0, opt-in = 1).
+// Mode-4 (H16=1) Unified 16K Split-AB Direct-MR W2 (default OFF = 0, opt-in = 1).
 // Live 4-Spark A/B verified Split W2(A)+W2(B) (`=0`) wins by -18 ms on M=16384 (14,991 tok/s)
 // and -155 ms on odd M=16125 by preserving A<->B pipeline overlap & halving Direct-MR bands.
 inline bool env_h16_unified_w2() noexcept {
@@ -89,7 +89,7 @@ inline bool env_h16_unified_w2() noexcept {
     return std::atoi(v) != 0;
 }
 
-// Pass 21A: Mode-4 (H16=1) Hoist shared_w2(A) into the COMM6 (B moe_ag) overlap window
+// Mode-4 (H16=1) Hoist shared_w2(A) into the COMM6 (B moe_ag) overlap window
 // BEFORE WAIT_moe_ag_B (0-ULP bit-exact FP32 either way). Default OFF = 0 since v0.13.0: on four
 // nodes `0` was faster by 1.54% at 32K, 1.52% at 64K and 1.36% at 128K. `1` restores the hoist.
 inline bool env_h16_hoist_shared_w2_a() noexcept {
@@ -330,7 +330,7 @@ inline Mode1DirectPlan plan_mode1_direct(int ma, int mb, size_t cap, int preferr
     return {w, w.valid ? "fp32" : "capacity-or-split"};
 }
 
-// Pass 21A: Plan Unified 16K Split-AB Direct-MR W2 for Mode 4 (H16=1).
+// Plan Unified 16K Split-AB Direct-MR W2 for Mode 4 (H16=1).
 // Defaults to 20x256 (4 MiB/peer, 5% last-band tail, 1 launch/band) when preferred_bands==0,
 // falling back cleanly to plan_w2_direct_mr_bands's standard candidates (10, 5, 4).
 DS41_P16B_HD W2DirectMrBandPlan plan_h16_unified_w2_bands(

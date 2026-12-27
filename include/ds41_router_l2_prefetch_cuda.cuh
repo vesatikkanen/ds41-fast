@@ -1,12 +1,12 @@
 #pragma once
 
 // ============================================================================
-// include/ds41_router_l2_prefetch_cuda.cuh — Pass 20B + 20D GPU Kernels
+// include/ds41_router_l2_prefetch_cuda.cuh — GPU Kernels
 //   Target architecture: NVIDIA Blackwell GB10 (sm_121a), CUDA Graph safe,
 //   0-ULP bit-identical, BINV=1 deterministic.
 //
 // Contains:
-//   1. Pass 20B: `p20b_attn_window_l2pf_kernel` + `launch_attn_window_l2pf`
+//   1. `p20b_attn_window_l2pf_kernel` + `launch_attn_window_l2pf`
 //      Lightweight 2-CTA (default, configurable 1..8) `L2::evict_last` prefetcher
 //      for `wo_a + wo_b` Z2B (or raw FP8 fallback) overlapped on `s_aux_` during
 //      FlashAttention (`-0.61 to -0.66 ms/40L` on GB10 silicon, 0-ULP, Graph safe!).
@@ -14,7 +14,7 @@
 //      - `p20d_build_cert_int8_router_kernel` (boot-time per-row symmetric INT8
 //        + exact FP64 Cauchy-Schwarz & Higham MMA bound builder)
 //      - `p20d_binv_cosched_shared_w1w3_plus_cert_int8_router_kernel`
-//        (192-CTA Pass 17E co-scheduled Shared W1W3 + Certified INT8 Router
+//        (192-CTA co-scheduled Shared W1W3 + Certified INT8 Router
 //         Screen + last-CTA Filter hidden behind Shared W1W3!)
 //      - `p20d_cert_router_screen_gemv_96cta_kernel` (zero-spill 96-CTA 384-warp
 //        INT8 Screen + last-CTA Filter for M = 1..8)
@@ -44,7 +44,7 @@
 namespace ds41::p20bd::cuda {
 
 // ============================================================================
-// 1. Pass 20B — Attention-Window `wo_a + wo_b` L2 Prefetch Kernel
+// 1. Attention-Window `wo_a + wo_b` L2 Prefetch Kernel
 // ============================================================================
 __device__ __forceinline__ void p20b_prefetch_l2_evict_last(const void* ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
@@ -72,8 +72,10 @@ void p20b_attn_window_l2pf_kernel(
     size_t bytes1,
     uint32_t pace_ns,
     bool bulk0, bool bulk1,
-    bool evict_normal = false
+    bool evict_normal = false,
+    const int32_t* unless = nullptr // loads nothing if this is not 0 when the kernel runs
 ) {
+    if (unless != nullptr && *unless != 0) return;
     const size_t tid        = static_cast<size_t>(blockIdx.x) * THREADS + static_cast<size_t>(threadIdx.x);
     const size_t grid_lines = static_cast<size_t>(gridDim.x)  * THREADS;
 
@@ -128,17 +130,18 @@ inline void launch_attn_window_l2pf(
     uint32_t pace_ns,
     cudaStream_t stream,
     bool bulk = env_z2b_bulk_l2_prefetch(),
-    bool evict_normal = false
+    bool evict_normal = false,
+    const int32_t* unless = nullptr
 ) noexcept {
     if (!plan.valid()) return;
     const int ctas = (n_ctas < 1) ? 1 : ((n_ctas > 8) ? 8 : n_ctas);
     p20b_attn_window_l2pf_kernel<128><<<static_cast<unsigned int>(ctas), 128, 0, stream>>>(
         plan.ptr0, plan.bytes0, plan.ptr1, plan.bytes1, pace_ns,
-        bulk && plan.woa_is_z2b, bulk && plan.wob_is_z2b, evict_normal);
+        bulk && plan.woa_is_z2b, bulk && plan.wob_is_z2b, evict_normal, unless);
 }
 
 // ============================================================================
-// 2. Pass 20D-1 — Boot-Time Certified INT8 Router Weight Builder
+// 2. Boot-Time Certified INT8 Router Weight Builder
 // ============================================================================
 __global__ __launch_bounds__(256, 4)
 void p20d_build_cert_int8_router_kernel(
@@ -788,7 +791,7 @@ __device__ __forceinline__ void p20d_run_topk6_csr_from_surv(
 } // namespace detail
 
 // ============================================================================
-// 3. Pass 20D-1 Fused Pass 17E Co-Scheduled Shared W1W3 (144C) +
+// 3. Fused Co-Scheduled Shared W1W3 (144C) +
 //    Certified INT8 Router Screen + Hidden Last-CTA Filter (48C) — 192 CTAs
 // ============================================================================
 template <int M_SMEM, int K_STEP = 16, int STAGES = 2, bool USE_PDL = true>
@@ -1027,7 +1030,7 @@ void p20d_binv_cosched_shared_w1w3_plus_cert_int8_router_kernel(
         return;
     }
 
-    // Role B: CTAs [48..191] — Exact Pass 17E Shared W1W3 MXFP8 + SwiGLU+Quant
+    // Role B: CTAs [48..191] — Exact Shared W1W3 MXFP8 + SwiGLU+Quant
     const int sbid     = bid - kRouterCtas;
     const int n_tiles8 = I_shared >> 3;
     if (sbid >= n_tiles8 * 2) {
@@ -1189,7 +1192,7 @@ void p20d_binv_cosched_shared_w1w3_plus_cert_int8_router_kernel(
 }
 
 // ============================================================================
-// 4a. Pass 20D-1 Zero-Spill 96-CTA (384 Warps) INT8 Screen + Last-CTA Filter
+// 4a. Zero-Spill 96-CTA (384 Warps) INT8 Screen + Last-CTA Filter
 //     (M = 1 specialist: 3.4 KiB SMEM, 0 stack frame, ~24 us!)
 // ============================================================================
 template <int M_FIXED, bool EXACT_M, bool USE_PDL = true>
@@ -1289,7 +1292,7 @@ void p20d_cert_router_screen_gemv_96cta_kernel(
 }
 
 // ============================================================================
-// 4b. Pass 20D-1 Standalone 48-CTA Pure cp.async INT8 Tensor Core Screen
+// 4b. Standalone 48-CTA Pure cp.async INT8 Tensor Core Screen
 //     (M = 2..32: K_STEP=32 for M<=16 -> 4 KiB/SM in flight, only 10 steps,
 //      in-register i8->bf16 unpack -> ZERO sync stalls, ZERO scalar GEMV!)
 // ============================================================================
@@ -1496,7 +1499,7 @@ void p20d_cert_router_screen_standalone_kernel(
 }
 
 // ============================================================================
-// 5. Pass 20D-1 Double-Buffered Multi-Expert Static-SMEM Exact BF16 MMA Rescore
+// 5. Double-Buffered Multi-Expert Static-SMEM Exact BF16 MMA Rescore
 //    + Last-CTA Canonical TopK-6 + FP64 Norm + O(1) CSR (48 CTAs x 256T, PDL)
 //
 //    - M_CAP=1:  1-burst K_CHUNK=5120, W_SLOTS=2, 1-stage (30 KiB SMEM)

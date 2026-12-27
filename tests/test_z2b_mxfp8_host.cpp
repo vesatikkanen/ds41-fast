@@ -441,7 +441,7 @@ void test_fail_closed_corruption() {
 }
 
 void test_runtime_bridge_policy() {
-    // 1. Pass 15N selective policy (`all_dense = false`, DS41_Z2B_ALL_DENSE=0)
+    // 1. selective policy (`all_dense = false`, DS41_Z2B_ALL_DENSE=0)
     CHECK(!should_dispatch_decode(Z2bMatrixKind::WoB, 0u,  5120u, 2048u, false), "wo_b M=0 rejected");
     CHECK( should_dispatch_decode(Z2bMatrixKind::WoB, 1u,  5120u, 2048u, false), "wo_b M=1 active");
     CHECK( should_dispatch_decode(Z2bMatrixKind::WoB, 6u,  5120u, 2048u, false), "wo_b M=6 active");
@@ -467,7 +467,7 @@ void test_runtime_bridge_policy() {
     CHECK(!should_dispatch_decode(Z2bMatrixKind::WqB, 6u, 8192u, 1280u, false), "sel wq_b rejected");
     CHECK(!should_dispatch_decode(Z2bMatrixKind::WoA, 6u, 2048u, 4096u, false), "sel wo_a rejected");
 
-    // 2. Pass 15S ALL_DENSE policy (`all_dense = true`, default DS41_Z2B_ALL_DENSE=1)
+    // 2. ALL_DENSE policy (`all_dense = true`, default DS41_Z2B_ALL_DENSE=1)
     CHECK( should_dispatch_decode(Z2bMatrixKind::WoB,      1u,  5120u, 2048u, true), "all wo_b M=1 active");
     CHECK( should_dispatch_decode(Z2bMatrixKind::WoB,      48u, 5120u, 2048u, true), "all wo_b M=48 active");
     CHECK(!should_dispatch_decode(Z2bMatrixKind::WoB,      49u, 5120u, 2048u, true), "all wo_b M=49 rejected");

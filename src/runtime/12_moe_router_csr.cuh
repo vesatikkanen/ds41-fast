@@ -39,7 +39,7 @@ __global__ void rt_router_scores_kernel(
     }
 }
 
-// Pass 27A: Tiny CUDA-Graph-safe kernel packing router top-6 expert IDs [M, 6] -> uint16_t
+// Tiny CUDA-Graph-safe kernel packing router top-6 expert IDs [M, 6] -> uint16_t
 // for representative tap layers `{8, 16, 24, 36}` (< 0.5 us, L2-hot, zero sync!).
 __global__ void rt_tetris_pack_eids_kernel(
     const int32_t* __restrict__ d_router_eids,
@@ -278,7 +278,7 @@ __global__ void rt_router_topk6_canonical_kernel(
     }
 }
 
-// Pass 9C: Fused Single-CTA Top-6 Router + Canonical CSR Packer for M <= 64 (`!sp_active`).
+// Fused Single-CTA Top-6 Router + Canonical CSR Packer for M <= 64 (`!sp_active`).
 // Eliminates the kernel launch gap and global eids/rw round-trip between topk6 and CSR pack (0-ULP bit-exact!).
 __global__ void rt_router_topk6_pack_csr_fused_kernel(
     const float* __restrict__ raw_scores, // [M, 384]
@@ -309,8 +309,8 @@ __global__ void rt_router_topk6_pack_csr_fused_kernel(
 
     __shared__ int32_t sm_counts[kNumRoutedExperts];
     __shared__ int32_t sm_cursor[kNumRoutedExperts];
-    __shared__ int16_t sm_eids[128 * kTopK]; // Pass 15M: M <= 128 -> 768 entries = 1.5 KB
-    __shared__ float   sm_rw[128 * kTopK];   // Pass 15M: M <= 128 -> 768 entries = 3.0 KB
+    __shared__ int16_t sm_eids[128 * kTopK]; // M <= 128 -> 768 entries = 1.5 KB
+    __shared__ float   sm_rw[128 * kTopK];   // M <= 128 -> 768 entries = 3.0 KB
     __shared__ int32_t sm_w_act[12];
     __shared__ int32_t sm_w_off[12];
     __shared__ int32_t sm_w_til[12];
@@ -498,7 +498,7 @@ __global__ void rt_router_topk6_pack_csr_fused_kernel(
     }
 }
 
-// Pass 9C: Single-Launch Fused Router BF16 GEMV + Last-CTA Canonical Top-6 + CSR Packer for M <= 7!
+// Single-Launch Fused Router BF16 GEMV + Last-CTA Canonical Top-6 + CSR Packer for M <= 7!
 // Eliminates BOTH intermediate kernel launches (3 launches -> 1 launch/layer = -80 launches/step, 0-ULP bit-exact!).
 template <int M_MAX, bool EXACT_M>
 __global__ __launch_bounds__(256, 2) void rt_router_gemv_topk6_csr_fused_kernel(
@@ -1194,7 +1194,7 @@ __global__ void rt_moe_pack_csr_scatter_kernel(
     }
 }
 
-// Pass 16H: 1-CTA (< 0.5 us) Expert-Adaptive CSR Split for Hybrid W1W3 (0-ULP, zero host sync!).
+// 1-CTA (< 0.5 us) Expert-Adaptive CSR Split for Hybrid W1W3 (0-ULP, zero host sync!).
 // Partitions active experts [0..n_act) WITHOUT altering canonical `active_exp`/`expert_offs`:
 //   - m_cnt <= sparse_max_cnt (16) -> `out_sparse_ei[0..n_sparse)` for `p13c<16>` (245 GB/s!)
 //   - m_cnt >  sparse_max_cnt (16) -> `out_dense_ei/moff[0..n_dtiles)` for `a4_opt<128>` (1x weight read!)

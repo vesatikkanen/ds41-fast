@@ -203,11 +203,11 @@ __global__ void rt_mhc_project_smallm_bf16_kernel(
     }
 }
 
-// Pass 9C: Shared 0-ULP Warp-Register Sinkhorn-20 helper (exact left-to-right sum order,
+// Shared 0-ULP Warp-Register Sinkhorn-20 helper (exact left-to-right sum order,
 // L2-coherent `dev_ld_cg_f32x4` reads of split-K partials -> safe for last-CTA fusion!).
 #include "ds41_mhc_sinkhorn.cuh"
 
-// Pass 7A/9C: Coalesced float4 + MLP=2 Prefetched + Last-CTA Fused Sinkhorn Split-K=8 F32 mHC Projection
+// Coalesced float4 + MLP=2 Prefetched + Last-CTA Fused Sinkhorn Split-K=8 F32 mHC Projection
 template <int M_BLK, int SPLIT_K = 1, int J_BLK = 1, bool EXACT_M = false>
 __global__ __launch_bounds__((SPLIT_K > 1 ? 128 : 256), (J_BLK * M_BLK <= 16 ? 4 : 2)) void rt_mhc_project_smallm_f32_kernel(
     const __nv_bfloat16* __restrict__ h4, // [M, H4]
@@ -564,7 +564,7 @@ __global__ __launch_bounds__(128, 2) void rt_mhc_post_update_next_fused_hilo_ker
                 }
             }
             if (n_blks == 80 && (d_blk & 1) == 1) {
-                // Pass 12H: Exact 40-split (p0+p1)+(p2+p3) reduction order matching split40 decode (0-ULP!)
+                // Exact 40-split (p0+p1)+(p2+p3) reduction order matching split40 decode (0-ULP!)
                 const float v0 = d0 + (dm0 + dl0);
                 const float v1 = d1 + (dm1 + dl1);
                 const float v2 = d2 + (dm2 + dl2);
@@ -821,7 +821,7 @@ __global__ __launch_bounds__(128, 2) void rt_mhc_project_and_pre_mix_fused_hilo_
                 }
             }
             if (n_blks == 80 && (d_blk & 1) == 1) {
-                // Pass 12H: Exact 40-split (p0+p1)+(p2+p3) reduction order matching split40 decode (0-ULP!)
+                // Exact 40-split (p0+p1)+(p2+p3) reduction order matching split40 decode (0-ULP!)
                 const float v0 = d0 + (dm0 + dl0);
                 const float v1 = d1 + (dm1 + dl1);
                 const float v2 = d2 + (dm2 + dl2);
@@ -2140,7 +2140,7 @@ __global__ __launch_bounds__(256, 2) void rt_mhc_post_update_rsqrt_premix_kernel
 
     const int warp_id = tid >> 5;
     const int lane    = tid & 31;
-    // Pass 15Q (audit #2 P1 #5): Canonical 20-warp FP64 reduction tree matching PDL & p12 bit-for-bit.
+    // (audit #2 P1 #5): Canonical 20-warp FP64 reduction tree matching PDL & p12 bit-for-bit.
     double warp_tot_h4 = 0.0;
     double warp_tot_x  = 0.0;
     for (int base_i = 0; base_i < n8; base_i += 256) {
@@ -2216,7 +2216,7 @@ __global__ __launch_bounds__(256, 2) void rt_mhc_post_update_rsqrt_premix_kernel
     const int n_blks = H >> 5;
     uint8_t* fp8_row = act_fp8_out + static_cast<size_t>(m) * H;
     uint8_t* sc_row  = act_sc_out  + static_cast<size_t>(m) * n_blks;
-    // Pass 9C: Vectorized 8-threads-per-block-32 (uint2 BF16 store + uint32_t FP8 store, 5 iters vs 20!)
+    // Vectorized 8-threads-per-block-32 (uint2 BF16 store + uint32_t FP8 store, 5 iters vs 20!)
     const int grp_id = tid >> 3; // 0..31
     const int grp_ln = tid & 7;  // 0..7 (4 elems/thread)
     for (int b = grp_id; b < n_blks; b += 32) {
@@ -2250,7 +2250,7 @@ __global__ __launch_bounds__(256, 2) void rt_mhc_post_update_rsqrt_premix_kernel
     }
 }
 
-// Pass 9C: 4-CTA-Per-Token Small-M (`M <= 16`) Fused Post-Update + rsqrt + Pre-Mix + RMSNorm + MXFP8 Quant!
+// 4-CTA-Per-Token Small-M (`M <= 16`) Fused Post-Update + rsqrt + Pre-Mix + RMSNorm + MXFP8 Quant!
 // Launches `dim3(4, M)` CTAs (4..64 CTAs on 48-SM GB10 -> 4x more SMs active, 1-iter Loop 1, 2-iter vectorized Loop 2!).
 // Uses self-resetting epoch barrier (`barrier_buf[0..15]=arrive, [16..31]=epoch`) — 100% CUDA-Graph-safe & 0-ULP deterministic!
 template <bool SubOutIsBf16 = false>

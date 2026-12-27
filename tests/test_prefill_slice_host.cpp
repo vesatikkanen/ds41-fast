@@ -45,6 +45,9 @@ static void test_parking() {
     CHECK(ps::parking_fits(2048, 16384));
     CHECK(!ps::parking_fits(4096, 4096)); // falls back to an unsliced chunk
     CHECK(!ps::parking_fits(1024, 1024) && !ps::parking_fits(0, 16384) && !ps::parking_fits(16385, 16384));
+    // DS41_PREFILL_CHUNK goes down to 64, and a buffer with fewer rows than the reserved ones has no parking area.
+    for (int rows = 64; rows <= ps::kReservedRows; ++rows) CHECK(ps::parking_bytes(rows) == 0u);
+    for (const int more : {1, 2, 14336}) CHECK(ps::parking_bytes(ps::kReservedRows + more) == size_t(more) * ps::kH4RowBytes);
 }
 
 static void test_overlap() {
@@ -775,7 +778,7 @@ static void test_startup_agreement_and_ring4_parity() {
     // on workers MUST pass StartupAgreement, while any execution-capability mismatch on any rank
     // (mhc_skip_h4b, mhc_p13e, mhc64, profile_step, profile_ops) MUST fail closed.
     CHECK(ps::kProtocolTag == 0x534C4331u);
-    CHECK(ds41::kStartupProtocolRev == 22ULL);
+    CHECK(ds41::kStartupProtocolRev == 27ULL);
     static_assert(sizeof(ds41::StartupAgreement) == 64);
 
     auto make_agree = [](const ps::ExecCapabilities& caps) {
@@ -1208,7 +1211,92 @@ static void test_one_suspended_chunk_per_step() {
     CHECK(src.find(loop) != std::string::npos);
 }
 
+// Before a chunk starts beside an answer, the engine looks at the chunk that runs next (next_chunk() in 12_step_tp4.cuh, compiled
+// here against a stand-in) and may let the answer take a step first. It has to be the chunk that the plan really starts:
+// with NVMe offload prompts of up to 2,048 tokens are short ones, not only those of up to 512.
+namespace look_ahead {
+namespace psl = ds41::prefill_slice;
+struct Req {
+    std::vector<int32_t> prompt;
+    int32_t  prefill_done = 0, resume_first_chunk = 0;
+    uint32_t turns = 0;
+    bool     cancelled = false, exact_prefix_hit_pending_sample = false;
+    struct { bool active() const { return false; } } inflight_hold;
+    bool faulted() const { return false; }
+};
+struct Engine {
+    std::map<uint64_t, Req> reqs;
+    ds41::PrefillFairness   prefill_fairness;
+    int                     max_prefill_chunk = 16384;
+};
+struct NoSlice { // nothing is suspended
+    psl::Config      cfg = psl::Config::from_env(2);
+    std::vector<int> positions;
+    int              next_rows = 0;
+    bool active() const { return false; }
+    int  rows() const { return 0; }
+    int  final_parts() const { return 0; }
+};
+static ds41::PrefillQueueItem prefill_queue_item(uint64_t id, const Req& r) {
+    const int32_t total = static_cast<int32_t>(r.prompt.size());
+    return {id, total - r.prefill_done, total, r.turns, 0, id};
+}
+static bool prefill_waiting(const Req&) { return true; }
+
+static psl::Chunk run(const Engine* engine, int32_t pf_short_thresh, int32_t eff_pf_short_thresh, int32_t pf_max_short,
+                      const ds41::PrefillOrder& pf_order) {
+    NoSlice slice;
+    const bool slice_ced_active = true, slice_ced_exact_trim = true;
+    const auto ensure_slice_ced = [] {};
+    (void)pf_short_thresh, (void)eff_pf_short_thresh;
+#include "next_chunk_host.inc"
+    return next_chunk();
+}
+
+static void test() {
+    const int32_t few = ds41::prefill_short_prompt_threshold(true);
+    const int32_t offload = std::max(few, ds41::packed_prefill::PackedShortPrefillConfig::from_env(2).max_prompt_tokens);
+    CHECK(few == 512 && offload == 2048);
+    ds41::PrefillOrder order{true};
+    order.one_group = true;
+
+    // The fourth turn belongs to the long prompt, also while two of 1,500 tokens wait.
+    Engine e;
+    e.reqs[1].prompt.resize(40000), e.reqs[2].prompt.resize(1500), e.reqs[3].prompt.resize(1500);
+    CHECK(run(&e, few, offload, 16, order).rows == 0); // a short one goes first
+    e.prefill_fairness.consecutive_short = ds41::PrefillFairness::kMaxShortTurns;
+    const auto k = run(&e, few, offload, 16, order);
+    CHECK(k.rows == 16384 && k.first && !k.last && k.next_rows == 40000 - 16384);
+    CHECK(psl::hold_for_decode(psl::Config::from_env(2), psl::CostModel{}, 0, k, /*slack_ms=*/0.0, /*held=*/0, /*has_reserve=*/true));
+
+    uint32_t x = 1;
+    const auto rnd = [&](uint32_t n) { return static_cast<int32_t>((x = x * 1664525u + 1013904223u) >> 8) % static_cast<int32_t>(n); };
+    int longs = 0, shorts = 0;
+    for (int i = 0; i < 20000; ++i) {
+        Engine q;
+        q.prefill_fairness.consecutive_short = static_cast<uint32_t>(rnd(4));
+        const int32_t limit = rnd(2) ? offload : few; // two nodes, or three and four
+        for (int id = 1 + rnd(5); id > 0; --id) {
+            Req& r = q.reqs[static_cast<uint64_t>(id)];
+            const int32_t kind = rnd(3), total = kind == 0 ? 1 + rnd(512) : kind == 1 ? 513 + rnd(1536) : 2049 + rnd(20000);
+            r.prompt.resize(static_cast<size_t>(total));
+            r.prefill_done = kind == 2 && rnd(2) ? rnd(static_cast<uint32_t>(total)) : 0;
+            r.turns = static_cast<uint32_t>(rnd(40));
+        }
+        std::vector<ds41::PrefillQueueItem> queue;
+        for (const auto& [id, r] : q.reqs) queue.push_back(prefill_queue_item(id, r));
+        ds41::PrefillFairness fairness = q.prefill_fairness;
+        const auto plan = ds41::plan_interleaved_prefill(queue, q.max_prefill_chunk, limit, 16, &fairness, order);
+        const int want = plan[0].is_short ? 0 : plan[0].chunk_tokens;
+        ++(want > 0 ? longs : shorts);
+        CHECK(run(&q, few, limit, 16, order).rows == want);
+    }
+    CHECK(longs > 1000 && shorts > 1000);
+}
+} // namespace look_ahead
+
 int main() {
+    look_ahead::test();
     test_one_suspended_chunk_per_step();
     test_masks();
     test_parking();

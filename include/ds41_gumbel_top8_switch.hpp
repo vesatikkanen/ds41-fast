@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_gumbel_top8_switch.hpp — Pass 15O-MiaGems
+// include/ds41_gumbel_top8_switch.hpp —
 //   Conditional Exact-Gumbel Top-8 Draft Switcher (`pick_top8`) +
 //   Exact Shared-Gumbel Verification (`GSAMPLE=2`) + 1-Row Fork +
 //   Strict G_draft vs G_target Separation Guard for BlockVerify
@@ -205,10 +205,10 @@ struct Top8SwitchParams {
 struct Top8SwitchConfig {
     Top8SwitchParams top_p_lt1{1.5, 0.2, 1.3};  // Used when 0 < top_p < 1.0 (e.g. 0.95)
     Top8SwitchParams top_p_eq1{1.1, 0.05, 3.5}; // Used when top_p >= 1.0 (untruncated)
-    double           posterior_sigma = 0.85;    // Pass 15S Wave 1: draft-target logit RMSE for pi(v, g) posterior
+    double           posterior_sigma = 0.85;    // Wave 1: draft-target logit RMSE for pi(v, g) posterior
     bool             enabled = true;
-    bool             bayes_top16 = true;        // Pass 16G: <4KB Bayes-optimal Top-16 scorer (DS41_BAYES_TOP16=1)
-    bool             hybrid_toprace = false;    // Pass 23B: opt-in DS41_HYBRID_TOPRACE=1 (default OFF: real 129K trace proved tail winner's curse)
+    bool             bayes_top16 = true;        // <4KB Bayes-optimal Top-16 scorer (DS41_BAYES_TOP16=1)
+    bool             hybrid_toprace = false;    // opt-in DS41_HYBRID_TOPRACE=1 (default OFF: real 129K trace proved tail winner's curse)
 
     // Only the clean runner-up can displace greedy. Other candidates
     // retain their posterior mass and remain eligible for sibling rows.
@@ -226,7 +226,7 @@ struct Top8SwitchConfig {
 using GumbelTop8Config = Top8SwitchConfig;
 
 inline bool env_gumbel_top8_switch_enabled() noexcept {
-    // Primary Pass 15R env toggle `DS41_GSAMPLE_TOP8` (default ON for Shared-Gumbel mode,
+    // Primary env toggle `DS41_GSAMPLE_TOP8` (default ON for Shared-Gumbel mode,
     // hard-guarded off for Block/Token verify). Falls back to `DS41_GUMBEL_TOP8_SWITCH`.
     if (const char* v = std::getenv("DS41_GSAMPLE_TOP8"); v && v[0] != '\0') {
         return std::atoi(v) != 0;
@@ -238,7 +238,7 @@ inline bool env_gumbel_top8_switch_enabled() noexcept {
 }
 
 inline bool env_bayes_top16_enabled() noexcept {
-    // Pass 16G: < 4 KB Bayes-Optimal Exact-Gumbel Top-16 Scorer (`DS41_BAYES_TOP16`,
+    // < 4 KB Bayes-Optimal Exact-Gumbel Top-16 Scorer (`DS41_BAYES_TOP16`,
     // default 1 when DS41_GSAMPLE_TOP8=1 and T > 0; =0 falls back to analytical pi(v,g)).
     if (const char* v = std::getenv("DS41_BAYES_TOP16"); v && v[0] != '\0') {
         return std::atoi(v) != 0;
@@ -247,7 +247,7 @@ inline bool env_bayes_top16_enabled() noexcept {
 }
 
 inline bool env_hybrid_toprace_enabled() noexcept {
-    // Pass 23B: Hybrid TopClean U TopRace(z'/T + G) inside existing 448 B RankTop12LseCand
+    // Hybrid TopClean U TopRace(z'/T + G) inside existing 448 B RankTop12LseCand
     // wire struct (0 extra RoCE bytes, T=0 0-ULP identity, TVD=0.0). Default 0 (opt-in =1)
     // after real V=129,280 DS41TRC2 traces proved TopClean strictly beats un-filtered TopRace.
     if (const char* v = std::getenv("DS41_HYBRID_TOPRACE"); v && v[0] != '\0') {
@@ -257,7 +257,7 @@ inline bool env_hybrid_toprace_enabled() noexcept {
 }
 
 inline bool env_c1_bayes_dynamic_tree_enabled() noexcept {
-    // Pass 16G: C1 Causal Dinkelbach Dynamic Renewal Tree (`DS41_C1_BAYES_DYNAMIC_TREE`,
+    // C1 Causal Dinkelbach Dynamic Renewal Tree (`DS41_C1_BAYES_DYNAMIC_TREE`,
     // default 1; =0 disables dynamic K=2..5 / F=0..2 renewal tree for clean A/B).
     if (const char* v = std::getenv("DS41_C1_BAYES_DYNAMIC_TREE"); v && v[0] != '\0') {
         return std::atoi(v) != 0;
@@ -288,7 +288,7 @@ inline bool env_c1_tree_ratio_plan(bool binv_exact) noexcept {
 }
 
 inline int32_t env_c1_tree_min_k() noexcept {
-    // Pass 23A: Minimum primary draft depth K for C1 Bayes Dynamic Renewal Tree
+    // Minimum primary draft depth K for C1 Bayes Dynamic Renewal Tree
     // (`DS41_C1_TREE_MIN_K`, default 1, supports 0..7 so dead high-entropy <think>
     //  steps can shrink cleanly to K=0/1 without forcing M=4..6!).
     if (const char* v = std::getenv("DS41_C1_TREE_MIN_K"); v && v[0] != '\0') {
@@ -792,7 +792,7 @@ DS41_GT8_HD void compute_top8_fork_probs(
 
 // Compact 48-byte per-(j, b) DSpark Top-8/Top-16 output record (host + device POD).
 // Transferred ONLY in the single final D2H (never on the RoCE wire; wire stays <= 112 B/rank!).
-// Pass 15S Wave 1 / Pass 16G / Pass 16N:
+// Wave 1 / 
 //   - When T > 0 (Shared-Gumbel): `p_top1 = pi_primary`, `p_top2 = pi_alt`, `p_top3 = pi_alt2`
 //     (Gumbel-realized / Bayes Top-16 posteriors with exact unseen tail LSE), `pad` bit 0
 //     (`kFlagGumbelPosterior`) set, and `reserved` encodes FP32 `alt_score_gap`!
@@ -811,8 +811,8 @@ struct alignas(16) DsparkTop8Out {
     uint8_t  n_cands      = 0u;
     uint16_t pad          = 0u;
     uint32_t reserved     = 0u;
-    int32_t  fork2_alt_id = -1;   // Pass 16N: #3 sibling candidate for F=2 width-3 / 2-depth renewal tree
-    float    p_top3       = 0.0f; // Pass 16N: posterior pi_alt2 (T > 0) or clean full-129K p3 (T <= 0)
+    int32_t  fork2_alt_id = -1;   // #3 sibling candidate for F=2 width-3 / 2-depth renewal tree
+    float    p_top3       = 0.0f; // posterior pi_alt2 (T > 0) or clean full-129K p3 (T <= 0)
     uint64_t pad2         = 0u;   // Explicit zero padding for 16-byte alignment & bit-exact memcmp
 
     DS41_GT8_HD bool is_gumbel_posterior() const noexcept {
@@ -944,7 +944,7 @@ struct SharedGumbelVerifyResult {
     int32_t emitted_tokens[kTop8MaxSpecK + 2]{};
     int32_t target_tokens[kTop8MaxSpecK + 1]{}; // Exact y_0..y_a for diagnostics
     bool    fork_hit        = false; // True iff any fork branch caught primary rejection
-    int32_t fork_hit_idx    = -1;    // Pass 16N: Winning fork branch index (0..F-1), or -1 if none
+    int32_t fork_hit_idx    = -1;    // Winning fork branch index (0..F-1), or -1 if none
 };
 
 struct SharedGumbelForkBranch {
@@ -1016,7 +1016,7 @@ inline SharedGumbelVerifyResult verify_shared_gumbel_exact(
     return res;
 }
 
-// Pass 16N: Exact Shared-Gumbel Verification + Multi-Branch Renewal Tree (`F in 0..2`, `M <= 8`):
+// Exact Shared-Gumbel Verification + Multi-Branch Renewal Tree (`F in 0..2`, `M <= 8`):
 //   Supports BOTH Topology 2A (two distinct depths j1 != j2) AND Topology 2B (width-3 at single
 //   depth j1 with distinct alt1 != alt2). If primary rejects at `a < K` AND branch `f` matches
 //   `(fork_depth == a && alt_token == y_a)`, immediately consumes `forks[f].target_logits` to emit
@@ -1124,7 +1124,7 @@ DS41_GT8_HD Top8SurvivalFeatures extract_top8_survival_features(
 }
 
 // ============================================================================
-// 8. Pass 15S Wave 1: Top-4/Rank + Exact Residual LSE (48 B/rank -> 192 B < 256 B
+// 8. Wave 1: Top-4/Rank + Exact Residual LSE (48 B/rank -> 192 B < 256 B
 //    inline Direct-MR RDMA, ZERO extra RoCE hops!) + Exact Gumbel-Realized
 //    Posterior `pi(v, g)` + Clairvoyant B18 Survival + Wrong-Path Reuse
 // ============================================================================
@@ -1423,7 +1423,7 @@ DS41_GT8_HD int32_t gather_top16_lse_from_ranks(
 struct Top16PickResult {
     int32_t primary_id          = -1;
     int32_t fork_alt_id         = -1;
-    int32_t fork2_alt_id        = -1;   // Pass 16G: #3 sibling candidate (for F<=2 renewal trees)
+    int32_t fork2_alt_id        = -1;   // #3 sibling candidate (for F<=2 renewal trees)
     int32_t greedy_id           = -1;
     float   greedy_v1           = 0.0f;
     float   picked_v            = 0.0f;
@@ -1436,7 +1436,7 @@ struct Top16PickResult {
     double  alt_score_gap       = 0.0;  // Realized score gap: S_real(primary) - S_real(fork_alt)
     double  pi_primary          = 0.0;  // T > 0: Gumbel-realized posterior P(primary wins | g, tail_lse); T <= 0: exact full-129K clean p_top1
     double  pi_alt              = 0.0;  // T > 0: Gumbel-realized posterior P(fork_alt wins | g, tail_lse); T <= 0: exact full-129K clean p_top2
-    double  pi_alt2             = 0.0;  // Pass 16G: posterior P(fork2_alt wins | g, tail_lse)
+    double  pi_alt2             = 0.0;  // posterior P(fork2_alt wins | g, tail_lse)
     double  pi_tail             = 0.0;  // Posterior probability that an unseen tail token (outside Top-16) wins
     double  clean_p1            = 0.0;  // Exact full-129K clean softmax prob of primary_id (via Z_full)
     double  clean_p2            = 0.0;  // Exact full-129K clean softmax prob of fork_alt_id (via Z_full)
@@ -1452,7 +1452,7 @@ struct Top16PickResult {
 static_assert(sizeof(Top16PickResult) == 120, "Preserve the Top16 pick layout");
 
 // ============================================================================
-// 8b. Pass 16G: Asymmetric 12+2+1+1 Top-16 + Exact Residual LSE (112 B/rank ->
+// 8b. Asymmetric 12+2+1+1 Top-16 + Exact Residual LSE (112 B/rank ->
 //     448 B total, 1-hop Direct-MR RDMA, captures 99.94-100.0% of Global Top-16
 //     under contiguous BPE vocab sharding where Rank 0 holds 89.97% of winners!)
 // ============================================================================
@@ -1693,12 +1693,12 @@ DS41_GT8_HD int32_t gather_top16_lse_from_asym_ranks(
     return n;
 }
 
-// Pass 23B: Deterministic CPU==GPU 0-ULP Gumbel race score `z_v / T + G_{seed, seq_pos, id}`
+// Deterministic CPU==GPU 0-ULP Gumbel race score `z_v / T + G_{seed, seq_pos, id}`
 // and strict tie-break comparator for Hybrid `TopClean U TopRace`.
 static constexpr int32_t kHybridMergeCleanK = 12; // Keep global Clean-12 + Race-4 = 16 for Bayes-Top16!
 static constexpr int32_t kHybridMaxPoolSize = kTop8Ranks * kAsymMaxRankCands; // 48
 
-// Pass 23B: High-throughput pure-FP32 exact-tail Gumbel(0, 1) from exact 52-bit Philox4x32-10
+// High-throughput pure-FP32 exact-tail Gumbel(0, 1) from exact 52-bit Philox4x32-10
 // ("DS41") draw (`max |fast - f64| < 5e-7` across the entire [2^-53, 1 - 2^-53] tail up to G=+36.7,
 // ZERO FP64 `log()` stalls on GB10 1:64 FP64 pipes!). Used ONLY for `TopRace` candidate selection;
 // `score_top16_bayes` and Shared-Gumbel verification ALWAYS use exact FP64 `philox_ds41_gumbel_f64`!
@@ -1748,7 +1748,7 @@ DS41_GT8_HD bool race_better(float sa, int32_t ida, float sb, int32_t idb) noexc
     return (sa > sb) || (sa == sb && ida < idb);
 }
 
-// Pass 23B: Hybrid `TopClean U TopRace` gather from up to 48 candidates across 1..4 ranks'
+// Hybrid `TopClean U TopRace` gather from up to 48 candidates across 1..4 ranks'
 // `RankTop12LseCand` wire packets (0 extra RoCE bytes!).
 //   - When total unique valid candidates <= 16 (legacy 12+2+1+1 or W=1 hybrid 8+4=12),
 //     preserves ALL candidates with 0-ULP identity to `gather_top16_lse_from_asym_ranks`.
@@ -1905,7 +1905,7 @@ DS41_GT8_HD int32_t gather_hybrid_top16_lse_from_asym_ranks(
     return n;
 }
 
-// Core Pass 15S/16G Top-16 + Exact Residual LSE Switcher operating on canonically sorted
+// Core Top-16 + Exact Residual LSE Switcher operating on canonically sorted
 // candidates `cands[0..n-1]` and exact `tail_lse` (scaled by `inv_t`).
 //   - When `cfg.bayes_top16 == true` (`DS41_BAYES_TOP16=1`, default) and `T > 0` under
 //     Shared-Gumbel: runs `< 4 KB` `score_top16_bayes` (Step AUROC 0.8463, Prefix-Survival
@@ -1992,7 +1992,7 @@ DS41_GT8_HD Top16PickResult pick_top16_lse_from_cands(
         s_real[i] = static_cast<double>(cands[i].logit) * inv_t + g[i];
     }
 
-    // Pass 16G: < 4 KB Bayes-Optimal Exact-Gumbel Top-16 Scorer (`DS41_BAYES_TOP16=1`)
+    // < 4 KB Bayes-Optimal Exact-Gumbel Top-16 Scorer (`DS41_BAYES_TOP16=1`)
     if (cfg.bayes_top16 && !cfg.conditional_top2) {
         float   vals_b[ds41::top16_bayes::kNumCands];
         int32_t ids_b[ds41::top16_bayes::kNumCands];
@@ -2060,7 +2060,7 @@ DS41_GT8_HD Top16PickResult pick_top16_lse_from_cands(
         return res;
     }
 
-    // Pass 15S Wave 1 Analytical Fallback (`DS41_BAYES_TOP16=0`):
+    // Wave 1 Analytical Fallback (`DS41_BAYES_TOP16=0`):
     const Top8SwitchParams sw = cfg.select_for_top_p(sp.top_p);
     double best_margin = 0.0;
     double best_gdiff  = 0.0;
@@ -2168,7 +2168,7 @@ DS41_GT8_HD Top16PickResult pick_top16_lse_from_cands(
     return res;
 }
 
-// Pass 15S Wave 1 overload (symmetric 4x4 `RankTop4LseCand`, 48 B/rank)
+// Wave 1 overload (symmetric 4x4 `RankTop4LseCand`, 48 B/rank)
 DS41_GT8_HD Top16PickResult pick_top16_lse(
     const RankTop4LseCand* raw_ranks,
     int32_t world_size,
@@ -2188,7 +2188,7 @@ DS41_GT8_HD Top16PickResult pick_top16_lse(
     return pick_top16_lse_from_cands(cands, n, tail_lse, seed, seq_pos, sp, cfg, verify_mode, conf_j, depth_j);
 }
 
-// Pass 16G / Pass 23B overload (asymmetric 12+2+1+1 or Hybrid TopClean U TopRace `RankTop12LseCand`, 112 B/rank)
+// overload (asymmetric 12+2+1+1 or Hybrid TopClean U TopRace `RankTop12LseCand`, 112 B/rank)
 DS41_GT8_HD Top16PickResult pick_top16_lse(
     const RankTop12LseCand* raw_ranks,
     int32_t world_size,
@@ -2212,7 +2212,7 @@ DS41_GT8_HD Top16PickResult pick_top16_lse(
 }
 
 // ============================================================================
-// 8c. Pass 16G / Pass 16N: Causal C1 Bayes Dynamic Renewal Tree Controller
+// 8c. Causal C1 Bayes Dynamic Renewal Tree Controller
 //     Wraps `ds41::top16_bayes::select_dynamic_renewal_tree` with:
 //       - Strictly causal ratio-of-EMAs renewal rate `lambda_ema = ema_tok / ema_ms`
 //       - Live 4-Spark GB10 silicon latency calibration (`30.6 + 1.40 * M_prim + 1.05 * F` ms,
@@ -2222,7 +2222,7 @@ DS41_GT8_HD Top16PickResult pick_top16_lse(
 // ============================================================================
 
 struct C1BayesRenewalTreeController {
-    // Pass 26C: Live 4-Spark GB10 measured Gumbel latency calibration:
+    // Live 4-Spark GB10 measured Gumbel latency calibration:
     //   M=4 -> ~36.0 ms, M=6 -> ~39.8 ms, M=8 -> ~43.0 ms (floor ~29.0 ms, row ~1.75 ms, fork ~1.30 ms).
     //   Previous 18.0 + 2.45*M prior over-penalized marginal draft rows by ~1.8x (8.8% vs 4.86% of step time),
     //   prematurely truncating 74% of <think> steps to K=3 despite 68.5% acceptance at depth 3.
@@ -2327,7 +2327,7 @@ struct C1BayesRenewalTreeController {
                 }
             }
             ++lat_steps;
-            // Pass 23A: Widened RLS slope clamps [0.50, 4.00] and [0.40, 3.50] with Bayesian Ridge shrinkage!
+            // Widened RLS slope clamps [0.50, 4.00] and [0.40, 3.50] with Bayesian Ridge shrinkage!
             const float eff_n = (lat_steps < 32ULL) ? static_cast<float>(lat_steps) : 32.0f;
             const float prior_w = 8.0f;
             const float slope = (prior_w * prior_primary_ms + eff_n * lat_cov_xy) /
@@ -2462,7 +2462,7 @@ struct C1BayesRenewalTreeController {
 };
 
 // ============================================================================
-// 9. Pass 15S Wave 1: Clairvoyant Gumbel-Realized PB-B18 Survival (`C2..C16`)
+// 9. Wave 1: Clairvoyant Gumbel-Realized PB-B18 Survival (`C2..C16`)
 //    Env: `DS41_CLAIRVOYANT_B18=1` (default ON), `DS41_CLAIRVOYANT_B18_WEIGHT=0.80`
 // ============================================================================
 
@@ -2515,7 +2515,7 @@ inline void compute_clairvoyant_b18_survival(
 }
 
 // ============================================================================
-// 10. Pass 15S Wave 1: Wrong-Path Reuse (Stale-Row Target Recycling)
+// 10. Wave 1: Wrong-Path Reuse (Stale-Row Target Recycling)
 //     Env: `DS41_WRONG_PATH_REUSE=1` (default ON, =0 for clean A/B)
 //     0.00 ms exposed cost, 100% pointwise 0-ULP / TVD = 0.0 under Shared-Gumbel!
 // ============================================================================
@@ -2542,7 +2542,7 @@ struct WrongPathReuseState {
     float    stale_temp  = -1.0f;
     float    stale_top_p = -1.0f;
     int32_t  stale_top_k = -1;
-    // Pass 23B (WPR-v2): multi-depth stale target cache (up to 4 entries, strictly per-request -> BINV=1!)
+    // (WPR-v2): multi-depth stale target cache (up to 4 entries, strictly per-request -> BINV=1!)
     WprV2Entry entries[kWprV2MaxEntries]{};
     int32_t    num_entries = 0;
 
@@ -2581,7 +2581,7 @@ struct WrongPathReuseState {
         }
     }
 
-    // Pass 23B (WPR-v2): record up to `kWprV2MaxEntries` (4) stale target winners for `d = 0..count-1`
+    // (WPR-v2): record up to `kWprV2MaxEntries` (4) stale target winners for `d = 0..count-1`
     // at absolute positions `base_stale_pos + d` computed on step `t` under exact same sampling params.
     void record_multi(
         const int32_t* toks,
@@ -2630,7 +2630,7 @@ struct WrongPathReuseState {
                (stale_top_k == top_k);
     }
 
-    // Pass 23B (WPR-v2): exact causal lookup by `(abs_pos, seed, temp, top_p, top_k)`.
+    // (WPR-v2): exact causal lookup by `(abs_pos, seed, temp, top_p, top_k)`.
     // Returns true iff a matching stale target entry exists for `abs_pos`.
     bool find_at(
         int32_t abs_pos,
@@ -2702,7 +2702,7 @@ inline bool apply_wrong_path_reuse_to_fork_depth0(
     return false;
 }
 
-// Pass 16N: F=2-aware Wrong-Path Reuse at depth 0!
+// F=2-aware Wrong-Path Reuse at depth 0!
 // Exposes recycled `y_stale` across BOTH `fork_alt_0` (#2) and `fork2_alt_0` (#3) while preserving
 // strict pairwise distinctness (`primary_0 != fork_alt_0 != fork2_alt_0`) and simplex mass
 // (`p1 + p2 + p3 <= 1.0`). Never alters `primary_0` -> 100% 0-ULP / TVD = 0.0 under Shared-Gumbel!

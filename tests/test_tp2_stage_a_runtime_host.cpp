@@ -61,7 +61,7 @@ static ds41::StartupAgreement make_base_agreement(uint8_t world_size) {
     a.max_graph_m        = 64u;
     a.max_model_len      = 32768u;
     a.kv_pool_tokens     = 32768u;
-    a.reserved           = 0u;
+    a.settings           = 0u;
     a.flags              = ds41::STARTUP_FLAG_REUSE_EXACT | ds41::STARTUP_FLAG_EMBED_REPLICATED;
     a.engram_meta_digest = 0x1122334455667788ULL;
     a.pack_digest_u64    = 0x2233445566778899ULL;
@@ -316,6 +316,7 @@ static void test_stage_a_gates_and_env_resolution() {
         const uint32_t auto_cap = sa::compute_auto_tp2_avg_cap(101000ULL, 3072ULL, aux_b, 0ULL, slot_b);
         REQ_CHECK(auto_cap == 255u);
         static_assert(sa::auto_headroom_mib(1) == 8704ULL && sa::auto_headroom_mib(2) == 9728ULL);
+        static_assert(sa::auto_headroom_mib(1, true) == 8832ULL && sa::auto_headroom_mib(2, true) == 9728ULL && sa::auto_headroom_mib(4, true) == 8704ULL);
         // Two nodes leave 1 GiB more: three places of 9 MiB per layer fewer.
         REQ_CHECK(auto_cap - sa::compute_auto_tp2_avg_cap(101000ULL, 3072ULL, aux_b, 0ULL, slot_b, sa::auto_headroom_mib(2)) <= 3u);
         const uint64_t auto_res_b = static_cast<uint64_t>(auto_cap) * 40ULL * slot_b;
@@ -635,6 +636,123 @@ static void test_exact_total_slot_residency() {
     REQ_CHECK(sa::compute_stage_a_layer_caps_for_total(252u * 40u + 14u, cfg.explicit_layer_caps, mn, mx));
     REQ_CHECK(b.init(cfg));
     REQ_CHECK(a.startup_digest_u64() != b.startup_digest_u64());
+}
+
+// The memory check before the experts load counts the Engram buffers that the start takes later. A start it refuses is told a
+// setting that ends well, and every automatic plan passes it.
+static void test_budget_counts_engram_buffers() {
+    namespace sa  = ds41::runtime::tp2_stage_a;
+    namespace tp2 = ds41::tp2;
+    constexpr uint64_t kMiB = 1ULL << 20;
+    const uint64_t whole_b = 80ULL * kMiB;
+    for (const uint64_t engine_floor : {3584ULL, 5000ULL, 12000ULL}) for (const int world : {1, 2}) {
+        const auto     spec    = ds41::tp::NvmeOffloadSpec::for_world(world);
+        const uint64_t raw_b   = world == 1 ? 2u * tp2::kExpertSlotBytes : tp2::kExpertSlotBytes;
+        const uint64_t slot_b  = tp2::compact_slot_layout(world == 1 ? 2304u : 1152u).stride_bytes;
+        const uint64_t aux_b   = 920ULL * kMiB;
+        // The Engram buffers and the reserve without what DS41_SCRATCH_FIT saves, both from test_engram_p32k_double_buf_host. The
+        // longest passes of two nodes (18,432 rows) come only with an automatic plan.
+        const uint64_t later_b = world == 1 ? 654258176ULL : 227426304ULL;
+        const uint64_t head    = world == 1 ? 8704ULL : 9431ULL;
+        const uint64_t start   = 2355ULL; // measured on one Spark, from the plan until it is ready: 8,704 MiB become 6.2 GiB
+        struct Rows { uint64_t later_b, head; };
+        const std::array<Rows, 2> rows{Rows{later_b, head}, world == 1 ? Rows{later_b, head} : Rows{255148032ULL, 9394ULL}};
+        for (const uint64_t slot : {raw_b, slot_b}) {
+            for (uint64_t avail = 60000ULL; avail < 110000ULL; avail += 251ULL) {
+                for (const uint32_t cap : {40u * static_cast<uint32_t>(world), 110u * static_cast<uint32_t>(world), 128u * static_cast<uint32_t>(world), 150u * static_cast<uint32_t>(world)}) {
+                    const uint64_t res = uint64_t{sa::residents_for_avg_cap(cap, slot)} * tp2::kNumLayers * slot;
+                    uint32_t rec = 0u;
+                    std::string err;
+                    const bool before = sa::check_tp2_mem_budget(avail, engine_floor, res, aux_b + whole_b, slot, cap);
+                    const bool now    = sa::check_tp2_mem_budget(avail, engine_floor, res, aux_b + whole_b, slot, cap, &rec, &err, 0ULL, later_b, head);
+                    REQ_CHECK(before || !now);
+                    REQ_CHECK(now == ((res + aux_b + whole_b + later_b + kMiB - 1ULL) / kMiB + engine_floor <= avail));
+                    if (now) { REQ_CHECK(err.empty() && rec == cap); continue; }
+                    // The advice, followed: it passes, and the start ends above the floor.
+                    const auto at = err.find("DS41_TP2_AVG_CAP=");
+                    REQ_CHECK(at != std::string::npos);
+                    const uint32_t advice = static_cast<uint32_t>(std::stoul(err.substr(at + 17u)));
+                    REQ_CHECK(advice > 0u && advice <= cap && err.find("smallest number that any rank names") != std::string::npos);
+                    const uint64_t res2 = uint64_t{sa::residents_for_avg_cap(advice, slot)} * tp2::kNumLayers * slot;
+                    REQ_CHECK(sa::check_tp2_mem_budget(avail, engine_floor, res2, aux_b + whole_b, slot, advice, nullptr, nullptr, 0ULL, later_b, head));
+                    REQ_CHECK((res2 + aux_b) / kMiB + 1ULL + start + engine_floor <= avail);
+                }
+                // Automatic plans, also with a high DS41_MIN_FREE_MIB and with memory that MemAvailable does not show.
+                for (const Rows& r : rows) for (const uint64_t floor : {3584ULL, 6000ULL, 8704ULL, 12000ULL}) {
+                    for (const uint64_t hidden : {0ULL, 276ULL, 9000ULL}) {
+                        sa::AutoSlotBudget b{avail, floor, aux_b, 0ULL, slot, r.head, spec.min_layer_cap, spec.default_avg_cap};
+                        b.reserve_startup(whole_b + r.later_b, hidden);
+                        const uint32_t total = sa::solve_common_auto_total_slots(&b, 1, ds41::tp2_budget::CapProfile::Routed);
+                        REQ_CHECK(sa::check_tp2_mem_budget(avail, floor, uint64_t{total} * slot, aux_b + whole_b, slot,
+                                                           total / tp2::kNumLayers, nullptr, nullptr, 0ULL, r.later_b, r.head));
+                        // Raising the floor leaves the same room above it, including the same share of hidden memory.
+                        const uint64_t normal = 3584ULL + sa::mib_up(whole_b + r.later_b);
+                        const uint64_t unseen = std::min<uint64_t>(hidden, r.head > normal ? r.head - normal : 0ULL);
+                        REQ_CHECK(b.target_headroom_mib == r.head + (floor - 3584ULL));
+                        REQ_CHECK(b.avail_mib == avail + unseen);
+                        REQ_CHECK(sa::mib_up(uint64_t{total} * slot + aux_b) + floor + (r.head - 3584ULL) <= avail + unseen);
+                        // With the default floor the buffers change nothing in the plan of real servers.
+                        if (floor == 3584ULL && hidden <= 276ULL) {
+                            REQ_CHECK(total == sa::solve_auto_total_slots(avail + hidden, floor + whole_b / kMiB, aux_b, 0ULL, slot, spec.min_layer_cap,
+                                                                          spec.default_avg_cap, ds41::tp2_budget::CapProfile::Routed, r.head));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // At the launcher's 3072 + 512 MiB floor the exact common total must stay the same; a raised floor takes experts.
+    for (const int world : {1, 2}) {
+        const auto spec = ds41::tp::NvmeOffloadSpec::for_world(world);
+        const uint64_t slot = tp2::compact_slot_layout(spec.blob_offsets()).stride_bytes;
+        const uint64_t head = sa::auto_headroom_mib(world, true) - (world == 2 ? 334ULL : 0ULL); // two nodes with long chunks
+        const uint64_t later = whole_b + (world == 1 ? 654258176ULL : 255148032ULL);
+        const auto profile = ds41::tp2_budget::CapProfile::Routed;
+        std::array<sa::AutoSlotBudget, 2> old{}, now{}, raised{};
+        for (int rank = 0; rank < world; ++rank) {
+            const uint64_t hidden = rank ? 0ULL : 276ULL, avail = rank ? 96000ULL : 95000ULL;
+            const uint64_t display = (rank ? 831ULL : 2500ULL) * kMiB;
+            const uint64_t floor = 3584ULL + (later + kMiB - 1) / kMiB;
+            const uint64_t unseen = std::min<uint64_t>(hidden, head > floor ? head - floor : 0ULL);
+            old[rank] = {avail + unseen, floor, 920ULL * kMiB, display, slot, head, spec.min_layer_cap, spec.default_avg_cap};
+            now[rank] = {avail, 3584ULL, 920ULL * kMiB, display, slot, head, spec.min_layer_cap, spec.default_avg_cap};
+            raised[rank] = now[rank];
+            raised[rank].min_free_ram_mib += 1024;
+            raised[rank].reserve_startup(later, hidden);
+            now[rank].reserve_startup(later, hidden);
+        }
+        const auto total = sa::solve_common_auto_total_slots(now.data(), world, profile);
+        REQ_CHECK(total == sa::solve_common_auto_total_slots(old.data(), world, profile));
+        REQ_CHECK(total > sa::solve_common_auto_total_slots(raised.data(), world, profile));
+    }
+    // Two ranks with different free memory name different numbers. The smaller one passes on both.
+    {
+        const uint64_t slot = tp2::kExpertSlotBytes, aux_b = 1000ULL * kMiB, res = 250ULL * 40ULL * slot;
+        uint32_t a = 0u, b = 0u;
+        REQ_CHECK(!sa::check_tp2_mem_budget(92000ULL, 3584ULL, res, aux_b, slot, 250u, &a, nullptr, 0ULL, 227426304ULL, 9431ULL));
+        REQ_CHECK(!sa::check_tp2_mem_budget(88000ULL, 3584ULL, res, aux_b, slot, 250u, &b, nullptr, 0ULL, 227426304ULL, 9431ULL));
+        REQ_CHECK(b < a);
+        for (const uint64_t avail : {92000ULL, 88000ULL}) {
+            REQ_CHECK(sa::check_tp2_mem_budget(avail, 3584ULL, uint64_t{b} * 40ULL * slot, aux_b, slot, b, nullptr, nullptr, 0ULL, 227426304ULL, 9431ULL));
+        }
+        // No room for one expert per layer: no setting is named, because 0 is none.
+        std::string err;
+        REQ_CHECK(!sa::check_tp2_mem_budget(8000ULL, 3584ULL, res, aux_b, slot, 250u, &a, &err, 0ULL, 227426304ULL, 9431ULL));
+        REQ_CHECK(a == 0u && err.find("DS41_TP2_AVG_CAP") == std::string::npos && err.find("too little free RAM") != std::string::npos);
+        // Display memory for the experts does not help a start that has no RAM for the rest.
+        REQ_CHECK(!sa::check_tp2_mem_budget(4584ULL, 3584ULL, 80ULL * slot, aux_b, slot, 2u, &a, &err, 80ULL * slot, 28ULL * kMiB, 9431ULL));
+        REQ_CHECK(a == 0u && err.find("too little free RAM") != std::string::npos);
+    }
+    // The advice of before: a setting that passed and ended about 620 MiB too low.
+    {
+        const uint64_t slot = 2u * tp2::kExpertSlotBytes, aux_b = 1000ULL * kMiB, avail = 100000ULL;
+        uint32_t rec = 0u;
+        REQ_CHECK(!sa::check_tp2_mem_budget(avail, 3584ULL, 150ULL * 40ULL * slot, aux_b, slot, 150u, &rec));
+        const uint64_t left = avail - uint64_t{rec} * 40ULL * 18ULL - 1000ULL;
+        REQ_CHECK(rec == 132u && left >= 3584ULL && left - 624ULL < 3584ULL);
+        REQ_CHECK(!sa::check_tp2_mem_budget(avail, 3584ULL, 150ULL * 40ULL * slot, aux_b, slot, 150u, &rec, nullptr, 0ULL, 654258176ULL, 8704ULL));
+        REQ_CHECK(rec == 125u);
+    }
 }
 
 static void test_expb_validation_and_mode_b_residency_bootstrap() {
@@ -976,6 +1094,41 @@ static void test_ewma_fault_propagation_and_arbiter() {
     REQ_CHECK(std::fabs(ewma.rate() - 0.16f) < 1e-6f);
     ewma.update(4ULL, 30ULL, 7ULL); // delta 5/10 = 0.5 -> 0.8*0.16 + 0.2*0.5 = 0.228
     REQ_CHECK(std::fabs(ewma.rate() - 0.228f) < 1e-6f);
+    REQ_CHECK(!ewma.missing_known); // no decode pass so far
+    // Missing experts per step. One rank reads the count before the last four layers of a pass are in it, all hits: the
+    // samples are the same.
+    sa::Tp2EwmaTracker early{}, late{};
+    const uint64_t pass[4][2] = {{440u, 6u}, {460u, 1u}, {240u, 0u}, {800u, 500u}};
+    uint64_t lookups = 0u, misses = 0u, step = 0u;
+    float want = 0.0f;
+    for (const auto& p : pass) {
+        lookups += p[0];
+        misses += p[1];
+        early.update(++step, lookups - 120u, misses, true);
+        late.update(step, lookups, misses, true);
+        const float now = p[1] > 40u ? 40.0f : static_cast<float>(p[1]);
+        want = step == 1u ? now : 0.8f * want + 0.2f * now;
+        REQ_CHECK(early.missing == late.missing && std::fabs(early.missing - want) < 1e-5f);
+        misses += 9u; // a prompt: the rest comes in, and what it misses itself is no decode pass
+        early.update(++step, lookups, misses);
+        late.update(step, lookups, misses);
+        REQ_CHECK(early.missing == late.missing);
+        --step;
+    }
+    REQ_CHECK(late.named == 0.0f);
+    late.reset();
+    REQ_CHECK(late.missing == 0.0f && !late.missing_known && !late.is_initialized());
+    // `named` goes the same way: only steps with a decode pass, the same weight.
+    late.update(1ULL, 440ULL, 10ULL, true, 4ULL);
+    REQ_CHECK(late.missing == 10.0f && late.named == 4.0f);
+    late.update(2ULL, 880ULL, 30ULL, false, 9ULL);
+    late.update(3ULL, 1320ULL, 40ULL, true, 9ULL);
+    REQ_CHECK(std::fabs(late.missing - 10.0f) < 1e-5f && std::fabs(late.named - 3.2f) < 1e-5f);
+    late.reset();
+    late.update(1ULL, 440ULL, 80ULL, true, 4ULL); // the limit of 40 per step does not change the share: 4 of 80
+    REQ_CHECK(late.missing == 40.0f && late.named == 2.0f);
+    late.reset();
+    REQ_CHECK(late.named == 0.0f && late.prev_named == 0ULL);
 
     // 2. check_tp2_faulted covers proxy, decode uring, prefill uring, pinned doorbell, AND mapped GPU fault latch
     tp2::Tp2DoorbellAbi db{};
@@ -1007,6 +1160,7 @@ int main() {
     test_cap_profile();
     test_mixed_cache_settings_are_refused();
     test_exact_total_slot_residency();
+    test_budget_counts_engram_buffers();
     test_expb_validation_and_mode_b_residency_bootstrap();
     test_mode_a_cuda_malloc_residency_bootstrap();
     test_ewma_fault_propagation_and_arbiter();

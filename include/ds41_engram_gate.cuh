@@ -13,7 +13,7 @@ __global__ void rt_engram_gate_add_kernel(
     const void* __restrict__ k_weight,
     uint32_t k_dtype, bool k_is_4stream,
     int M, int H, float eps,
-    const int32_t* __restrict__ kv_row_map = nullptr, // Pass 24D: optional [M] -> row in kv_25600
+    const int32_t* __restrict__ kv_row_map = nullptr, // optional [M] -> row in kv_25600
     const uint8_t* __restrict__ row_image_mask = nullptr // v0.7 VL: 1 => gate 0 (skip Engram residual)
 ) {
     // Grid: (4 streams, M), Block: 256

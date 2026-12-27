@@ -37,7 +37,8 @@ can fast-forward.
 | `qspark-ring-v0.7.8` | Last known-good ring state: upstream **v0.7.8** + fork metrics (ABI 3). Roll back to this if a newer merge misbehaves. |
 | `qspark-ring-v0.10.1` | Upstream **v0.10.1** merged into the fork (ABI **4**). Previous integration branch; kept for rollback. |
 | `qspark-ring-v0.11.1` | Upstream **v0.11.1** merged into the fork (ABI **4**). Previous integration branch; kept for rollback. |
-| `qspark-ring-v0.19.0` | Upstream **v0.19.0** merged into the fork (ABI **4**). Integration branch; validate on the ring before fast-forwarding `qspark-ring`. |
+| `qspark-ring-v0.19.0` | Upstream **v0.19.0** merged into the fork (ABI **4**). Previous integration branch; kept for rollback. |
+| `qspark-ring-v0.20.2` | Upstream **v0.20.2** merged into the fork (ABI **5**). Integration branch; validate on the ring before fast-forwarding `qspark-ring`. |
 | `qspark-ring` | Ring branch the nodes track. |
 
 On the ring (clone of the fork, `origin` only) the simplest update is:
@@ -243,3 +244,28 @@ explicitly, and the launcher fills in the rest. No repacking is needed (3/4-Spar
   `complete_chunk` and the batched-prefill loop.
 - **`max_tokens` cap** is `131072`; generation timeouts default to 1 h / 2 h (`DS41_REQ_TIMEOUT_SECS` /
   `DS41_STREAM_TIMEOUT_SECS`).
+
+## Upstream v0.20.2 notes for the ring
+
+v0.20.2 is a drop-in merge on top of v0.19.0 for the ring: `deploy/qspark/` is unchanged apart
+from this section, the rendered `cluster.conf` still wins for everything it sets explicitly, and
+the launcher fills in the rest. No repacking is needed (3/4-Spark packs stay valid).
+
+- **Startup protocol revision is now 26** (was 22) and the C interface is **ABI 5** in this fork
+  (upstream v0.20.0 also calls its own layout 4, with `min_p` and `ds41_tokenizer_t`). All four
+  ranks must be rebuilt and redeployed together; mixed v0.19.0 and v0.20.2 ranks refuse to start.
+- **Four Sparks are faster by default** (v0.20.2): `DS41_PAGE_KINDS`, `DS41_EDIT_COPY` and
+  `DS41_KV_SEARCH_ASIDE` are on for four nodes. `0` in `DS41_ENV` switches each off. The start
+  takes some seconds longer with `DS41_PAGE_KINDS`.
+- **v0.20.1 fix:** a late picture or prompt-logprob command over `DS41_PEERS` (>5 s) could stop the
+  engine; all ranks now wait for each other first. Also fixes the v0.19.0 network-pause stop.
+- **`SPARKNET_ROCE_QP_TIMEOUT=10`** must not be in `cluster.conf` (already absent from the
+  rendered config); the launcher warns if an old config still sets it.
+- **Client-visible changes:** chat streams send `usage` only with
+  `"stream_options": {"include_usage": true}`; answers keep leading/trailing whitespace;
+  `/v1/messages` with `top_p`/`top_k` but no `temperature` now samples at temperature 1;
+  `top_p`/`top_k` now take effect instead of being rejected; `min_p` out of range gets HTTP 400.
+- **`/metrics`** keeps the fork's `ds41_prefill_tokens_total`, `ds41_cached_tokens_total`,
+  `ds41_slots_total`, `ds41_kv_pool_tokens` and `"owned_by":"ds41"`, and adds upstream's v0.20
+  series (`ds41_prefix_*`, `ds41_prompt_tokens_total`, `ds41_requests_completed_total`, TTFT and
+  request-duration histograms).

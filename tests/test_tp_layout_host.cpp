@@ -572,7 +572,7 @@ static void test_feature_policy() {
     CHECK(!three.even_sp_a2a && !three.prefill_indexer && !three.cqsp64_gather && !three.joint_w2);
     CHECK(!three.vision_tp && !three.gumbel_1ag);
     CHECK(three.l20_ckpt); // opt-in on both: its shards and gathers follow tp::sp_rows
-    CHECK(three.vision_roce_bcast); // opt-in on both: DS41_TP3_VISION_ROCE, one hop to both workers
+    CHECK(three.vision_roce_bcast); // opt-in on four, on with three: DS41_TP3_VISION_ROCE, one hop to both workers
     CHECK(off3 == 11);
 
     // Width rules follow the loaded pack, not only the world size.

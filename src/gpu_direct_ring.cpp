@@ -159,7 +159,7 @@ inline uint32_t decode_direct_wr_slot(uint64_t wr_id) noexcept {
 } // namespace
 
 // ============================================================================
-// Pass 12F: Single-Pass Fused 0-ULP Bit-Exact 4-Way FP32 Sum -> RNE BF16 Pack
+// Single-Pass Fused 0-ULP Bit-Exact 4-Way FP32 Sum -> RNE BF16 Pack
 //
 // Computes `dst[i] = float_to_bf16_rn((r0[i] + r1[i]) + (r2[i] + r3[i]))` in
 // registers with ZERO intermediate `rs_own_f32_scratch_` write/read traffic:
@@ -636,7 +636,7 @@ bool GpuDirectRingAllocator::allocate_ring_slab(const GpuDirectRingSlabConfig& c
         }
     }
 
-    // Pass 11C: Allocate GPU-HBM `GpuRingDevState` mirror via `cudaMalloc` when CUDA runtime
+    // Allocate GPU-HBM `GpuRingDevState` mirror via `cudaMalloc` when CUDA runtime
     // is available so all multi-CTA ring kernels read ONLY GPU-L2-cached HBM (zero HOST_NUMA!).
     // Fail closed if GPU device-state allocation/sync fails on a GPU-visible slab so no rank
     // can silently advertise Direct-MR capability while lacking `dev_state_`.
@@ -1316,7 +1316,7 @@ void GpuDirectRingProxy::stop() {
 }
 
 bool GpuDirectRingProxy::wait_direct_sends_drained(uint32_t timeout_ms) const noexcept {
-    // Pass 13 audit P0-4: Drain both Direct-MR pending send CQEs AND legacy-QP proxy
+    // audit P0-4: Drain both Direct-MR pending send CQEs AND legacy-QP proxy
     // completion (`last_completed_seq_ >= gpu_seq_counter`) so warm CUDA graph replays on
     // legacy-QP fallback can never overlap shared QPs/staging buffers with Engram gathers.
     const uint64_t target_seq = ctrl_ ? ring_host_load_acquire(&ctrl_->gpu_seq_counter) : cfg_.initial_seq;
@@ -1605,7 +1605,7 @@ uint32_t GpuDirectRingProxy::run_direct_pairwise_3phase_var(
     const size_t nbytes_per_peer[kGpuDirectRingPeers],
     bool dual
 ) noexcept {
-    // Pass 15 P1-1 Global 4-Rank Phase Isolation:
+    // P1-1 Global 4-Rank Phase Isolation:
     //   Exact K4 1-factorization:
     //     k=0: peer = rank ^ 1  (0<->1, 2<->3)
     //     k=1: peer = rank ^ 2  (0<->2, 1<->3)
@@ -3595,7 +3595,7 @@ uint32_t GpuDirectRingProxy::run_alltoall_var_bytes_1hop(
         tx_nbytes[k] = static_cast<size_t>(tx_hdr[k].total_bytes);
     }
 
-    // Pass 15M Zero-Copy Direct-MR Variable-Length 3-Phase Pairwise Exchange:
+    // Zero-Copy Direct-MR Variable-Length 3-Phase Pairwise Exchange:
     //   - `dual` is determined strictly from `(cfg_.rsbal_enabled, slot.flags, max_slice_bytes)` so
     //     both peers and GPU wait kernels agree on Rail-0 vs Rail-0+1 WITHOUT knowing peer length!
     //   - Every slice has `tx_nbytes[k] >= 16 >= 2`, so dual-rail never downgrades to single-rail.
@@ -4219,7 +4219,7 @@ uint32_t GpuDirectRingProxy::run_wormhole_high_m_waves(
 }
 
 // ============================================================================
-// Pass 17D-B: 2-Wave LPT-1K Cut-Through Wormhole RoCE (`2560+2560` & `4096+1024`)
+// 2-Wave LPT-1K Cut-Through Wormhole RoCE (`2560+2560` & `4096+1024`)
 //   Retains full non-blocking out-of-order state machine over waves {0, 1},
 //   with per-wave dual-rail selection so Asymmetric 4096+1024 keeps Wave 0 at
 //   >= 24 KiB dual-rail while Wave 1 runs single-rail!

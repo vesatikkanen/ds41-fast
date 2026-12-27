@@ -594,7 +594,7 @@ struct ConfidenceMlpGate15 {
 //   - Exact match extends up to 64 rows in single-user exact wide buckets (8 -> 32 -> 64)
 //   - Wrong prediction or rejected copy backs off cleanly (0 wasted verify rows!)
 //   - Strictly 0 ULP identical to non-copy target decoding!
-//   - Pass 5C fix: skips tail self-matches (`pos + kGram >= source_.size()`) so
+//   - fix: skips tail self-matches (`pos + kGram >= source_.size()`) so
 //     appending committed tokens to `source_` never shadows earlier matches!
 // ============================================================================
 class CopyPredictionDrafter {
@@ -982,7 +982,7 @@ private:
 };
 
 // ============================================================================
-// Pass 5C + Pass 11D: Measured 4-Spark GB10 Step-Time Lookup Curve (`M = 1..96`)
+// Measured 4-Spark GB10 Step-Time Lookup Curve (`M = 1..96`)
 //
 // Piecewise-linear interpolation over real 4-Spark GB10 TP4 real-text step
 // latencies (target + ring, excl. draft; overrideable via
@@ -1100,7 +1100,7 @@ struct MeasuredStepCurve {
         return std::max(1e-4f, target_step_ms(M + 1) - target_step_ms(M));
     }
 
-    // Pass 15B (sweep #5.3): Measured live post-14C 3L DSpark draft latency (ms)
+    // (sweep #5.3): Measured live post-14C 3L DSpark draft latency (ms)
     // as a function of active batch size `B` and draft block depth `K`.
     // Reflects real 4-Spark GB10 post-14C measurements (~2.00 ms @ C1, ~5.50 ms @ C16 at K=5)
     // instead of a fixed batch-invariant 2.50 ms constant.
@@ -1139,7 +1139,7 @@ inline float draft_ms_for_batch(int B, int K = 5) noexcept {
 }
 
 // ============================================================================
-// Pass 11D (Pass 10B policy):
+// (policy):
 //   Sublinear Expert-Union Overlap Cost Model (`ExpertUnionCostModel`)
 //
 // Pure header-only math (zero side effects) modeling marginal unique MoE experts
@@ -1168,7 +1168,7 @@ struct ExpertUnionCostModel {
     static constexpr float kTailSameSlotEff   = 0.4200000f;
     // TP4 MXFP4 expert shard footprint across 40 MoE layers (40L * 4.42 MB/L = 176.8 MB/expert)
     static constexpr float kExpertShardMb40L  = 176.8f;
-    // Pass 17H.3 + Pass 27A (Wave 9A audit): Physical 40L GB10 expert shard footprint
+    // (Wave 9A audit): Physical 40L GB10 expert shard footprint
     //   179.2 MB/unique-expert (incl. block-32 MXFP4 scales & metadata => 0.7626 ms/expert @ 235 GB/s!)
     //   and 40L Golden Teacher real marginal unique-expert deltas:
     //     - Shared-KV sibling fork: U_sib(8) = 16.19 => ~1.46 marginal experts (1.11 ms @ 235 GB/s)
@@ -1205,7 +1205,7 @@ struct ExpertUnionCostModel {
         return static_cast<float>(std::max(0.0, std::min(static_cast<double>(kNumExperts), u)));
     }
 
-    // Pass 17H.3: Zipf-calibrated effective union occupancy: U_zipf(eff_rows) = 210 * (1 - (1 - 6/210)^eff_rows)
+    // Zipf-calibrated effective union occupancy: U_zipf(eff_rows) = 210 * (1 - (1 - 6/210)^eff_rows)
     static float expected_unique_experts_zipf(float eff_rows) noexcept {
         if (!std::isfinite(eff_rows) || eff_rows <= 0.0f) return 0.0f;
         const double base = 1.0 - static_cast<double>(kTopK) / static_cast<double>(kZipfEffExperts);
@@ -1274,7 +1274,7 @@ struct ExpertUnionCostModel {
         return delta_U_at_eff(cur_eff, d);
     }
 
-    // Pass 17H.3: Zipf-calibrated marginal unique experts `delta_U_zipf(M_cur, same_slot_depth)`
+    // Zipf-calibrated marginal unique experts `delta_U_zipf(M_cur, same_slot_depth)`
     static float delta_U_zipf(int M_cur, int same_slot_depth) noexcept {
         if (M_cur <= 0) return static_cast<float>(kTopK);
         const int d = std::max(0, same_slot_depth);
@@ -1298,7 +1298,7 @@ struct ExpertUnionCostModel {
         return delta_U(M_cur, same_slot_depth) * kExpertShardMb40L / bw_gbps;
     }
 
-    // Pass 17H.3: Zipf + L2-reuse calibrated 40-layer MoE DRAM latency increment (ms) for multi-user policy=0/4
+    // Zipf + L2-reuse calibrated 40-layer MoE DRAM latency increment (ms) for multi-user policy=0/4
     static float marginal_moe_ms_calibrated(int M_cur, int same_slot_depth, float bw_gbps = 235.0f) noexcept {
         if (!std::isfinite(bw_gbps) || bw_gbps <= 0.0f) return 0.0f;
         return delta_U_zipf(M_cur, same_slot_depth) * kExpertShardMb40L_eff / bw_gbps;
@@ -1333,7 +1333,7 @@ struct ExpertUnionCostModel {
         const float base_ms = curve.marginal_row_ms(M_cur);
         const float ov = overlap_scale(M_cur, same_slot_depth, num_active_streams);
         if (num_active_streams >= 2 && M_cur >= 16) {
-            // Pass 17H.3 + Pass 27A: Zipf E_eff=210 saturation reduces high-M marginal unique experts
+            // Zipf E_eff=210 saturation reduces high-M marginal unique experts
             // cleanly relative to uniform 384-expert coupon-collector while keeping physical 179.2 MB shard.
             const float du_unif = delta_U(M_cur, same_slot_depth);
             const float du_zipf = delta_U_zipf(M_cur, same_slot_depth);
@@ -1346,7 +1346,7 @@ struct ExpertUnionCostModel {
 };
 
 // ============================================================================
-// Pass 11D (Pass 10B policy):
+// (policy):
 //   Exact Per-Depth `E[w_j]` Survival Estimator (`BlockVerifySurvivalEstimator`)
 //
 // Tracks empirical per-depth survival `E[w_j]` for j = 1..K directly from
@@ -1732,7 +1732,7 @@ struct BytePricedRowMarket {
         return alloc;
     }
 
-    // Pass 5C Measured-Curve overload: uses exact interpolated GB10 `measured_step_ms(M)`
+    // Measured-Curve overload: uses exact interpolated GB10 `measured_step_ms(M)`
     // + active drafter `draft_ms` instead of synthetic U(M) approximation!
     static std::vector<int> allocate_batch_drafts(
         const std::vector<std::vector<float>>& req_step_probs,
@@ -1871,7 +1871,7 @@ struct BytePricedRowMarket {
         return alloc;
     }
 
-    // Pass 8C: Strictly-Causal Prefix-Stop Confidence Gating (Unbiased for Block/Token Verify!)
+    // Strictly-Causal Prefix-Stop Confidence Gating (Unbiased for Block/Token Verify!)
     //
     // CRITICAL PROBABILITY-THEORY INVARIANT:
     //   Under Token (Leviathan et al.) or Block (Sun et al. 2024) rejection verification at T > 0,
@@ -2059,7 +2059,7 @@ struct BytePricedRowMarket {
     }
 
     // ========================================================================
-    // Pass 11D (Pass 10B policy):
+    // (policy):
     //   Exact `E[w_j]` Valuation + Expert-Union-Aware Marginal Pricing
     //
     // Prices candidate draft rows directly from exact per-depth survival
@@ -2241,7 +2241,7 @@ struct BytePricedRowMarket {
         // Non-causal global prefix maximization (for pre-draft planning / greedy mode):
         // Selects the highest `E[w_d] / d_ms(M, d+1)` frontier candidate at each step
         // and keeps the prefix achieving the true global peak `E[N] / T_step(M)`!
-        // Pass 12J: When `draft_already_paid == true` (post-draft confidence gate after
+        // When `draft_already_paid == true` (post-draft confidence gate after
         // `draft_dspark_block` has already run), include sunk `draft_ms` in `base_ms` so
         // already-paid draft latency never imposes a false ~20% hurdle that discards positive-EV drafts!
         const float base_ms = curve.total_step_ms(admitted_roots, /*include_draft=*/draft_already_paid);
@@ -2820,18 +2820,22 @@ struct CleanPrefixPass2Controller {
 };
 
 // ============================================================================
-// Pass 5C: Shared Sampling Contract Validator (TP4 Lossless Distribution Guard)
+// Shared Sampling Contract Validator (TP4 Lossless Distribution Guard)
 //
 // The TP4 distributed LM head implements exact 0-ULP greedy (`temperature == 0`)
 // and exact 0-ULP full-vocab Philox4x32 Gumbel-Max (`temperature > 0, top_p == 1,
-// top_k <= 0`). Sampling with `top_p < 1.0` or `top_k > 0` at `temperature > 0`
-// is rejected fail-closed so we NEVER silently ignore requested filters.
+// top_k <= 0`). `top_p < 1.0`, `top_k > 0` and `min_p > 0` at `temperature > 0`
+// need the logits of the whole row on rank 0 (grammar::FilteredRedraw). Where that is
+// not possible (`filters_served` false) they are rejected fail-closed so we NEVER
+// silently ignore requested filters.
 // ============================================================================
 inline bool validate_tp4_sampling_contract(
     float temperature,
     float top_p,
     int32_t top_k,
-    const char** err_reason_out = nullptr
+    const char** err_reason_out = nullptr,
+    float min_p = 0.0f,
+    bool filters_served = false
 ) noexcept {
     if (!std::isfinite(temperature) || temperature < 0.0f) {
         if (err_reason_out) *err_reason_out = "temperature must be finite and >= 0";
@@ -2846,10 +2850,13 @@ inline bool validate_tp4_sampling_contract(
         if (err_reason_out) *err_reason_out = "top_k must be >= 0 (or -1 to disable)";
         return false;
     }
-    const int32_t eff_top_k = (top_k < 0) ? 0 : top_k;
-    if (temperature > 0.0f && (top_p < 1.0f || eff_top_k > 0)) {
+    if (!(min_p >= 0.0f && min_p <= 1.0f)) {
+        if (err_reason_out) *err_reason_out = "min_p must be in [0, 1]";
+        return false;
+    }
+    if (!filters_served && temperature > 0.0f && (top_p < 1.0f || (top_k > 0 && top_k < kVocabSize) || min_p > 0.0f)) {
         if (err_reason_out) {
-            *err_reason_out = "top_p < 1.0 and top_k > 0 with temperature > 0.0 are not supported by the TP4 lossless sampler (use temperature=0 or top_p=1.0, top_k=0)";
+            *err_reason_out = "top_p < 1.0, top_k > 0 and min_p > 0 with temperature > 0.0 are not available with this configuration (use temperature=0 or top_p=1.0, top_k=0, min_p=0)";
         }
         return false;
     }
@@ -2857,7 +2864,7 @@ inline bool validate_tp4_sampling_contract(
 }
 
 // ============================================================================
-// Pass 5C Task D: Exact Parked-Slot Prefix Reuse Manager (100% Bit-Exact!)
+// Task D: Exact Parked-Slot Prefix Reuse Manager (100% Bit-Exact!)
 //
 // Tracks finished slots parked in the KV pool alongside their exact token
 // sequences and checkpointed positions (e.g., prompt-end ckpt 0 and finish-end
@@ -3325,7 +3332,7 @@ private:
 };
 
 // ============================================================================
-// Pass 6A: Immediate End-Early Stream Flush & Slot Release (`DS41_END_EARLY=1`)
+// Immediate End-Early Stream Flush & Slot Release (`DS41_END_EARLY=1`)
 //
 // In multi-stream C4/C8/C16 batches, the exact moment any stream hits EOS or
 // `max_tokens`, its final token/DONE notification is prioritized ahead of
@@ -3358,7 +3365,7 @@ inline size_t prioritize_finished_step_tokens(std::vector<StepTokenT>& produced)
 }
 
 // ============================================================================
-// Pass 11D (Pass 10B §6.5):
+// (Pass 10B §6.5):
 //   Point-Mass Stochastic SAM Block-Verify Extension (`StochasticSamExtension`)
 //
 // Exact Sun et al. Block Verification specialization for a deterministic copied
@@ -3506,11 +3513,11 @@ struct StochasticSamExtension {
 };
 
 // ============================================================================
-// Pass 15B / Pass 17H.1:
+// Pass 15B / 
 //   Batch-Size Confidence Threshold Schedule (default uniform `0.10f`, overrideable
 //   via `DS41_CONF_SCHED`, e.g. "conf:0.1/4:0.25/8:0.1").
 //
-// Pass 17H.1 removes the non-monotonic C4 0.25 confidence cliff so C4..C7 use
+// removes the non-monotonic C4 0.25 confidence cliff so C4..C7 use
 // uniform 0.10f across B >= 2 (maximizing C4 verified draft depth inside the
 // certified M <= 64 INT8 boundary while remaining 100% overrideable via env).
 // Zero heap allocations; malformed specs fail-safe to default_schedule().
@@ -3519,7 +3526,7 @@ struct BatchConfidenceSchedule {
     static constexpr int   kMaxBands     = 16;
     static constexpr int   kMaxBatchSize = 256;
     static constexpr float kDefaultLowC  = 0.10f; // C <= 3
-    static constexpr float kDefaultMidC  = 0.10f; // 4 <= C <= 7 (Pass 17H.1: uniform 0.10, cliff removed!)
+    static constexpr float kDefaultMidC  = 0.10f; // 4 <= C <= 7 (uniform 0.10, cliff removed!)
     static constexpr float kDefaultHighC = 0.10f; // C >= 8
 
     struct Band {
@@ -3634,7 +3641,7 @@ inline float batch_confidence_threshold(int active_slots, const char* spec) noex
 }
 
 // ============================================================================
-// Pass 15B Upgrade #1 (kimi-fast v1.8.0 `KIMI_B18_POLICY=3` — proven
+// Upgrade #1 (kimi-fast v1.8.0 `KIMI_B18_POLICY=3` — proven
 //   C4 +7.8-10.4%, C8 +3.6%, C16 +5.1-6.7% 100% lossless!):
 //   Global Scored Prefix Verify Budget (`GlobalScoredPrefixBudget`)
 //
@@ -3716,7 +3723,7 @@ struct GlobalScoredPrefixBudget {
         float tau             = 6.0f;  // DS41_B18_STRAGGLER_TAU, clamped [1.0f, 100.0f]
         float floor           = kDefaultStragglerFloor; // DS41_B18_STRAGGLER_FLOOR, clamped [0.0f, 1.0f]
         int   lead_cutoff     = kDefaultLeadCutoff;     // DS41_B18_LEAD_CUTOFF, >= 0 (0 disables hard lead caps)
-        bool  smooth_lead_cap = true;  // Pass 17H.1: DS41_B18_SMOOTH_LEAD_CAP (default 1 = progressive cap)
+        bool  smooth_lead_cap = true;  // DS41_B18_SMOOTH_LEAD_CAP (default 1 = progressive cap)
     };
 
     static float parse_env_straggler_tau(float default_val = 6.0f,
@@ -3750,7 +3757,7 @@ struct GlobalScoredPrefixBudget {
         return predraft_p27d::StragglerLeadParams::parse_lead_cutoff_str(env_name ? std::getenv(env_name) : nullptr, default_val);
     }
 
-    // Pass 17I / 20C: Canonical CUDA-Graph bucket snapping for multi-user B >= 2 (`DS41_B18_SNAP_CANONICAL_M=1` default).
+    // Canonical CUDA-Graph bucket snapping for multi-user B >= 2 (`DS41_B18_SNAP_CANONICAL_M=1` default).
     // Matches `ds41::runtime::kCanonicalDecodeBuckets` (M <= 192, 11 buckets covering M = 9..64, incl. M=36!).
     static constexpr int kCanonicalSnapMaxM = kVerifyRows;
     static constexpr std::array<int, 24> kCanonicalSnapBuckets = {
@@ -3814,7 +3821,7 @@ struct GlobalScoredPrefixBudget {
         return static_cast<int>(parsed);
     }
 
-    // Pass 17H: Live 4-Spark A/B proved post-DSpark SAM chaining wins strongly on C1/C2
+    // Live 4-Spark A/B proved post-DSpark SAM chaining wins strongly on C1/C2
     // (+18.7 C1_code, +3.3 C1_prose, +7.5 C2) while regressing B >= 3 (C4/C8/C16) via
     // CUDA Graph shape thrashing & B18 budget blowout. Enable ONLY when active_reqs <= max_b!
     static bool should_allow_post_dspark_sam_chain(int active_reqs, int sam_chain_max_b = 2) noexcept {
@@ -3834,7 +3841,7 @@ struct GlobalScoredPrefixBudget {
         return parsed != 0L;
     }
 
-    // Pass 27A (Wave 9A): Pure pre-draft slot eligibility helper for Pass 27D DSpark slot-skip!
+    // (Wave 9A): Pure pre-draft slot eligibility helper for DSpark slot-skip!
     // Identifies StragglerSync `k_lead_cap == 0` and near-finish (`rem <= 1`) slots + pre-draft
     // `K_cap(B)` BEFORE DSpark runs (100% strictly causal / F_0-measurable, TVD=0.0, BINV=1 safe!).
     struct PreDraftSlotEligibility {
@@ -3897,7 +3904,7 @@ struct GlobalScoredPrefixBudget {
         return cfg;
     }
 
-    // Pass 17H.1: Smooth progressive per-slot draft depth cap `k_lead_cap(lead_i)` even under slack budgets.
+    // Smooth progressive per-slot draft depth cap `k_lead_cap(lead_i)` even under slack budgets.
     // Default (`lead_cutoff == 16, smooth == true`):
     //   lead <= 4 -> k_max
     //   5..8      -> min(k_max, 3)
@@ -4009,7 +4016,7 @@ struct GlobalScoredPrefixBudget {
         return static_cast<int>(parsed);
     }
 
-    // Pass 17H.3 Canonical Certified-INT8 PB-B18 verify-row budget (roots + drafts) for concurrency C:
+    // Canonical Certified-INT8 PB-B18 verify-row budget (roots + drafts) for concurrency C:
     //   Exact anchors (strictly inside certified M <= 64 INT8 LM-head & Single-CTA Router boundary!):
     //     C=2 -> 12, C=4 -> 24, C=8 -> 32, C=16 -> 64 (or 28 for tight policy 5)
     //   Optional runtime overrides: DS41_B18_BUDGET_C2, DS41_B18_BUDGET_C4,
@@ -4065,7 +4072,7 @@ struct GlobalScoredPrefixBudget {
         if (active_slots <= 0) return 0;
         if (active_slots <= 16 && policy_mode == kPolicyUniformK2) return 2;
         if (active_slots <= 16 && policy_mode == kPolicyUniformK3) return 3;
-        // Pass 17H.3 + Pass 20E pre-draft budget cap:
+        // pre-draft budget cap:
         // Never draft more tokens per slot than the total remaining B18 draft budget (`row_budget - active_slots`),
         // so setting `DS41_B18_BUDGET_C16=16` skips DSpark drafting completely (0.00 ms instead of 7.6 ms!)
         // and optional DS41_B18_MAX_K_C4/C8/C16 caps trim multi-user DSpark depth before drafting.
@@ -4095,7 +4102,7 @@ struct GlobalScoredPrefixBudget {
         return static_cast<uint32_t>(c * static_cast<float>(kScoreUnit));
     }
 
-    // Strictly-causal Progress-Balanced global scored prefix allocator (PB-B18 + Pass 15R StragglerSync).
+    // Strictly-causal Progress-Balanced global scored prefix allocator (PB-B18 + StragglerSync).
     // `req_survival_probs[b][d]` is the predicted prefix survival probability `p_surv(b, d)`
     // for slot `b` at 0-based draft depth `d` (depending ONLY on committed tokens + drafts 0..d-1).
     // Optional `remaining_tokens[b] = max_tokens_b - generated_b` and `max_tokens_per_slot[b]`
@@ -4125,7 +4132,7 @@ struct GlobalScoredPrefixBudget {
         }
         if (B <= 0) return alloc;
 
-        // Pass 15L: NEVER prune single-stream C1 (`B == 1`) unless `DS41_CONF_GATE_C1=1`!
+        // NEVER prune single-stream C1 (`B == 1`) unless `DS41_CONF_GATE_C1=1`!
         if (B == 1 && !parse_env_conf_gate_c1()) {
             const int sv_len = static_cast<int>(req_survival_probs[0].size());
             int k_full = (max_depth_per_slot > 0) ? std::min(sv_len, max_depth_per_slot) : sv_len;
@@ -4190,7 +4197,7 @@ struct GlobalScoredPrefixBudget {
             curve_ptr = &default_curve;
         }
 
-        // Pass 17H.1: Smooth Progressive Lead-Capped StragglerSync (`KL=0, TVD=0` strictly causal!):
+        // Smooth Progressive Lead-Capped StragglerSync (`KL=0, TVD=0` strictly causal!):
         //   Applies BOTH soft priority weighting `w_b = floor + (1 - floor) * exp(-lead_b / tau)`
         //   AND progressive per-slot hard cap `k_lead_cap(lead_b)` even when budget has slack:
         //     lead <= 4 -> k_max, 5..8 -> min(k_max,3), 9..12 -> min(k_max,2), 13..16 -> 1, >16 -> 0
@@ -4214,7 +4221,7 @@ struct GlobalScoredPrefixBudget {
 
         const int first = static_cast<int>(epoch % static_cast<uint64_t>(admitted_roots));
 
-        // Pass 17I: Strictly-Causal Canonical Bucket Snapping (`KL=0, TVD=0`, 0 lookahead bias!).
+        // Strictly-Causal Canonical Bucket Snapping (`KL=0, TVD=0`, 0 lookahead bias!).
         //   1. Compute F_0-measurable total available row capacity `avail_all` (depends ONLY on
         //      pre-draft `sv[b].size()` and `depth_cap`, NEVER on any draft token or `surv[b][d]`).
         //   2. When `snap_canonical_m && admitted_roots >= 2 && !round_robin && eff_cap <= kCanonicalSnapMaxM`,
@@ -4245,7 +4252,7 @@ struct GlobalScoredPrefixBudget {
             }
         }
 
-        // Pass 27A: `MoE-TETRIS` 384-bit submodular marginal expert-union allocator.
+        // `MoE-TETRIS` 384-bit submodular marginal expert-union allocator.
         // Strictly bypassed (`tetris_ctx == nullptr || !tetris_ctx->enabled || !tetris_ctx->cfg.enabled`)
         // to preserve 100% bit-for-bit legacy PB-B18 identity when `DS41_MOE_TETRIS=0`!
         if (tetris_ctx != nullptr && tetris_ctx->enabled && tetris_ctx->cfg.enabled &&
@@ -4338,7 +4345,7 @@ struct GlobalScoredPrefixBudget {
             ++rows;
         }
 
-        // Phase 2 (Pass 17I): Strictly-causal monotonic top-up to `M_target = ceil_canonical_snap_bucket(rows)`.
+        // Phase 2: Strictly-causal monotonic top-up to `M_target = ceil_canonical_snap_bucket(rows)`.
         if (snap_active && rows > 8 && !is_canonical_snap_bucket(rows)) {
             const int target_rows = ceil_canonical_snap_bucket(rows);
             if (target_rows > rows && target_rows <= budget) {
@@ -4442,7 +4449,7 @@ struct GlobalScoredPrefixBudget {
 };
 
 // ============================================================================
-// Pass 15B Upgrade #3 (kimi-fast v1.6-1.8 `dspark_margin_irls.cpp` + 2-Band
+// Upgrade #3 (kimi-fast v1.6-1.8 `dspark_margin_irls.cpp` + 2-Band
 //   Horizon Cost `< 2K` vs `>= 32K`):
 //   Zero-Alloc Per-Sequence 6-Param Arrowhead Newton-IRLS Acceptance Calibrator
 //
@@ -4781,7 +4788,7 @@ static_assert(std::is_trivially_copyable<DsparkMarginIrls>::value,
               "DsparkMarginIrls must stay zero-alloc trivially copyable");
 
 // ============================================================================
-// Pass 15B Upgrade #3b: 2-Band Context Horizon Cost (`< 2K` vs `>= 32K`)
+// Upgrade #3b: 2-Band Context Horizon Cost (`< 2K` vs `>= 32K`)
 //
 // Models the measured shift in marginal row cost between short-context decode
 // (`ctx < 2048`, MoE-dominated) and long-context decode (`ctx >= 32768`, where
@@ -4912,7 +4919,7 @@ static_assert(std::is_trivially_copyable<TwoBandHorizonCost>::value,
               "TwoBandHorizonCost must stay zero-alloc trivially copyable");
 
 // ============================================================================
-// Pass 15B Upgrade #4 (kimi-fast v1.8.0 `spec_boost_v7/wide_copy_policy.hpp`
+// Upgrade #4 (kimi-fast v1.8.0 `spec_boost_v7/wide_copy_policy.hpp`
 //   — proven +3.3% RealMark / -3.9% wall time, 100% lossless!):
 //   Adaptive Wide-Copy Policy (`AdaptiveWideCopyPolicy`, Kaplan-Meier Survival)
 //

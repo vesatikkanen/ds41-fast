@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_prefill_superbatch.cuh — Pass 15E Lossless 0-ULP Prefill
+// include/ds41_prefill_superbatch.cuh — Lossless 0-ULP Prefill
 //   Superbatch, L2-Resident ROW_SPLIT=4096, cuBLASLt FP32-out & M=8192/16384
 //   Warmup, 16K Layer-Major MoE Superbatch Planner, and CED Cyclic-4 SP
 //   Gather-Free Trim Helpers (Blackwell GB10 sm_121a)

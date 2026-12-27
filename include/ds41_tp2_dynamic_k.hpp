@@ -20,6 +20,7 @@
 //     clocks or rank-local I/O latency!
 // ============================================================================
 
+#include "ds41_config.h"
 #include "ds41_offload_step_price.hpp"
 #include "ds41_tp2_expert_cache.hpp"
 #include "ds41_tp2_knapsack_k.hpp"
@@ -33,6 +34,13 @@
 #include <cstring>
 
 namespace ds41::tp2 {
+
+// When may one sampled request draft deeper than the governor's plan? See lone_request_depth_cap().
+enum class PlannerDepth : uint8_t {
+    Never,
+    Always,
+    AfterFullBlock, // only if the step before had at least a whole block of the drafter right
+};
 
 struct DynamicKConfig {
     uint32_t base_max_k             = 5u;      // Nominal DSpark speculative depth (C=1..2 warm)
@@ -58,7 +66,7 @@ struct DynamicKConfig {
     uint32_t k0_probe_steps         = 16u;     // At K=0, one step in this many drafts K=1 (0 = never)
     offload_price::PlannerPrices prices{};     // Everything of a step but the experts (ds41_offload_step_price.hpp)
     unsigned row_plan               = 0u;      // DS41_OFFLOAD_ROW_PLAN
-    bool     c1_planner_depth       = false;   // DS41_TP2_C1_PLANNER_DEPTH, see lone_request_depth_cap()
+    PlannerDepth c1_planner_depth   = PlannerDepth::Never; // DS41_TP2_C1_PLANNER_DEPTH, see lone_request_depth_cap()
 
     // Full discrete K ladder (highest to lowest) including 4 and 2 for fine Prose control
     static constexpr std::array<uint32_t, 6> kLadder = {5u, 4u, 3u, 2u, 1u, 0u};
@@ -106,11 +114,13 @@ struct DynamicKDecision {
     uint32_t max_reqs_per_pass        = 0u;    // Safe single-pass request cap: min_layer_cap / kTopK
 };
 
-// DS41_TP2_C1_PLANNER_DEPTH: `1` or `0`, for requests with T > 0. Default: on at W=2, where it measured 1 to 9 %
-// faster. Off at W=1, where the extra rows cost as much in NVMe reads as they saved in steps.
-inline bool c1_planner_depth_from_env(int world_size) noexcept {
+// DS41_TP2_C1_PLANNER_DEPTH: `0`, `1` = every step or `2` = after a full block, for requests with T > 0. Default: 1 at W=2,
+// where it measured 1 to 9 % faster. 0 at W=1, where in every step the extra rows cost as much in NVMe reads as they saved.
+inline PlannerDepth c1_planner_depth_from_env(int world_size) noexcept {
     const char* v = std::getenv("DS41_TP2_C1_PLANNER_DEPTH");
-    return (v && v[0] != '\0') ? std::strcmp(v, "1") == 0 : world_size == 2;
+    if (!v || v[0] == '\0') return world_size == 2 ? PlannerDepth::Always : PlannerDepth::Never;
+    if (std::strcmp(v, "1") == 0) return PlannerDepth::Always;
+    return std::strcmp(v, "2") == 0 ? PlannerDepth::AfterFullBlock : PlannerDepth::Never;
 }
 
 // Longest draft of a step with one request. The governor knows only the mean acceptance and never plans more than
@@ -177,7 +187,12 @@ public:
 
     uint32_t min_layer_cap() const noexcept { return cfg_.min_layer_cap; }
     uint32_t split_row_limit() const noexcept { return cfg_.split_row_limit; }
-    bool c1_planner_depth() const noexcept { return cfg_.c1_planner_depth; }
+    PlannerDepth c1_planner_depth() const noexcept { return cfg_.c1_planner_depth; }
+    // `last_hits`: how many drafts of the request's last step were right in a row.
+    bool c1_planner_depth(int last_hits) const noexcept {
+        return cfg_.c1_planner_depth == PlannerDepth::Always ||
+               (cfg_.c1_planner_depth == PlannerDepth::AfterFullBlock && last_hits >= ds41::kDsparkBlockSize);
+    }
     uint32_t avg_resident_cap() const noexcept { return cfg_.avg_resident_cap; }
 
     // Deterministically observe completed step outcomes (identical inputs on both TP=2 ranks!).

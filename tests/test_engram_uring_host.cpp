@@ -967,7 +967,7 @@ void test_engram_coalesce_parity_and_patterns(const std::string& shard_path) {
 }
 
 void test_pass13b_reducescatter_fused_zero_copy() {
-    // Verify Pass 13B Phase 1 + Fused Zero-Copy Phase 2 disjoint-owner BF16 ReduceScatter
+    // Verify Phase 1 + Fused Zero-Copy Phase 2 disjoint-owner BF16 ReduceScatter
     // across 4 ranks, multiple sizes (including non-chunk-multiple tails), and chunk limits.
     const size_t test_sizes[]  = {4u, 100u, 4096u, 12348u, 65536u};
     const size_t test_chunks[] = {1u, 17u, 1024u, 4u * 1024u * 1024u};
@@ -1503,7 +1503,7 @@ void test_pass14b_engram_sparse_a2a_exact() {
         }
         const uint64_t dense_wire_per_rank = 3ULL * static_cast<uint64_t>(q_elems) * sizeof(uint16_t);
 
-        // Pass 14B collective: 3-phase 1-factorization pairwise symmetric chunked 268 B exchange
+        // collective: 3-phase 1-factorization pairwise symmetric chunked 268 B exchange
         std::array<uint64_t, 4> sparse_wire_bytes{{0ULL, 0ULL, 0ULL, 0ULL}};
         std::array<size_t, 4> rx_total_cnt{{0u, 0u, 0u, 0u}};
         const size_t max_chunk_entries = tc.max_chunk_bytes / kSparseA2aEntryBytes;

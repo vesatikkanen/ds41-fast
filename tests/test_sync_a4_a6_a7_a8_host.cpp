@@ -255,11 +255,10 @@ void test_a6_startup_agreement() {
 
 void test_a8_path_choice_and_channel() {
     using namespace ds41::sync_opt;
-    CHECK(!use_batch_prefix_sample(false, 8, false));
-    CHECK(!use_batch_prefix_sample(true, 0, false));
-    CHECK(!use_batch_prefix_sample(true, 1, false)); // one cached prompt: the path without A8
-    CHECK(use_batch_prefix_sample(true, 2, false));
-    CHECK(!use_batch_prefix_sample(true, 2, true));
+    CHECK(!use_batch_prefix_sample(false, 8));
+    CHECK(!use_batch_prefix_sample(true, 0));
+    CHECK(!use_batch_prefix_sample(true, 1)); // one cached prompt: the path without A8
+    CHECK(use_batch_prefix_sample(true, 2));
 
     // The largest command fits a control slot of every RDMA transport (sparknet has the smallest, 4,080 bytes).
     constexpr size_t kHeader = 20u, kSparknetSlot = 4080u;
@@ -270,15 +269,11 @@ void test_a8_path_choice_and_channel() {
     CHECK(!ds41::ctrl::plan_ctrl_send(RdmaCtrlState::ActiveHealthy, largest, 0u, true, kSparknetSlot).use_rdma);
     CHECK(!ds41::ctrl::plan_ctrl_send(RdmaCtrlState::DisabledByConfig, largest, 0u, false, kSparknetSlot).use_rdma);
 
-    // The command goes to TCP only when the caller pinned the next command there, as for one slot.
+    // The command never asks for TCP, as for one slot.
     const std::string mesh = slurp("src/engine/06_cluster_mesh.cuh");
     for (const char* head : {"    bool broadcast_sample_from_hidden(", "    bool broadcast_sample_from_hidden_batch("}) {
         const std::string f = body_of(mesh, head, "\n    }\n\n");
-        const size_t pin = f.find("const bool force_tcp = force_tcp_next_ctrl_;");
-        const size_t cond = f.find("if (force_tcp) {");
-        const size_t tcp = f.find("/*force_tcp=*/true");
-        const size_t rdma = f.find("/*force_tcp=*/false");
-        CHECK(pin < cond && cond < tcp && tcp < rdma && rdma != std::string::npos);
+        CHECK(f.find("/*force_tcp=*/true") == std::string::npos && f.find("/*force_tcp=*/false") != std::string::npos);
     }
 
     // Same frozen settings and the same fault rule as one slot: a fault behind the prompt end (written by a

@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_pb_cert_bv.hpp — Pass 15N `PB-Cert-BV`
+// include/ds41_pb_cert_bv.hpp — `PB-Cert-BV`
 //   Rateless Progressive-Bitplane Exact 0-ULP Certified `BlockVerify` &
 //   Gumbel-Max Target LM Head (`Block-32 INT8 + Outlier-64 BF16`, 8.36 b/w)
 //
@@ -475,11 +475,11 @@ struct DevicePbCertBvResult {
     int32_t uncert_depth      = -1;
     int32_t bonus_only_uncert = 0; // 1 iff tau==K & only row K uncert; 2 iff primary cert & fork hit bonus uncert
     int32_t gumbel_uncert     = 0;
-    int32_t fork_sib_bonus_tok = -1; // Pass 19A: certified fork sibling bonus token (replaces pad0, 32B intact!)
+    int32_t fork_sib_bonus_tok = -1; // certified fork sibling bonus token (replaces pad0, 32B intact!)
 };
 static_assert(sizeof(DevicePbCertBvResult) == 32, "DevicePbCertBvResult must be 32 bytes");
 
-// Pass 19A: Zero-overhead PB-Cert-BV step telemetry reason codes (printed when DS41_PROFILE_STEP=1)
+// Zero-overhead PB-Cert-BV step telemetry reason codes (printed when DS41_PROFILE_STEP=1)
 enum class PbCertSkipReason : uint32_t {
     None            = 0u, // PB-Cert-BV active & certified
     NotReady        = 1u, // PB-Cert-BV head not initialized / OOM floor
@@ -1017,7 +1017,7 @@ inline float host_packed_dot_row(
 }
 
 // Full distributed W-shard `PB-Cert-BV` host verification (with automatic fail-closed fallback!)
-// Pass 19A: Optional `sam_specs` [K] supports PureNeural, Mixture, and PointMass proposals with exact TVD = 0.0!
+// Optional `sam_specs` [K] supports PureNeural, Mixture, and PointMass proposals with exact TVD = 0.0!
 inline HostPbCertDiagnostics run_pb_cert_bv_host(
     bverify::SpecVerifyMode mode,
     const uint16_t* head_bf16_full,         // [V_total, H] exact BF16 weights

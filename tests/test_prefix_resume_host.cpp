@@ -125,7 +125,7 @@ static void test_cone_boundary() {
     REQUIRE(simulate(P - 5081, w, P).exact);
     REQUIRE(!simulate(P - 5080, w, P).exact);
     REQUIRE(!simulate(P - 4950, w, P).exact);  // the IDEAS-PREFILL negative control
-    REQUIRE(!simulate(P - 3072, w, P).exact);  // ds41_swa_cone::min_replay_tokens()
+    REQUIRE(!simulate(P - 3072, w, P).exact);  // covers the encoder cone only
     // Restore floor: w must reach s + 2540 even when the replay is long.
     const int s = 20000;
     REQUIRE(simulate(s, s + 2540, P).exact);

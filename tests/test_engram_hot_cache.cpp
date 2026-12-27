@@ -837,7 +837,7 @@ void test_corrupted_tag_rejection_and_recovery() {
 }
 
 // ============================================================================
-// Test 7: Pass 9D 4 GiB / 8 GiB Capacity Math (64-bit, zero 32-bit overflow)
+// Test 7: 4 GiB / 8 GiB Capacity Math (64-bit, zero 32-bit overflow)
 //         + /proc/meminfo MemAvailable Safety Clamping
 // ============================================================================
 void test_4gib_capacity_math_and_meminfo_clamp() {

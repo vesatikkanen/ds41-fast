@@ -584,9 +584,7 @@ bool Ds41Tp4Runtime::forward_tokens_tp1_layer_major(
     forward_is_prefill_ = true;
     if (engram_.stall_pass) engram_.stall_pass(slot_ids, M, /*prefill=*/true);
     if (!ops.prefetch_engram_series()) ops.prefetch_engram(0, 0); // loads behind layer 0
-    if (tp2_seeds_from(M)) {
-        tp2_prefill_hist_.begin_chunk(slot_ids[0], positions[0], slot_ids[M - 1], positions[M - 1], static_cast<uint64_t>(M));
-    }
+    tp2_begin_seed_chunk(slot_ids, positions, M);
     tp2_pf_end_layer_ = kNumEncoderLayers;
 
     if (!ds41::tp1_lm::run_layer_major(ops, group.count)) return fail();

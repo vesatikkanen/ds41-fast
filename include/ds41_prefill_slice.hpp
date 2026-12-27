@@ -472,11 +472,15 @@ inline constexpr size_t live_bytes_bound_overlap(int rows, int world = kWorldSiz
     // Plus 256-byte alignment slack across all live regions (<= 20 regions; 64*256 is conservative).
     return h4_b + xnorm_b + act_b + act_sc_b + cq_b + full_rows * full_per_row + 64u * 256u;
 }
+// The parking area: the rows of d_h4_b_ behind the first kReservedRows. A buffer with fewer rows has none.
+inline constexpr size_t parking_bytes(int max_rows) noexcept {
+    return max_rows > kReservedRows ? size_t(max_rows - kReservedRows) * kH4RowBytes : 0u;
+}
 inline constexpr bool parking_fits(
     int rows, int max_rows, int world = kWorldSize, bool poison_mode = false
 ) noexcept {
     if (max_rows <= kReservedRows || rows <= 0 || rows > max_rows) return false;
-    const size_t cap = size_t(max_rows - kReservedRows) * kH4RowBytes;
+    const size_t cap = parking_bytes(max_rows);
     // Production non-poison TP=2 parking copies only the <= kForeignRows overlap (`27b_prefill_slice.cuh:444`),
     // unlocking full 16K sliced chunks on TP=2 with >500 MiB slack (poison mode keeps the full bound;
     // TP=3/TP=4 already fit 8K/16K under the conservative full bound).

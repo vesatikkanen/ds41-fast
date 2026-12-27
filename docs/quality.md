@@ -13,14 +13,16 @@ Passing one does not imply the other. A deterministic engine can still be consis
 
 ## 1. Internal Determinism
 
-With `DS41_BATCH_INVARIANT_EXACT=1` (`BINV=1`), a request produces the same bits alone or in a batch. Live check: `8/8` repeats plus `solo == C8`, at `T=0` and `T=1.0` with thinking on.
+With `DS41_BATCH_INVARIANT_EXACT=1` (`BINV=1`), a request produces the same bits alone or in a batch. Live check: eight equal answers of eight at once at `T=0`, and at `T=1.0` with thinking on also the same answer alone.
 
-Prefill uses one kernel class for this. A text chunk of up to 2,048 rows, whether one prompt or a batch of short prompts, runs the prefill kernels at every row count: on every rank below 640 rows (`DS41_SP_MIN_M`, 256 with `DS41_FORCE_PREFILL_FAST=31` or with three nodes), sharded over the ranks from there on. It never enters `cuBLASLt`, which picks its algorithm from the row count (`DS41_PREFILL_CUBLASLT` still applies to larger chunks). `make test-prefill-multislot-binv-gpu` compares prompts of 1 to 512 tokens alone and in batches of up to 2,048 rows, and single prompts of 639 to 1,024 tokens sharded, unsharded and in a batch, byte for byte: KV rings of all 40 layers, compressed KV and logits (on v0.15.0, the synthetic unsharded comparison at 1,025 tokens diverges from layer 21; production TP=4 always shards above 640 rows).
+Prefill uses one kernel class for this. A text chunk of up to 2,048 rows, whether one prompt or a batch of short prompts, runs the prefill kernels at every row count: on every rank below 640 rows (`DS41_SP_MIN_M`, 256 with `DS41_FORCE_PREFILL_FAST=31` or with three nodes), sharded over the ranks from there on (two and more Sparks). It never enters `cuBLASLt`, which picks its algorithm from the row count (`DS41_PREFILL_CUBLASLT` still applies to larger chunks).
+
+`make test-prefill-multislot-binv-gpu` compares prompts of 1 to 512 tokens alone and in batches of up to 2,048 rows, and single prompts of 639 to 1,024 tokens sharded, unsharded and in a batch, byte for byte: KV rings of all 40 layers, compressed KV and logits (on v0.15.0, the synthetic unsharded comparison at 1,025 tokens diverges from layer 21; production TP=4 always shards above 640 rows).
 
 1. **Canonical Top-K ordering.** The `sqrt(softplus)` MoE router (384 experts, top-6, `routed_scaling_factor = 1.5`) and the CSA2 sparse indexer (top-512) break ties by **ascending index**.
 2. **Batch- and rank-independent reductions.**
    - Routed experts are combined in **ascending expert ID order** with explicit IEEE `__fmul_rn` / `__fadd_rn`. There are no atomic accumulation races and no `__expf` approximations.
-   - TP4 collectives sum rank partials in fixed **`0 → 1 → 2 → 3`** FP32 order through a CUDA-graph-safe two-kernel sequence (`publish_and_wait<<<1,1>>>` + `reduce_fp32`).
+   - TP4 collectives sum rank partials in the fixed FP32 order **`(r0 + r1) + (r2 + r3)`** through a CUDA-graph-safe two-kernel sequence (`publish_and_wait<<<1,1>>>` + `reduce_fp32`).
    - On live GB10 (`spark-01`), `Wide (M=6)` and `Narrow (M=1)` differ in `0` bits across all active experts.
 3. **Exact hybrid UE8M0 scale coding.**
    - Each row of `H/32 = 160` block scales is stored in mode `1` (`span ≤ 1`, 22 B), mode `2` (`span ≤ 3`, 42 B) or mode `0` (raw fallback, 161 B).
@@ -68,13 +70,13 @@ The operator results are small floating-point errors, not a `0-ULP` claim agains
 
 ## Release Qualification
 
-The [changelog](../CHANGELOG.md#documentation) lists the build behind these results.
+These checks ran on four Sparks: RealMark with v0.11.0, `qeval` with v0.8.0, the others with these or earlier versions ([changelog](../CHANGELOG.md)).
 
 | Check | Result | Scope |
 | :--- | :--- | :--- |
 | RealMark (quick) | **1,806.3&nbsp;·&nbsp;98.5%&nbsp;(A)** | 1 lane, 3 tool-calling tasks, 21K ctx, thinking off, 36.29&nbsp;s, 96.2&nbsp;tok/s, 0% leak |
 | qeval (75 tasks) | **72/75&nbsp;(96.0%)** | code&nbsp;24/25 · format&nbsp;7/7 · json&nbsp;6/8 · math&nbsp;14/14 · prose&nbsp;5/5 · reason&nbsp;16/16 |
-| Determinism | **PASS&nbsp;(8/8&nbsp;+&nbsp;solo=C8)** | T=0 and T=1.0 thinking on, BINV=1, byte-identical |
+| Determinism | **PASS&nbsp;(8/8&nbsp;+&nbsp;solo=C8)** | 8 at once: T=0 and T=1.0; alone against 8: T=1.0. Thinking on, BINV=1, byte-identical |
 | RDMA counters | **PASS&nbsp;(delta=0)** | 16/16 ConnectX-7 `packet_seq_err` counters across 4 nodes |
 | Needle retrieval | **PASS&nbsp;(2/2)** | 118,752&nbsp;tokens (14.7K&nbsp;tok/s) and 459,951&nbsp;tokens (14.4K&nbsp;tok/s) |
 | C64 isolation | **PASS&nbsp;(0&nbsp;leaks)** | 64 concurrent slots, 4.81–5.78&nbsp;GiB free RAM post-peak |

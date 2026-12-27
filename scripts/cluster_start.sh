@@ -4,7 +4,7 @@
 # Usage:
 #   scripts/cluster_start.sh [options]
 #
-# The number of DS41_HOSTS selects the mode: 4 hosts = TP=4, 3 hosts = TP=3 (experimental), 2 hosts = TP=2, 1 host = TP=1.
+# The number of DS41_HOSTS selects the mode: 4 hosts = TP=4, 3 hosts = TP=3, 2 hosts = TP=2, 1 host = TP=1.
 # A single host that is this machine (localhost, 127.0.0.1 or its `hostname -s`) runs without SSH.
 #
 # Options:
@@ -15,18 +15,19 @@
 #   --glp-alpha FLOAT     Optional GLP alpha override in [0.0, 8.0] (requires --glp; 0.0 is 0-ULP no-op).
 #   --glp-dual-model      Serve both stock (deepseek-v4.1-flash-1214) and Weightless GLP models at once (requires --glp).
 #   --glp-model-name NAME Model ID for the Weightless GLP model (implies --glp-dual-model, requires --glp; default: deepseek-v4.1-flash-1214-weightless).
-#   --max-slots N         Maximum concurrent request slots 1..64 (default: 64).
+#   --max-slots N         Maximum concurrent request slots 1..64 (default: 64, TP=1 and 2: 16).
 #   --port PORT           Rank-0 loopback HTTP port strictly bound to 127.0.0.1 (default: 8199).
 #   --vision              Enable native 1214 Vision on all ranks (zero-copy from rank0.ds41; default ON).
-#   --no-vision           Disable native 1214 Vision on all ranks (text-only; saves 211.3 MiB workspace).
+#   --no-vision           Disable native 1214 Vision on all ranks (text-only; saves 211.3 MiB with 3 and 4 nodes).
 #   --vision-pack FILE    Optional external vision_1214.ds41 override on rank 0 (requires vision enabled).
 #   --dry-run             Validate settings and print the exact remote commands without running SSH.
 #   -h, --help            Show this help text.
 #
 # Environment / --config variables (defaults are RFC 5737 documentation placeholders — override them):
 #   DS41_HOSTS            1 to 4 distinct SSH targets in rank order (default: "spark-01 spark-02 spark-03 spark-04")
-#   DS41_PEERS            One IPv4:port per rank, in the same order. RoCE addresses behind a switch,
-#                         management-LAN addresses on direct cables (docs/tp4.md, docs/tp3.md, docs/switchless-ring.md)
+#   DS41_PEERS            One IPv4:port per rank, in the same order. RoCE addresses with two nodes or
+#                         behind a switch, Tailscale or management-LAN addresses on the direct cables of three or
+#                         four nodes (docs/tp2.md, docs/tp4.md, docs/tp3.md, docs/switchless-ring.md)
 #                         (default: "198.51.100.11:29610,198.51.100.12:29610,198.51.100.13:29610,198.51.100.14:29610")
 #   DS41_PEERS_RAIL1      Legacy secondary list (unused by the engine)
 #                         (default: "192.0.2.1:29611,192.0.2.2:29611,192.0.2.3:29611,192.0.2.4:29611")
@@ -35,20 +36,21 @@
 #   DS41_TP3_SWITCHED     TP=3 behind a RoCE switch, one port per node (0|1; default: 0)
 #   DS41_SERVE_BIN        Path to ds41-serve on each node       (default: ~/ds41-run/ds41-serve)
 #   DS41_LIB              Path to libds41_fast.so on each node  (default: ~/ds41-run/libds41_fast.so)
-#   DS41_PACK_DIR         Directory holding rank<r>.ds41        (default: ~/models/ds41-pack-tp4, TP=3: ds41-pack-tp3, TP=2: ds41-pack-tp2)
+#   DS41_PACK_DIR         Directory holding rank<r>.ds41        (default: ~/models/ds41-pack-tp4, TP=3: ds41-pack-tp3, TP=2: ds41-pack-tp2,
+#                         TP=1: ds41-pack-tp1)
 #   DS41_PACK_MANIFEST    Pack manifest, same on all ranks      (default: <DS41_PACK_DIR>/pack_manifest.json)
 #   DS41_TOKENIZER        Tokenizer JSON, same on all ranks     (default: <DS41_PACK_DIR>/tokenizer.json)
 #   DS41_GLP_FILE         Opt-in Weightless GLP GGUF v3 path on each node (default: unset / off)
 #   DS41_GLP_ALPHA        Optional GLP alpha override in [0.0, 8.0] (requires DS41_GLP_FILE)
 #   DS41_GLP_DUAL_MODEL   Serve both stock and Weightless GLP models simultaneously (0|1; default: 0, requires DS41_GLP_FILE)
 #   DS41_GLP_MODEL_NAME   Model ID for the GLP-steered model (implies DS41_GLP_DUAL_MODEL=1, requires DS41_GLP_FILE)
-#   DS41_MAX_SLOTS        Concurrent request slots 1..64        (default: 64)
+#   DS41_MAX_SLOTS        Concurrent request slots 1..64        (default: 64, TP=1 and 2: 16)
 #   DS41_KV_TOKENS        Aggregate KV tokens per rank, 1024..33554432 (default: 20971520, TP=3: 8388608, TP=1 and 2: 4194304)
 #   DS41_MAX_MODEL_LEN    Per-request context, 1024..1048576 and <= KV tokens (default: 1048576)
 #   DS41_PORT             Rank-0 loopback HTTP port on 127.0.0.1 (default: 8199)
 #   DS41_MIN_FREE_MIB     MemAvailable floor in MiB (>= 3072, default 3072): preflight refuses to start below it and the
-#                         watchdog stops a server that stays below it. With 1 or 2 nodes the engine keeps 512 MiB more.
-#   DS41_ENGRAM_SAFETY_FLOOR_MIB  Post-runtime Engram reserve (>= 3072, default 4096)
+#                         watchdog stops a server that stays below it. With 1 to 3 nodes the engine keeps 512 MiB more.
+#   DS41_ENGRAM_SAFETY_FLOOR_MIB  Post-runtime Engram reserve (>= 3072, default 4096, TP=1 and 2: 3072)
 #   DS41_VISION           Enable native 1214 Vision on all ranks (0|1; default: 1)
 #   DS41_VISION_PACK      Optional external vision_1214.ds41 override on rank 0 (requires DS41_VISION=1)
 #   DS41_KV_PACKED_ONLY   Packed KV (default 1). Set 0 to allocate BF16 shadows too.
@@ -63,17 +65,19 @@
 #   DS41_SSH              SSH command (default: "ssh -o BatchMode=yes -o ConnectTimeout=10")
 #   DS41_EXTRA_ARGS       Bash array (--config only) of extra ds41-serve flags for all ranks
 #   DS41_ENV              One-line array of VAR=value overrides for all ranks (config only)
-#                         Defaults: exact batch invariance, packed KV, 8192 MiB Engram cache (TP=3: 2048),
+#                         Defaults: exact batch invariance, packed KV, 8192 MiB Engram cache (TP=3: 2048,
+#                         TP=1 and 2: 384),
 #                         elastic VMM KV, unified concurrent decode, adaptive prefill slicing,
 #                         C1 fast decode profile, both CDFP16 paths off, persistent spec mem off.
-#                         TP=3 adds DS41_ENABLE_TP3=1, which the engine requires.
+#                         TP=3 adds DS41_ENABLE_TP3=1, which the engine requires. TP=1 and 2 add
+#                         DS41_TP2_AVG_CAP=auto and DS41_TP2_CUDA_GRAPH=1 (docs/tuning.md).
 #
 # Security: rank 0 strictly binds its HTTP listener to 127.0.0.1:<DS41_PORT> (never 0.0.0.0);
 # all other ranks bind no HTTP port. Never hardcode real hostnames, SSH keys, tokens, or secrets here.
 
 set -euo pipefail
 
-VERSION="v0.19.0"
+VERSION="v0.20.2"
 SCRIPT_NAME="$(basename "$0")"
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd -P)"
 HTTP_BIND_HOST="127.0.0.1"
@@ -265,9 +269,9 @@ if [[ "$DS41_VISION" == 0 && -n "$DS41_VISION_PACK" ]]; then
 fi
 
 DS41_MIN_FREE_MIB="${DS41_MIN_FREE_MIB:-3072}"
-# One and two nodes run close to the floor. There the engine stops growing KV before the watchdog has to act.
+# One to three nodes run close to the floor. There the engine stops growing KV before the watchdog has to act.
 ENGINE_FLOOR_MARGIN_MIB=0
-if nvme_offload_world; then ENGINE_FLOOR_MARGIN_MIB=512; fi
+if (( WORLD_SIZE < 4 )); then ENGINE_FLOOR_MARGIN_MIB=512; fi
 DS41_PREBOOT_COMPACT="${DS41_PREBOOT_COMPACT:-1}"
 DS41_VERIFY_ENGRAM="${DS41_VERIFY_ENGRAM:-1}"
 DS41_CUDA_LIB_DIR_EXPLICIT=0
@@ -412,6 +416,7 @@ validate_config() {
   fi
   (( DS41_HEALTH_TIMEOUT >= 1 && DS41_STOP_TIMEOUT >= 1 )) \
     || die "DS41_HEALTH_TIMEOUT and DS41_STOP_TIMEOUT must be >= 1"
+  (( DS41_STOP_TIMEOUT <= 999999 )) || die "DS41_STOP_TIMEOUT must be at most 999999" # as in cluster_stop.sh, which a failed start calls
   for n in DS41_SERVE_BIN DS41_LIB DS41_PACK_DIR DS41_PACK_MANIFEST DS41_TOKENIZER DS41_CUDA_LIB_DIR DS41_RUN_DIR; do
     [[ -n "${!n}" && "${!n}" != *"$nl"* ]] || die "$n must be non-empty and single-line"
   done
@@ -577,9 +582,9 @@ warn_legacy_config() {
   local old_bins=() p base check_base
   for p in "$DS41_LIB" "$DS41_SERVE_BIN"; do
     base="$(basename "$p")"
-    # Strip transport tags like -sparknet-v080 so they do not trip the ds41-fast v0.6..v0.18 check.
+    # Strip transport tags like -sparknet-v080 so they do not trip the ds41-fast v0.6..v0.20.1 check.
     check_base="$(printf '%s' "$base" | sed -E 's/sparknet[-_]v[0-9]+(\.[0-9]+)*//g')"
-    if [[ "$check_base" =~ (v0\.[6-9]|v0\.1[0-8]|v0[6-9]0|v01[0-8]) ]]; then
+    if [[ "$check_base" =~ (v0\.[6-9]|v0\.1[0-9]|v0\.20\.[01]|v0[6-9]0|v01[0-9]|v020[01]) ]]; then
       old_bins+=("$base")
     fi
   done
@@ -599,6 +604,9 @@ warn_legacy_config() {
       DS41_L2PF_W1_WQB_TAIL=0|DS41_PREFILL_W1W3_PIPE=0|DS41_LMHEAD_G16_MAX_M=0|DS41_LMHEAD_G16_MAX_M=16|DS41_DECODE_M64_FAST=0|\
       DS41_FORCE_PREFILL_FAST=0|DS41_DSPARK_PREP_FAST=0|DS41_PREFILL_W1W3_PIPE_SINGLE=0|DS41_DECODE_M192_FAST=0)
         disabled+=("$entry")
+        ;;
+      DS41_ROCE_QP_TIMEOUT=10|SPARKNET_ROCE_QP_TIMEOUT=10)
+        echo "WARNING: DS41_ENV sets ${entry}, which older guides recommended. A short pause of the network between the nodes can then stop the engine; remove it (default 14)." >&2
         ;;
     esac
   done
@@ -681,6 +689,20 @@ fail() { echo "FAIL $HOST_S: $*"; exit 1; }
 '"$REMOTE_LIB"'
 LOG="$RUN_DIR/rank$RANK.log"
 WD_TAG="ds41-fast-watchdog-rank$RANK"
+log_end() {
+  [ -f "$LOG" ] && [ ! -L "$LOG" ] || return 0
+  tail -c 2048 <"$LOG" | tail -n 5 | LC_ALL=C tr -cd "\11\12\40-\176" | tr "\n" "|"
+}
+exit_note() {
+  local lines
+  if [ "$PSTATE" = stale ] && [ "$PF_GEN" = "$GEN_ID" ]; then
+    lines="$(log_end)"
+    # Another launch rotates the log under the same name.
+    if [ -n "$lines" ] && read_pidfile "$PID_FILE" && [ "$PF_GEN" = "$GEN_ID" ]; then
+      printf " (%s)" "$lines"
+    fi
+  fi
+}
 avail_mib() { awk "/^MemAvailable:/{print int(\$2/1024)}" /proc/meminfo; }
 acquire_rank_lock() {
   command -v flock >/dev/null || fail "flock (util-linux) not installed"
@@ -760,19 +782,27 @@ for layer in 1 14; do
 done
 [ -f "$MANIFEST" ] && [ -r "$MANIFEST" ] || fail "missing pack manifest $MANIFEST"
 [ -f "$TOKENIZER" ] && [ -r "$TOKENIZER" ] || fail "missing tokenizer $TOKENIZER"
+# The SSD or network registers buffers. A low limit may prevent this, depending on the driver and privileges.
+LOCKED_KIB="$(ulimit -l 2>/dev/null)"
+if [[ "$LOCKED_KIB" =~ ^[0-9]+$ ]] && [ "$LOCKED_KIB" -le 2097152 ]; then
+  echo "WARN ulimit -l is $LOCKED_KIB KiB. Buffer registration may fail. Allow unlimited locked memory where the server starts (Docker --ulimit memlock=-1, systemd LimitMEMLOCK=infinity)."
+fi
 command -v sha256sum >/dev/null || fail "sha256sum not installed"
 command -v curl >/dev/null || fail "curl not installed"
 command -v setsid >/dev/null || fail "setsid (util-linux) not installed"
 command -v flock >/dev/null || fail "flock (util-linux) not installed"
+lock_idle_rank() {
+  acquire_rank_lock
+  for f in "$PID_FILE" "$WD_FILE"; do
+    pid_state "$f"
+    case "$PSTATE" in
+      running) fail "rank $RANK already running (pid $PF_PID gen=${PF_GEN:-legacy}); run cluster_stop.sh first" ;;
+      invalid) fail "malformed pid file $f; inspect and remove it first" ;;
+    esac
+  done
+}
 make_run_dir
-acquire_rank_lock
-for f in "$PID_FILE" "$WD_FILE"; do
-  pid_state "$f"
-  case "$PSTATE" in
-    running) fail "rank $RANK already running (pid $PF_PID gen=${PF_GEN:-legacy}); run cluster_stop.sh first" ;;
-    invalid) fail "malformed pid file $f; inspect and remove it first" ;;
-  esac
-done
+lock_idle_rank
 # Two swapped Engram tables have the same size, and headerless ones do not say which rank they belong to: the
 # engine would load them and compute wrong logits. The manifest of the export has their SHA-256.
 json_value() { printf "%s\n" "$1" | sed -n "s/.*\"$2\":\"\{0,1\}\([^,\"]*\).*/\1/p" | head -n 1; }
@@ -822,7 +852,10 @@ check_engram() {
   ENGRAM_DIGEST="$(json_value "$ENGRAM_OBJECTS" engram_digest_u64)"
   ENGRAM_DIGEST="${ENGRAM_DIGEST:--}"
 }
+# Reading new Engram files takes minutes. An interrupted start would block every start and stop on this node for so long.
+exec 9>&-
 check_engram
+lock_idle_rank
 COMPACT_STATUS="disabled"
 if [ "$PREBOOT_COMPACT" = "1" ]; then
   if [ -w /proc/sys/vm/compact_memory ]; then
@@ -867,6 +900,14 @@ elif [ "$BOOST_FACTOR" -gt 0 ]; then
 fi
 A="$(avail_mib)"
 [ -n "$A" ] && [ "$A" -ge "$MIN_FREE_MIB" ] || fail "MemAvailable ${A:-0} MiB < hard floor ${MIN_FREE_MIB} MiB"
+if [ "$WORLD_SIZE" -ge 3 ]; then # the whole pack goes into memory. Too little would only show when the watchdog ends the server while it loads.
+  PACK_BYTES="$(stat -L -c %s "$PACK_DIR/rank$RANK.ds41")" || fail "cannot stat $PACK_DIR/rank$RANK.ds41"
+  PACK_MIB=$((PACK_BYTES / 1048576))
+  # REST_MIB is a careful minimum for the rest of the start (default settings take 10.5 and 6.3 GiB). On three nodes the engine keeps 512 MiB more free than the watchdog.
+  if [ "$WORLD_SIZE" = 3 ]; then REST_MIB=6000; KEEP_MIB=$((MIN_FREE_MIB + 512)); else REST_MIB=3000; KEEP_MIB=$MIN_FREE_MIB; fi
+  [ "$A" -ge $((PACK_MIB + REST_MIB + KEEP_MIB)) ] \
+    || fail "MemAvailable $A MiB is too little: the pack takes $PACK_MIB MiB, the rest of the start $REST_MIB MiB, and $KEEP_MIB MiB stay free (DS41_MIN_FREE_MIB=$MIN_FREE_MIB)"
+fi
 SHA_BIN="$(sha256sum "$BIN" | awk "{print \$1}")" || fail "sha256sum failed on $BIN"
 SHA_LIB="$(sha256sum "$LIB" | awk "{print \$1}")" || fail "sha256sum failed on $LIB"
 SHA_MAN="$(sha256sum "$MANIFEST" | awk "{print \$1}")" || fail "sha256sum failed on $MANIFEST"
@@ -982,7 +1023,9 @@ RUN_ENV+=(${ENV_WORDS[@]+"${ENV_WORDS[@]}"})
 : >"$LOG" # the server appends like the watchdog does, or it would write over the WATCHDOG_KILL line
 setsid env -u DS41_CUDA_LIB_DIR -u DS41_VISION_PACK "${RUN_ENV[@]}" "$BIN" --lib "$LIB" --rank "$RANK" --world-size "$WORLD_SIZE" --pack "$PACK_DIR/rank$RANK.ds41" --max-slots "$MAX_SLOTS" ${NET_ARGS[@]+"${NET_ARGS[@]}"} ${EXTRA_TOK[@]+"${EXTRA_TOK[@]}"} ${EXTRA_VIS[@]+"${EXTRA_VIS[@]}"} ${EXTRA_GLP[@]+"${EXTRA_GLP[@]}"} "$@" >>"$LOG" 2>&1 </dev/null 9>&- &
 PID=$!
-START="$(proc_start "$PID")" || fail "rank $RANK exited immediately: $(tail -n 5 "$LOG" | tr "\n" "|")"
+START="$(proc_start "$PID")" || fail "rank $RANK exited immediately: $(log_end)"
+# Before anything can wait or fail: without this file the stop script would not find the server.
+write_pidfile "$PID_FILE" "$PID" "$START" "$GEN_ID" "$BIN" || { [ "$(proc_start "$PID" || true)" = "$START" ] && kill -KILL "$PID" 2>/dev/null; fail "cannot write $PID_FILE"; }
 end=$((SECONDS + 10)); ok=0
 while [ "$(proc_start "$PID" || true)" = "$START" ]; do
   if [ "$(proc_arg0 "$PID")" = "$BIN" ]; then ok=1; break; fi
@@ -991,9 +1034,9 @@ while [ "$(proc_start "$PID" || true)" = "$START" ]; do
 done
 if [ "$ok" != 1 ]; then
   [ "$(proc_start "$PID" || true)" = "$START" ] && kill -KILL "$PID" 2>/dev/null
-  fail "rank $RANK did not start (pid $PID): $(tail -n 5 "$LOG" | tr "\n" "|")"
+  unlink_owned_pidfile "$PID_FILE" "$PID" "$START" "$GEN_ID" "$BIN"
+  fail "rank $RANK did not start (pid $PID): $(log_end)"
 fi
-write_pidfile "$PID_FILE" "$PID" "$START" "$GEN_ID" "$BIN" || { same_proc "$PID" "$START" "$BIN" && kill -KILL "$PID" 2>/dev/null; fail "cannot write $PID_FILE"; }
 setsid bash -c "$WD_BODY" "$WD_TAG" "$PID" "$START" "$FLOOR_MIB" "$LOG" >/dev/null 2>&1 </dev/null 9>&- &
 WPID=$!
 WSTART="$(proc_start "$WPID" || true)"
@@ -1005,9 +1048,9 @@ while [ -n "$WSTART" ]; do
 done
 if [ "$ok" != 1 ] || ! write_pidfile "$WD_FILE" "$WPID" "$WSTART" "$GEN_ID" "$WD_TAG"; then
   [ "$ok" = 1 ] && same_proc "$WPID" "$WSTART" "$WD_TAG" && kill -KILL "$WPID" 2>/dev/null
+  # The pid file stays: with it the rollback waits until the server has ended, and removes it then.
   same_proc "$PID" "$START" "$BIN" && kill -TERM "$PID" 2>/dev/null || true
-  unlink_owned_pidfile "$PID_FILE" "$PID" "$START" "$GEN_ID" "$BIN"
-  fail "rank $RANK watchdog failed to start; ds41-serve stopped"
+  fail "rank $RANK watchdog failed to start; ds41-serve is being stopped"
 fi
 echo "LAUNCHED rank=$RANK gen=$GEN_ID pid=$PID watchdog=$WPID log=$LOG"
 '
@@ -1015,7 +1058,7 @@ echo "LAUNCHED rank=$RANK gen=$GEN_ID pid=$PID watchdog=$WPID log=$LOG"
 READY_SCRIPT='RUN_DIR_IN="$1"; RANK=0; GEN_ID="$2"; HTTP_HOST="$3"; PORT="$4"; MAXT="$5"
 '"$PRELUDE"'
 run_dir_ok || { echo DEAD; exit 0; }
-pid_state "$PID_FILE"; [ "$PSTATE" = running ] && [ "$PF_GEN" = "$GEN_ID" ] || { echo DEAD; exit 0; }
+pid_state "$PID_FILE"; [ "$PSTATE" = running ] && [ "$PF_GEN" = "$GEN_ID" ] || { echo "DEAD$(exit_note)"; exit 0; }
 curl -s -o /dev/null -w "%{http_code}\n" --max-time "$MAXT" "http://$HTTP_HOST:$PORT/health_generate" || echo 000
 '
 
@@ -1023,7 +1066,7 @@ ALIVE_SCRIPT='RUN_DIR_IN="$1"; RANK="$2"; GEN_ID="$3"
 '"$PRELUDE"'
 run_dir_ok || { echo "missing $RUN_DIR"; exit 1; }
 pid_state "$PID_FILE"
-if [ "$PSTATE" != running ]; then echo "ds41-serve exited; see $LOG"; exit 1; fi
+if [ "$PSTATE" != running ]; then echo "ds41-serve exited$(exit_note); see $LOG"; exit 1; fi
 if [ "$PF_GEN" != "$GEN_ID" ]; then echo "rank $RANK replaced by generation ${PF_GEN:-legacy} (expected $GEN_ID)"; exit 1; fi
 echo "OK MemAvailable=$(avail_mib) MiB"
 '
@@ -1159,7 +1202,10 @@ while :; do
   maxt=$(( left < 15 ? left : 15 ))
   code="$(remote "${HOSTS[0]}" "$READY_SCRIPT" "$DS41_RUN_DIR" "$LAUNCH_GEN_ID" "$HTTP_BIND_HOST" "$DS41_PORT" "$maxt" 2>/dev/null | tail -n 1)" || code="ssh-failed"
   [[ "$code" == 200 ]] && break
-  if [[ "$code" == DEAD ]]; then echo "$(rank_label 0): ds41-serve exited" >&2; rc=1; break; fi
+  if [[ "$code" == DEAD || "$code" == "DEAD "* ]]; then
+    echo "$(rank_label 0): ds41-serve exited${code#DEAD}" >&2
+    code=DEAD; rc=1; break
+  fi
   sleep 2
 done
 

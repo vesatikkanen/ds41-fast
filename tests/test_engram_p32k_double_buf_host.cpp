@@ -102,11 +102,37 @@ void test_startup_buffers() {
     const auto spare_mib = [](int world, const char* ahead) {
         return static_cast<int>(2u * startup_spare_bytes(store_input(world, ahead, true)) >> 20);
     };
+    CHECK(2u * startup_spare_bytes(store_input(2, nullptr, true, 18432)) >> 20 == 334u, "two nodes, longest pass");
     // One node has a second set only when the GPU decodes the rows of a chunk.
     CHECK(spare_mib(1, nullptr) == 0 && spare_mib(1, "0") == 0, "one node, default: %d", spare_mib(1, "0"));
     CHECK(spare_mib(1, "1") == 396 && spare_mib(1, "2") == 396, "one node, read ahead: %d", spare_mib(1, "2"));
     CHECK(spare_mib(2, nullptr) == 297 && spare_mib(2, "2") == 297, "two nodes: %d", spare_mib(2, nullptr));
     CHECK(spare_mib(3, nullptr) == 0 && spare_mib(4, nullptr) == 0, "nothing is spare without offload");
+    // What a start takes for all of it, exactly: both layers, the fixed rows and the GPU stage. One node fills the stage with its
+    // 1,024 compact rows, or with 2,304 rows when it reads ahead, two nodes with the rows of a rank.
+    const auto taken = [&](int world, const char* ahead, bool fit, int chunk = 16384) {
+        const auto   x     = store_input(world, ahead, fit, chunk);
+        const size_t stage = (world == 2 ? static_cast<size_t>(chunk) / 2u : x.own_rows ? 2304u : 1024u) * 24u * 264u;
+        return 2u * startup_bytes(x) + kFixed + stage;
+    };
+    CHECK(taken(1, nullptr, true) == 654258176u && taken(1, "0", false) == 654258176u, "one node: %zu", taken(1, nullptr, true)); // 623.95 MiB
+    CHECK(taken(2, nullptr, true) == 227426304u, "two nodes: %zu", taken(2, nullptr, true));                                     // 216.89 MiB
+    CHECK(taken(2, nullptr, true, 18432) == 255148032u, "two nodes, longest pass: %zu", taken(2, nullptr, true, 18432));          // DS41_PREFILL_LONG_ROWS
+    CHECK(taken(1, "1", true) == 249752576u && taken(1, "2", true) == 249752576u, "one node, read ahead: %zu", taken(1, "2", true));
+    CHECK(taken(1, "2", false) == 687155200u && taken(2, "2", true) == 227426304u, "switches: %zu", taken(1, "2", false));
+    CHECK(taken(2, nullptr, false) == 605331456u, "two nodes without DS41_SCRATCH_FIT: %zu", taken(2, nullptr, false));
+    for (int world = 1; world <= 4; ++world) {
+        for (const char* ahead : {"0", "2"}) {
+            for (const bool fit : {false, true}) {
+                const auto   x = store_input(world, ahead, fit);
+                const auto   n = startup_rows(x.max_prefill_chunk, world);
+                const size_t w = static_cast<size_t>(world);
+                CHECK(n.all == 393216u && n.own == n.all / w + 256u && n.share == n.own / w + 128u, "rows of %d nodes", world);
+                CHECK(startup_bytes(x) > startup_bufs(x).total() && startup_bytes(x) - startup_bufs(x).total() < size_t{70} << 20, "vectors of %d nodes", world);
+            }
+        }
+    }
+    CHECK(startup_bytes(store_input(1, nullptr, true, 0)) == 0u, "no chunk, no buffers");
     // A second set that is switched off is not spare a second time.
     auto in = store_input(2, nullptr, true);
     in.double_buf = false;

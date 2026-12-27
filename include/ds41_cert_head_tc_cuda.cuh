@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-// include/ds41_cert_head_tc_cuda.cuh — Pass 17C Certified LM Head GPU Kernels
+// include/ds41_cert_head_tc_cuda.cuh — Certified LM Head GPU Kernels
 //
 // 100% 0-ULP Bit-Exact (`BINV=1`, CUDA-Graph safe, 0 B extra RAM):
 //   - Stage 17C-1 (TC-INT8 + Exact Integer-Philox Gumbel Upper-Bound Screen):
@@ -325,7 +325,7 @@ void p17c_cert_int8_m16_fused_pass1_kernel(
                 sm_seed[r], sm_pos[r], static_cast<uint32_t>(vocab_offset + c));
             gumbel_bounds_from_bits52(b52, glb, gub);
         }
-        float lb_f = -3.4e38f, ub_f = CUDART_INF_F, mid_f = -3.4e38f;
+        float lb_f = kNoLowerBound, ub_f = CUDART_INF_F, mid_f = kNoLowerBound;
         certified_score_bounds_f32(
             yf, bd, sm_xn[r], gr, sm_inv_t_rd[r], sm_inv_t_ru[r], glb, gub, lb_f, ub_f, mid_f);
         coarse_ub_f32[static_cast<size_t>(r) * V_local + c] = ub_f;
@@ -338,7 +338,7 @@ void p17c_cert_int8_m16_fused_pass1_kernel(
         }
     };
 
-    float lb_r0 = -3.4e38f, lb_r1 = -3.4e38f;
+    float lb_r0 = kNoLowerBound, lb_r1 = kNoLowerBound;
     unsigned long long sv_r0 = 0ULL, sv_r1 = 0ULL;
     eval_entry(g,     c0, d0, sc0, bd0, lb_r0, sv_r0);
     eval_entry(g,     c1, d1, sc1, bd1, lb_r0, sv_r0);
@@ -385,7 +385,7 @@ void p17c_cert_int8_m16_fused_pass1_kernel(
 }
 
 // ============================================================================
-// Pass 25A Stage 17C-1 Wide-Fused (`M in (16, 32]`):
+// Stage 17C-1 Wide-Fused (`M in (16, 32]`):
 //   Fused Blackwell TC-INT8 (`m16n8k16`, M_TILE=32, N_TILE=64, 2x4 warps) +
 //   Integer-Philox LUT Pass 1 for C8 (`M=20`) & C16 (`M=32`)!
 //   - Eliminates the 8.2 MB `yhat_f32` DRAM round-trip + second kernel launch
@@ -577,7 +577,7 @@ void p17c_cert_int8_m32_fused_pass1_kernel(
                 sm_seed[r], sm_pos[r], static_cast<uint32_t>(vocab_offset + c));
             gumbel_bounds_from_bits52(b52, glb, gub);
         }
-        float lb_f = -3.4e38f, ub_f = CUDART_INF_F, mid_f = -3.4e38f;
+        float lb_f = kNoLowerBound, ub_f = CUDART_INF_F, mid_f = kNoLowerBound;
         certified_score_bounds_f32(
             yf, bd, sm_xn[r], gr, sm_inv_t_rd[r], sm_inv_t_ru[r], glb, gub, lb_f, ub_f, mid_f);
         coarse_ub_f32[static_cast<size_t>(r) * V_local + c] = ub_f;
@@ -590,7 +590,7 @@ void p17c_cert_int8_m32_fused_pass1_kernel(
         }
     };
 
-    float lb_r0 = -3.4e38f, lb_r1 = -3.4e38f;
+    float lb_r0 = kNoLowerBound, lb_r1 = kNoLowerBound;
     unsigned long long sv_r0 = 0ULL, sv_r1 = 0ULL;
     #pragma unroll
     for (int ni = 0; ni < 2; ++ni) {
@@ -880,7 +880,7 @@ void p17c_cert_int8_wide_fused_pass1_kernel(
                 sm.epi.sm_seed[r], sm.epi.sm_pos[r], static_cast<uint32_t>(vocab_offset + c));
             gumbel_bounds_from_bits52(b52, glb, gub);
         }
-        float lb_f = -3.4e38f, ub_f = CUDART_INF_F, mid_f = -3.4e38f;
+        float lb_f = kNoLowerBound, ub_f = CUDART_INF_F, mid_f = kNoLowerBound;
         certified_score_bounds_f32(
             yf, bd, sm.epi.sm_xn[r], gr, sm.epi.sm_inv_t_rd[r], sm.epi.sm_inv_t_ru[r],
             glb, gub, lb_f, ub_f, mid_f);
@@ -894,7 +894,7 @@ void p17c_cert_int8_wide_fused_pass1_kernel(
         }
     };
 
-    float lb_r0 = -3.4e38f, lb_r1 = -3.4e38f;
+    float lb_r0 = kNoLowerBound, lb_r1 = kNoLowerBound;
     unsigned long long sv_r0 = 0ULL, sv_r1 = 0ULL;
     #pragma unroll
     for (int ni = 0; ni < WN_SUB; ++ni) {
@@ -988,7 +988,7 @@ __global__ void p17c_cert_int8_bounds_from_yhat_kernel(
     __shared__ float              sm_lb[256];
     __shared__ unsigned long long sm_sv[256];
 
-    float my_lb = -3.4e38f;
+    float my_lb = kNoLowerBound;
     unsigned long long my_sv = 0ULL;
     const int stride = static_cast<int>(gridDim.x) * 256;
 
@@ -1000,7 +1000,7 @@ __global__ void p17c_cert_int8_bounds_from_yhat_kernel(
             const uint64_t b52 = philox_bits52(seed, pos, static_cast<uint32_t>(vocab_offset + v));
             gumbel_bounds_from_bits52(b52, glb, gub);
         }
-        float lb_f = -3.4e38f, ub_f = CUDART_INF_F, mid_f = -3.4e38f;
+        float lb_f = kNoLowerBound, ub_f = CUDART_INF_F, mid_f = kNoLowerBound;
         certified_score_bounds_f32(
             yf, bf, xn_f, greedy, inv_t_rd, inv_t_ru, glb, gub, lb_f, ub_f, mid_f);
         ub_row[v] = ub_f;
@@ -1452,7 +1452,7 @@ void p17c_cert_split_hi4_m16_pass1_kernel(
                 sm_seed[r], sm_pos[r], static_cast<uint32_t>(vocab_offset + c));
             gumbel_bounds_from_bits52(b52, glb, gub);
         }
-        float lb_f = -3.4e38f, ub_f = CUDART_INF_F, mid_f = -3.4e38f;
+        float lb_f = kNoLowerBound, ub_f = CUDART_INF_F, mid_f = kNoLowerBound;
         certified_score_bounds_f32(
             yf, bd, sm_xn[r], gr, sm_inv_t_rd[r], sm_inv_t_ru[r], glb, gub, lb_f, ub_f, mid_f);
         coarse_ub_f32[static_cast<size_t>(r) * V_local + c] = ub_f;
@@ -1465,7 +1465,7 @@ void p17c_cert_split_hi4_m16_pass1_kernel(
         }
     };
 
-    float lb_r0 = -3.4e38f, lb_r1 = -3.4e38f;
+    float lb_r0 = kNoLowerBound, lb_r1 = kNoLowerBound;
     unsigned long long sv_r0 = 0ULL, sv_r1 = 0ULL;
     eval_entry(g,     c0, d0, sc0, bd0, lb_r0, sv_r0);
     eval_entry(g,     c1, d1, sc1, bd1, lb_r0, sv_r0);
@@ -1626,7 +1626,7 @@ __global__ void p17c_cert_split_lo4_refine_m16_kernel(
                         sm_seed[r], sm_pos[r], static_cast<uint32_t>(vocab_offset + v));
                     gumbel_bounds_from_bits52(b52, glb, gub);
                 }
-                float lb_f = -3.4e38f, ub_f = CUDART_INF_F, mid_f = -3.4e38f;
+                float lb_f = kNoLowerBound, ub_f = CUDART_INF_F, mid_f = kNoLowerBound;
                 certified_score_bounds_f32(
                     yf2, bd2, sm_xn[r], gr, sm_inv_t_rd[r], sm_inv_t_ru[r], glb, gub, lb_f, ub_f, mid_f);
                 return (ub_f >= sm_thr[r]);
@@ -1786,7 +1786,7 @@ void p17c_cert_split_wide_yhat_kernel(
 }
 
 // ============================================================================
-// Pass 17C: MLP=4 Coalesced 512B/step Exact Sequential-K BF16 MMA Row Dot
+// MLP=4 Coalesced 512B/step Exact Sequential-K BF16 MMA Row Dot
 //   - 32 lanes load 512B (= 256 BF16 = 16 k16 steps) per burst with MLP=4 (2 KB
 //     in flight!) into a 512B/warp smem staging buffer, then run exact sequential
 //     `k16 = 0 .. K/16 - 1` `mma.sync.aligned.m16n8k16` -> 100% 0-ULP bit-exact!
@@ -1861,8 +1861,8 @@ __device__ __forceinline__ void p17c_mma_bf16_exact_row_mlp4(
 }
 
 // ============================================================================
-// Pass 27C: Decoupled Low-M Split-Nibble `hi4` Screening Plane (`82.7 MB/rank`)
-//   - Keeps flat `w_int8` (`165.5 MB/rank`) 100% intact for Pass 25A Fused M32
+// Decoupled Low-M Split-Nibble `hi4` Screening Plane (`82.7 MB/rank`)
+//   - Keeps flat `w_int8` (`165.5 MB/rank`) 100% intact for Fused M32
 //     (`M=17..32`), wide `M>32`, and DSpark INT8/SVD/Res16 heads!
 //   - Adds ONLY `hi4_plane` (`V_local * K/2` = 82.7 MB) + `row_bound_hi4` (`129 KB`)
 //     for low-M (`M <= max_m`) target Certified LM Head screening (0-ULP exact!).
@@ -2082,7 +2082,7 @@ __global__ void p17c_cert_flat_i8_refine_m16_kernel(
                         sm_seed[r], sm_pos[r], static_cast<uint32_t>(vocab_offset + v));
                     gumbel_bounds_from_bits52(b52, glb, gub);
                 }
-                float lb_f = -3.4e38f, ub_f = CUDART_INF_F, mid_f = -3.4e38f;
+                float lb_f = kNoLowerBound, ub_f = CUDART_INF_F, mid_f = kNoLowerBound;
                 certified_score_bounds_f32(
                     yf, bd, sm_xn[r], gr, sm_inv_t_rd[r], sm_inv_t_ru[r], glb, gub, lb_f, ub_f, mid_f);
                 return (ub_f >= sm_thr[r]);

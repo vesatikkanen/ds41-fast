@@ -198,7 +198,7 @@ __global__ void rt_rebase_batch_win_prev_kernel(
 }
 
 // 2:1 Softmax pooling for odd tokens (ratio == 2) & carry update for even tokens
-// Pass 7A: Zero-Host-Alloc GPU Builder for 2:1 CSA2 Even/Odd Pairing (O(1) fast path for contiguous batches!)
+// Zero-Host-Alloc GPU Builder for 2:1 CSA2 Even/Odd Pairing (O(1) fast path for contiguous batches!)
 __global__ void rt_csa2_build_pairs_kernel(
     const int32_t* __restrict__ slot_ids,
     const int32_t* __restrict__ positions,

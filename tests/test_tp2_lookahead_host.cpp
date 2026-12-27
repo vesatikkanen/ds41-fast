@@ -59,12 +59,16 @@ void test_one_source() {
                                    mode_a, world);
     };
     const auto is = [](const sa::ReadAheadPlan& p, uint32_t guesses, bool history) {
-        return p.max_guesses == guesses && p.from_history == history && p.slots() == 2u * guesses;
+        return p.max_guesses == guesses && (p.history_max > 0u) == history && p.slots() == 2u * guesses;
     };
     CHECK(is(plan(1, nullptr), 5u, false) && is(plan(2, nullptr), 4u, true)); // Defaults
     CHECK(is(plan(1, "0"), 0u, false) && is(plan(2, "0"), 4u, true));
     CHECK(is(plan(2, "1"), 3u, false) && is(plan(2, "1", "4"), 3u, false)); // The router wins
     CHECK(is(plan(1, "0", "2"), 2u, true) && is(plan(2, nullptr, "0"), 0u, false));
+    // Both sources, one per decode pass: room for the longer list. One node has only the router.
+    CHECK(is(plan(2, "2"), 4u, true) && is(plan(2, "2", "1"), 3u, true) && is(plan(2, "2", "0"), 0u, false));
+    CHECK(is(plan(2, "2", nullptr, false), 0u, false) && is(plan(1, "2"), 5u, false));
+    CHECK(plan(2, nullptr).history_max == 4u && plan(2, "2").history_max == 4u && plan(2, "2", "1").history_max == 1u); // its own limit stays
     CHECK(is(plan(2, nullptr, nullptr, false), 0u, false) && is(plan(2, "1", nullptr, false), 3u, false)); // Mode B
     CHECK(probation_slots_for(ds41::router_pred::kMaxCandidates) == kProbationSlots);
 }
@@ -87,9 +91,12 @@ struct Rank {
         CHECK(cache.reserve_decode_bitmap(layer, bm.data(), res, true));
         CHECK(cache.commit_reservation(res));
         if (!predict) return LookaheadPlan{};
-        const uint64_t before = cache.state_digest_u64();
+        const uint64_t before = cache.state_digest_u64(), right = predictor.stats().planned_right;
+        const uint32_t named = predictor.planned_among(layer, res.cold_eids.data(), static_cast<uint32_t>(res.cold_eids.size()));
+        CHECK(predictor.stats().planned_right == right); // asking changes nothing
         const LookaheadPlan plan = predictor.on_request(layer, bm.data(), res.cold_eids.data(),
                                                         static_cast<uint32_t>(res.cold_eids.size()), cache, 4u);
+        CHECK(predictor.stats().planned_right == right + named);
         CHECK(cache.state_digest_u64() == before);
         CHECK(plan.count <= 4u && (plan.count == 0u || plan.layer == layer + 1u));
         for (uint32_t i = 0u; i < plan.count; ++i) CHECK(!cache.is_expert_resident(plan.layer, plan.eids[i]));
@@ -205,7 +212,8 @@ void test_role_major_with_ready_bytes(bool compact_file) {
     }
 }
 
-// A running proxy over a simulated pool, as the runtime sets it up.
+// A running proxy over a simulated pool, as the runtime sets it up. Megabytes: two of them on the stack are too much for a build with
+// the address sanitizer.
 struct ProxyRank {
     SimPool                            pool;
     ReadCounter                        reads;
@@ -215,7 +223,8 @@ struct ProxyRank {
     Tp2NvmeProxy                       proxy;
     uint32_t                           gen = 0u;
 
-    ProxyRank(bool compact, SimPool::Options opt, const char* lookahead_env, uint32_t* ring_fault = nullptr)
+    ProxyRank(bool compact, SimPool::Options opt, const char* lookahead_env, uint32_t* ring_fault = nullptr,
+              uint32_t history_max = kLookaheadMaxK)
         : pool(compact, with_lookahead(opt, lookahead_env)) {
         uint64_t digest = 0u;
         std::string err;
@@ -229,7 +238,7 @@ struct ProxyRank {
         Tp2NvmeProxyConfig cfg{};
         cfg.pin_cpu            = -1;
         cfg.lookahead_max      = resolve_lookahead_max(lookahead_env, true, /*world_size=*/2);
-        cfg.guess_from_history = cfg.lookahead_max > 0u;
+        cfg.history_max        = std::min(cfg.lookahead_max, history_max);
         CHECK(proxy.init(cfg, &cache, &pool.engine, &pool.arbiter, &db, nullptr, pool.backing, table.get(),
                          ring_fault));
         CHECK(proxy.lookahead_enabled() == (cfg.lookahead_max > 0u));
@@ -307,9 +316,11 @@ void test_proxy(bool compact, bool compact_file) {
     SimPool::Options opt{};
     opt.num_layers   = kLayers;
     opt.compact_file = compact_file;
-    ProxyRank on(compact, opt, nullptr); // The default
+    const auto on_heap = std::make_unique<ProxyRank>(compact, opt, nullptr); // The default
+    ProxyRank& on = *on_heap;
     const ds41::tp::ExpertBlobForm form = on.pool.file.form();
-    ProxyRank off(compact, opt, "0");
+    const auto off_heap = std::make_unique<ProxyRank>(compact, opt, "0");
+    ProxyRank& off = *off_heap;
     uint64_t cold = 0u;
     for (uint32_t step = 0u; step < kSteps; ++step) {
         for (uint32_t k = 0u; k < kLayers; ++k) {
@@ -341,10 +352,82 @@ void test_proxy(bool compact, bool compact_file) {
                 static_cast<unsigned long long>(st.lookahead_issued), static_cast<unsigned long long>(cold));
 }
 
+// With `use_history(false)` the proxy reads only what a hint names. The predictor learns on, and the cache decides alike.
+void test_history_pauses() {
+    constexpr uint32_t kLayers = 4u, kCycle = 6u, kSteps = 144u;
+    SimPool::Options opt{};
+    opt.num_layers = kLayers;
+    const auto sw_heap = std::make_unique<ProxyRank>(/*compact=*/true, opt, nullptr);
+    ProxyRank& sw = *sw_heap;
+    const auto on_heap = std::make_unique<ProxyRank>(/*compact=*/true, opt, nullptr);
+    ProxyRank& on = *on_heap;
+    uint64_t in_pause = 0u, behind = 0u;
+    for (uint32_t step = 0u; step < kSteps; ++step) {
+        const bool pause = step >= 48u && step < 96u;
+        const uint64_t before = sw.proxy.stats().lookahead_issued;
+        for (uint32_t k = 0u; k < kLayers; ++k) {
+            const std::vector<uint16_t> eids = {static_cast<uint16_t>(40u + 50u * k + step % kCycle)};
+            sw.serve(SimPool::kLayer + k, eids);
+            on.serve(SimPool::kLayer + k, eids);
+            check_same_decisions(sw, on);
+            if (k == 2u && (step == 47u || step == 95u)) sw.proxy.use_history(step == 95u); // its plan is open, a read may be on its way
+            sw.idle();
+        }
+        const uint64_t issued = sw.proxy.stats().lookahead_issued - before;
+        if (pause && step > 48u) in_pause += issued;
+        if (step >= 96u) behind += issued;
+    }
+    CHECK(in_pause == 0u && behind > 0u);
+    const LookaheadPredictorStats a = sw.proxy.predictor_stats(), b = on.proxy.predictor_stats();
+    CHECK(a.guesses == b.guesses && a.guesses_right == b.guesses_right && a.planned == b.planned && a.planned_right == b.planned_right);
+    CHECK(sw.proxy.stats().history_named == b.planned_right && on.proxy.stats().history_named == b.planned_right && b.planned_right > 0u);
+    sw.proxy.use_history(false);
+    sw.read_ahead(SimPool::kLayer, 160u); // a hint is still served
+    sw.proxy.stop();
+    const auto few_heap = std::make_unique<ProxyRank>(/*compact=*/true, opt, nullptr, nullptr, /*history_max=*/0u); // room for guesses, but none from history
+    ProxyRank& few = *few_heap;
+    for (uint32_t step = 0u; step < 24u; ++step) {
+        for (uint32_t k = 0u; k < kLayers; ++k) few.serve(SimPool::kLayer + k, {static_cast<uint16_t>(40u + 50u * k + step % kCycle)}), few.idle();
+    }
+    CHECK(few.proxy.stats().lookahead_issued == 0u && few.proxy.stats().history_named == 0u);
+    few.proxy.stop();
+    on.proxy.stop();
+    CHECK(!sw.proxy.is_faulted() && !on.proxy.is_faulted());
+}
+
+// The count that the switch goes by is what the predictor scores, request by request, also for a layer that comes twice,
+// behind a layer that is left out, and in a layer without a miss.
+void test_named_is_scored() {
+    constexpr uint32_t kCycle = 6u, kSteps = 96u;
+    SimPool::Options opt{};
+    opt.num_layers = 4u;
+    const auto r_heap = std::make_unique<ProxyRank>(/*compact=*/true, opt, nullptr);
+    ProxyRank& r = *r_heap;
+    uint64_t right = 0u, hot = 0u;
+    for (uint32_t step = 0u; step < kSteps; ++step) {
+        for (const uint32_t k : {0u, 1u, 1u, 2u, 3u, 3u}) {
+            if (k == 2u && step % 5u == 4u) continue;
+            const uint64_t missed = r.proxy.stats().total_cold_misses;
+            r.serve(SimPool::kLayer + k, {static_cast<uint16_t>(40u + 50u * k + step % kCycle)});
+            const Tp2NvmeProxyStats now = r.proxy.stats();
+            r.idle();
+            const uint64_t scored = r.proxy.predictor_stats().planned_right;
+            CHECK(now.history_named == scored && now.history_named - right <= now.total_cold_misses - missed);
+            CHECK(r.proxy.stats().history_named == scored);
+            hot += now.total_cold_misses == missed ? 1u : 0u;
+            right = scored;
+        }
+    }
+    CHECK(right > 0u && hot > 0u);
+    r.proxy.stop();
+    CHECK(!r.proxy.is_faulted());
+}
+
 void test_zero_copy_and_hold(bool compact_file) {
     SimPool::Options opt{};
     opt.compact_file = compact_file;
-    ProxyRank r(/*compact=*/true, opt, nullptr);
+    const auto r_heap = std::make_unique<ProxyRank>(/*compact=*/true, opt, nullptr);
+    ProxyRank& r = *r_heap;
     const uint32_t L = SimPool::kLayer;
     const auto in_probation = [&](const uint8_t* p) {
         return p >= r.pool.probation.bytes_ptr() && p < r.pool.probation.bytes_ptr() + r.pool.probation.requested_bytes();
@@ -380,7 +463,10 @@ void test_overflow_ignores_hits() {
     SimPool::Options opt{};
     opt.staging_slots  = 2u;
     opt.overflow_slots = 2u;
-    ProxyRank on(/*compact=*/true, opt, nullptr), off(/*compact=*/true, opt, "0");
+    const auto on_heap = std::make_unique<ProxyRank>(/*compact=*/true, opt, nullptr);
+    ProxyRank& on = *on_heap;
+    const auto off_heap = std::make_unique<ProxyRank>(/*compact=*/true, opt, "0");
+    ProxyRank& off = *off_heap;
     const uint32_t L = SimPool::kLayer;
     for (uint32_t round = 0u; round < 4u; ++round) {
         std::vector<uint16_t> eids;
@@ -398,7 +484,8 @@ void test_overflow_ignores_hits() {
 
 // A request that comes while its own expert is still being read ahead uses those bytes and reads the rest.
 void test_request_meets_read_in_flight() {
-    ProxyRank r(/*compact=*/true, SimPool::Options{}, nullptr);
+    const auto r_heap = std::make_unique<ProxyRank>(/*compact=*/true, SimPool::Options{}, nullptr);
+    ProxyRank& r = *r_heap;
     const uint32_t L = SimPool::kLayer;
     std::atomic<bool> started{false}, go{false};
     r.pool.file.on_read = [&](uint64_t, uint32_t) {
@@ -421,7 +508,8 @@ void test_request_meets_read_in_flight() {
 
 // A request served from probation alone, without admission, still blocks the next one until the GPU is done.
 void test_unadmitted_hit_is_released_like_staging() {
-    ProxyRank r(/*compact=*/true, SimPool::Options{}, nullptr);
+    const auto r_heap = std::make_unique<ProxyRank>(/*compact=*/true, SimPool::Options{}, nullptr);
+    ProxyRank& r = *r_heap;
     const uint32_t L = SimPool::kLayer;
     r.read_ahead(L, 130u);
     const uint16_t hit = 130u, miss = 131u;
@@ -442,7 +530,8 @@ void test_unadmitted_hit_is_released_like_staging() {
 // its guess, and nothing writes to the word once the proxy has let go of it.
 void test_late_failure_spares_the_ring() {
     auto ring = std::make_unique<uint32_t>(0u);
-    ProxyRank r(/*compact=*/true, SimPool::Options{}, nullptr, ring.get());
+    const auto r_heap = std::make_unique<ProxyRank>(/*compact=*/true, SimPool::Options{}, nullptr, ring.get());
+    ProxyRank& r = *r_heap;
     std::atomic<bool> started{false}, go{false};
     r.pool.file.on_read = [&](uint64_t, uint32_t) {
         started = true;
@@ -470,7 +559,8 @@ void test_late_failure_spares_the_ring() {
 
 // After the runtime has freed the doorbell, a second destroy() and the destructor find nothing to touch.
 void test_detached_proxy_forgets_the_doorbell() {
-    ProxyRank r(/*compact=*/true, SimPool::Options{}, nullptr);
+    const auto r_heap = std::make_unique<ProxyRank>(/*compact=*/true, SimPool::Options{}, nullptr);
+    ProxyRank& r = *r_heap;
     r.serve(SimPool::kLayer, {60u, 61u});
     r.proxy.stop_and_detach();
     CHECK(!r.proxy.is_initialized() && !r.proxy.lookahead_enabled() && !r.proxy.start());
@@ -737,6 +827,8 @@ int main() {
     test_proxy(false, false);
     test_proxy(true, false);
     test_proxy(true, true);
+    test_history_pauses();
+    test_named_is_scored();
     for (const bool compact_file : {false, true}) test_zero_copy_and_hold(compact_file);
     test_overflow_ignores_hits();
     test_request_meets_read_in_flight();

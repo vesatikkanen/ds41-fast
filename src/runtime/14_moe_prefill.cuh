@@ -113,7 +113,7 @@ __global__ __launch_bounds__(384, 1) void rt_moe_prefill_w1w3_a4_kernel(
     const int a_lane_r = lane & 15;
     const int a_lane_c = lane >> 4;
 
-    // Pass 6D: Hoist hybrid scale row pointers/mode/base ONCE outside the 40-step K-loop!
+    // Hoist hybrid scale row pointers/mode/base ONCE outside the 40-step K-loop!
     const uint8_t* sp1_row = nullptr;
     const uint8_t* sp3_row = nullptr;
     uint8_t mode1_row = 0u, base1_row = 0u;
@@ -203,7 +203,7 @@ __global__ __launch_bounds__(384, 1) void rt_moe_prefill_w1w3_a4_kernel(
                 }
             }
             // W1 & W3: 96 rows x 4 uint4s = 384 -> EXACTLY 1 cp.async per thread!
-            // Pass 6D: On even ks_step (first 64B of 128B cache line), avoid ef so second 64B stays warm for ks_step+1!
+            // On even ks_step (first 64B of 128B cache line), avoid ef so second 64B stays warm for ks_step+1!
             uint4* smB1_st = smB1_base + stage * (N_TILE * 4);
             uint4* smB3_st = smB3_base + stage * (N_TILE * 4);
             if (has_more_m) {
@@ -679,7 +679,7 @@ __global__ __launch_bounds__(512, 1) void rt_moe_prefill_w2_c4_ticket_kernel(
 }
 
 // ============================================================================
-// Pass 6D PATH C4-K128 (K_STEP=128 Coalesced + Register-Hoisted Hybrid s2 Scales +
+// PATH C4-K128 (K_STEP=128 Coalesced + Register-Hoisted Hybrid s2 Scales +
 //   L2-Hot Shared-Band + No-Fence-On-Slot5 + Backoff Ticket-Ordered Canonical W2!):
 //   - M_TILE(64 or 128) x N_TILE=256 x K_STEP=128 (4 full + 1 tail=64 -> 5 steps vs 9!)
 //   - 128B full cache-line act_fp8 loads + 64B W2 loads, ALL ef -> protects L2 out_fp32_band!

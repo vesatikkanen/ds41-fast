@@ -46,7 +46,7 @@ __global__ void rt_capture_mhc_mean_tap_kernel(
     }
 }
 
-// Pass 6B/12H: Stitch N contiguous BF16 bands [num_bands, M_sp, band_cols] -> [M_sp, num_bands*band_cols] BF16 (uint4 coalesced!)
+// Stitch N contiguous BF16 bands [num_bands, M_sp, band_cols] -> [M_sp, num_bands*band_cols] BF16 (uint4 coalesced!)
 __global__ void rt_sp_stitch_nbands_bf16_kernel(
     const __nv_bfloat16* __restrict__ bands_in, // [num_bands, M_sp, band_cols]
     __nv_bfloat16* __restrict__ out_bf16,       // [M_sp, num_bands * band_cols]
@@ -64,7 +64,7 @@ __global__ void rt_sp_stitch_nbands_bf16_kernel(
     *reinterpret_cast<uint4*>(out_bf16 + static_cast<size_t>(m) * H + d) = v;
 }
 
-// Pass 6B: Fast exact indexer fill when max_c_len <= kIndexTopK (0-ULP match to rt_csa2_indexer_*!)
+// Fast exact indexer fill when max_c_len <= kIndexTopK (0-ULP match to rt_csa2_indexer_*!)
 __global__ void rt_csa2_indexer_fast_small_ctx_kernel(
     const int32_t* __restrict__ positions,
     int32_t* __restrict__ out_topk,   // [M, 512]
@@ -85,7 +85,7 @@ __global__ void rt_csa2_indexer_fast_small_ctx_kernel(
     }
 }
 
-// Pass 6B: SP local 4-stream mean tap computation + post-AllGather tap scatter (0-ULP match to rt_capture_mhc_mean_tap_kernel!)
+// SP local 4-stream mean tap computation + post-AllGather tap scatter (0-ULP match to rt_capture_mhc_mean_tap_kernel!)
 __global__ void rt_sp_mhc_mean_tap_local_kernel(
     const __nv_bfloat16* __restrict__ h4_local, // [M_sp, 4, H]
     __nv_bfloat16* __restrict__ out_local,      // [M_sp, H]
@@ -699,7 +699,7 @@ __global__ void rt_dspark_bidir_attn_kernel(
     o4[32 + lane] = pack_u4(o_acc + 8);
 }
 
-// Pass 27C: Compact demanded rows `[b * blk + j]` (`j < n_demand`) -> `[b * n_demand + j]`
+// Compact demanded rows `[b * blk + j]` (`j < n_demand`) -> `[b * n_demand + j]`
 // for exact Level-2 final-layer (`mtp.2`) demand pruning (0-ULP bit-exact!).
 __global__ void rt_dspark_compact_mtp2_h4_meta_kernel(
     const __nv_bfloat16* __restrict__ h4_src,      // [B * blk, H4]
@@ -1021,7 +1021,7 @@ __global__ void rt_scale_f32_inplace_kernel(float* __restrict__ data, size_t n, 
     }
 }
 
-// Pass 15G (audit P1-4): Device-staged proposal scale kernels (0 extra CUDA graph variants).
+// (audit P1-4): Device-staged proposal scale kernels (0 extra CUDA graph variants).
 __global__ void rt_scale_f32_inplace_devscale_kernel(
     float* __restrict__ data,
     size_t n,
@@ -1195,7 +1195,7 @@ __global__ void rt_fork_commit_win_ring_kernel(
     }
 }
 
-// Pass 28A: Exact 0-ULP 2:1 odd-token carry commit when a multi-token fork (`fork_len > 1`)
+// Exact 0-ULP 2:1 odd-token carry commit when a multi-token fork (`fork_len > 1`)
 // commits a strict prefix (`win_fork_kv_len < fork_len`) ending at an even position `target_even`.
 __global__ void rt_fork_commit_carry_from_spec_even_kernel(
     const float* __restrict__ spec_even_ckv,     // [max_slots, 3, kMaxSpecEvenSlots, 512]
@@ -1355,7 +1355,7 @@ __global__ void rt_dspark_seed_y_kernel(
     top_ps[1] = top_ps[0];
 }
 
-// Pass 6C/7C: Stock 3L DSpark Confidence Gate (`sigmoid(confidence_proj([x_pre ; markov_embed(prev)]))`)
+// Stock 3L DSpark Confidence Gate (`sigmoid(confidence_proj([x_pre ; markov_embed(prev)]))`)
 // Takes un-normed `x_pre = hc_pre(x, pre_mix)` matching official `model.py:401,412`!
 __global__ void rt_dspark_confidence_step_kernel(
     const __nv_bfloat16* __restrict__ head_x,   // [bc * row_stride, H] (un-normed x_pre!)

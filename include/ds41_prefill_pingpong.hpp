@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_prefill_pingpong.hpp — Pass 15H Lossless 0-ULP Dual-Microbatch
+// include/ds41_prefill_pingpong.hpp — Lossless 0-ULP Dual-Microbatch
 //   A/B Prefill Ping-Pong Planner, Stream/Event DAG Orchestrator, Memory
 //   Budget Verifier, Calibrated 4-Spark GB10+RoCE Timeline Simulator &
 //   Bit-Exact Reference Parity Engine (Blackwell GB10 sm_121a)
@@ -66,7 +66,7 @@ namespace ds41::pingpong {
 // ============================================================================
 
 inline constexpr int32_t kGb10SmCount             = 48;
-inline constexpr int32_t kDefaultSmReserveComm    = 4;     // Pass 15R GB10 receipt: 44 SMs compute, 4 SMs comm (>=16 CDFP-16 CTAs fit on 4 SMs)
+inline constexpr int32_t kDefaultSmReserveComm    = 4;     // GB10 receipt: 44 SMs compute, 4 SMs comm (>=16 CDFP-16 CTAs fit on 4 SMs)
 inline constexpr int32_t kMaxSmReserveComm        = 16;
 inline constexpr int32_t kDefaultW2Bands          = 4;     // 4 x 1280 cols = 5120
 inline constexpr int32_t kMinPingPongChunkTokens  = 3584;  // Minimum eligible chunk for explicit Mode 1/2/4 & DAG builder
@@ -94,7 +94,7 @@ enum class PingPongMode : uint8_t {
     kAttnPingPongUnifiedMoe = 1, // Mode 1: A/B Attn ping-pong + unified MoE (1x expert read)
     kFullPingPong           = 2, // Mode 2: Full A/B Attn + MoE + cross-layer ping-pong
     kAuto                   = 3, // Policy auto-select based on M & MemAvailable
-    kHybrid16kW1W3          = 4, // Pass 16A: A/B Attn -> Unified W1W3 (1x cold weights!) -> Split W2 A + RS A <-> W2 B + RS B
+    kHybrid16kW1W3          = 4, // A/B Attn -> Unified W1W3 (1x cold weights!) -> Split W2 A + RS A <-> W2 B + RS B
 };
 
 inline const char* mode_name(PingPongMode m) noexcept {
@@ -223,8 +223,8 @@ struct PingPongConfig {
     PingPongMode requested_mode         = PingPongMode::kAuto;
     bool         hybrid_16k_w1w3        = true; // Default ON: DS41_PREFILL_HYBRID_16K_W1W3=0 to disable
     int32_t      hybrid_16k_min_tokens  = kHybrid16kMinTokens; // Mode 4 beats Mode 0/1 from M >= 8193 (10K..16K), while Mode 1 wins 7168..8192!
-    bool         h16_asym_split         = true;  // Pass 21A: Asymmetric (Ma=9344, Mb=7040 @ 16K) to hide WAIT_moe_ag_B!
-    int32_t      h16_ma_tokens          = 0;     // Pass 21A: Optional explicit Ma override (DS41_H16_MA_TOKENS, 0=auto)
+    bool         h16_asym_split         = true;  // Asymmetric (Ma=9344, Mb=7040 @ 16K) to hide WAIT_moe_ag_B!
+    int32_t      h16_ma_tokens          = 0;     // Optional explicit Ma override (DS41_H16_MA_TOKENS, 0=auto)
     bool         runtime_checks_scratch = false;
     int32_t      preallocated_scratch_mb = 0;    // Cluster-agreed already-allocated ping-pong MB capacity (0 = none)
 
@@ -326,7 +326,7 @@ inline MicrobatchSplit compute_microbatch_split(
     }
     const int32_t align = split_align_rows(total_tokens, sp_active, world);
     const int32_t sp_align = tp::sp_half_align(world);
-    // Pass 22A: Round Ma to the NEAREST multiple of `align` (instead of flooring `total_tokens/2`).
+    // Round Ma to the NEAREST multiple of `align` (instead of flooring `total_tokens/2`).
     // Keeps |Ma - Mb| <= align and prevents odd-M Half-B from crossing L2/W2 thresholds
     // (e.g. M=16380: 8192+8188 instead of 8064+8316>8192; M=16115: 8064+8051 instead of 7936+8179;
     // M=8179: 4096+4083 instead of 3968+4211>4096) while preserving Ma % 128 == 0 & 0-ULP parity!
@@ -345,7 +345,7 @@ inline MicrobatchSplit compute_microbatch_split(
     s.even_aligned = ((ma & 1) == 0) && ((mb & 1) == 0);
     s.sp4_aligned  = ((ma & 3) == 0) && ((mb & 3) == 0);
     s.tile128_ok   = (total_tokens < 256) || (((ma % kScaleTileAlignRows) == 0) && ((mb % kScaleTileAlignRows) == 0));
-    // Pass 15R: Microbatch A is always even (and % 4 == 0 when SP4 is active; % 128 == 0 for M >= 256)
+    // Microbatch A is always even (and % 4 == 0 when SP4 is active; % 128 == 0 for M >= 256)
     // so A has zero CSA2 2:1 carry into B and exact rank-uniform quarters. Microbatch B natively
     // supports ANY remainder Mb % 4 in {0, 1, 2, 3} via Mb_sp_stride = (Mb + 3) / 4 & Mb_pad = 4 * Mb_sp_stride!
     // Three ranks keep the same two properties with A % 6 == 0 and tp::sp_stride(B, 3).
@@ -380,7 +380,7 @@ inline constexpr bool local_b_default(int world, bool native_p24a, bool p39e_ove
     return world == 3 || native_p24a || p39e_overlap;
 }
 
-// Pass 21A: Asymmetric (Ma > Mb) split for Mode 4 (H16=1) to hide WAIT_moe_ag_B.
+// Asymmetric (Ma > Mb) split for Mode 4 (H16=1) to hide WAIT_moe_ag_B.
 // Shrinks COMM6 (B moe_ag) while growing A's overlapped compute (unpack_A + shared_w1w3_A + hoisted shared_w2_A),
 // while strictly respecting:
 //   1. Single-chunk 1-round RDMA AllGather bound: (Ma/4) * kSpMoeAgRowBytes <= max_moe_ag_q_bytes (12 MiB -> Ma <= 9344!)
@@ -733,7 +733,7 @@ inline ModeSelectionResult select_pingpong_mode(const PingPongConfig& cfg) {
     }
 
     // kAuto:
-    //   - Pass 22A GB10 real-weights receipt:
+    //   - GB10 real-weights receipt:
     //     * M < auto_min_pingpong_tokens (default <= 8192, incl. PF_4K=4165, 6K, PF_8K=8179):
     //       SingleBatch (Mode 0) beats Mode 1 & Mode 4 (-17..-21 ms @ 4K, -10 ms @ 6K, -6..-11 ms @ 8K)
     //       because CQSP-64 deleted wo_a2a and Direct-MR W2 overlaps RS, so splitting Attention
@@ -783,7 +783,7 @@ inline ModeSelectionResult select_pingpong_mode(const PingPongConfig& cfg) {
     return res;
 }
 
-// Pass 16C: Cluster-wide min(MemAvailable) agreement helper.
+// Cluster-wide min(MemAvailable) agreement helper.
 // Ensures all W ranks compute the exact identical worst_rank_free_mib before
 // selecting Ping-Pong mode (Mode 2 vs Mode 1 vs SingleBatch) or 16K/32K schedules
 // so ranks can NEVER diverge on collective schedule!
@@ -1248,7 +1248,7 @@ inline DagPlan build_pingpong_dag(const PingPongConfig& cfg, PingPongMode forced
     }
 
     // ------------------------------------------------------------------------
-    // Mode 4 (Pass 16A): Hybrid W1W3-vs-W2 Asymmetry Schedule
+    // Mode 4: Hybrid W1W3-vs-W2 Asymmetry Schedule
     //   Attn A -> Attn B -> Partitioned [A|B] CSR -> UNIFIED W1W3 (M, 1x cold
     //   MXFP4 weight read!) -> PARTITIONED W2 A (Ma, 512-col L2 bands) ->
     //   COMM A w2_rs <-> PARTITIONED W2 B (Mb, 512-col L2 bands) ->
@@ -1779,7 +1779,7 @@ struct Gb10Calibration {
     double routed_w1w3_8k_ms      = 13.800;
     double routed_w2_8k_ms        = 12.390;
     double moe_cold_weight_frac   = 0.22974; // Exact fit to 11.728 / 19.074 = 0.61487 at 4K!
-    bool   model_16k_l2_spill     = false;   // false = Pass 15E L2-clean 16K (1.770x); true = raw 40.9 TF (2.229x)
+    bool   model_16k_l2_spill     = false;   // false = L2-clean 16K (1.770x); true = raw 40.9 TF (2.229x)
     double moe_16k_l2_spill_mult  = 1.25928; // 2.22926 / 1.77026 (live GB10 40.9 TF vs 45.6 TF)
 
     double sm_slowdown(int32_t active_sms, int32_t sm_full) const noexcept {

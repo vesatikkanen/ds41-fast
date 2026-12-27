@@ -42,7 +42,7 @@ struct Passes {
     int  short_rows = 0; // prompts up to this length have a queue of their own and share no pass
     int  waiting = 0;    // other prompts that wait for a pass that they can share
     bool blocked = false; // one waits that shares none. The scheduler stops looking for partners when it comes to it
-    int  even_rows = 0;  // next_long_chunk()
+    ChunkRule chunks{};  // next_long_chunk()
     bool shared() const noexcept { return chunk > 0 && (own >= 2 || prompts >= 2); }
     // Another prompt in the queue, with `left` rows to compute.
     void note_waiting(int prompt, int left, bool can_share) noexcept {
@@ -52,15 +52,12 @@ struct Passes {
     }
 };
 
-// The same for one request. With a grammar its chunks run one by one, so its cached prefix always pays.
-inline Passes for_request(const Passes& p, bool grammar) noexcept { return grammar ? Passes{} : p; }
-
 // Passes over the encoder experts for `rows` rows in the chunks of the scheduler. Only full ones go together.
 inline int64_t encoder_passes(int64_t rows, const Passes& p) noexcept {
     int64_t n = 0;
     for (; rows > 0; ++n) {
         const int left = static_cast<int>(std::min<int64_t>(rows, INT32_MAX));
-        const int next = next_long_chunk(left, p.chunk, p.even_rows);
+        const int next = next_long_chunk(left, p.chunk, p.chunks);
         const int group = next == p.chunk ? tp1_lm::plan_group(left, p.chunk, p.own, p.own_tail).rows() : 0;
         rows -= group > 0 ? group : next;
     }
@@ -84,7 +81,7 @@ inline int64_t cold_cost(int64_t rows, const Passes& p) noexcept {
     // Its next chunk goes along with prompts that wait already if it is a full one or the last, if the pass has room, and if
     // more of them wait than it has chunks for one pass itself. With more prompts than room, or with one among them that
     // shares no pass, the order decides who goes together, and nobody knows it yet: then it counts alone.
-    const bool full = rows <= p.chunk || next_long_chunk(static_cast<int>(rows), p.chunk, p.even_rows) == p.chunk;
+    const bool full = next_chunk_is_usual(static_cast<int>(rows), p.chunk, p.chunks);
     const bool joins = full && !p.blocked && rows > p.short_rows && p.waiting < p.prompts &&
                        1 + p.waiting > std::min<int64_t>(chunks, std::max(1, p.own));
     if (!joins) return cost(rows, 0, p);

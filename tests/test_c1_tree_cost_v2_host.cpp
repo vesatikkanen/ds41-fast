@@ -698,7 +698,46 @@ void test_three_rank_prices() {
     test_branch_and_bound_exact_oracle(tp3::kThreeRanks);
 }
 
-// DS41_C1_K8_UNLOCK_TP3: at two or three ranks M=9 gets another price, and four ranks see nothing of it.
+// One stream on three ranks plans with its own measured step times. The other worlds keep theirs, bit for bit, and an explicit
+// price still wins.
+void test_three_rank_stream_prices() {
+    namespace tp3 = ds41::tp3_cost;
+    clear_v2_env();
+    for (const char* name : {"DS41_TP3_COST_SCALE", "DS41_TP2_COST_SCALE", "DS41_STREAM_PRICES", "DS41_SAMPLED_STREAM_PLAN",
+                             "DS41_C1_K8_UNLOCK_TP3"}) unsetenv(name);
+    const auto c = TreeCostV2Config::from_env(tp3::from_env(3), 3);
+    const double ms[] = {23.6, 27.0, 30.4, 33.6, 36.9, 40.4, 43.8, 47.1, 50.4};
+    for (int m = 1; m <= TreeCostV2Config::kMaxM; ++m) assert(c.step_ms[m] == ms[m - 1]);
+    assert(c.sibling_ms == 2.4 && c.cont_ms == 2.3 && c.init_tps == 90.0 && c.k8_unlocked && !c.has_explicit_step_ms);
+    // Same prices whatever the depth of the queue or the temperature: for_step() changes nothing without offload.
+    for (const bool greedy : {false, true}) {
+        for (const int live : {1, 5}) assert(c.for_step(-1.0, live, 1, greedy).digest_u64() == c.digest_u64());
+    }
+    // Fingerprints from before the change: one and two ranks with offload, and four. Without DS41_SAMPLED_SIBLING, which is
+    // newer and on by default at one and two ranks.
+    setenv("DS41_SAMPLED_SIBLING", "0", 1);
+    assert(TreeCostV2Config::from_env(tp3::offload_scale_from_env(1), 1).digest_u64() == 0x3b6e60031dad9eccULL);
+    assert(TreeCostV2Config::from_env(tp3::offload_scale_from_env(2), 2).digest_u64() == 0x16fcda41d40ab98cULL);
+    assert(TreeCostV2Config::from_env(tp3::from_env(4), 4).digest_u64() == 0xa7e8257f75ec951fULL);
+    unsetenv("DS41_SAMPLED_SIBLING");
+
+    setenv("DS41_C1_TREE_COST_V2_MS", "24,27,30,33,36,39,42,45,48", 1);
+    setenv("DS41_C1_TREE_V2_SIBLING_MS", "2.1", 1);
+    const auto own = TreeCostV2Config::from_env({}, 3);
+    assert(own.step_ms[1] == 24.0 && own.step_ms[9] == 48.0 && own.sibling_ms == 2.1 && own.cont_ms == 2.3);
+    clear_v2_env();
+    // No row may cost less than the one before it. This one could be set with the old prices and is refused now.
+    setenv("DS41_C1_TREE_COST_V2_MS", "9:39.25", 1);
+    const auto low = TreeCostV2Config::from_env({}, 3);
+    assert(low.step_ms[9] == 50.4 && !low.has_explicit_step_ms);
+    clear_v2_env();
+    // The estimate for all planners (DS41_TP3_COST_SCALE=1) does not replace what has been measured.
+    const auto scaled = TreeCostV2Config::from_env(tp3::kThreeRanks, 3);
+    for (int m = 1; m <= TreeCostV2Config::kMaxM; ++m) assert(scaled.step_ms[m] == ms[m - 1]);
+}
+
+// DS41_C1_K8_UNLOCK_TP3: at two or three ranks K=8 needs no lead, and M=9 gets another price where none is measured. Four ranks
+// see nothing of it. Two ranks without offload have the table of four, so they show the switch alone.
 void test_three_rank_k8_unlock() {
     clear_v2_env();
     unsetenv("DS41_C1_K8_UNLOCK_TP3");
@@ -711,29 +750,32 @@ void test_three_rank_k8_unlock() {
             const auto c = TreeCostV2Config::from_env({}, world);
             assert(!c.k8_unlocked && c.step_ms[9] == 38.50 && c.digest_u64() == four.digest_u64());
         }
-        // Anything but unset, empty and "1" switches it off, and then two/three ranks plan like four.
+        // Anything but unset, empty and "1" switches it off, and then two ranks without offload plan like four.
         for (int world : {2, 3}) {
             const auto c_un = TreeCostV2Config::from_env({}, world);
             assert(c_un.k8_unlocked == (v[0] == '\0' || v[0] == '1'));
-            assert((c_un.digest_u64() == four.digest_u64()) == !c_un.k8_unlocked);
+            if (world == 2) assert((c_un.digest_u64() == four.digest_u64()) == !c_un.k8_unlocked);
+            else assert(c_un.step_ms[9] == 50.40);
         }
     }
     unsetenv("DS41_C1_K8_UNLOCK_TP3");
 
-    const auto three = TreeCostV2Config::from_env({}, 3);
-    assert(three.k8_unlocked && three.step_ms[9] == 36.10);
-    for (int m = 1; m <= 8; ++m) assert(three.step_ms[m] == four.step_ms[m]);
-    assert(three.sibling_ms == four.sibling_ms && three.cont_ms == four.cont_ms && three.init_tps == four.init_tps);
+    const auto two = TreeCostV2Config::from_env({}, 2);
+    assert(two.k8_unlocked && two.step_ms[9] == 36.10);
+    for (int m = 1; m <= 8; ++m) assert(two.step_ms[m] == four.step_ms[m]);
+    assert(two.sibling_ms == four.sibling_ms && two.cont_ms == four.cont_ms && two.init_tps == four.init_tps);
 
-    // With the scaled three-rank prices the ninth row keeps its ratio, and a measured price wins.
-    const auto scaled = TreeCostV2Config::from_env(ds41::tp3_cost::kThreeRanks, 3);
+    // With scaled prices the ninth row keeps its ratio, and a measured price wins.
+    setenv("DS41_STREAM_PRICES", "0", 1);
+    const auto scaled = TreeCostV2Config::from_env(ds41::tp3_cost::kThreeRanks, 2);
+    unsetenv("DS41_STREAM_PRICES");
     assert(std::fabs(scaled.step_ms[9] / scaled.step_ms[8] - ds41::tp3_cost::kM9OverM8) < 1e-4);
-    setenv("DS41_C1_TREE_COST_V2_MS", "9:39.25", 1);
-    assert(TreeCostV2Config::from_env({}, 3).step_ms[9] == 39.25);
+    setenv("DS41_C1_TREE_COST_V2_MS", "9:52.25", 1);
+    assert(TreeCostV2Config::from_env({}, 3).step_ms[9] == 52.25);
     // The same prices with and without the switch still plan differently, so ranks must agree on it.
     const uint64_t on = TreeCostV2Config::from_env({}, 3).digest_u64();
     setenv("DS41_C1_K8_UNLOCK_TP3", "0", 1);
-    assert(TreeCostV2Config::from_env({}, 3).step_ms[9] == 39.25 && TreeCostV2Config::from_env({}, 3).digest_u64() != on);
+    assert(TreeCostV2Config::from_env({}, 3).step_ms[9] == 52.25 && TreeCostV2Config::from_env({}, 3).digest_u64() != on);
     unsetenv("DS41_C1_K8_UNLOCK_TP3");
     clear_v2_env();
 }
@@ -750,6 +792,7 @@ int main() {
     test_plant_id_and_binv_determinism();
     test_env_and_startup_digest_sensitivity();
     test_three_rank_prices();
+    test_three_rank_stream_prices();
     test_three_rank_k8_unlock();
     std::puts("test_c1_tree_cost_v2_host: ALL PASSED");
     return 0;

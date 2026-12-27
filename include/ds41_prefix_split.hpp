@@ -32,7 +32,7 @@
 
 namespace ds41::prefix_split {
 
-inline constexpr int32_t kUserTurnToken = 128803; // starts a user turn in the prompt format of the model
+inline constexpr int32_t kUserTurnToken = kUserTokenId; // starts a user turn
 
 // DS41_PREFIX_SPLIT: only "1" turns it on, and only on one or two ranks.
 inline bool enabled_from_env(int world) noexcept {
@@ -297,7 +297,7 @@ inline Forecast forecast(const prefill_forecast::Shape& shape, const Line& line,
         if (p.beginning < 0) continue;
         const size_t b = static_cast<size_t>(p.beginning);
         if (first[b] == nullptr || p.cold.item.arrival < first[b]->cold.item.arrival) first[b] = &p;
-        helper[b].even_rows = p.cold.item.even_rows;
+        helper[b].chunks = p.cold.item.chunks;
         take_place(helper[b], p.cold.item.remaining_tokens, p.cold.item.wait_turns, p.cold.item.arrival);
     }
     const auto resumed = [&](const Line::Prompt& p) {

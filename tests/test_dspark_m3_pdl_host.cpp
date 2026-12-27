@@ -275,7 +275,7 @@ ds41::StartupAgreement make_base_agree(uint64_t proto_rev, uint64_t m3_tag = 0UL
     a.max_graph_m        = 64u;
     a.max_model_len      = 1048576u;
     a.kv_pool_tokens     = 20971520u;
-    a.reserved           = 0u;
+    a.settings           = 0u;
     a.flags              = ds41::STARTUP_FLAG_DSPARK_BODY_OPT |
                            ds41::STARTUP_FLAG_DECODE_DIRECT_MR |
                            ds41::STARTUP_FLAG_EMBED_REPLICATED;

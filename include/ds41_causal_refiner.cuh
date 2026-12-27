@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-// Pass 15M/15Q: L2-Resident CausalDsparkRefiner (K = 1..8)
+// L2-Resident CausalDsparkRefiner (K = 1..8)
 // ============================================================================
 // Drops directly into ds41-fast's `launch_dspark_markov_argmax_batched`
 // (D_mk = 320) with ZERO extra LM-head GEMM and ZERO extra vocab tables:

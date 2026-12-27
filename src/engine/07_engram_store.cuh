@@ -85,7 +85,7 @@ bool parse_safetensors_tensor_offsets(
     return true;
 }
 
-// Pass 18B: 0-ULP GPU 264B MXFP8+UE8M0 -> BF16 Engram Dequant Kernel (GB10 silicon-proven:
+// 0-ULP GPU 264B MXFP8+UE8M0 -> BF16 Engram Dequant Kernel (GB10 silicon-proven:
 // the same bits as the CPU's `dequant_lut_` for the 255 finite scales. For scale 255, a NaN by definition, the CPU
 // gives 0 and this gives a NaN. The released tables hold no such scale, only 116 to 123).
 // Eliminates synchronous CPU dequant inside `on_rx` between RoCE XOR phases, cuts H2D bytes
@@ -250,7 +250,7 @@ public:
                         l14_idle_readers_ = tp_policy_.uses_rdma ? 0 : ds41::engram::idle_readers_from_env();
                         if (l14_idle_readers_ > 1) ls.read_rings.open(cand_path, ropts, l14_idle_readers_, world_size);
                     }
-                    // Pass 18B: Auto-detect Balanced Head-to-Rank V2 header (`DS41ENG2`) on page 0;
+                    // Auto-detect Balanced Head-to-Rank V2 header (`DS41ENG2`) on page 0;
                     // falls back 100% transparently to existing headerless V1 contiguous sharding!
                     bool detected_v2 = false;
                     ds41::engram::BalancedShardHeaderV2 v2_hdr{};
@@ -397,7 +397,7 @@ public:
         if (!first_opened_path.empty()) {
             cache_enabled_ = false;
 
-            // Create H2D completion events for zero-race pinned buffer reuse (Pass 13 audit P1-8:
+            // Create H2D completion events for zero-race pinned buffer reuse (audit P1-8:
             // fail closed if any CUDA event creation fails rather than silently disabling fencing!).
             for (int i = 0; i < 2; ++i) {
                 const cudaError_t ev_err = cudaEventCreateWithFlags(&pf_h2d_ev_[i], cudaEventDisableTiming);
@@ -472,7 +472,7 @@ public:
     }
 
     // Live MemAvailable already excludes the allocated KV pool. Only reserve
-    // pending KV here, and report the resident allocation separately.
+    // pending KV here (with static KV the Engram buffers of the pre-touch), and report the resident allocation separately.
     bool init_hot_cache(
         size_t kv_budget_mib = 0u,
         size_t safety_floor_mib = ds41::engram_pw::kPostRuntimeSafetyFloorMiB,
@@ -567,7 +567,7 @@ public:
     static bool parse_fuse_decode_allowed() noexcept {
         const char* fuse_env = std::getenv("DS41_ENGRAM_FUSE_DECODE");
         if (fuse_env && fuse_env[0] != '\0') return std::atoi(fuse_env) != 0;
-        // Pass 12A: when 3-segment overlapped Engram CUDA Graph is active, keep L1 and L14
+        // when 3-segment overlapped Engram CUDA Graph is active, keep L1 and L14
         // gathers independent so L1 never stalls on L14 NVMe (L14 hides behind L1..L13!).
         return !ds41::runtime::DecodeGraphGate::parse_engram_split_env();
     }
@@ -658,7 +658,21 @@ public:
         return bytes;
     }
 
-    // Pass 14B: Pre-allocate and page-touch pinned host Engram buffers, scratch vectors,
+    // What pretouch_for_max_batch() takes from the free RAM, so that a start that cannot end well stops before the experts load.
+    size_t startup_bytes(int max_prefill_chunk) const noexcept {
+        if (!any_active_ || max_prefill_chunk <= 0 || !ds41::engram::startup_pretouch_enabled_from_env()) return 0u;
+        size_t bytes = 0u, stage = 0u;
+        for (int li = 0; li < 2; ++li) {
+            if (!layers_[li].active || !layers_[li].reader) continue;
+            const auto in = startup_bufs_input(li, max_prefill_chunk);
+            bytes += ds41::engram_p32k_dbuf::startup_bytes(in);
+            stage = std::max(stage, startup_stage_bytes(ds41::engram_p32k_dbuf::startup_bufs(in).raw, max_prefill_chunk));
+        }
+        if (fused_startup_buf()) bytes += kStartupFusedRows * ds41::runtime::kEngramFlatDim * sizeof(__nv_bfloat16);
+        return bytes + stage + startup_sync_rows(max_prefill_chunk) * ds41::runtime::kEngramFlatDim * sizeof(__nv_bfloat16);
+    }
+
+    // Pre-allocate and page-touch pinned host Engram buffers, scratch vectors,
     // and worker thread pools once at startup so the first large prefill prompt pays
     // zero Linux/CUDA first-touch page faults or cudaHostAlloc stalls!
     size_t pretouch_for_max_batch(int max_prefill_chunk) {
@@ -699,10 +713,7 @@ public:
                     }
                     touched_bytes += raw_bytes;
                 }
-                // One rank decodes one block of rows at a time.
-                (void)ensure_device_raw_stage(own_raw_rows(max_prefill_chunk)
-                    ? std::min<size_t>(raw_bytes, ds41::scratch_arena::kEngramChunkCap * kRawTokenBytes)
-                    : raw_bytes);
+                (void)ensure_device_raw_stage(startup_stage_bytes(raw_bytes, max_prefill_chunk));
             }
             touch_pinned(pf_buf_[li], bufs.bf16 / sizeof(__nv_bfloat16), pool_for(li));
 
@@ -719,8 +730,9 @@ public:
                 vec.clear();
             };
             auto& sc = pf_scratch_[li];
-            const size_t total_req = static_cast<size_t>(max_prefill_chunk) * ds41::runtime::kEngramRowsPerLayer;
-            const size_t est_k = total_req / static_cast<size_t>(std::max(1, world_size_)) + 256u;
+            const auto   n         = ds41::engram_p32k_dbuf::startup_rows(max_prefill_chunk, world_size_);
+            const size_t total_req = n.all;
+            const size_t est_k     = n.own;
             touch_vec(sc.row_ids, total_req);
             touch_vec(sc.owned_out_idx, est_k);
             touch_vec(sc.owned_gids, est_k);
@@ -728,7 +740,7 @@ public:
             touch_vec(sc.miss_indices, est_k);
             if (cache_enabled_) sc.cache_lookups.reserve(est_k);
             if (sparse_elig) {
-                const size_t est_share = est_k / static_cast<size_t>(world_size_) + 128u;
+                const size_t est_share = n.share;
                 const size_t est_per_peer = est_share * ds41::engram::kSparseA2aEntryBytes;
                 for (int q = 0; q < world_size_; ++q) {
                     if (q != rank_) touch_vec(sc.sparse_tx[static_cast<size_t>(q)], est_per_peer);
@@ -759,7 +771,7 @@ public:
                 touch_vec(sc1.raw_rows, bufs.c1_raw_rows);
                 touch_vec(sc1.miss_indices, est_k);
                 if (cache_enabled_) sc1.cache_lookups.reserve(est_k);
-                const size_t est_share = est_k / static_cast<size_t>(world_size_) + 128u;
+                const size_t est_share = n.share;
                 const size_t est_per_peer = est_share * ds41::engram::kSparseA2aEntryBytes;
                 for (int q = 0; q < world_size_; ++q) {
                     if (q != rank_) touch_vec(sc1.sparse_tx[static_cast<size_t>(q)], est_per_peer);
@@ -769,11 +781,10 @@ public:
         }
 
         // Decode fused buffer (2 x 96 rows) + synchronous fallback buffer (<= 256 rows)
-        if (layers_[0].active && layers_[1].active && layers_[0].is_packed4k && layers_[1].is_packed4k) {
-            touch_pinned(pf_fused_buf_, 2u * 96u * ds41::runtime::kEngramFlatDim, engram_pool_l1_);
+        if (fused_startup_buf()) {
+            touch_pinned(pf_fused_buf_, kStartupFusedRows * ds41::runtime::kEngramFlatDim, engram_pool_l1_);
         }
-        const size_t sync_rows = static_cast<size_t>(std::min(max_prefill_chunk, 256));
-        touch_pinned(h_bf16_rows_, sync_rows * ds41::runtime::kEngramFlatDim, engram_pool_l1_);
+        touch_pinned(h_bf16_rows_, startup_sync_rows(max_prefill_chunk) * ds41::runtime::kEngramFlatDim, engram_pool_l1_);
         return touched_bytes;
     }
 
@@ -1021,7 +1032,7 @@ public:
         return any_active_ && layers_[0].active && layers_[1].active && hash_.exact();
     }
 
-    // Pass 16J Target 1: Incremental Draft-Depth L1 Engram NVMe Prefetch!
+    // Target 1: Incremental Draft-Depth L1 Engram NVMe Prefetch!
     // Called at t=0 of speculative decode (BEFORE DSpark finishes!) on all 4 ranks:
     //   - Phase 0: Immediately submits io_uring READ_FIXED for all B root tokens `cur_tok` at `base_pos`.
     //   - Phase j=0..K-1: Polls GPU->CPU `DsparkStreamMailbox` and submits io_uring READ_FIXED for
@@ -1101,7 +1112,7 @@ public:
         return true;
     }
 
-    // Pass 25A: Non-blocking stop signal for incremental draft prefetch.
+    // Non-blocking stop signal for incremental draft prefetch.
     // Called on Rank 0 right BEFORE `broadcast_forward()` so Rank 0's draft prefetch halts
     // immediately without stalling `broadcast_forward()` to Ranks 1..3!
     void signal_stop_draft_prefetch() noexcept {
@@ -1121,7 +1132,7 @@ public:
 
     struct DraftPrefetchScopeGuard {
         ExternalEngramStore* store = nullptr;
-        // Pass 18E: Keep incremental draft prefetch running across the DSpark->forward gap
+        // Keep incremental draft prefetch running across the DSpark->forward gap
         // (so tail draft_{K-1} + L14 rows finish before `start_prefetch_for_batch()` joins!).
         void keep_running_until_forward() noexcept { store = nullptr; }
         ~DraftPrefetchScopeGuard() {
@@ -1192,7 +1203,7 @@ public:
             layers_[0].reader && layers_[1].reader &&
             layers_[0].is_packed4k && layers_[1].is_packed4k;
 
-        // Pass 26D: Zero-Wait Non-Blocking Draft->Batch Handoff!
+        // Zero-Wait Non-Blocking Draft->Batch Handoff!
         // `DraftIncremental` NEVER touches `batch_*`, `pf_scratch_*`, `pf_layer_*`, `pf_buf_*`, or
         // `pf_raw_buf_*` (it only writes `draft_pf_scratch_*` & single-thread `step_pf_cache_*`).
         // So when transitioning from `DraftIncremental` -> non-fused `Batch`, we signal
@@ -1398,7 +1409,7 @@ public:
         return true;
     }
 
-    // Pass 22A: Two-phase arm/disarm for background prefill Engram sparse-A2A RoCE.
+    // Two-phase arm/disarm for background prefill Engram sparse-A2A RoCE.
     // Called inside `forward_tokens` ONLY AFTER all pre-layer `peer_links_` host collectives
     // (`cluster_all_ranks_ok`, lazy CQSP-64) finish, so L1 sparse A2A overlaps L0 (~18-57 ms)
     // and L14 sparse A2A overlaps L1..L13 (~250-700 ms) on isolated `peer_links_::qp`!
@@ -1425,7 +1436,7 @@ public:
         pf_cv_.notify_all();
     }
 
-    // Pass 18B: Arm next-chunk Engram lookahead for multi-chunk 32K-128K prefill.
+    // Arm next-chunk Engram lookahead for multi-chunk 32K-128K prefill.
     // Armed on ALL 4 ranks right before `forward_tokens()` for Chunk `c`.
     // Triggered automatically once Chunk `c` finishes L14 H2D (while GPU runs L15..L39 = 250-500 ms!),
     // so Chunk `c+1`'s `start_prefetch_for_batch()` hits the idempotent fast-path with 0 ms NVMe wait!
@@ -1798,6 +1809,7 @@ public:
                 1, pipe.plan.draft_k, mb, {&slot, pipe.sequence, mb}, &pipe.plan);
         };
         prov.startup_spare_bytes = [this](int max_prefill_chunk) { return startup_spare_bytes(max_prefill_chunk); };
+        prov.startup_bytes       = [this](int max_prefill_chunk) { return startup_bytes(max_prefill_chunk); };
         if (tp1_ahead_ == 2 && own_raw_rows(sp_min_m_)) {
             prov.start_prefetch_series = [this](const ds41::runtime::EngramSeriesChunk* chunks, int n) {
                 return start_series(chunks, n);
@@ -2214,7 +2226,7 @@ private:
         }
     }
 
-    // Pass 13B: Zero-allocation generation-stamped open-addressing miss deduplicator + Tier-2 LRU commit.
+    // Zero-allocation generation-stamped open-addressing miss deduplicator + Tier-2 LRU commit.
     // Replaces per-chunk `std::unordered_set<uint64_t>` (~49K malloc/free on 8K prefill) and can be
     // invoked off L1's critical path after `pf_layer_[li].ready = true`!
     // `pool`: DS41_ENGRAM_COMMIT_POOL, the idle workers of this layer help with a large batch. Returns when all are done. The
@@ -2265,6 +2277,16 @@ private:
         return true;
     }
 
+    // Sizes that the pre-touch at startup and startup_bytes() share. One rank decodes one block of rows at a time.
+    static constexpr size_t kStartupFusedRows = 2u * 96u;
+    static size_t startup_sync_rows(int max_prefill_chunk) noexcept { return static_cast<size_t>(std::min(max_prefill_chunk, 256)); }
+    size_t startup_stage_bytes(size_t raw_bytes, int max_prefill_chunk) const noexcept {
+        return own_raw_rows(max_prefill_chunk) ? std::min<size_t>(raw_bytes, ds41::scratch_arena::kEngramChunkCap * kRawTokenBytes) : raw_bytes;
+    }
+    bool fused_startup_buf() const noexcept {
+        return layers_[0].active && layers_[1].active && layers_[0].is_packed4k && layers_[1].is_packed4k;
+    }
+
     bool ensure_device_raw_stage(size_t bytes) noexcept {
         if (bytes == 0u) return true;
         if (d_engram_raw_stage_ && d_engram_raw_stage_cap_ >= bytes) return true;
@@ -2294,7 +2316,7 @@ private:
     }
 
     // Shared Steps 1..2: Compute global row IDs and collect locally owned rows
-    // (Pass 18E: 8-way parallel count + canonical-order scatter for M >= 512!).
+    // (8-way parallel count + canonical-order scatter for M >= 512!).
     bool collect_owned_rows(
         int li,
         const int64_t* toks4_all,
@@ -2442,7 +2464,7 @@ private:
                 : (sc.raw_rows.data() + i * ds41::engram::kPhysicalRowBytes);
         };
 
-        // 3. Pass 25A: Resolve lock-free L2-resident `step_pf_cache_` / `step_pf_cache_l14_` FIRST
+        // 3. Resolve lock-free L2-resident `step_pf_cache_` / `step_pf_cache_l14_` FIRST
         //    (populated asynchronously during DSpark drafting -> ~10 ns, ZERO shard mutex locks!),
         //    then resolve only remaining rows against `hot_cache_`!
         //    Step-cache hits are still queued in `sc.cache_res.misses` so deferred Tier-2 LRU
@@ -2582,7 +2604,7 @@ private:
 
             if (ls.is_packed4k) {
                 if (coalesce_enabled_) {
-                    // Pass 12E/12G/18B/18E: Physical-offset LSD radix sort + contiguous/gap run coalescing
+                    // Physical-offset LSD radix sort + contiguous/gap run coalescing
                     // + V2 data_byte_offset + submit-pipelined L1->L14 callback + direct-dst pointer scatter!
                     auto& tasks = sc.coalesce_plan.mutable_tasks();
                     tasks.clear();
@@ -2904,7 +2926,7 @@ private:
         return true;
     }
 
-    // Pass 14B + 18B: Native 264 B MXFP8+UE8M0 Sparse Packed All-to-All preparation (SP prefill).
+    // Native 264 B MXFP8+UE8M0 Sparse Packed All-to-All preparation (SP prefill).
     //   - Parallelized 2-pass partition & 268 B per-peer TX packing across `pool` when `K >= 1024`.
     //   - When `out_raw_buf != nullptr` (`DS41_ENGRAM_GPU_DEQUANT=1` default), copies rank r's own-quarter
     //     264 B raw rows directly into pinned `out_raw_buf` (ZERO CPU dequant, 1.94x smaller H2D & RAM!).
@@ -2990,7 +3012,7 @@ private:
 
         const uint32_t* out_idx_ptr = sc.owned_out_idx.data();
 
-        // Pass 18B/18E: Parallel 2-pass count + prefix-sum + pack (or zero-copy header + direct-dst ptrs!)
+        // Parallel 2-pass count + prefix-sum + pack (or zero-copy header + direct-dst ptrs!)
         const size_t n_chunks = (K >= 1024u) ? std::min<size_t>(8u, (K + 511u) / 512u) : 1u;
         const size_t chunk_sz = (K + n_chunks - 1u) / n_chunks;
         std::array<std::array<size_t, 4>, 8> chunk_counts{};
@@ -3040,7 +3062,7 @@ private:
         std::atomic<bool> pack_err{false};
 
         if (use_direct_dst) {
-            // Pass 18E: Write ONLY the 4B Sparse A2A headers + direct destination pointer table,
+            // Write ONLY the 4B Sparse A2A headers + direct destination pointer table,
             // then resolve HotCache & NVMe misses DIRECTLY into `out_raw_buf` / `sparse_tx[q] + 4`!
             // Eliminates `sc.raw_rows` + entire 104 MB/step `pack_chunk` DRAM copy (0-ULP bit-exact!).
             sc.direct_dst_ptrs.resize(K);
@@ -3142,7 +3164,7 @@ private:
         return true;
     }
 
-    // Pass 25A: Compact 268 B Raw MXFP8+UE8M0 Decode Local Preparation (M <= 96, W = 4).
+    // Compact 268 B Raw MXFP8+UE8M0 Decode Local Preparation (M <= 96, W = 4).
     // Fetches ONLY locally owned K_r raw rows into `sc.raw_rows` (with step-cache-first +
     // deferred LRU commit), ensures pinned `out_raw_buf` (`M * 24 * 264 B`), and packs
     // `K_r * 268 B` into `sc.decode_compact_tx` (zero 384 KiB memset, zero CPU dequant!).
@@ -3644,8 +3666,8 @@ private:
         prefetch_toks4_layer_into_step_cache(0, toks4.data(), n_toks, drafted_ns);
     }
 
-    // Pass 16J + 18E + 25A: Incremental Draft-Depth Engram NVMe Prefetch for BOTH L1 (li==0) and L14 (li==1).
-    // Pass 25A upgrades:
+    // Incremental Draft-Depth Engram NVMe Prefetch for BOTH L1 (li==0) and L14 (li==1).
+    // upgrades:
     //   1. Checks `draft_pf_stop_` immediately for BOTH L1 & L14 before starting any new depth batch
     //      (eliminating the 0.88 ms Rank-0 finish_draft_prefetch stall on discarded B18 depths / forks!).
     //   2. Caps multi-user prefetch depth via `select_draft_pf_k_cap(cur_B, cur_K)` so C8/C16 never flood
@@ -3819,7 +3841,7 @@ private:
         }
     }
 
-    // Pass 22A: Shared 0-ULP sparse-A2A 268B RoCE exchange + parallel scatter helper used identically
+    // Shared 0-ULP sparse-A2A 268B RoCE exchange + parallel scatter helper used identically
     // by both background async prefill threads (`from_bg_thread=true`) and main-thread fallback.
     bool run_sparse_a2a_exchange_and_scatter(
         int li,
@@ -4148,7 +4170,7 @@ private:
                     run_incremental_draft_prefetch_layer(li, cur_draft_B, cur_draft_K, cur_draft_mb);
                     {
                         std::lock_guard<std::mutex> lk(pf_mu_);
-                        // Pass 26D: Preserve `pf_layer_active_[li]` if a zero-wait `Batch` handoff
+                        // Preserve `pf_layer_active_[li]` if a zero-wait `Batch` handoff
                         // already bumped `pf_gen_.layer[li]` while our last draft NVMe read completed!
                         if (pf_gen_.layer[li] == seen_gen) {
                             pf_layer_active_[li] = false;
@@ -4162,8 +4184,8 @@ private:
             // A resumed batch can leave one layer finished: it has no work for that layer's worker.
             if (!cur_draft_active) continue;
 
-            // Pass 13B/15J/18B/18E/20E/22A: Priority L1-before-L14 (`DS41_ENGRAM_PRIO_L1`):
-            //   - Pass 22A: Wait for L1 local NVMe (`pf_l1_nvme_done_`) before launching L14 NVMe
+            // Priority L1-before-L14 (`DS41_ENGRAM_PRIO_L1`):
+            //   - Wait for L1 local NVMe (`pf_l1_nvme_done_`) before launching L14 NVMe
             //     whenever `prio_l1_mode_ >= 1` or async RoCE is enabled! Eliminates L1/L14 SSD &
             //     Grace-CPU contention during the tight 18 ms L0 window on PF_4K while L14 NVMe
             //     still overlaps L1 RoCE + L1..L13 (250-700 ms)!
@@ -4225,7 +4247,7 @@ private:
                             pf_h2d_ev_[li], pf_h2d_ev_recorded_[li], pf_h2d_stream_[li], "pf_buf_reuse")) {
                         ok = false;
                     } else {
-                        // Pass 25A: Always defer Tier-2 LRU admission off the critical path (ALL M >= 1!)
+                        // Always defer Tier-2 LRU admission off the critical path (ALL M >= 1!)
                         // so L1/L14 RoCE & GPU Segment B never wait on shard locks / CRC32 / LRU writes!
                         const bool defer_commit = cache_enabled_;
                         used_sparse = is_sp_sparse_a2a_eligible(li, cur_M, cur_fused);
@@ -4298,7 +4320,7 @@ private:
                                 }
                             }
                         } else if (cur_decode_compact && layers_[li].is_packed4k && tp_policy_.compact_engram && cluster_) {
-                            // Pass 25A: Compact 268 B Raw MXFP8+UE8M0 Decode Hypercube AllGather + GPU Dequant!
+                            // Compact 268 B Raw MXFP8+UE8M0 Decode Hypercube AllGather + GPU Dequant!
                             used_raw_gpu = true;
                             ok = prepare_local_rows_decode_compact(
                                 li, batch_toks4_.data(), cur_M, pf_raw_buf_[li], pf_scratch_[li], pool_for(li),
@@ -4667,7 +4689,7 @@ private:
                 }
             }
 
-            // Pass 11A / 14B / 15M / 18B: 1-shot contiguous async H2D of ONLY needed rows!
+            // 1-shot contiguous async H2D of ONLY needed rows!
             const bool layer_sparse = layer_st.sparse_a2a;
             const bool layer_raw_gpu = layer_st.raw_gpu_dequant;
             const __nv_bfloat16* layer_base = pf_fused_decode_
@@ -4752,7 +4774,7 @@ private:
                     const size_t dst_row_off = static_cast<size_t>(sp_plan.local_off);
                     __nv_bfloat16* dst = d_engram_rows_bf16 + dst_row_off * ds41::runtime::kEngramFlatDim;
                     if (layer_raw_gpu) {
-                        // Pass 18B: Transfer 264 B raw MXFP8+UE8M0 (1.94x less H2D!) + 0-ULP GPU dequant!
+                        // Transfer 264 B raw MXFP8+UE8M0 (1.94x less H2D!) + 0-ULP GPU dequant!
                         const size_t run_head_rows =
                             static_cast<size_t>(sp_plan.run_mc) * ds41::runtime::kEngramRowsPerLayer;
                         const size_t raw_bytes = run_head_rows * ds41::engram::kPhysicalRowBytes;
@@ -4799,7 +4821,7 @@ private:
                         }
                     }
                 } else if (layer_raw_gpu) {
-                    // Pass 25A: Compact 264 B raw MXFP8+UE8M0 decode H2D (1.94x smaller!) + 0-ULP GPU dequant!
+                    // Compact 264 B raw MXFP8+UE8M0 decode H2D (1.94x smaller!) + 0-ULP GPU dequant!
                     const size_t row_off = static_cast<size_t>(sp_plan.proj_row_off);
                     const size_t run_head_rows =
                         static_cast<size_t>(sp_plan.proj_m) * ds41::runtime::kEngramRowsPerLayer;
@@ -4882,7 +4904,7 @@ private:
                 return ds41::runtime::EngramFetchStatus::READY;
             }
 
-            // Pass 18B: Multi-Chunk Engram Lookahead Prefetch (32K-128K)!
+            // Multi-Chunk Engram Lookahead Prefetch (32K-128K)!
             // Once final chunk of this step finishes Layer 14 H2D, kick off next chunk's L1+L14 NVMe!
             if (li == 1 && layer_st.next_m0 == cur_M &&
                 (!p32k_c1_armed_ || p32k_c1_phase_[1] == 1) &&
@@ -4951,7 +4973,7 @@ private:
         return ds41::runtime::EngramFetchStatus::READY;
     }
 
-    // Pass 13 audit P1-8: Fail-closed H2D lifetime fencing helpers.
+    // audit P1-8: Fail-closed H2D lifetime fencing helpers.
     // Track EVENT vs STREAM_ONLY explicitly: if cudaEventRecord fails, the event handle
     // may still hold completion of an *earlier* transfer, so wait_h2d_event_safe must
     // skip cudaEventSynchronize(ev) and require a successful cudaStreamSynchronize(last_stream).
@@ -5037,7 +5059,7 @@ private:
         return false;
     }
 
-    // Pass 18B: Launches armed next-chunk Engram lookahead prefetch immediately after L14 H2D!
+    // Launches armed next-chunk Engram lookahead prefetch immediately after L14 H2D!
     // Uses exact pre-built `la_toks4_` (safe against concurrent slot_history_ untouched until next chunk)
     // and relies on `wait_h2d_event_safe(pf_h2d_ev_[li])` inside `prefetch_thread_loop` before reusing
     // `pf_buf_[li]` / `pf_raw_buf_[li]`.
@@ -5206,7 +5228,7 @@ private:
     std::vector<int64_t> batch_toks4_;
     bool batch_has_tokens_ = false;
 
-    // Pass 18B: Next-chunk lookahead prefetch buffer (armed before Chunk c, fired after L14 H2D!)
+    // Next-chunk lookahead prefetch buffer (armed before Chunk c, fired after L14 H2D!)
     bool la_armed_ = false;
     bool la_launched_ = false;
     int  la_M_ = 0;

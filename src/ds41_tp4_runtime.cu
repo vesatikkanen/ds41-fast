@@ -16,6 +16,7 @@
 #include "ds41_csa2_longctx.cuh"
 #include "ds41_csa2_prefill_prune.cuh"
 #include "ds41_decode_fused.cuh"
+#include "ds41_kv_search.cuh"
 #include "ds41_tp3_qtail.cuh"
 #include "ds41_decode_moe_opt.cuh"
 #include "ds41_decode_moe_lpt.cuh"
@@ -45,6 +46,7 @@
 #include "ds41_prefill_attn_opt.cuh"
 #include "ds41_prefill_dense_persist.cuh"
 #include "ds41_prefill_sp_a2a_kernels.cuh"
+#include "ds41_attn_shard_load.hpp"
 #include "ds41_prefill_cqsp64_enc.cuh"
 #include "ds41_prefill_cyclic4_ced.cuh"
 #include "ds41_ced_w2_slotbuf.cuh"
@@ -70,6 +72,7 @@
 #include "ds41_vision_roce_bcast.hpp"
 #include "ds41_wormhole_roce.cuh"
 #include "ds41_z2b_runtime_bridge.cuh"
+#include "ds41_dense_one_copy.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -83,6 +86,7 @@
 #include <math_constants.h>
 #if defined(__linux__)
 #include <dlfcn.h>
+#include <malloc.h>
 #endif
 
 #include <algorithm>
@@ -94,6 +98,7 @@
 #include <fstream>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <unordered_map>
 #include <utility>
@@ -121,11 +126,13 @@ namespace {
 #include "runtime/16_lm_head.cuh"
 #include "runtime/16b_lm_head_g16.cuh"
 #include "runtime/16c_dspark_head_g16.cuh"
+#include "runtime/16d_draft_vocab.cuh"
 #include "runtime/17_eagle3_kernels.cuh"
 #include "runtime/18_dspark_kernels.cuh"
 } // namespace
 #include "runtime/20_weights.cuh"
 #include "runtime/21_kv_pool.cuh"
+#include "runtime/21b_dense_one_copy.cuh"
 #include "runtime/22_init_lifecycle.cuh"
 #include "runtime/22b_embed_stage.cuh"
 #include "runtime/23_cqsp_comm.cuh"

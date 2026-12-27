@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_tage_ras_host.cpp — Pass 15N Host Verification Suite
+// tests/test_tage_ras_host.cpp — Host Verification Suite
 //
 // Verifies `include/ds41_tage_ras.hpp` (`ds41::tage_ras`):
 //   Test 1: Memory footprint strictly <= 3.5 MiB (static_assert + runtime) &

@@ -310,6 +310,6 @@ inline constexpr int w1w3_blocks(int pairs, int experts, int inter = kInter) noe
 
 // Entries of the runtime's tile table. A full 16K chunk needs at most a third of them.
 inline constexpr int kTileCap = 4096;
-static_assert(16384 * ds41::kTopK / kTileRows + kExperts <= kTileCap);
+static_assert(ds41::kLongChunkRows * ds41::kTopK / kTileRows + kExperts <= kTileCap);
 
 } // namespace ds41::tp2_prefill_tma

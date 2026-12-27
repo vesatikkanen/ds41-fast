@@ -64,7 +64,7 @@ with path.open("wb") as stream:
                            (3, 0, 102), (4, 1, 2), (5, 0, 200), (6, 1, 3)]:
         stream.write(struct.pack("<QI7i6f", sid, pos, slot, 0, 1, 0, 1, 1, 1, .5, 1., 1., 1., 0., 0.))
         stream.write(bytes(512+8))
-summary = subprocess.check_output([sys.executable, "-B", "tools/train_p19e_res16_adapter.py",
+summary = subprocess.check_output([sys.executable, "-B", "tools/train_res16_adapter.py",
                                    "--verify-trc2", str(path)])
 assert json.loads(summary)["n_episodes"] == 5
 path.unlink()
@@ -78,7 +78,7 @@ except ImportError:
     sys.exit(0)
 
 sys.path.insert(0, str(Path("tools").resolve()))
-import train_p33b_b2_adapter as trainer
+import train_b2_adapter as trainer
 
 model = trainer.B2()
 with torch.no_grad():

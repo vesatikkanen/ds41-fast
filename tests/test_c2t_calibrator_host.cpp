@@ -88,7 +88,7 @@ static ds41::StartupAgreement make_rank_agreement(
     a.max_graph_m        = 64u;
     a.max_model_len      = 1048576u;
     a.kv_pool_tokens     = 20971520u;
-    a.reserved           = 0u;
+    a.settings           = 0u;
     a.flags              = ds41::STARTUP_FLAG_BATCH_INVARIANT |
                            ds41::STARTUP_FLAG_GSAMPLE_TOP8 |
                            ds41::STARTUP_FLAG_BAYES_TOP16 |

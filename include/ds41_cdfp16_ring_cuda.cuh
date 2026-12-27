@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-// include/ds41_cdfp16_ring_cuda.cuh — Pass 15M 100% Async GPU-Polled Direct-MR
+// include/ds41_cdfp16_ring_cuda.cuh — 100% Async GPU-Polled Direct-MR
 //   RoCE Ring Bridge for Certified CDFP-16 0-ULP 4-Rank FP32 -> BF16 ReduceScatter
 //
 // Protocol per chunk of `cnt <= ws.cap_elems` elements per rank:

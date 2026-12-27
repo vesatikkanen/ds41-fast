@@ -124,6 +124,33 @@ inline constexpr StartupBufs startup_bufs(const StartupBufsInput& in) noexcept {
     return b;
 }
 
+// Entries of the small vectors that the pre-touch at startup fills for one chunk of one layer: all rows, those this rank reads,
+// and those it sends to each other rank on the sparse path.
+struct StartupRows {
+    size_t all = 0u, own = 0u, share = 0u;
+};
+inline constexpr StartupRows startup_rows(int max_prefill_chunk, int world_size) noexcept {
+    const size_t world = static_cast<size_t>(world_size > 1 ? world_size : 1);
+    StartupRows n{};
+    n.all   = static_cast<size_t>(max_prefill_chunk > 0 ? max_prefill_chunk : 0) * kEngramRowsPerLayer;
+    n.own   = n.all / world + 256u;
+    n.share = n.own / world + 128u;
+    return n;
+}
+
+// Everything the pre-touch takes in host memory for one layer, for the check that a start fits.
+inline constexpr size_t startup_bytes(const StartupBufsInput& in) noexcept {
+    if (in.max_prefill_chunk <= 0) return 0u;
+    const StartupBufs b = startup_bufs(in);
+    const StartupRows n = startup_rows(in.max_prefill_chunk, in.world_size);
+    size_t vectors = n.all * sizeof(uint64_t) + n.own * (sizeof(uint32_t) + sizeof(uint64_t) + sizeof(uint32_t));
+    if (in.sparse) {
+        const size_t others = static_cast<size_t>(in.world_size > 1 ? in.world_size - 1 : 0);
+        vectors += n.share * (others * ds41::engram::kSparseA2aEntryBytes + sizeof(uint32_t));
+    }
+    return b.total() + vectors * (b.c1_raw_rows > 0u ? 2u : 1u);
+}
+
 // What DS41_SCRATCH_FIT leaves out for this layer. auto_headroom_mib() was measured with these buffers.
 inline constexpr size_t startup_spare_bytes(StartupBufsInput in) noexcept {
     if (!in.fit) return 0u;

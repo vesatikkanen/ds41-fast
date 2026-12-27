@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-// Pass 15C: Blackwell sm_121a PDL & Fused GPU-Direct Ring AllReduce-Epilogue
+// Blackwell sm_121a PDL & Fused GPU-Direct Ring AllReduce-Epilogue
 //           (mHC Post-Update + Next Pre-Mix + RMSNorm + Block-32 MXFP8 Quant)
 //
 // Clean-room header in `namespace ds41::pdl_epilogue`:
@@ -58,7 +58,7 @@ namespace ds41::pdl_epilogue {
 
 // Critical sm_121a PDL policy: PDL is compiled IN ONLY for M <= 16 graphed decode.
 inline constexpr int kPdlMaxM = 16;
-// Pass 20C: the fused Ring-mHC epilogue is not tied to kPdlMaxM=16. It covers every decode batch
+// the fused Ring-mHC epilogue is not tied to kPdlMaxM=16. It covers every decode batch
 // (USE_PDL stays strictly M <= 16; larger M uses USE_PDL=false, 0-ULP bit-exact). The one exception is
 // `pre_start` of launch_ring_unpack_bf16ag_fused_mhc_epilogue, off by default.
 inline constexpr int kFusedEpilogueMaxM     = ds41::kMaxVerifyRows; // 192
@@ -477,7 +477,7 @@ __device__ __forceinline__ void load_bf16ag_quarter_pairs(
     sub3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sv.w));
 }
 
-// Pass 17D-B: Direct 128-bit `__ldcv` load of 8 consecutive BF16s from 2-wave
+// Direct 128-bit `__ldcv` load of 8 consecutive BF16s from 2-wave
 // Wormhole sub-quarter buffers (symmetric 2560+2560 [640+640] or asymmetric
 // 4096+1024 [1024+256], 0-ULP bit-exact; leaves 4-wave 1280/320 helper untouched!).
 __device__ __forceinline__ void load_wormhole_2wave_subq_bf16_pairs(
@@ -556,7 +556,7 @@ __device__ __forceinline__ int resolve_ring_wormhole_2wave_w0_cols(
     return static_cast<int>(ds41::comm::kRingWormhole2WaveSymW0Cols);
 }
 
-// Pass 15Q: Direct 128-bit `__ldcv` load of 8 consecutive BF16s from 4-wave 320-col
+// Direct 128-bit `__ldcv` load of 8 consecutive BF16s from 4-wave 320-col
 // Wormhole sub-quarter buffers `[4 waves][M][320]` (0-ULP bit-exact!).
 __device__ __forceinline__ void load_wormhole_subq_bf16_pairs(
     const uint16_t* q0,

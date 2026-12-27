@@ -105,7 +105,7 @@ bool Ds41Tp4Runtime::forward_single_layer_device(
     if (aux_stream_drain_failed_) {
         if (!rejoin_aux_stream_checked(err_out, "forward_single_layer_device entry")) return false;
     }
-    if (!tp2_ws_claim(ds41::tp2_ws::kAllRows, err_out)) return false;
+    if (!tp2_finish_broken_pass(err_out) || !tp2_ws_claim(ds41::tp2_ws::kAllRows, err_out)) return false;
     const Tp2WsPass ws_pass(*this, ds41::tp2_ws::kAllRows);
     topk_phys_resolved_src_ = -1;
     cqsp64_phys_resolved_src_ = -1;
@@ -342,7 +342,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                                             float* split_dst = nullptr) -> int {
         const bool fuse_sk = (sk_scale != nullptr && sk_base != nullptr &&
                               sk_out_pre != nullptr && sk_out_post != nullptr && sk_out_comb != nullptr);
-        // Pass 17B Safety Spec #1: dedicated cache-line-aligned arrive counter + 512 KiB split scratch
+        // Safety Spec #1: dedicated cache-line-aligned arrive counter + 512 KiB split scratch
         // (decoupled from `d_sub_out_` and `d_moe_work_ctr_ + 24`!).
         uint32_t* ctr = fuse_sk ? d_mhc_arrive_ctr_ : nullptr;
         float* split_buf = (fuse_sk && d_mhc_split_scratch_ != nullptr) ? d_mhc_split_scratch_ : d_sub_out_;
@@ -767,7 +767,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     const int x_q_grid = (M_mhc * (H >> 5) + 15) / 16;
     const int x_q_grid_q = (M_mhc_q * (H >> 5) + 15) / 16;
 
-    // Pass 24B: Wire Pass 21B pre-split hc_fn + 128T 2-CTA/SM fused-Sinkhorn mHC into single-layer prefill
+    // Wire pre-split hc_fn + 128T 2-CTA/SM fused-Sinkhorn mHC into single-layer prefill
     // (speeds up BOTH CED L20..L36 Cyclic-4 AND Mode-0 Block-SP PF_4K; 0-ULP & BINV=1 exact!).
     const bool p21b_mhc_on =
         env_prefill_mhc_p13e() && ds41::prefill_p21b::env_prefill_mhc_p21b() && (H == kHiddenSize);
@@ -779,11 +779,11 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     bool attn_sinkhorn_full_m = false;
     prof_start();
     if (attn_carry.attn_input_ready) {
-        // Pass 9C / 17B / 24B: `attn_input_ready` means `d_x_norm_`, `d_act_fp8_`, `d_act_scale_` (and
+        // `attn_input_ready` means `d_x_norm_`, `d_act_fp8_`, `d_act_scale_` (and
         // `d_mhc_rsqrt_` in small-M) were already produced by Layer L-1 Step 3!
         const bool smallm_split = (!force_prefill_kernels) && (M <= 128 || binv_mhc_smallm) && !sp_active;
         if (attn_carry.attn_mhc_sinkhorn_done) {
-            // Pass 24B: Step 3 of Layer L-1 already fused Sinkhorn for all M_mhc rows into pm_b_sp/post_sp/comb_sp!
+            // Step 3 of Layer L-1 already fused Sinkhorn for all M_mhc rows into pm_b_sp/post_sp/comb_sp!
             attn_sinkhorn_full_m = true;
         } else if (!attn_carry.attn_mhc_coeff_ready && force_prefill_kernels) {
             // Left by the split step 3 of layer L-1. This layer may compute fewer rows than it left.
@@ -891,7 +891,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         }
         attn_x_fp8_ready = true;
     } else if (defer_attn_mhc) {
-        // Pass 17B: Cold entry (L0, L1 after Engram, L14 after Engram, standalone): compute ONLY
+        // Cold entry (L0, L1 after Engram, L14 after Engram, standalone): compute ONLY
         // Attention input (`x_norm`, `act_fp8`, `act_scale`) now and defer `rsqrt + mhc_proj(d_h4)`
         // strictly behind Attention's RoCE AllReduce (after Engram mutation!).
         // DS41_GLP_FUSED: Layer L-1 already wrote this exact pre-mix/RMSNorm/MXFP8 output.
@@ -1012,6 +1012,9 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     }
 
     if (!want_pdl_attn_to_ffn) stamp_decode(p36a::offset(layer_id, p36a::FfnMhc));
+    if (!sp_active && !force_prefill_kernels && M_q == M && !launch_gap_l2pf(l2pf_windows::kGapAttn, layer_id, M, err_out)) {
+        return false;
+    }
 
     // DS41_PREFILL_MHC_W1: what follows writes the FFN input of a layer-major chunk where the sweep reads it. The
     // attention had more than H bytes per row in these buffers.
@@ -1028,7 +1031,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
 
     // 2. Super-Fused Attention Post-Update + FFN mHC Project + FFN Pre-Mix + RMSNorm+FP8 Quant!
     //    In SP mode: reads exact BF16 `d_sub_out_bf16_` (from FP32-RS->BF16) on ONLY M/4 rows!
-    //    Pass 14D: Also take fused 40-split hilo whenever M_q < M (CED exact-trim tail, e.g. M=256, M_q=128)
+    //    Also take fused 40-split hilo whenever M_q < M (CED exact-trim tail, e.g. M=256, M_q=128)
     //    so it never falls back to unfused FP32 mHC and stays 100% 0-ULP identical to uncropped M!
     bool ffn_x_fp8_ready = false;
     bool router_ready = false;
@@ -1037,7 +1040,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     const bool can_fuse_attn_to_ffn =
         ((M_q > 128 && !binv_mhc_smallm) || force_prefill_kernels || (M_q < M)) && (lw.hc_ffn_fn.dtype == ds41::pack::DTYPE_F32) &&
         (lw.ffn_norm.dtype == ds41::pack::DTYPE_BF16) && ((H & 63) == 0);
-    // Pass 16H: Wire Pass 16C direct_moe_ag (zero standalone pack kernel!) & h4_b-skip (zero 40 KiB/row h4_b!)
+    // Wire direct_moe_ag (zero standalone pack kernel!) & h4_b-skip (zero 40 KiB/row h4_b!)
     // into SP single-layer / Cyclic-4 CED L20..L34 path (100% 0-ULP bit-exact!).
     const int M_sp_q_stride = sp_active ? sp_stride(M_q) : M_q;
     const size_t moe_ag_q_bytes = static_cast<size_t>(M_sp_q_stride) * kSpMoeAgRowBytes;
@@ -1056,7 +1059,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         use_mhc_p13e_s2 && env_prefill_mhc_direct_moe_ag() &&
         (H == kHiddenSize) && (kTopK == 6) &&
         (static_cast<size_t>(sp_ranks()) * moe_ag_q_bytes <= q_local_cap_m);
-    // Pass 22A / 24B: Pick rank-disjoint peer quarter (Block-SP) or 3-bank Bank 2 (Cyclic-4)
+    // Pick rank-disjoint peer quarter (Block-SP) or 3-bank Bank 2 (Cyclic-4)
     // so FFN hc_post/hc_comb NEVER alias Attention's Bank 0 or Bank 1!
     const size_t attn_sk_q_off = attn_sinkhorn_full_m ? static_cast<size_t>(mix_q_off) : 0u;
     float* const pm_b_sp_q = pm_b_sp + attn_sk_q_off * kHcMult;
@@ -1337,7 +1340,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
             // Attribute the inseparable receive/post-update to attn_wo_ar.
             stamp_decode(p36a::offset(layer_id, p36a::FfnMhc));
         }
-        // Pass 17B Safety Spec #4: Guarantee deferred Attention mHC ran EXACTLY ONCE before any
+        // Safety Spec #4: Guarantee deferred Attention mHC ran EXACTLY ONCE before any
         // fallback post-update kernel reads `d_hc_post_`/`d_hc_comb_`/`d_pre_mix_b_`!
         if (!attn_mhc_task.ensure_ran(stream_) || !check_mhc_side_err("mHC attention join")) {
             return false;
@@ -1614,7 +1617,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                 }
             }
         }
-        // Pass 17B Safety Spec #4: Guarantee deferred FFN mHC ran EXACTLY ONCE before fallback!
+        // Safety Spec #4: Guarantee deferred FFN mHC ran EXACTLY ONCE before fallback!
         if (!ffn_mhc_task.ensure_ran(stream_) || !check_mhc_side_err("mHC FFN join")) {
             return false;
         }
@@ -1650,7 +1653,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
             one_node_side(/*ffn=*/false),
         });
         if (defer_next_attn_mhc) {
-            // Pass 17B: Defer Layer L+1 Attention mHC projection into Layer L+1 Attention's AR window!
+            // Defer Layer L+1 Attention mHC projection into Layer L+1 Attention's AR window!
             // `d_x_norm_`, `d_act_fp8_`, `d_act_scale_`, and `d_mhc_rsqrt_` (of `d_h4`) are ALREADY READY!
             if (next_attn_carry_out) {
                 *next_attn_carry_out = ds41::mhc_behind_ar::MhcLayerCarryState::input_only_deferred_mhc();

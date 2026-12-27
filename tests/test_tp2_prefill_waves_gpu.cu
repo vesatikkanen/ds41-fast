@@ -6,8 +6,8 @@
 //
 //   1. One chunk: 1 wave (all resident) and many waves, output separate from the shared expert and aliased to it.
 //      Every byte of the W1/W3 activations, also past the last pair, every float of the output, tickets back to zero.
-//   2. Up to four chunks behind one set of waves (two of one prompt, or the tails of several): each output equals the
-//      output of its chunk alone.
+//   2. Up to six chunks behind one set of waves (those of one prompt, also with a short rest, or the tails of several):
+//      each output equals the output of its chunk alone.
 //   3. The queue of the runtime: cold experts are copied into bank slots by a second stream, so a slot holds another
 //      expert every time its bank comes round, and the pinned tables, the tile list and the counts are rewritten while
 //      the wave before is still running. The host waits only for the last use of the bank it overwrites. Same bytes
@@ -31,6 +31,7 @@
 #endif
 #include "w1w3_gpu_fixture.cuh"
 #include "shared_w2_reference.cuh"
+#include "ds41_tp1_layer_major.hpp"
 #include "ds41_tp2_compact_slot.hpp"
 #include "ds41_tp2_one_w2.hpp"
 #include "ds41_tp2_prefill_tma.hpp"
@@ -1094,7 +1095,8 @@ int main(int argc, char** argv) {
     }
     const Slots slots;
     const int short_rows[2] = {std::min(g_max_m, 700), 129};
-    Rig rig(slots, g_max_m, 4 * g_max_m);
+    constexpr int kMostChunks = 6; // of one sweep. DS41_TP1_LAYER_MAJOR_MAX_SUBCHUNKS allows more, but nothing recommends it
+    Rig rig(slots, g_max_m, kMostChunks * g_max_m);
     int checks = 0;
     unsigned seed = 1100;
     for (const int m : rows) {
@@ -1123,12 +1125,17 @@ int main(int argc, char** argv) {
               t(sample_weights(m0, std::vector<double>(kE, 1.0), ++seed), ++seed);
         checks += several_chunks(rig, {&p, &q, &r, &t});
     }
-    // Four full chunks, the largest sweep of one node, and three with the shortest rest that goes along.
+    // Full chunks: six, the default of four, and the most that take a short rest along, with a long rest and with the shortest one.
     {
-        Chunk c(sample_weights(g_max_m, std::vector<double>(kE, 1.0), ++seed), ++seed), d(zipf(g_max_m, 0.9, ++seed), ++seed);
+        static_assert(ds41::tp1_lm::kDefaultSubchunks == 4 && ds41::tp1_lm::kTailChunks == 4);
+        CHECK_TRUE(kMostChunks * g_max_m >= ds41::tp1_lm::kTailChunks * g_max_m + short_rows[0], "tickets for the short rest");
+        Chunk c(sample_weights(g_max_m, std::vector<double>(kE, 1.0), ++seed), ++seed), d(zipf(g_max_m, 0.9, ++seed), ++seed),
+              e(hot_six(g_max_m, 90), ++seed), f(zipf(g_max_m, 1.3, ++seed), ++seed);
         Chunk two(zipf(2, 1.0, ++seed), ++seed);
+        checks += several_chunks(rig, {&a, &b, &c, &d, &e, &f}, /*joined_only=*/true);
         checks += several_chunks(rig, {&a, &b, &c, &d}, /*joined_only=*/true);
-        checks += several_chunks(rig, {&a, &c, &d, &two}, /*joined_only=*/true);
+        checks += several_chunks(rig, {&a, &b, &c, &d, &y}, /*joined_only=*/true);
+        checks += several_chunks(rig, {&a, &c, &d, &f, &two}, /*joined_only=*/true);
     }
     std::printf("PASS test_tp2_prefill_waves_gpu, width %d: %d comparisons, 0 ULP\n", kI, checks);
     return 0;

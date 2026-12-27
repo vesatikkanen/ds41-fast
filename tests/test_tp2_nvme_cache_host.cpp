@@ -654,6 +654,7 @@ void test_group2_uring_mdts_faults_and_sha256() {
         CHECK(pad_buf.alloc(kPageBytes, true));
 
         // Verify plan_expert_read_sqes for k=1 9.000 MiB expert -> exact 72 x 128 KiB, 0 pads!
+        const DriveCommandMap drive{};
         ExpertReadOp op{};
         op.file_offset = 65536ULL + 3ULL * kExpertSlotBytes;
         op.dst         = expert_buf.data();
@@ -663,7 +664,7 @@ void test_group2_uring_mdts_faults_and_sha256() {
         std::vector<UringReadSqe> sqes;
         uint32_t real_cnt = 0u, pad_cnt = 0u;
         CHECK(plan_expert_read_sqes(&op, 1u, /*gen=*/42u, StripePolicy::Mdts128K, kMdtsBytes,
-                                    true, pad_buf.data(), 1u, kRingEntries, sqes, &real_cnt, &pad_cnt));
+                                    &drive, pad_buf.data(), 1u, kRingEntries, sqes, &real_cnt, &pad_cnt));
         CHECK(real_cnt == 72u);
         CHECK(pad_cnt == 0u);
         CHECK(sqes.size() == 72u);
@@ -678,7 +679,7 @@ void test_group2_uring_mdts_faults_and_sha256() {
         ExpertReadOp non_mod8 = op;
         non_mod8.byte_len = 5u * kMdtsBytes;
         CHECK(plan_expert_read_sqes(&non_mod8, 1u, /*gen=*/7u, StripePolicy::Mdts128K, kMdtsBytes,
-                                    true, pad_buf.data(), 1u, kRingEntries, sqes, &real_cnt, &pad_cnt));
+                                    &drive, pad_buf.data(), 1u, kRingEntries, sqes, &real_cnt, &pad_cnt));
         CHECK(real_cnt == 5u && pad_cnt == 3u && sqes.size() == 8u);
         for (uint32_t i = 5u; i < 8u; ++i) {
             CHECK(user_data_is_pad(sqes[i].user_data));

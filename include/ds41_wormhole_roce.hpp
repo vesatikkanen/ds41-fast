@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-// include/ds41_wormhole_roce.hpp — Pass 15O Symmetric 4-Wave Cut-Through /
+// include/ds41_wormhole_roce.hpp — Symmetric 4-Wave Cut-Through /
 //   Wormhole RoCE AllReduce Protocol, 320-Col Sub-Quarter Layout & Proxy
 //
 // Self-contained header (zero edits required to `ds41_gpu_direct_ring.hpp`
@@ -403,7 +403,7 @@ struct alignas(64) WormholeSharedWaveSync {
     uint32_t w2_wave_done[kWormholeNumWaves];      // Self-resetting slot-5 completion counter inside W2
     uint32_t w2_shared_epoch[kWormholeNumWaves];   // Monotonic expected epoch advanced by W2 wave finisher
     uint32_t wob_wave_done[kWormholeNumWaves];     // Self-resetting CTA completion counter inside wo_b
-    // Pass 17D: Self-resetting arrival counters for Direct-MR 1-Wave, 2-Wave LPT-1K Wormhole, and Direct-MR QKV AG!
+    // Self-resetting arrival counters for Direct-MR 1-Wave, 2-Wave LPT-1K Wormhole, and Direct-MR QKV AG!
     uint32_t direct_mr_cta_done;                   // Self-resetting last-CTA counter for 1-wave Direct-MR wo_b
     uint32_t qkv_direct_mr_cta_done;               // Self-resetting last-CTA counter for Direct-MR QKV AG
     uint32_t lpt_wh_wave_done[2];                  // Self-resetting finalized-tile counters for 2-wave LPT-1K Wormhole

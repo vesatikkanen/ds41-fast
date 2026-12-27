@@ -28,6 +28,7 @@
 
 struct MockReq {
     ds41_req_params_t params{};
+    ds41::TokenFilter filter;
     std::vector<int32_t> prompt;
     int32_t generated = 0;
     int32_t prefill_done = 0;
@@ -68,6 +69,8 @@ struct ds41_engine_t {
     uint64_t cache_namespace_id = ds41::glp::kStockCacheNamespaceId;
     bool glp_rr_prefer_steered = false;
     std::mutex mu;
+    uint32_t steps = UINT32_MAX; // ds41_mock_steps
+    uint32_t scorings = 0; // ds41_mock_scorings
     std::unordered_map<uint64_t, MockReq> reqs;
     ds41_metrics_t metrics{};
     // Mock prefix cache: per-namespace recent prompts stand in for parked slots (LCP reuse).
@@ -125,6 +128,21 @@ static void mock_enable_vision_async(ds41_engine_t* engine) {
         engine->startup_digest, true, engine->vision_async_quantum_ms);
 }
 
+// Whether this step works. If not, it takes a nap without the lock: a loop of steps that holds the lock all the time keeps
+// the test from ever getting it on Linux.
+static bool mock_step_works(ds41_engine_t* engine) {
+    {
+        std::lock_guard<std::mutex> lk(engine->mu);
+        if (engine->steps == UINT32_MAX) return true;
+        if (engine->steps != 0u) {
+            --engine->steps;
+            return true;
+        }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return false;
+}
+
 static ds41_status_t mock_vision_quantum(ds41_engine_t* engine) {
     if (!engine->vision_jobs.waits()) return DS41_OK;
     MockVisionGpu gpu{engine};
@@ -148,6 +166,20 @@ ds41_status_t ds41_mock_vision_async(ds41_engine_t* engine, const ds41_mock_visi
     engine->vision_mock = *set;
     if (set->enable != 0u) mock_enable_vision_async(engine);
     return DS41_OK;
+}
+
+// Not in ds41_fast.h either: the next `steps` steps work, all later ones do nothing until the next call (UINT32_MAX = no limit).
+ds41_status_t ds41_mock_steps(ds41_engine_t* engine, uint32_t steps) {
+    if (!engine) return DS41_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> lk(engine->mu);
+    engine->steps = steps;
+    return DS41_OK;
+}
+
+// Nor this: how many scorings have stood still so far, because no step was left.
+uint32_t ds41_mock_scorings(ds41_engine_t* engine) {
+    std::lock_guard<std::mutex> lk(engine->mu);
+    return engine->scorings;
 }
 
 ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out_engine) {
@@ -218,8 +250,8 @@ ds41_status_t ds41_engine_info(const ds41_engine_t* engine, ds41_engine_info_t* 
                              DS41_CAP_DSPARK_NATIVE | DS41_CAP_SKELETON_SAM |
                              DS41_CAP_CONF_ROW_ALLOC | DS41_CAP_SHORT_PF_INTERLV |
                              DS41_CAP_ENGRAM_DRAFT_PF | DS41_CAP_WEIGHTLESS_GLP |
-                             DS41_CAP_PER_REQ_GLP | DS41_CAP_REQ_FLAG_GRAMMAR |
-                             DS41_CAP_GRAMMAR_MASK |
+                             DS41_CAP_PER_REQ_GLP |
+                             DS41_CAP_GRAMMAR_MASK | DS41_CAP_TOKEN_FILTER |
                              (engine->cfg.enable_vision ? DS41_CAP_VISION_PACK_1214 : 0ULL) |
                              (engine->vision_async_enabled ? DS41_CAP_VISION_ASYNC : 0ULL);
     out_info->startup_digest = engine->startup_digest;
@@ -343,9 +375,16 @@ ds41_status_t ds41_engine_prompt_logprobs_ex(
         if (prompt_tokens[i] < 0 || prompt_tokens[i] >= ds41::kVocabSize) return DS41_ERR_INVALID_ARG;
     }
     try {
-        std::lock_guard<std::mutex> lk(engine->mu);
+        std::unique_lock<std::mutex> lk(engine->mu);
         if (!engine->reqs.empty()) return DS41_ERR_ADMISSION;
         if (should_cancel && should_cancel(cancel_user) != 0) return DS41_ERR_CANCELLED;
+        if (engine->steps == 0u) ++engine->scorings;
+        while (engine->steps == 0u) { // ds41_mock_steps(0): a long prompt, which can end between two chunks
+            lk.unlock();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if (should_cancel && should_cancel(cancel_user) != 0) return DS41_ERR_CANCELLED;
+            lk.lock();
+        }
         const float glp_lp_delta = req_glp.glp_active ? -0.11f : 0.0f;
         const int32_t glp_tok_shift = req_glp.glp_active ? 17 : 0;
         out_logprobs[0] = std::numeric_limits<float>::quiet_NaN();
@@ -386,7 +425,8 @@ static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t*
     if (!req_glp.valid) return DS41_ERR_INVALID_ARG;
     const uint64_t req_ns_id = req_glp.cache_namespace_id;
     const char* sample_err = nullptr;
-    if (!ds41::validate_tp4_sampling_contract(params->temperature, params->top_p, params->top_k, &sample_err)) {
+    if (!ds41::validate_tp4_sampling_contract(params->temperature, params->top_p, params->top_k, &sample_err,
+                                              opts ? opts->min_p : 0.0f, /*filters_served=*/true)) {
         return DS41_ERR_INVALID_ARG;
     }
     if (params->max_tokens <= 0) return DS41_ERR_INVALID_ARG;
@@ -412,7 +452,9 @@ static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t*
     r.ignore_eos = (opts != nullptr && opts->ignore_eos != 0u);
     r.glp_active = req_glp.glp_active;
     r.cache_ns_id = req_ns_id;
-    if (r.params.top_k < 0) r.params.top_k = 0;
+    ds41::SampleParams sp{params->seed, params->temperature, params->top_p, params->top_k, opts ? opts->min_p : 0.0f};
+    r.filter = ds41::take_filter(sp, ds41::kVocabSize);
+    r.params.temperature = sp.temperature;
     r.prompt.assign(prompt_tokens, prompt_tokens + prompt_len);
     r.sam.append_tokens(prompt_tokens, prompt_len);
     {
@@ -638,6 +680,19 @@ ds41_status_t ds41_engine_cancel(ds41_engine_t* engine, uint64_t request_id) {
     return DS41_OK;
 }
 
+// Takes the tokenizer if the text of a token becomes that token again. The mock drafts nothing with it.
+ds41_status_t ds41_engine_set_tokenizer(ds41_engine_t* engine, const ds41_tokenizer_t* tokenizer) {
+    if (!engine || !tokenizer || !tokenizer->token_text || !tokenizer->encode) return DS41_ERR_INVALID_ARG;
+    for (int32_t id = 0; id < 512; ++id) {
+        const uint8_t* text = nullptr;
+        int32_t back = -1;
+        const size_t n = tokenizer->token_text(tokenizer->ctx, id, &text);
+        if (n == 1u && text[0] == 'a')
+            return tokenizer->encode(tokenizer->ctx, text, n, &back, 1u) == 1 && back == id ? DS41_OK : DS41_ERR_INVALID_ARG;
+    }
+    return DS41_ERR_INVALID_ARG;
+}
+
 ds41_status_t ds41_engine_set_request_grammar(
     ds41_engine_t* engine,
     uint64_t request_id,
@@ -689,7 +744,9 @@ ds41_status_t ds41_engine_step_early(
     void* user
 ) {
     if (!engine || !out_tokens || !out_count) return DS41_ERR_INVALID_ARG;
+    *out_count = 0;
     try {
+    if (!mock_step_works(engine)) return DS41_OK;
     std::lock_guard<std::mutex> lk(engine->mu);
     *out_count = 0;
     if (const ds41_status_t vst = mock_vision_quantum(engine); vst != DS41_OK) return vst;
@@ -749,7 +806,8 @@ ds41_status_t ds41_engine_step_early(
     static constexpr int32_t kMockThinkEndId = 128799; // builtin_fallback </think>
     float logits[kMockVocab];
     const uint32_t g_words = ds41::grammar::vocab_words(ds41::kVocabSize);
-    ds41::grammar::StagedGrammarMasks g_staged;
+    std::vector<uint32_t> g_mask(g_words);
+    std::vector<ds41::RankedToken> g_tokens;
     for (const auto& al : allocs) {
         if (*out_count >= max_out_tokens) break;
         auto& r = engine->reqs.at(al.request_id);
@@ -761,19 +819,20 @@ ds41_status_t ds41_engine_step_early(
         bool grammar_fault = false;
 
         if (r.grammar.active()) {
-            g_staged.reset(1, g_words);
-            if (!r.grammar.build_verify_masks(nullptr, 0u, g_words, g_staged.masks.data(), g_staged.row_active.data())) {
+            uint8_t row_active = 0u;
+            if (!r.grammar.build_verify_masks(nullptr, 0u, g_words, g_mask.data(), &row_active)) {
                 grammar_fault = true;
             } else {
-                const bool active = g_staged.row_active[0] != 0u;
-                const uint32_t* mask_row = active ? g_staged.row_ptr(0) : nullptr;
+                const bool active = row_active != 0u;
+                const uint32_t* mask_row = active ? g_mask.data() : nullptr;
                 const auto allowed_id = [&](int32_t id) -> bool {
                     return !active || ds41::grammar::bit_allowed(mask_row, g_words, id);
                 };
+                const auto& filter = r.filter;
                 // Unarmed reasoning mode (when </think> is allowed): only emit preferred mock
-                // reasoning tokens if they are ACTUALLY allowed by the active mask (P2-01)!
+                // reasoning tokens if they are ACTUALLY allowed by the active mask (P2-01), and without a filter!
                 bool picked = false;
-                if (!active || allowed_id(kMockThinkEndId)) {
+                if (!filter.on() && (!active || allowed_id(kMockThinkEndId))) {
                     const int32_t pref = (r.generated < 2)
                         ? (static_cast<int32_t>('a') + 10 + r.generated)
                         : kMockThinkEndId;
@@ -784,10 +843,8 @@ ds41_status_t ds41_engine_step_early(
                 }
                 if (!picked) {
                     // Masked exact Philox4x32 Gumbel-Max over ALL allowed token IDs across [0, ds41::kVocabSize)
-                    const bool greedy = !(r.params.temperature > 0.0f);
-                    const double inv_t = greedy ? 1.0 : (1.0 / static_cast<double>(r.params.temperature));
-                    double best_score = -std::numeric_limits<double>::infinity();
-                    int32_t best_id = -1;
+                    // that top_p, top_k and min_p leave
+                    g_tokens.clear();
                     for (uint32_t wi = 0u; wi < g_words; ++wi) {
                         uint32_t w = active ? mask_row[wi] : 0xFFFFFFFFu;
                         while (w != 0u) {
@@ -805,17 +862,15 @@ ds41_status_t ds41_engine_step_early(
                             } else if (i >= (static_cast<int>('0') + 10) && i <= (static_cast<int>('9') + 10)) {
                                 base += 1.0f;
                             }
-                            double score = static_cast<double>(base);
-                            if (!greedy) {
-                                score = std::fma(
-                                    score, inv_t,
-                                    ds41::Philox4x32::gumbel_f64(r.params.seed, grammar_anchor_pos, static_cast<uint32_t>(i)));
-                            }
-                            if (best_id < 0 || score > best_score || (score == best_score && i < best_id)) {
-                                best_score = score;
-                                best_id = i;
-                            }
+                            g_tokens.push_back({base, i, 0u});
                         }
+                    }
+                    int32_t best_id = -1;
+                    if (r.params.temperature > 0.0f) {
+                        const ds41::TokenRace race{r.params.seed, grammar_anchor_pos, 1.0 / static_cast<double>(r.params.temperature)};
+                        best_id = ds41::filtered_winner(g_tokens, race, filter, {}).token;
+                    } else if (!g_tokens.empty()) {
+                        best_id = std::min_element(g_tokens.begin(), g_tokens.end(), ds41::ranks_ahead)->id;
                     }
                     if (best_id < 0) {
                         grammar_fault = true;
@@ -837,7 +892,7 @@ ds41_status_t ds41_engine_step_early(
             for (int i = 0; i < kMockVocab; ++i) {
                 logits[i] = -2.0f + ((i == (((static_cast<int>(pos) + glp_shift) % 90) + 32)) ? 6.0f : 0.0f);
             }
-            ds41::SampleParams sp{r.params.seed, r.params.temperature, r.params.top_p, r.params.top_k};
+            ds41::SampleParams sp{r.params.seed, r.params.temperature, r.filter.top_p, r.filter.top_k, r.filter.min_p};
             tok = ds41::sample_token_exact(logits, kMockVocab, pos, sp);
         }
 

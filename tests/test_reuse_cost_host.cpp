@@ -131,29 +131,11 @@ static void test_review_cases() {
     rc::Passes two{C, 4, false, 0, 2048};
     const auto a = plan(20886, 20866, 20886);
     REQUIRE(!pays(a, two));
-    two.even_rows = ds41::prefill_even_rows(nullptr, 2);
-    REQUIRE(ds41::next_long_chunk(20886, C, two.even_rows) == 10496);
+    two.chunks.even_rows = ds41::prefill_even_rows(nullptr, 2);
+    REQUIRE(ds41::next_long_chunk(20886, C, two.chunks) == 10496);
     REQUIRE(rc::encoder_passes(20886, two) == 2 && pays(a, two));
     REQUIRE(rc::encoder_passes(2 * C, two) == 1 && rc::encoder_passes(30000, two) == 1); // the rest is long enough
     REQUIRE(ds41::prefill_even_rows(nullptr, 1) == 0);
-}
-
-// What a request itself can share (for_request): the review case of a prompt with a JSON schema.
-static void test_grammar() {
-    // 20,886 tokens with 13,824 cached: with a grammar the chunks of the cold prompt run one by one, so it needs two passes as
-    // well and the reuse is faster. The submit says so with DS41_REQ_FLAG_GRAMMAR.
-    const auto a = plan(20886, 20866, 20886);
-    REQUIRE(!pays(a, rc::for_request(one_node(), false)) && pays(a, rc::for_request(one_node(), true)));
-    const auto b = plan(6020, 6000, 6000);
-    for (int waiting = 0; waiting < 4; ++waiting) REQUIRE(pays(b, rc::for_request(one_node(waiting), true)));
-    // The cost of the chunks one by one says the same.
-    REQUIRE(rc::cost(7062, 2560, one_node(0, false)) < rc::cost(20886, 0, one_node(0, false)));
-    std::mt19937 rng(3);
-    for (int i = 0; i < 20000; ++i) {
-        const int32_t P = 2 + static_cast<int32_t>(rng() % 100000u), s = static_cast<int32_t>(rng() % static_cast<uint32_t>(P));
-        const auto p = one_node(static_cast<int>(rng() % 5u), rng() % 2u != 0u);
-        REQUIRE(rc::pays(P, s, 0, rc::for_request(p, true))); // never away with a grammar
-    }
 }
 
 static void test_no_shared_passes() {
@@ -191,7 +173,6 @@ int main() {
     test_next_turn();
     test_reuse_that_pays();
     test_review_cases();
-    test_grammar();
     test_no_shared_passes();
     test_passes();
     std::printf("test_reuse_cost_host: PASS\n");

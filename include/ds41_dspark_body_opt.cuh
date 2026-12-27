@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-// include/ds41_dspark_body_opt.cuh — Pass 15D Modernized 3-Layer DSpark Body,
+// include/ds41_dspark_body_opt.cuh — Modernized 3-Layer DSpark Body,
 //   Noise-Row Deduplication, Fused mHC/Shared/MoE (`E=128, topk=3`), &
 //   Compact 2064 B Top-256 Sorted Shortlist Merge (Blackwell GB10 sm_121a)
 //
@@ -722,7 +722,7 @@ __global__ __launch_bounds__(256, 2) void dspark_dedup_embed_mhc_init_norm_quant
     }
 }
 
-// Pass 31A: for multiple row tiles, stream ordering publishes the partials
+// for multiple row tiles, stream ordering publishes the partials
 // to one group of eight half-warps per tile. Preserve the split reduction,
 // lane assignments and Sinkhorn iterations of the small-M last CTA.
 __global__ void dspark_sinkhorn_tiles_kernel(
@@ -1652,7 +1652,7 @@ __global__ __launch_bounds__(256, 1) void dspark_router_topk3_csr_kernel(
 //     - Eliminates `d_moe_pair_out_` DRAM spill (`4.9 MB` at C16!) AND eliminates `rt_moe_canonical_combine_generic_kernel`!
 //     - Parameterized on `TOPK` (`slot == TOPK - 1` resets `*tptr = 0u` -> 100% deadlock-free & CUDA-Graph safe!).
 //     - 100% 0-ULP bit-exact to `rt_moe_exact1214_w2_resident_kernel` + `rt_moe_canonical_combine_generic_kernel`!
-// Pass 20A: Direct-MR 1-Wave sink for DSpark MoE W2 (writes directly to mapped
+// Direct-MR 1-Wave sink for DSpark MoE W2 (writes directly to mapped
 // ring TX MR & signals the NIC from the last finishing CTA -> 0-ULP bit-exact!).
 struct DsparkW2DirectMrSink {
     ds41::comm::GpuDirectRingControl*       ring_ctrl = nullptr;
@@ -3981,7 +3981,7 @@ inline cudaError_t launch_dspark_moe_sublayer_fast(
 ) {
     // 1. Fork before routing. Shared reads the already quantized input and
     // uses private scratch. Only routed W2 needs the result.
-    // Fused Shared Expert (`w1+w3+SwiGLU+quant -> w2`, MXFP4 when Pass 20A dense FP4 active!)
+    // Fused Shared Expert (`w1+w3+SwiGLU+quant -> w2`, MXFP4 when dense FP4 active!)
     const bool use_sh_fp4 = sh_fp4.valid() && (sh_fp4.w1.rows == I_shared) && (sh_fp4.w1.cols == H);
     auto run_shared_on = [&](cudaStream_t st) -> cudaError_t {
         cudaError_t serr = cudaSuccess;

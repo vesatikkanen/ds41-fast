@@ -3093,7 +3093,7 @@ __global__ __launch_bounds__(128, 2) void lctx_csa2_flash_decode_cqsp_splitk_ker
 }
 
 // ============================================================================
-// Pass 27C: Single-CTA Serial 3-Split + Exact 3-Way Merge (`0-ULP` `BINV=1`!)
+// Single-CTA Serial 3-Split + Exact 3-Way Merge (`0-ULP` `BINV=1`!)
 //   - Executes the EXACT 3 logical partitions (`ceil(total_kv/3)`, 32-aligned
 //     when `total_kv >= 96`) and EXACT `lctx_csa2_flash_split_merge_kernel`
 //     reduction tree inside ONE CTA (`dim3(1, H_local / HPC, M)`).
@@ -3672,7 +3672,7 @@ __device__ __forceinline__ void lctx_csa2_flash_split_merge_body(
     lctx_pdl_launch_dependents<USE_PDL>();
     lctx_pdl_wait<USE_PDL>();
 
-    // Pass 27C: Fused KV ring commit on `hd == 0` CTA (all attention CTAs have finished!)
+    // Fused KV ring commit on `hd == 0` CTA (all attention CTAs have finished!)
     if (do_commit) {
         *reinterpret_cast<uint2*>(win_ring_commit + c_dst) =
             __ldg(reinterpret_cast<const uint2*>(kv_win_cur_commit + static_cast<size_t>(m) * kHeadDim + d0));
@@ -3760,7 +3760,7 @@ __global__ void lctx_csa2_flash_split_merge_kernel(
     const float* __restrict__ freqs32     = nullptr,
     uint8_t* __restrict__ act_fp8_out     = nullptr,
     uint8_t* __restrict__ act_sc_out      = nullptr,
-    // Pass 27C: Optional fused SWA ring commit (`hd == 0` CTA writes row's 512 BF16 KV!)
+    // Optional fused SWA ring commit (`hd == 0` CTA writes row's 512 BF16 KV!)
     // Strictly guarded by caller for unsliced non-SP decode (`M_q == M`, `M <= kSwaWindow`).
     const __nv_bfloat16* __restrict__ kv_win_cur_commit = nullptr,
     __nv_bfloat16* __restrict__ win_ring_commit         = nullptr,
@@ -4089,7 +4089,7 @@ inline void launch_flash_decode_cqsp_splitk(
     }
     num_splits = std::min(num_splits, kLctxMaxFlashSplits);
 
-    // Pass 27C: Single-CTA Serial 3-Split + Exact Merge (`0-ULP` `BINV=1` exact!)
+    // Single-CTA Serial 3-Split + Exact Merge (`0-ULP` `BINV=1` exact!)
     // Avoids writing/reading `split_o`/`split_ml`, 3x Q loads, and split-merge launch!
     if (allow_serial3_m16 && num_splits == 3 && M >= 16 && ((H_local & 7) == 0)) {
         int s3_hpc = heads_per_cta_override;
@@ -4355,6 +4355,53 @@ __device__ __forceinline__ void lctx_finalize_top512_nt(
     __syncthreads();
 }
 
+// One FP4 group: 32 BF16 values in, 16 bytes of nibbles and their scale out.
+__device__ __forceinline__ void lctx_pack_iq_group(const uint4 (&v)[4], uint32_t (&pk_w)[4], uint8_t& sc_u8) {
+    const uint32_t bw[16] = {
+        v[0].x, v[0].y, v[0].z, v[0].w, v[1].x, v[1].y, v[1].z, v[1].w,
+        v[2].x, v[2].y, v[2].z, v[2].w, v[3].x, v[3].y, v[3].z, v[3].w
+    };
+#if DS41_HAS_PTX92_DEQUANT
+    __nv_bfloat162 amax_b2 = ds41::prim::u32_to_bf16x2(0u);
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        amax_b2 = __hmax2(amax_b2, __habs2(ds41::prim::u32_to_bf16x2(bw[i])));
+    }
+    const float2 af = __bfloat1622float2(amax_b2);
+    sc_u8 = ds41::prim::ue8m0_from_amax_fp4(fmaxf(af.x, af.y));
+    const float inv_sc = lctx_ue8m0_to_inv_float(sc_u8);
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const float2 f0 = __bfloat1622float2(ds41::prim::u32_to_bf16x2(bw[g * 4 + 0]));
+        const float2 f1 = __bfloat1622float2(ds41::prim::u32_to_bf16x2(bw[g * 4 + 1]));
+        const float2 f2 = __bfloat1622float2(ds41::prim::u32_to_bf16x2(bw[g * 4 + 2]));
+        const float2 f3 = __bfloat1622float2(ds41::prim::u32_to_bf16x2(bw[g * 4 + 3]));
+        pk_w[g] = ds41::prim::float8_to_fp4_e2m1x8_u32(
+            f0.x * inv_sc, f0.y * inv_sc, f1.x * inv_sc, f1.y * inv_sc,
+            f2.x * inv_sc, f2.y * inv_sc, f3.x * inv_sc, f3.y * inv_sc);
+    }
+#else
+    float vals[32];
+    float amax = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bw[i]));
+        vals[2 * i] = f.x;
+        vals[2 * i + 1] = f.y;
+        amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
+    }
+    sc_u8 = lctx_ue8m0_from_amax_fp4(amax);
+    const float inv_sc = lctx_ue8m0_to_inv_float(sc_u8);
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        pk_w[g] = 0;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i)
+            pk_w[g] |= static_cast<uint32_t>(lctx_encode_fp4_e2m1_nibble(vals[8 * g + i] * inv_sc)) << (4 * i);
+    }
+#endif
+}
+
 // Fast 128-thread/token packer: iq [M, 32, 128] BF16 -> PackedIndexQuery[M] (+ optional BF16 QDQ!)
 // Grid: M, Block: 128 (1 thread per block-32 -> ~3 us @ M=6, ~25 us @ M=1024!)
 __global__ void lctx_pack_iq_bf16_to_mxf4_kernel(
@@ -4373,33 +4420,11 @@ __global__ void lctx_pack_iq_bf16_to_mxf4_kernel(
 #if DS41_HAS_PTX92_DEQUANT
     // Contract: iq_bf16 / iq_qdq_out are 16B-aligned [M, 32, 128] BF16 buffers (offset blk*32 = 64B multiple);
     // PackedIndexQuery is alignas(16) (offset blk*16 = 16B multiple).
-    const uint4 v0 = ds41::prim::ld_global_nc_u4(src + 0);
-    const uint4 v1 = ds41::prim::ld_global_nc_u4(src + 8);
-    const uint4 v2 = ds41::prim::ld_global_nc_u4(src + 16);
-    const uint4 v3 = ds41::prim::ld_global_nc_u4(src + 24);
-    const uint32_t bw[16] = {
-        v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w,
-        v2.x, v2.y, v2.z, v2.w, v3.x, v3.y, v3.z, v3.w
-    };
-    __nv_bfloat162 amax_b2 = ds41::prim::u32_to_bf16x2(0u);
-    #pragma unroll
-    for (int i = 0; i < 16; ++i) {
-        amax_b2 = __hmax2(amax_b2, __habs2(ds41::prim::u32_to_bf16x2(bw[i])));
-    }
-    const float2 af = __bfloat1622float2(amax_b2);
-    const uint8_t sc_u8 = ds41::prim::ue8m0_from_amax_fp4(fmaxf(af.x, af.y));
-    const float inv_sc = lctx_ue8m0_to_inv_float(sc_u8);
+    const uint4 v[4] = {ds41::prim::ld_global_nc_u4(src + 0), ds41::prim::ld_global_nc_u4(src + 8),
+                        ds41::prim::ld_global_nc_u4(src + 16), ds41::prim::ld_global_nc_u4(src + 24)};
     uint32_t pk_w[4];
-    #pragma unroll
-    for (int g = 0; g < 4; ++g) {
-        const float2 f0 = __bfloat1622float2(ds41::prim::u32_to_bf16x2(bw[g * 4 + 0]));
-        const float2 f1 = __bfloat1622float2(ds41::prim::u32_to_bf16x2(bw[g * 4 + 1]));
-        const float2 f2 = __bfloat1622float2(ds41::prim::u32_to_bf16x2(bw[g * 4 + 2]));
-        const float2 f3 = __bfloat1622float2(ds41::prim::u32_to_bf16x2(bw[g * 4 + 3]));
-        pk_w[g] = ds41::prim::float8_to_fp4_e2m1x8_u32(
-            f0.x * inv_sc, f0.y * inv_sc, f1.x * inv_sc, f1.y * inv_sc,
-            f2.x * inv_sc, f2.y * inv_sc, f3.x * inv_sc, f3.y * inv_sc);
-    }
+    uint8_t sc_u8;
+    lctx_pack_iq_group(v, pk_w, sc_u8);
     ds41::prim::st_global_u4(&iq_packed[m].values[h][blk * 16],
                              make_uint4(pk_w[0], pk_w[1], pk_w[2], pk_w[3]));
     iq_packed[m].scales[h][blk] = sc_u8;
@@ -4412,25 +4437,14 @@ __global__ void lctx_pack_iq_bf16_to_mxf4_kernel(
         ds41::prim::st_global_u4(dst + 24, lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(pk_w[3], sc_u8));
     }
 #else
-    float vals[32];
-    float amax = 0.0f;
+    uint4 v[4];
     #pragma unroll
-    for (int i = 0; i < 32; ++i) {
-        const float v = __bfloat162float(src[i]);
-        vals[i] = v;
-        amax = fmaxf(amax, fabsf(v));
-    }
-    const uint8_t sc_u8 = lctx_ue8m0_from_amax_fp4(amax);
-    const float inv_sc  = lctx_ue8m0_to_inv_float(sc_u8);
-    const float sc      = lctx_ue8m0_to_float(sc_u8);
-
-    uint8_t pk16[16];
-    #pragma unroll
-    for (int i = 0; i < 16; ++i) {
-        const uint8_t n0 = lctx_encode_fp4_e2m1_nibble(vals[2 * i + 0] * inv_sc);
-        const uint8_t n1 = lctx_encode_fp4_e2m1_nibble(vals[2 * i + 1] * inv_sc);
-        pk16[i] = static_cast<uint8_t>(n0 | (n1 << 4));
-    }
+    for (int i = 0; i < 4; ++i) v[i] = *reinterpret_cast<const uint4*>(src + 8 * i);
+    uint32_t pk_w[4];
+    uint8_t sc_u8;
+    lctx_pack_iq_group(v, pk_w, sc_u8);
+    const float sc = lctx_ue8m0_to_float(sc_u8);
+    const auto* pk16 = reinterpret_cast<const uint8_t*>(pk_w);
     *reinterpret_cast<uint4*>(&iq_packed[m].values[h][blk * 16]) = *reinterpret_cast<const uint4*>(pk16);
     iq_packed[m].scales[h][blk] = sc_u8;
 

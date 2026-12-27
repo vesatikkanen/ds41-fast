@@ -1,7 +1,7 @@
 #pragma once
 
-// Three GpuDirectRingProxy instances on the triangle, in one process. Shared by test_ring3_host.cpp and
-// test_tp3_moe_2wave_host.cpp.
+// Three GpuDirectRingProxy instances on the triangle, in one process, or two on one or two cables. Shared by
+// test_ring3_host.cpp, test_tp3_moe_2wave_host.cpp and test_tp3_vision_roce_host.cpp.
 
 #include "ds41_gpu_direct_ring.hpp"
 
@@ -58,16 +58,18 @@ inline float value(uint64_t seed, int rank, size_t i) {
 
 inline uint8_t byte_value(uint64_t seed, int src, int dst, size_t i) { return uint8_t(mix(seed, src * 4 + dst, i) >> 24); }
 
-inline float ref_sum(uint64_t seed, size_t i) {
+inline float ref_sum(uint64_t seed, size_t i, int world = 3) {
     const float s01 = value(seed, 0, i) + value(seed, 1, i);
-    return s01 + value(seed, 2, i);
+    return world == 2 ? s01 : s01 + value(seed, 2, i);
 }
 
-// By default a write lands at once and its completion is ready. With start_async() the six queue pairs of
-// each rank deliver on their own: in order within a queue pair, in any order between them, and the payload
-// is read when it is sent, as a NIC does.
+// By default a write lands at once and its completion is ready. With start_async() the queue pairs of each rank
+// deliver on their own: in order within a queue pair, in any order between them, and the payload is read when it
+// is sent, as a NIC does. A second cable between two ranks has rails 2 and 3.
 struct DirectFabric {
     using Clock = std::chrono::steady_clock;
+    static constexpr uint32_t kRails = 4u;
+    static constexpr size_t kQueues = 3u * 3u * kRails;
     struct Cqe {
         uint64_t wr_id;
         Clock::time_point ready;
@@ -81,7 +83,7 @@ struct DirectFabric {
     struct Rank {
         GpuDirectRingControl* ctrl = nullptr;
         std::mutex mtx;
-        std::deque<Cqe> cq[3][2]; // [dst][rail]
+        std::deque<Cqe> cq[3][kRails]; // [dst][rail]
     };
     std::array<Rank, 3> ranks;
     std::atomic<uint64_t> payload_bytes{0};
@@ -95,6 +97,7 @@ struct DirectFabric {
     std::atomic<int> fail_rank{-1};        // posts of this rank fail from number `fail_at` on
     std::atomic<int> fail_at{0};
     std::array<std::atomic<int>, 3> posts{};
+    std::array<std::atomic<int>, kRails> rail_payloads{}; // payload writes over each rail
     std::function<bool(const Write&)> lose; // set before any traffic: such a write never arrives and never completes
 
     ~DirectFabric() { stop_async(); }
@@ -107,8 +110,8 @@ struct DirectFabric {
                 {
                     std::lock_guard<std::mutex> lk(wire_mtx_);
                     const uint64_t first = mix(seed, 0, step);
-                    for (uint64_t i = 0; i < 18 && !found; ++i) {
-                        auto& q = wire_[(first + i) % 18];
+                    for (uint64_t i = 0; i < kQueues && !found; ++i) {
+                        auto& q = wire_[(first + i) % kQueues];
                         if (q.empty()) continue;
                         w = q.front();
                         q.pop_front();
@@ -129,7 +132,7 @@ struct DirectFabric {
     bool write(int src, int dst, uint32_t rail, size_t loff, size_t roff, size_t n, size_t foff, uint64_t seq,
                uint64_t wr_id) {
         const size_t cap = ranks[dst].ctrl->slab_bytes;
-        if (loff + n > cap || roff + n > cap || foff + 8 > cap || rail > 1u) return false;
+        if (loff + n > cap || roff + n > cap || foff + 8 > cap || rail >= kRails) return false;
         if (rail == 1u && drop_rail1.load()) return false;
         const int nr = posts[size_t(src)]++;
         if (fail_rank == src && nr >= fail_at) return false;
@@ -140,7 +143,7 @@ struct DirectFabric {
             return true;
         }
         std::lock_guard<std::mutex> lk(wire_mtx_);
-        wire_[size_t((src * 3 + dst) * 2) + rail].push_back(w);
+        wire_[size_t(src * 3 + dst) * kRails + rail].push_back(w);
         return true;
     }
     void deliver(const Write& w) {
@@ -155,6 +158,7 @@ struct DirectFabric {
                 (!ring_seq_reached(ring_host_load_acquire(&slot.peer_rx_flag[1][0].seq), w.seq) ||
                  !ring_seq_reached(ring_host_load_acquire(&slot.peer_rx_flag[1][1].seq), w.seq))) ++second_sender;
             payload_bytes += w.n;
+            ++rail_payloads[w.rail];
             std::memcpy(d + w.roff, s + w.loff, w.n);
         }
         ring_host_store_release(reinterpret_cast<uint64_t*>(d + w.foff), w.seq);
@@ -176,15 +180,15 @@ struct DirectFabric {
 private:
     std::atomic<bool> async_{false};
     std::mutex wire_mtx_;
-    std::array<std::deque<Write>, 18> wire_; // [src][dst][rail]
+    std::array<std::deque<Write>, kQueues> wire_; // [src][dst][rail]
     std::thread nic_;
 };
 
-// One cable of the triangle, seen from `self`.
+// One cable, seen from `self`.
 class Link {
 public:
-    Link(DirectFabric& df, InProcessDirect4Fabric& pf, int self, int peer, size_t cap)
-        : df_(df), pf_(pf), self_(self), peer_(peer), tx_(cap), rx_(cap) {}
+    Link(DirectFabric& df, InProcessDirect4Fabric& pf, int self, int peer, size_t cap, uint32_t first_rail = 0u)
+        : df_(df), pf_(pf), self_(self), peer_(peer), first_rail_(first_rail), tx_(cap), rx_(cap) {}
     uint8_t* direct_wire_send_ptr() noexcept { return tx_.data(); }
     uint8_t* direct_wire_recv_ptr() noexcept { return rx_.data(); }
     size_t direct_wire_capacity_bytes() const noexcept { return tx_.size(); }
@@ -203,14 +207,15 @@ public:
     bool direct_slab_ready() const noexcept { return true; }
     bool post_direct_write_with_flag(uint32_t rail, size_t loff, size_t roff, size_t n, size_t foff, uint64_t seq,
                                      uint64_t wr_id) {
-        return df_.write(self_, peer_, rail, loff, roff, n, foff, seq, wr_id);
+        return df_.write(self_, peer_, first_rail_ + rail, loff, roff, n, foff, seq, wr_id);
     }
-    int poll_direct_send_cq(uint32_t rail, uint64_t* out, int max) { return df_.poll(self_, peer_, rail, out, max); }
+    int poll_direct_send_cq(uint32_t rail, uint64_t* out, int max) { return df_.poll(self_, peer_, first_rail_ + rail, out, max); }
 
 private:
     DirectFabric& df_;
     InProcessDirect4Fabric& pf_;
     int self_, peer_;
+    uint32_t first_rail_;
     std::vector<uint8_t> tx_, rx_;
     RingPeerTransfer x_{};
 };
@@ -219,18 +224,19 @@ struct Cluster3 {
     DirectFabric direct_fabric;
     InProcessDirect4Fabric pair_fabric{1u << 20};
     std::array<GpuDirectRingAllocator, 3> slabs;
-    std::array<std::unique_ptr<Link>, 3> next, prev;
+    std::array<std::unique_ptr<Link>, 3> next, prev; // two ranks: `prev` is the second cable, if there is one
     std::array<RdmaDirect4MeshT<Link>, 3> mesh;
     std::array<GpuDirectRingProxy, 3> proxy;
     bool direct;
+    int world;
 
     Cluster3(bool direct_mr, size_t tx, size_t rx, size_t aux, uint64_t initial_seq = 0, size_t gate_bytes = 65536,
-             bool shared_port = false)
-        : direct(direct_mr) {
-        for (int r = 0; r < 3; ++r) {
+             bool shared_port = false, int world_size = 3, bool two_cables = false)
+        : direct(direct_mr), world(world_size) {
+        for (int r = 0; r < world; ++r) {
             GpuDirectRingSlabConfig c{};
             c.rank = r;
-            c.world_size = 3;
+            c.world_size = world;
             c.slot_tx_bytes = tx;
             c.slot_rx_bytes = rx;
             c.slot_aux_bytes = aux;
@@ -238,20 +244,23 @@ struct Cluster3 {
             CHECK(slabs[r].allocate_ring_slab(c), "slab rank %d", r);
             direct_fabric.ranks[r].ctrl = slabs[r].control_host();
         }
-        for (int r = 0; r < 3; ++r) {
+        for (int r = 0; r < world; ++r) {
             // Small wire buffers force the two-sided path to chunk.
-            next[r] = std::make_unique<Link>(direct_fabric, pair_fabric, r, (r + 1) % 3, 100000u);
-            prev[r] = std::make_unique<Link>(direct_fabric, pair_fabric, r, (r + 2) % 3, 100000u);
-            CHECK(mesh[r].init(r, 3, std::array<Link*, 2>{next[r].get(), prev[r].get()}.data(), shared_port), "mesh rank %d", r);
+            next[r] = std::make_unique<Link>(direct_fabric, pair_fabric, r, (r + 1) % world, 100000u);
+            if (world == 3) prev[r] = std::make_unique<Link>(direct_fabric, pair_fabric, r, (r + 2) % 3, 100000u);
+            if (two_cables) prev[r] = std::make_unique<Link>(direct_fabric, pair_fabric, r, 1 - r, 100000u, 2u);
+            CHECK(mesh[r].init(r, world, std::array<Link*, 2>{next[r].get(), prev[r].get()}.data(), shared_port), "mesh rank %d", r);
+            if (two_cables) mesh[r].set_aux_peer_link(prev[r].get());
             GpuDirectRingProxyConfig pc{};
             pc.rank = r;
-            pc.world_size = 3;
+            pc.world_size = world;
             pc.initial_seq = initial_seq;
             pc.enable_direct_mr = direct_mr;
             pc.pairwise_min_bytes = gate_bytes;
+            pc.rsbal_min_bytes = ring_default_rsbal_min_bytes(world); // as ClusterMesh does
             pc.idle_spin_ns = kGpuDirectRingIdleSpinNs;
             CHECK(proxy[r].start(slabs[r].control_host(), &mesh[r], pc), "proxy rank %d", r);
-            CHECK(proxy[r].direct_mr_active() == direct_mr, "direct flag");
+            CHECK(proxy[r].direct_mr_active() == direct_mr && proxy[r].quad_rail_active() == two_cables, "direct flags");
         }
     }
     ~Cluster3() {
@@ -265,9 +274,9 @@ struct Cluster3 {
     }
 };
 
-inline void on_ranks(const std::function<void(int)>& fn) {
-    std::array<std::thread, 3> t;
-    for (int r = 0; r < 3; ++r) t[r] = std::thread(fn, r);
+inline void on_ranks(const std::function<void(int)>& fn, int world = 3) {
+    std::vector<std::thread> t;
+    for (int r = 0; r < world; ++r) t.emplace_back(fn, r);
     for (auto& x : t) x.join();
 }
 

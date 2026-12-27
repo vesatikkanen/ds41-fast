@@ -12,6 +12,8 @@
 //    well after evict_normal lines as after evict_last lines (40 "layers").
 // 6. Bulk (Z2B) path with both hints: misaligned bases and odd sizes (alignment enforced by the
 //    planner + kernel check), graph capture, and the warm effect.
+// 7. `unless` (DS41_GAP_L2PF in layers with a missing expert): one captured graph, the count in device memory changes
+//    between its launches. The read behind it is warm with 0 and cold with any other value.
 #include "ds41_gpu_direct_ring.hpp"
 #include "ds41_router_l2_prefetch_cuda.cuh"
 
@@ -385,6 +387,53 @@ int main() {
         assert(t_ms[2] < 0.9f * t_ms[0] && t_ms[1] < 0.9f * t_ms[0]);  // both hints actually warm L2
         std::puts("PASS bulk prefetch warms L2 with both hints");
         CHECK_CUDA(cudaFree(d_buf));
+    }
+    {
+        int32_t* d_count = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_count, sizeof(int32_t)));
+        ds41::p20bd::AttnWindowL2pfPlan plan{};
+        plan.ptr0 = d_w;
+        plan.bytes0 = span / 2;
+        plan.ptr1 = d_w + span / 2;
+        plan.bytes1 = span / 2;
+        cudaGraph_t g{};
+        cudaGraphExec_t with{}, without{}; // without: no prefetch at all
+        for (cudaGraphExec_t* e : {&with, &without}) {
+            CHECK_CUDA(cudaStreamBeginCapture(s_main, cudaStreamCaptureModeThreadLocal));
+            if (e == &with) ds41::p20bd::cuda::launch_attn_window_l2pf(plan, 4, 128u, s_main, false, true, d_count);
+            spin_ns<<<1, 1, 0, s_main>>>(120000ull);
+            CHECK_CUDA(cudaStreamEndCapture(s_main, &g));
+            CHECK_CUDA(cudaGraphInstantiate(e, g, 0));
+            CHECK_CUDA(cudaGraphDestroy(g));
+        }
+        const auto read_us = [&](cudaGraphExec_t e, int32_t count) {
+            CHECK_CUDA(cudaMemcpyAsync(d_count, &count, sizeof(count), cudaMemcpyHostToDevice, s_main));
+            flush_l2(big16, big / 16, d_sink, s_main);
+            CHECK_CUDA(cudaGraphLaunch(e, s_main));
+            CHECK_CUDA(cudaEventRecord(e0, s_main));
+            stream_read<<<192, 256, 0, s_main>>>(reinterpret_cast<const uint4*>(d_w), span / 16, d_sink);
+            CHECK_CUDA(cudaEventRecord(e1, s_main));
+            CHECK_CUDA(cudaStreamSynchronize(s_main));
+            float ms = 0.f;
+            CHECK_CUDA(cudaEventElapsedTime(&ms, e0, e1));
+            return ms * 1000.f;
+        };
+        const int32_t counts[] = {0, 1, 0, 47, 0, -1};
+        std::vector<float> none, t[6];
+        for (int rep = 0; rep < 9; ++rep) {
+            none.push_back(read_us(without, 0));
+            for (int k = 0; k < 6; ++k) t[k].push_back(read_us(with, counts[k]));
+        }
+        const auto median = [](std::vector<float>& v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
+        const float cold = median(none);
+        std::printf("8 MiB read behind the prefetch: %.2f us without one", cold);
+        for (int k = 0; k < 6; ++k) std::printf(", count %d: %.2f", counts[k], median(t[k]));
+        std::puts("");
+        for (int k = 0; k < 6; ++k) assert(counts[k] == 0 ? median(t[k]) < 0.9f * cold : median(t[k]) > 0.95f * cold);
+        std::puts("PASS the prefetch skips when the count is not 0, read at run time in a captured graph");
+        CHECK_CUDA(cudaGraphExecDestroy(with));
+        CHECK_CUDA(cudaGraphExecDestroy(without));
+        CHECK_CUDA(cudaFree(d_count));
     }
     CHECK_CUDA(cudaGetLastError());
     std::puts("PASS DS41_L2PF_WINDOWS GPU checks");

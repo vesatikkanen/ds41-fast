@@ -164,11 +164,21 @@ fn env_mib(name: &str, default: u64) -> u64 {
 }
 
 /// /proc/meminfo MemAvailable in bytes (None where it does not exist).
-fn mem_available() -> Option<u64> {
+pub fn mem_available() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     let line = text.lines().find(|l| l.starts_with("MemAvailable:"))?;
     let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
     Some(kib * 1024)
+}
+
+/// DS41_MIN_FREE_MIB in bytes.
+pub fn min_free_bytes() -> u64 {
+    resolve_min_free_mib(crate::env_u32("DS41_MIN_FREE_MIB", 0).into()) * MIB
+}
+
+/// The floor that the engine uses (`resolve_min_free_ram_mib` in ds41_config.h): 0 = default, never below 3 GiB.
+fn resolve_min_free_mib(configured: u64) -> u64 {
+    if configured == 0 { 8192 } else { configured.max(3072) }
 }
 
 pub fn global() -> &'static FeatureCache {
@@ -176,7 +186,7 @@ pub fn global() -> &'static FeatureCache {
     CACHE.get_or_init(|| {
         FeatureCache::new(
             env_mib("DS41_VISION_CACHE_MIB", 256).min(4096) * MIB,
-            env_mib("DS41_VISION_CACHE_RESERVE_MIB", env_mib("DS41_MIN_FREE_MIB", 8192) + 1024) * MIB,
+            env_mib("DS41_VISION_CACHE_RESERVE_MIB", min_free_bytes() / MIB + 1024) * MIB,
             env_mib("DS41_VISION_CACHE_VERIFY", 0) != 0,
             Box::new(mem_available),
         )
@@ -319,6 +329,11 @@ impl FeatureCache {
     }
 
     #[cfg(test)]
+    pub fn forget_all(&self) {
+        *self.lock() = Inner::default();
+    }
+
+    #[cfg(test)]
     pub fn held_bytes(&self) -> u64 {
         self.lock().bytes
     }
@@ -410,6 +425,15 @@ mod tests {
         assert!(matches!(c.lookup(&ids[3]), Lookup::Known(_)));
         let off = cache(0, 0, &avail);
         assert!(off.output_buffer(1).is_none());
+    }
+
+    #[test]
+    fn the_memory_floor_is_that_of_the_engine() {
+        let engine = include_str!("../../include/ds41_config.h");
+        assert!(engine.contains("kHardMinFreeRamMiB = 8192;") && engine.contains("kMinAllowedFreeRamMiB = 3072;"));
+        for (set, used) in [(0, 8192), (1, 3072), (3071, 3072), (3072, 3072), (3584, 3584), (9000, 9000)] {
+            assert_eq!(resolve_min_free_mib(set), used, "DS41_MIN_FREE_MIB={set}");
+        }
     }
 
     #[test]

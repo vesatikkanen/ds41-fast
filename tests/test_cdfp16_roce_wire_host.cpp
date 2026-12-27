@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_cdfp16_roce_wire_host.cpp — Pass 15M 4-Rank Simulated Loopback
+// tests/test_cdfp16_roce_wire_host.cpp — 4-Rank Simulated Loopback
 //   Verification for CDFP-16 0-ULP Lossless ReduceScatter over RoCE Wire
 //
 // Exercises the exact 2-round (Round-1 fixed `PREFILL_RS_F32_TO_BF16` +

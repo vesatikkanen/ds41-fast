@@ -533,7 +533,7 @@ void test_head_choice() {
         // The INT8 table is fetched exactly for the passes that then use it.
         CHECK(g16::wants_int8_fallback(rows, false, on) == wide);
         CHECK(!g16::wants_int8_fallback(rows, false, on8) && !g16::wants_int8_fallback(rows, false, off));
-        // logprobs, block verification, grammar masks: dense logits, whatever is resident
+        // logprobs, block verification: dense logits, whatever is resident
         for (const auto& c : {on, on8, off}) {
             CHECK(g16::select_head_path(rows, true, c) == HeadPath::kDense && !g16::wants_int8_fallback(rows, true, c));
             g16::HeadCaps no_bf16 = c, not_certified = c;

@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_spec_fork_exact.hpp — Pass 15G Exact Lossless Selective 1-Branch
+// include/ds41_spec_fork_exact.hpp — Exact Lossless Selective 1-Branch
 //   Fork-Verify (`M = 6 -> 7 / 8`) & Online Proposal Scale Controller (audit P1-4)
 //
 // Why Selective 1-Branch Fork-Verify beats linear chains AND uniform trees on GB10 MoE:
@@ -321,7 +321,7 @@ struct SelectiveForkConfig {
     double  default_cont_accept_prob    = 0.65; // causal expected acceptance of sibling continuation
     int32_t max_extra_rows              = 1;    // 0=off, 1=sibling+bonus (M=6->7), 2=allow sib+cont (M=6->8)
     double  min_net_tps_gain            = 0.0;  // strictly > min_net_tps_gain tok/s required to fork
-    // Pass 15S Wave 1: Gumbel-realized posterior pi-gate mode (Shared-Gumbel T > 0)
+    // Wave 1: Gumbel-realized posterior pi-gate mode (Shared-Gumbel T > 0)
     bool    use_gumbel_posterior        = false; // Set true when q_top1/q_top2 carry Gumbel-realized (pi_primary, pi_alt)
     double  min_pi_alt                  = 0.14;  // DS41_FORK_PI_ALT_MIN: min realized runner-up posterior pi_alt
     double  max_pi_primary              = 0.85;  // DS41_FORK_PI_PRIM_MAX: max realized primary posterior pi_primary
@@ -428,7 +428,7 @@ inline SelectiveForkPlan plan_selective_fork(
         if (causal_alpha_override && bverify::bv_isfinite(causal_alpha_override[j])) {
             alpha[j] = bverify::bv_clamp01(causal_alpha_override[j]);
         } else if (cfg.use_gumbel_posterior) {
-            // Pass 15S Wave 1: q_top1[j] IS directly the Gumbel-realized posterior pi_primary(v, g)!
+            // Wave 1: q_top1[j] IS directly the Gumbel-realized posterior pi_primary(v, g)!
             alpha[j] = bverify::bv_clamp01(q_top1[j]);
         } else {
             alpha[j] = estimate_causal_alpha_from_p1(q_top1[j]);
@@ -1039,7 +1039,7 @@ inline SelectiveForkVerifyResult verify_selective_fork_exact_fp64(
 }
 
 // ============================================================================
-// Pass 15J: Zero-Extra-Hop GPU-Native W=1/W=4 Exact Lossless 1-Row Fork Recovery
+// Zero-Extra-Hop GPU-Native W=1/W=4 Exact Lossless 1-Row Fork Recovery
 //
 // Exact mathematical proof (TVD = 0.0000000000000000):
 //   1. Primary TokenVerify / BlockVerify runs UNCHANGED on rows 0..K, producing

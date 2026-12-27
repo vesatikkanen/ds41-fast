@@ -262,7 +262,7 @@ __global__ void ds41_cert_int8_pass1_gumbel_kernel(
 }
 
 // -----------------------------------------------------------------------------
-// 3. Pass 2a: Compact Survivors (score + err >= L_best)
+// 3. Compact Survivors (score + err >= L_best)
 // -----------------------------------------------------------------------------
 __global__ void ds41_cert_int8_filter_kernel(
     const float* __restrict__ coarse_scores,
@@ -299,7 +299,7 @@ __global__ void ds41_cert_int8_filter_kernel(
 }
 
 // -----------------------------------------------------------------------------
-// 4. Pass 2b: Exact BF16 Rescore + Exact FP64 Gumbel-Max on Survivors ONLY!
+// 4. Exact BF16 Rescore + Exact FP64 Gumbel-Max on Survivors ONLY!
 //    Calls `dev_canonical_bf16_dot_row()` — 100% BIT-IDENTICAL reduction tree
 //    to full-vocabulary BF16 head (audit P0-04).
 // -----------------------------------------------------------------------------

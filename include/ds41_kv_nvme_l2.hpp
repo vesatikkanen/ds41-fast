@@ -30,6 +30,7 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_sha256.hpp"
 
 #include <algorithm>
 #include <array>
@@ -58,9 +59,6 @@
 
 #if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
 #include <arm_acle.h>
-#endif
-#if defined(__aarch64__) && defined(__ARM_FEATURE_CRYPTO)
-#include <arm_neon.h>
 #endif
 
 namespace ds41::kv_l2 {
@@ -139,7 +137,7 @@ struct KeyContext {
 };
 
 // ============================================================================
-// Self-Contained Castagnoli CRC32C & FIPS 180-4 SHA-256 (Zero External Deps)
+// Self-Contained Castagnoli CRC32C (Zero External Deps), SHA-256 is in ds41_sha256.hpp
 // ============================================================================
 
 namespace detail {
@@ -155,10 +153,6 @@ inline void put_le64(uint8_t* dst, uint64_t v) noexcept {
     for (int i = 0; i < 8; ++i) {
         dst[i] = static_cast<uint8_t>((v >> (8 * i)) & 0xFFu);
     }
-}
-
-inline uint32_t rotr32(uint32_t x, uint32_t n) noexcept {
-    return (x >> n) | (x << (32u - n));
 }
 
 inline bool round_up_u64_checked(uint64_t value, uint64_t align, uint64_t& out) noexcept {
@@ -276,198 +270,9 @@ inline uint32_t crc32c(const void* data, size_t len) noexcept {
     return crc32c_update(0u, static_cast<const uint8_t*>(data), len);
 }
 
-// Self-contained FIPS 180-4 SHA-256 (with ARMv8 crypto acceleration when available)
-class Sha256 {
-public:
-    static constexpr uint32_t kRoundConst[64] = {
-        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
-        0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
-        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
-        0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
-        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
-        0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
-        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
-        0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
-        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
-        0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
-        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
-        0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
-        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
-        0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
-        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
-        0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
-    };
+using Sha256 = ds41::sha256::Hasher;
 
-    static void compress_scalar(uint32_t state[8], const uint8_t block[64]) noexcept {
-        uint32_t w[64];
-        for (int i = 0; i < 16; ++i) {
-            w[i] = (static_cast<uint32_t>(block[i * 4 + 0]) << 24) |
-                   (static_cast<uint32_t>(block[i * 4 + 1]) << 16) |
-                   (static_cast<uint32_t>(block[i * 4 + 2]) << 8)  |
-                   (static_cast<uint32_t>(block[i * 4 + 3]));
-        }
-        for (int i = 16; i < 64; ++i) {
-            const uint32_t s0 = detail::rotr32(w[i - 15], 7) ^ detail::rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
-            const uint32_t s1 = detail::rotr32(w[i - 2], 17) ^ detail::rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-        }
-
-        uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
-        uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
-        for (int i = 0; i < 64; ++i) {
-            const uint32_t S1 = detail::rotr32(e, 6) ^ detail::rotr32(e, 11) ^ detail::rotr32(e, 25);
-            const uint32_t ch = (e & f) ^ ((~e) & g);
-            const uint32_t temp1 = h + S1 + ch + kRoundConst[i] + w[i];
-            const uint32_t S0 = detail::rotr32(a, 2) ^ detail::rotr32(a, 13) ^ detail::rotr32(a, 22);
-            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-            const uint32_t temp2 = S0 + maj;
-            h = g;
-            g = f;
-            f = e;
-            e = d + temp1;
-            d = c;
-            c = b;
-            b = a;
-            a = temp1 + temp2;
-        }
-        state[0] += a; state[1] += b; state[2] += c; state[3] += d;
-        state[4] += e; state[5] += f; state[6] += g; state[7] += h;
-    }
-
-#if defined(__aarch64__) && defined(__ARM_FEATURE_CRYPTO)
-    static void compress_arm64(uint32_t state[8], const uint8_t block[64]) noexcept {
-        uint32x4_t abcd = vld1q_u32(state);
-        uint32x4_t efgh = vld1q_u32(state + 4);
-        const uint32x4_t abcd_saved = abcd;
-        const uint32x4_t efgh_saved = efgh;
-
-        uint32x4_t m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + 0)));
-        uint32x4_t m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + 16)));
-        uint32x4_t m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + 32)));
-        uint32x4_t m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + 48)));
-
-        auto step4 = [&](uint32x4_t msg, int round) noexcept {
-            const uint32x4_t tmp = vaddq_u32(msg, vld1q_u32(kRoundConst + round));
-            const uint32x4_t prev_abcd = abcd;
-            abcd = vsha256hq_u32(abcd, efgh, tmp);
-            efgh = vsha256h2q_u32(efgh, prev_abcd, tmp);
-        };
-
-        auto sched = [](uint32x4_t& a, uint32x4_t b, uint32x4_t c, uint32x4_t d) noexcept {
-            a = vsha256su0q_u32(a, b);
-            a = vsha256su1q_u32(a, c, d);
-        };
-
-        step4(m0,  0); sched(m0, m1, m2, m3);
-        step4(m1,  4); sched(m1, m2, m3, m0);
-        step4(m2,  8); sched(m2, m3, m0, m1);
-        step4(m3, 12); sched(m3, m0, m1, m2);
-
-        step4(m0, 16); sched(m0, m1, m2, m3);
-        step4(m1, 20); sched(m1, m2, m3, m0);
-        step4(m2, 24); sched(m2, m3, m0, m1);
-        step4(m3, 28); sched(m3, m0, m1, m2);
-
-        step4(m0, 32); sched(m0, m1, m2, m3);
-        step4(m1, 36); sched(m1, m2, m3, m0);
-        step4(m2, 40); sched(m2, m3, m0, m1);
-        step4(m3, 44); sched(m3, m0, m1, m2);
-
-        step4(m0, 48);
-        step4(m1, 52);
-        step4(m2, 56);
-        step4(m3, 60);
-
-        abcd = vaddq_u32(abcd, abcd_saved);
-        efgh = vaddq_u32(efgh, efgh_saved);
-        vst1q_u32(state, abcd);
-        vst1q_u32(state + 4, efgh);
-    }
-#endif
-
-    static void compress(uint32_t state[8], const uint8_t block[64]) noexcept {
-#if defined(__aarch64__) && defined(__ARM_FEATURE_CRYPTO)
-        compress_arm64(state, block);
-#else
-        compress_scalar(state, block);
-#endif
-    }
-
-    void update(const void* data_ptr, size_t len) noexcept {
-        if (!data_ptr || len == 0u) return;
-        const auto* data = static_cast<const uint8_t*>(data_ptr);
-        total_bits_ += static_cast<uint64_t>(len) * 8ULL;
-        size_t i = 0u;
-        if (buf_len_ > 0u) {
-            const size_t take = std::min(64u - buf_len_, len);
-            std::memcpy(buf_ + buf_len_, data, take);
-            buf_len_ += take;
-            i += take;
-            if (buf_len_ == 64u) {
-                compress(h_, buf_);
-                buf_len_ = 0u;
-            }
-        }
-        while (i + 64u <= len) {
-            compress(h_, data + i);
-            i += 64u;
-        }
-        if (i < len) {
-            buf_len_ = len - i;
-            std::memcpy(buf_, data + i, buf_len_);
-        }
-    }
-
-    void update_le32(uint32_t v) noexcept {
-        uint8_t b[4];
-        detail::put_le32(b, v);
-        update(b, sizeof(b));
-    }
-
-    void update_le64(uint64_t v) noexcept {
-        uint8_t b[8];
-        detail::put_le64(b, v);
-        update(b, sizeof(b));
-    }
-
-    std::array<uint8_t, 32> finish() noexcept {
-        buf_[buf_len_++] = 0x80u;
-        if (buf_len_ > 56u) {
-            std::memset(buf_ + buf_len_, 0, 64u - buf_len_);
-            compress(h_, buf_);
-            buf_len_ = 0u;
-        }
-        std::memset(buf_ + buf_len_, 0, 56u - buf_len_);
-        for (int i = 0; i < 8; ++i) {
-            buf_[56 + i] = static_cast<uint8_t>((total_bits_ >> (56 - i * 8)) & 0xFFu);
-        }
-        compress(h_, buf_);
-
-        std::array<uint8_t, 32> out{};
-        for (int i = 0; i < 8; ++i) {
-            out[i * 4 + 0] = static_cast<uint8_t>((h_[i] >> 24) & 0xFFu);
-            out[i * 4 + 1] = static_cast<uint8_t>((h_[i] >> 16) & 0xFFu);
-            out[i * 4 + 2] = static_cast<uint8_t>((h_[i] >> 8) & 0xFFu);
-            out[i * 4 + 3] = static_cast<uint8_t>(h_[i] & 0xFFu);
-        }
-        return out;
-    }
-
-private:
-    uint32_t h_[8] = {
-        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
-        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
-    };
-    uint8_t  buf_[64]{};
-    size_t   buf_len_    = 0u;
-    uint64_t total_bits_ = 0ULL;
-};
-
-inline std::array<uint8_t, 32> sha256_bytes(const void* data, size_t len) noexcept {
-    Sha256 ctx;
-    ctx.update(data, len);
-    return ctx.finish();
-}
+inline std::array<uint8_t, 32> sha256_bytes(const void* data, size_t len) noexcept { return ds41::sha256::of(data, len); }
 
 inline std::string page_key_to_hex(const PageKey& key) {
     static constexpr char kHex[] = "0123456789abcdef";

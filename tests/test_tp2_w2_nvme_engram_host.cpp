@@ -352,6 +352,100 @@ void test_suite_1_role_major_pipelining() {
         run_proxy_case(1, early); // Injected EIO in W13
         run_proxy_case(2, early); // Injected EIO in W2
     }
+
+    // 1d. DS41_TP2_PROMO_IN_WAIT: the copies of the request before still run. Its records may go, its read buffers not.
+    for (const bool records_taken : {true, false}) {
+        Tp2ExpertCacheConfig ccfg{};
+        ccfg.avg_cap         = 4u;
+        ccfg.nonuniform_caps = false;
+        ccfg.explicit_pin    = 0u;
+        ccfg.pin_ratio_pct   = 0u;
+        Tp2ExpertCacheDir cache;
+        W2_CHECK(cache.init(ccfg));
+        Tp2HostNumaSlab resident, staging, pad;
+        W2_CHECK(resident.alloc(static_cast<size_t>(4u) * kExpertSlotBytes, true));
+        W2_CHECK(staging.alloc(static_cast<size_t>(2u) * kExpertSlotBytes, true));
+        W2_CHECK(pad.alloc(kPageBytes, true));
+        NvmeArbiter arb;
+        std::vector<RegisteredBufDesc> bufs = {{staging.data(), staging.alloc_bytes()}, {pad.data(), pad.alloc_bytes()}};
+        Tp2NvmeEngineConfig ecfg{};
+        ecfg.stripe_policy = StripePolicy::Mdts128K;
+        Tp2NvmeUringEngine eng;
+        W2_CHECK(eng.init(ecfg, std::make_unique<SimUringBackend>([](uint64_t off, void* dst, uint32_t len) {
+                              fill_pattern(off, dst, len);
+                              return true;
+                          }), bufs, 1u, pad.data(), -1, -1, &arb));
+        Tp2DoorbellAbi db{};
+        db.reset();
+        auto split_tbl = std::make_unique<Tp2SplitSlotTable>();
+        split_tbl->clear();
+        Tp2PoolBacking backing{};
+        backing.mode                    = PoolBackingMode::HybridCudaMallocHostNuma;
+        backing.slot_bytes              = kExpertSlotBytes;
+        backing.file_data_offset        = kTmaAlignBytes;
+        backing.resident_layer_bases[0] = resident.bytes_ptr();
+        backing.demand_staging_base     = staging.bytes_ptr();
+        backing.demand_staging_slots    = 2u;
+        backing.demand_staging_buf_idx  = 0u;
+        backing.resident_is_device_mem  = false;
+        Tp2NvmeProxyConfig pcfg{};
+        pcfg.rank                       = 0u;
+        pcfg.enable_role_major_pipeline = true;
+        pcfg.promo_wait_ms              = 200u;
+        Tp2NvmeProxy proxy;
+        W2_CHECK(proxy.init(pcfg, &cache, &eng, &arb, &db, nullptr, backing, split_tbl.get()));
+        W2_CHECK(proxy.start());
+        const uint32_t flags = DOORBELL_FLAG_EARLY_PROMOTE | (records_taken ? DOORBELL_FLAG_RECORDS_TAKEN : DOORBELL_FLAG_NONE);
+        const auto     ask   = [&](uint16_t eid) {
+            return proxy.submit_and_wait_layer_pipelined(0u, &eid, 1u, 1u, flags, nullptr, /*execute_mode_a_promotions=*/false);
+        };
+        W2_CHECK(proxy.opened_layer().seq == 0u);
+        W2_CHECK(ask(10u));
+        const auto opened = proxy.opened_layer(); // the hint of DS41_TP2_ENGRAM_IN_WAIT
+        W2_CHECK(opened.seq == 1u && opened.layer == 0u && opened.missing == 1u);
+        const uint8_t* const held = db.out_promotions[0].src_staging_ptr;
+        const bool second = ask(11u); // nobody has released the first
+        W2_CHECK(second == records_taken && proxy.is_faulted() == !records_taken);
+        if (records_taken) {
+            const auto bytes_of = [&](const uint8_t* p, uint16_t eid) {
+                return verify_pattern(backing.expert_file_offset(0u, eid), p, static_cast<uint32_t>(kExpertSlotBytes));
+            };
+            W2_CHECK(db.out_promotions[0].expert_id == 11u && db.out_promotions[0].src_staging_ptr != held);
+            W2_CHECK(bytes_of(held, 10u) && bytes_of(db.out_promotions[0].src_staging_ptr, 11u));
+            // The third needs the first buffer again. It waits until that one is released, and only for that one.
+            std::atomic<bool> released{false};
+            std::thread gpu([&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(60));
+                W2_CHECK(db.load_w13_done_seq_acquire() == 2ULL && bytes_of(held, 10u));
+                released.store(true, std::memory_order_release);
+                db.store_promo_done_seq_release(1ULL);
+            });
+            W2_CHECK(ask(12u) && released.load(std::memory_order_acquire));
+            gpu.join();
+            W2_CHECK(db.out_promotions[0].src_staging_ptr == held && bytes_of(held, 12u) && !proxy.is_faulted());
+            // Nobody has made the copies of 10, 11 and 12, and yet the GPU says from here on that all of them are done: that is
+            // what a forgotten copy looks like. No slot without its expert may go to another one, or two experts would share it.
+            // A miss that finds only such slots is served from its read buffer.
+            uint32_t replaced = 0u;
+            for (uint16_t eid = 13u; eid < 40u; ++eid) {
+                db.store_promo_done_seq_release(db.load_req_seq_acquire());
+                W2_CHECK(ask(eid) && bytes_of(split_tbl->load_cold_staging_ptr_acquire(0u, eid), eid));
+                std::unique_lock<std::mutex> lk(proxy.io_mutex());
+                for (const uint16_t waits : {uint16_t{10u}, uint16_t{11u}, uint16_t{12u}}) W2_CHECK(cache.layer(0u).is_resident(waits));
+                W2_CHECK(cache.layer(0u).is_resident(eid) == (db.out_num_promotions == 1u));
+                for (uint32_t i = 0u; i < db.out_num_promotions; ++i) {
+                    W2_CHECK(db.out_promotions[i].victim_eid >= 0 && db.out_promotions[i].victim_eid < 4); // one of the start
+                    ++replaced;
+                }
+            }
+            W2_CHECK(replaced == 1u && !proxy.is_faulted());
+        }
+        proxy.stop();
+        // Started again, the request numbers begin at 1: the hint of the last life must not count.
+        db.reset();
+        W2_CHECK(proxy.init(pcfg, &cache, &eng, &arb, &db, nullptr, backing, split_tbl.get()) && proxy.opened_layer().seq == 0u);
+        eng.shutdown();
+    }
     std::printf("  PASS Suite 1 (W13->W2 ordering, <=96 MiB blk-mq cap, W13/W2 EIO fail-closed)\n");
 }
 

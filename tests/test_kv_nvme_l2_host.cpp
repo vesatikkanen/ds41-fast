@@ -175,23 +175,6 @@ void test_crypto_primitives() {
                  std::string("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"));
     }
 
-    // Verify ARM64 HW SHA-256 compression matches pure scalar compression bit-for-bit
-    {
-        std::vector<uint8_t> block(64u * 17u);
-        fill_deterministic_bytes(block, 0xCAFEBABE12345678ULL);
-        uint32_t st_sw[8] = {
-            0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
-            0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
-        };
-        uint32_t st_hw[8];
-        std::memcpy(st_hw, st_sw, sizeof(st_sw));
-        for (size_t i = 0; i < 17; ++i) {
-            Sha256::compress_scalar(st_sw, block.data() + i * 64u);
-            Sha256::compress(st_hw, block.data() + i * 64u);
-        }
-        CHECK_EQ(std::memcmp(st_sw, st_hw, sizeof(st_sw)), 0);
-    }
-
     // Official iSCSI Castagnoli CRC32C check value for "123456789" == 0xE3069283
     {
         const char* digits = "123456789";

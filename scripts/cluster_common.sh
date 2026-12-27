@@ -10,6 +10,16 @@ SETTINGS="DS41_HOSTS DS41_PEERS DS41_PEERS_RAIL1 DS41_VERBS DS41_SERVE_BIN DS41_
   DS41_RUN_DIR DS41_HEALTH_TIMEOUT DS41_STOP_TIMEOUT DS41_SSH DS41_EXTRA_ARGS DS41_ENV DS41_TP3_SWITCHED
   DS41_VERIFY_ENGRAM"
 
+# With a full drive the server must still be stopped: if /tmp takes no file, temporary files (here-strings of bash too) go to the RAM disk of Linux.
+takes_file() { # <directory>
+  local f rc=0
+  f="$(mktemp "$1/ds41-room.XXXXXX" 2>/dev/null)" || return 1
+  { printf '%8192s' "" >"$f"; } 2>/dev/null || rc=1
+  rm -f "$f"
+  return "$rc"
+}
+if [[ -z "${TMPDIR:-}" ]] && ! takes_file /tmp && takes_file /dev/shm; then TMPDIR=/dev/shm; fi
+
 usage() { awk 'NR == 1 { next } /^$/ { exit } { sub(/^# ?/, ""); print }' "$0"; }
 die()   { echo "$SCRIPT_NAME: $*" >&2; exit 1; }
 
@@ -31,11 +41,18 @@ load_config() {
   [[ -f "$file" && -r "$file" ]] || die "config file not readable: $file"
   while IFS= read -r line || [[ -n "$line" ]]; do
     n=$((n + 1))
+    line="${line%$'\r'}"
     line="${line#"${line%%[![:space:]]*}"}"
     [[ -z "$line" || "$line" == \#* ]] && continue
     if [[ "$line" =~ $CFG_SCALAR_RE ]] || [[ "$line" =~ $CFG_ARRAY_RE ]]; then
       name="${BASH_REMATCH[1]}"
       is_setting "$name" || die "$file:$n: unknown setting '$name'"
+      if [[ "$line" == "$name=("* ]]; then
+        case "$name" in
+          DS41_HOSTS|DS41_SSH|DS41_ENV|DS41_EXTRA_ARGS) ;;
+          *) die "$file:$n: $name takes a single value" ;;
+        esac
+      fi
       eval "$line"
     else
       die "$file:$n: expected DS41_NAME=value or DS41_NAME=(word ...) without \$, \`, \\, globs or braces"

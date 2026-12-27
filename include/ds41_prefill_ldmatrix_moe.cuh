@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_prefill_ldmatrix_moe.cuh — Pass 15L Blackwell GB10 (sm_121a)
+// include/ds41_prefill_ldmatrix_moe.cuh — Blackwell GB10 (sm_121a)
 //   Hardware `ldmatrix.b4x16_p64` + Wide `N_TILE=192` W1W3 + L2-Locked W2
 //   Prefill MoE Kernels (Strictly 100% 0-ULP Bit-Exact!)
 //
@@ -184,7 +184,7 @@ struct Ds41W2L2PinScope {
 };
 
 // ============================================================================
-// 3. Pass 15L Prefill MoE W1+W3+SwiGLU+Quant Kernel
+// 3. Prefill MoE W1+W3+SwiGLU+Quant Kernel
 //    (`rt_prefill_moe_w1w3_p15l_ldmat_kernel`)
 //
 //    Supported tile configurations (all 0-ULP bit-exact to `a4_opt`):
@@ -907,7 +907,7 @@ __global__ __maxnreg__(168) void rt_prefill_moe_w1w3_p15l_ldmat_kernel(
 }
 
 // ============================================================================
-// 4. Pass 15L L2-Locked Prefill MoE W2 Kernel
+// 4. L2-Locked Prefill MoE W2 Kernel
 //    (`rt_prefill_moe_w2_p15l_ldmat_kernel`)
 //
 //    Key upgrades over `rt_prefill_moe_w2_p13e_kernel`:

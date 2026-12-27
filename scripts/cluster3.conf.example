@@ -1,7 +1,8 @@
 # Three Sparks (docs/tp3.md). Copy to cluster.conf and start with scripts/cluster_start.sh.
 # Keep hosts, peers and rank files in the same order.
 DS41_HOSTS=(spark-01 spark-02 spark-03)
-# Management-LAN addresses: every node must reach every other node on them.
+# Every node must reach every other node on these addresses. Best are the Tailscale addresses (100.x.y.z), which use the
+# cables. Management-LAN addresses work too, but v0.19.0 and older pause for seconds if that network is Wi-Fi.
 DS41_PEERS=198.51.100.11:29610,198.51.100.12:29610,198.51.100.13:29610
 # Two devices of the cable to the next rank, then two of the cable to the previous rank.
 DS41_VERBS=rocep1s0f0:3,roceP2p1s0f0:3,rocep1s0f1:3,roceP2p1s0f1:3
@@ -11,7 +12,8 @@ DS41_VERBS=rocep1s0f0:3,roceP2p1s0f0:3,rocep1s0f1:3,roceP2p1s0f1:3
 #DS41_VERBS=rocep1s0f0:3,roceP2p1s0f0:3
 DS41_PORT=8199
 DS41_MAX_SLOTS=64
-# Address space, not memory: DS41_KV_VMM (on by default) maps pages on demand and keeps DS41_MIN_FREE_MIB free.
+# Address space, not memory: DS41_KV_VMM (on by default) maps pages on demand.
+# The watchdog stops the server below DS41_MIN_FREE_MIB; the engine gets a floor 512 MiB higher.
 DS41_KV_TOKENS=8388608
 DS41_MAX_MODEL_LEN=1048576
 DS41_ENGRAM_SAFETY_FLOOR_MIB=4096
@@ -21,5 +23,5 @@ DS41_HEALTH_TIMEOUT=300
 DS41_VISION=1
 
 # Keep the array on one line. The launcher adds DS41_ENABLE_TP3=1.
-# DS41_PREFILL_CHUNK: without it every node picks 16384 or 8192 from its own free memory, and nodes that differ do not start.
+# DS41_PREFILL_CHUNK: a node with too little free memory takes 8192 instead, and all of them use the smallest.
 DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=2048 DS41_PREFILL_CHUNK=16384 DS41_PF_SCRATCH=1 DS41_ROCE_QP_TIMEOUT=14)

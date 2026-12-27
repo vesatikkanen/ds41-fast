@@ -1007,6 +1007,48 @@ static void test_rattle_crash_safety_and_micro_cont() {
         CHECK(off.rows > 128);
         CHECK(on.uid == 706 && on.rows == 128);
     }
+
+    // A beginning that comes back from the drive takes a short continuation exactly as the slot that was stored would: the
+    // record on the drive carries what checkpoint_gate() asks for. No node count is involved.
+    {
+        const auto sc = cfg_for(fresh_dir(), 90);
+        constexpr int32_t C = 16384;
+        const pr::DispatchThresholds th = pr::with_class_min(pr::DispatchThresholds{}, pr::class_min_override_from_env());
+        uint64_t uid = 710;
+        int shorts = 0;
+        for (const int32_t hit : {6000, C - 1, C, C + 1, 16800, 2 * C, 33001}) {
+            for (const bool exact : {true, false}) { // false: a history that a cold prefill does not equal
+                pr::Provenance live{};
+                for (int32_t at = 0; at < hit; at += C) live.observe_prefill_chunk(at, std::min(C, hit - at), hit, C, th, exact);
+                if (!exact) live.relaxed_end = std::min(live.relaxed_end, hit - 1);
+                Conv c(uid++, hit, 40, hit);
+                c.m.strict_end = live.strict_end;
+                c.m.strict_chunk = live.strict_chunk;
+                c.m.strict_frozen = live.strict_frozen ? 1 : 0;
+                c.m.relaxed_end = live.relaxed_end;
+                {
+                    Tier t;
+                    CHECK(t.up(sc, id_of(14)) && t.spill(c));
+                    t.down();
+                }
+                Tier t; // another start
+                Record r;
+                CHECK(t.up(sc, id_of(14)) && t.store->find(c.m.uid, &r) && r.m.ckpt_len == hit);
+                const pr::Provenance back = provenance_of(r.m);
+                for (int32_t n = 1; n <= 1026; ++n) {
+                    const auto x = pr::checkpoint_gate(0, hit, hit + n, C, live, th, true);
+                    const auto y = pr::checkpoint_gate(0, r.m.ckpt_len, hit + n, C, back, th, true);
+                    CHECK(x.verdict == y.verdict && x.first_chunk == y.first_chunk && x.micro == y.micro &&
+                          x.force_prefill_class == y.force_prefill_class);
+                    CHECK(y.micro == (exact && n <= pr::kBinvSmallMaxM));
+                    shorts += y.micro;
+                }
+                CHECK(t.store->drop(c.m.uid));
+                t.down();
+            }
+        }
+        CHECK(shorts == 7 * 1024);
+    }
 }
 
 int main(int argc, char** argv) {

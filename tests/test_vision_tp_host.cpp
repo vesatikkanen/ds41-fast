@@ -471,7 +471,7 @@ static void test_startup_agreement_folding() {
         d_no_ack = (d_no_ack ^ b) * 1099511628211ULL;
     }
     assert(d_no_ack != d_tp4_rep);
-    static_assert(ds41::kStartupProtocolRev == 22ULL, "TP vision changes no startup protocol revision");
+    static_assert(ds41::kStartupProtocolRev == 27ULL, "TP vision changes no startup protocol revision");
 
     // 4-rank cluster agreement passes when homogeneous and rejects any mismatch
     auto cluster = agreeing_cluster(4u, d_tp4_rep);
@@ -809,9 +809,9 @@ static void test_dp_batch_validation() {
     rejects([](DpBatch& b) { b[0].n_vit_h = 0u; }, "grid");
     rejects([](DpBatch& b) { b[2].patch_bytes += 2u; }, "patch_bytes");
     rejects([](DpBatch& b) { while (b.size() <= kVisionMaxImagesPerReq) b.push_back(dp::make_header(6u, 6u, 100u + uint32_t(b.size()))); }, "image count");
-    rejects([](DpBatch& b) { // 18 images of 932 tokens (16776 > 16384): each valid, together over the request limit
+    rejects([](DpBatch& b) { // images of 932 tokens, one more than fit: each valid, together over the request limit
         b.clear();
-        for (uint32_t k = 0u; k < 18u; ++k) b.push_back(dp::make_header(90u, 90u, k + 1u));
+        for (uint32_t k = 0u; k <= kVisionMaxTokensPerReq / 932u; ++k) b.push_back(dp::make_header(90u, 90u, k + 1u));
     }, "too many image tokens");
     std::printf("[PASS] test_dp_batch_validation (8 bad batches rejected)\n");
 }
@@ -892,7 +892,7 @@ static bool dp_worker(int fd, uint32_t rank, uint32_t world, const DpBatch& batc
 static void test_dp_exchange_matches_single_rank() {
     size_t exchanges = 0u;
     for (uint32_t world = 2u; world <= 4u; ++world) {
-        for (uint32_t count = 2u; count <= kVisionMaxImagesPerReq; ++count) {
+        for (uint32_t count = 2u; count <= kVisionMaxImagesPerReq; count = count < 16u ? count + 1u : count * 2u) {
             const DpImages in(count);
             const dp::Plan plan{world, count};
             AckMesh m;
@@ -935,7 +935,7 @@ static void test_dp_exchange_matches_single_rank() {
             ++exchanges;
         }
     }
-    std::printf("[PASS] test_dp_exchange_matches_single_rank (%zu exchanges, 2..4 ranks x 2..16 images)\n", exchanges);
+    std::printf("[PASS] test_dp_exchange_matches_single_rank (%zu exchanges, 2..4 ranks x 2..%u images)\n", exchanges, kVisionMaxImagesPerReq);
 }
 
 static void test_dp_exchange_failures() {

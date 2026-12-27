@@ -3,7 +3,7 @@
 #error "src/runtime/28_prefill_pingpong.cuh must only be included from src/ds41_tp4_runtime.cu"
 #endif
 // ============================================================================
-// Pass 15H/15J: Lossless 0-ULP Dual-Microbatch A/B Prefill Ping-Pong
+// Lossless 0-ULP Dual-Microbatch A/B Prefill Ping-Pong
 //   Mode 1 (`kAttnPingPongUnifiedMoe`): A/B Attn Ping-Pong + 1x Unified MoE
 //          with 2-band Split-AB RS (4 RS calls/L, optimal @ M=8192).
 //   Mode 2 (`kFullPingPong`): Full A/B Attn + MoE + Cross-Layer Ping-Pong
@@ -196,7 +196,7 @@ bool Ds41Tp4Runtime::ensure_cqsp64_phys_cache(int need_m_sp, std::string* err_ou
     // declined the cache, use the existing logical page-table fallback.
     if (!startup && prefill_cqsp64::env_cqsp64_all_chunks()) return false;
     // The usual 4096 SP rows require 8 MiB at M=16384 (three ranks: 5462 rows, 10.7 MiB).
-    const int cap = std::max(need_m_sp, sp_stride(std::min(16384, cfg_.max_batch_tokens)));
+    const int cap = std::max(need_m_sp, sp_stride(std::min(kMaxPrefillBatch, cfg_.max_batch_tokens)));
     const size_t bytes = static_cast<size_t>(cap) * kIndexTopK * sizeof(int32_t);
     if (d_cqsp64_topk_phys_ != nullptr) {
         cudaFree(d_cqsp64_topk_phys_);
@@ -379,7 +379,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
     }();
 
     // Prepare rebased SWA win_prev for Half B without mutating d_batch_win_prev_
-    // (Pass 15M: 100% skipped when inline win_prev is active -> 0 D2D copy, 0 rebase kernel!).
+    // (100% skipped when inline win_prev is active -> 0 D2D copy, 0 rebase kernel!).
     const bool pp_inline_win = (inline_win_p0_ >= 0);
     if (!pp_inline_win) {
         const size_t win_b_elems = static_cast<size_t>(Mb) * kSwaWindow;
@@ -411,8 +411,8 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
         float*         mix;
         float*         post;
         float*         comb;
-        float*         ffn_post;       // Pass 16C: disjoint peer-quarter slot in d_hc_post_ for h4_b-skip
-        float*         ffn_comb;       // Pass 16C: disjoint peer-quarter slot in d_hc_comb_ for h4_b-skip
+        float*         ffn_post;       // disjoint peer-quarter slot in d_hc_post_ for h4_b-skip
+        float*         ffn_comb;       // disjoint peer-quarter slot in d_hc_comb_ for h4_b-skip
         float*         rsqrt;
         __nv_bfloat16* x_norm_full;
         __nv_bfloat16* x_norm_sp;
@@ -424,7 +424,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
         int            inline_p0;
         float*         sub_out_f32;
         __nv_bfloat16* sub_out_bf16;
-        __nv_bfloat16* ffn_sub_out_bf16; // Pass 16C: d_sub_out_band_bf16_ slice (Mode 1 banded OR Mode 2 h4_b-skip)
+        __nv_bfloat16* ffn_sub_out_bf16; // d_sub_out_band_bf16_ slice (Mode 1 banded OR Mode 2 h4_b-skip)
         int32_t*       topk;
         int32_t*       topk_n;
         int32_t*       cblk;
@@ -461,7 +461,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
         v.mix       = d_hc_mixes_ + v.ro_global * 24u;
         v.post      = d_hc_post_ + v.ro_global * kHcMult;
         v.comb      = d_hc_comb_ + v.ro_global * 16u;
-        // Pass 18A: Pick a rank-disjoint shard inside [v.off, v.off + v.m) that NEVER overflows v.m
+        // Pick a rank-disjoint shard inside [v.off, v.off + v.m) that NEVER overflows v.m
         // even when Mb % 4 != 0 on Rank 2 (`(2 ^ 1) * Mb_sp_stride + Mb_sp_stride > Mb`):
         // Rank 0 -> shard 1 ([m_sp_stride, 2*m_sp_stride)); all other ranks -> shard 0 ([0, m_sp)).
         const size_t alt_q = (R == 0) ? 1u : 0u;
@@ -593,7 +593,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
         }
     };
 
-    // Pass 21B: Once-per-layer L2-hot pre-split hc_fn cache + dead d_q_local_ L2 x_scratch helper!
+    // Once-per-layer L2-hot pre-split hc_fn cache + dead d_q_local_ L2 x_scratch helper!
     const bool p21b_mhc_on = use_mhc_p13e && ds41::prefill_p21b::env_prefill_mhc_p21b() && (H == kHiddenSize);
     const size_t p21b_q_local_bytes =
         static_cast<size_t>(cfg_.max_batch_tokens) * H_local * kHeadDim * sizeof(__nv_bfloat16);
@@ -631,7 +631,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                           "pp shared_w2_band", err_out);
     };
 
-    // Pass 16B: Track whether Mode 1 previous layer needs BF16 band stitching (0 when Direct-MR wrote directly to sub_out_bf16!).
+    // Track whether Mode 1 previous layer needs BF16 band stitching (0 when Direct-MR wrote directly to sub_out_bf16!).
     int m1_prev_stitch_bands = 0;
 
     // GLP `hc_fold_pre_engram` in ping-pong. Both hooks are per-row projections of rows this rank
@@ -687,7 +687,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             }
             ds41::pp_prof::ScopeGuard sg_mhc(pp_prof, L, ds41::pp_prof::Stage::kMhcPre, stream_);
             const bool m1_has_bands = needs_band_stitch && (m1_prev_stitch_bands > 0);
-            // Pass 18A: skip_h4b kernels natively accept `ffn_band_row_stride = mb.m_sp_stride` so they
+            // skip_h4b kernels natively accept `ffn_band_row_stride = mb.m_sp_stride` so they
             // ALWAYS fuse Mode-1 banded reads without overwriting `mb.sub_out_bf16` (saved attn_sub_bf16)!
             const bool fuse_m1_stitch =
                 m1_has_bands && (use_skip_h4b || ((mb.m_sp == mb.m_sp_stride) && (split_boundary || use_mhc_p13e)));
@@ -871,7 +871,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             use_p13d_gemm(mb.m_sp, mb.m) && (mb.m_sp > 0) &&
             ((kQLoraRank & 127) == 0) && ((kHeadDim & 127) == 0) && ((H & 63) == 0) &&
             (lw.wq_a.cols == H) && (lw.wkv.cols == H) &&
-            (((reinterpret_cast<uintptr_t>(lw.wq_a.weight) | reinterpret_cast<uintptr_t>(lw.wkv.weight)) & 15u) == 0u) &&
+            (((ds41::dense_one::bits(lw.wq_a.weight) | ds41::dense_one::bits(lw.wkv.weight)) & 15u) == 0u) &&
             (((reinterpret_cast<uintptr_t>(sc_sp) | reinterpret_cast<uintptr_t>(lw.wq_a.scale) |
                reinterpret_cast<uintptr_t>(lw.wkv.scale)) & 1u) == 0u);
         if (p13d_qkv_ok &&
@@ -924,7 +924,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             use_p13d_gemm(mb.m, mb.m) &&
             (((H_local * kHeadDim) & 127) == 0) && ((kQLoraRank & 63) == 0) && (kHeadDim == 512) &&
             (lw.wq_b.cols == kQLoraRank) && ((wqb_row_off & 31) == 0) &&
-            ((reinterpret_cast<uintptr_t>(lw.wq_b.weight) & 15u) == 0u) &&
+            ((ds41::dense_one::bits(lw.wq_b.weight) & 15u) == 0u) &&
             (((reinterpret_cast<uintptr_t>(mb.act_sc) | reinterpret_cast<uintptr_t>(lw.wq_b.scale)) & 1u) == 0u);
         rope_pending[mb.idx] = p13d_wqb_ok &&
             dense_p::try_wq_b_no_rope(dense, mb.act_fp8, mb.act_sc, lw.wq_b.weight, lw.wq_b.scale, d_q_local_,
@@ -1269,7 +1269,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
         if (mb.m_sp <= 0) return true;
         const LayerWeights& lw = weights_->layer(L);
         const bool wob_a2a_ok = H == 5120 && lw.wo_b.cols == 8192 &&
-            ((reinterpret_cast<uintptr_t>(lw.wo_b.weight) & 15u) == 0u);
+            ((ds41::dense_one::bits(lw.wo_b.weight) & 15u) == 0u);
         if (wob_a2a_ok &&
             dense_p::try_wo_b_a2a(dense, mb.a2a_rx, lw.wo_b.weight, lw.wo_b.scale, mb.sub_out_bf16,
                                   mb.m_sp, mb.m_sp_stride, H, stream_)) {
@@ -1427,7 +1427,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
         return true;
     };
 
-    // Pass 15M Helpers: Encoder L0..L19 CQSP-64 Ping-Pong (528 B MXFP8 kv_ag, ZERO wo_a2a!)
+    // Helpers: Encoder L0..L19 CQSP-64 Ping-Pong (528 B MXFP8 kv_ag, ZERO wo_a2a!)
     auto run_mb_qkv_pack_cqsp64 = [&](const MbView& mb, int L) -> bool {
         if (mb.m_sp <= 0) return true;
         ds41::pp_prof::ScopeGuard sg_qkv(pp_prof, L, ds41::pp_prof::Stage::kQkvPack, stream_);
@@ -1441,7 +1441,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             use_p13d_gemm(mb.m_sp, mb.m) && (mb.m_sp > 0) &&
             ((kQLoraRank & 127) == 0) && ((kHeadDim & 127) == 0) && ((H & 63) == 0) &&
             (lw.wq_a.cols == H) && (lw.wkv.cols == H) &&
-            (((reinterpret_cast<uintptr_t>(lw.wq_a.weight) | reinterpret_cast<uintptr_t>(lw.wkv.weight)) & 15u) == 0u) &&
+            (((ds41::dense_one::bits(lw.wq_a.weight) | ds41::dense_one::bits(lw.wkv.weight)) & 15u) == 0u) &&
             (((reinterpret_cast<uintptr_t>(sc_sp) | reinterpret_cast<uintptr_t>(lw.wq_a.scale) |
                reinterpret_cast<uintptr_t>(lw.wkv.scale)) & 1u) == 0u);
         if (p13d_qkv_ok &&
@@ -1509,7 +1509,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             const bool p13d_wqb_ok =
                 use_p13d_gemm(mb.m_sp, mb.m) && ((wqb_n & 127) == 0) && ((kQLoraRank & 63) == 0) &&
                 (kHeadDim == 512) && (enc_lw.wq_b.cols == kQLoraRank) &&
-                ((reinterpret_cast<uintptr_t>(enc_lw.wq_b.weight) & 15u) == 0u) &&
+                ((ds41::dense_one::bits(enc_lw.wq_b.weight) & 15u) == 0u) &&
                 (((reinterpret_cast<uintptr_t>(qr_sc_sp) | reinterpret_cast<uintptr_t>(enc_lw.wq_b.scale)) & 1u) == 0u);
             rope_in_flash = p13d_wqb_ok &&
                 dense_p::try_wq_b_no_rope(dense, qr_fp8_sp, qr_sc_sp, enc_lw.wq_b.weight, enc_lw.wq_b.scale, d_q_local_,
@@ -1685,7 +1685,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
         {
         ds41::pp_prof::ScopeGuard sg_fa(pp_prof, L, ds41::pp_prof::Stage::kFlash, stream_);
         if (mb.m_sp > 0) {
-            // Pass 16C: Pre-resolve physical CSA2 page-table rows ONCE per source group (L2, L8, L14) -> 8 MiB scratch!
+            // Pre-resolve physical CSA2 page-table rows ONCE per source group (L2, L8, L14) -> 8 MiB scratch!
             const int32_t* cq_phys_ptr = nullptr;
             if (env_cqsp64_phys_cache() && ratio > 0 && src_idx >= 0 &&
                 kv_pool_.d_comp_kv_fp4_pool() != nullptr &&
@@ -1785,14 +1785,14 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
         ds41::pp_prof::ScopeGuard sg_wob(pp_prof, L, ds41::pp_prof::Stage::kWob, stream_);
         const bool wob_c4_pp_ok =
             (mb.m_sp >= 16) && (H == 5120) && (lw.wo_b.cols == 8192) &&
-            ((reinterpret_cast<uintptr_t>(lw.wo_b.weight) & 15u) == 0u) &&
+            ((ds41::dense_one::bits(lw.wo_b.weight) & 15u) == 0u) &&
             (env_batch_invariant_exact() == 0 || mb.m > 1024);
         if (wob_c4_pp_ok && pp_prof.active()) pp_prof.gates().wob_c4_used = true;
         if (wob_c4_pp_ok &&
             dense_p::try_wo_b(dense, W, mid_fp8, mid_sc, lw.wo_b.weight, lw.wo_b.scale, mb.sub_out_bf16,
                               mb.m_sp, H, stream_)) {
         } else if (wob_c4_pp_ok) {
-            // Pass 16C: Reuse dead d_q_local_ (zero extra VRAM!) as 12 MiB L2 scratch so
+            // Reuse dead d_q_local_ (zero extra VRAM!) as 12 MiB L2 scratch so
             // L2-hinted Persist2CTA runs at M_sp < 2048 (8K ping-pong halves) and Smem2S at M_sp >= 2048!
             const size_t q_local_bytes =
                 static_cast<size_t>(cfg_.max_batch_tokens) * H_local * kHeadDim * sizeof(__nv_bfloat16);
@@ -1981,7 +1981,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
     };
 
     // Helper: Run Routed W1W3 + Routed W2 (Mode 2 single microbatch, full 48 SMs uncontested + L2-hot in-band shared_w2
-    // + Pass 16B Direct-MR Slot-5 TX when active!)
+    // + Direct-MR Slot-5 TX when active!)
     auto run_mb_moe_compute_mode2 = [&](const MbView& mb, int L, bool already_unpacked_and_csr, bool& out_rs_launched) -> bool {
         out_rs_launched = false;
         const LayerWeights& lw = weights_->layer(L);
@@ -2151,9 +2151,9 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
         const int n_tiles256 = H / 256; // 20
         const int nt_per_band = (mb.m <= 1024) ? 10 : ((mb.m <= 4096) ? 4 : ((mb.m <= 8192) ? 2 : 1));
         const bool band_sh_inline = run_shared && ((I_sh & 31) == 0) &&
-                                    ((reinterpret_cast<uintptr_t>(lw.shared_w2.weight) & 15u) == 0u);
+                                    ((ds41::dense_one::bits(lw.shared_w2.weight) & 15u) == 0u);
 
-        // Pass 16B: Mode 2 Direct-MR W2 Slot-5 TX (consume cluster-agreed plan when present!)
+        // Mode 2 Direct-MR W2 Slot-5 TX (consume cluster-agreed plan when present!)
         const auto m2_dmr_plan =
             (pp_agreed_w2_plan_.active && pp_agreed_w2_plan_.mode == ds41::pingpong::PingPongMode::kFullPingPong)
                 ? ((mb.idx == 0) ? pp_agreed_w2_plan_.wire_a : pp_agreed_w2_plan_.wire_b)
@@ -2218,7 +2218,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                 run_shared, band_sh_inline, (sh_ptr != nullptr), 0,
                 mb.m, H, I_sh, lw.shared_w2.rows, lw.shared_w2.cols,
                 reinterpret_cast<uintptr_t>(d_shared_act_fp8_), reinterpret_cast<uintptr_t>(d_shared_act_sc_),
-                reinterpret_cast<uintptr_t>(lw.shared_w2.weight),
+                ds41::dense_one::bits(lw.shared_w2.weight),
                 reinterpret_cast<uintptr_t>(lw.shared_w2.scale));
             const bool use_p24a_early_res = ds41::prefill_p24a::can_use_p24a_early_reserve(
                 ds41::prefill_p24a::env_w2_p24a_enabled(),
@@ -2835,7 +2835,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
         if (use_enc_cqsp64_L) {
             ++last_prefill_diag_.cqsp64_layers;
             if (pp_prof.active()) pp_prof.gates().cqsp64_layers++;
-            // Pass 15M Encoder L0..L19 CQSP-64 Ping-Pong:
+            // Encoder L0..L19 CQSP-64 Ping-Pong:
             //   - 4.45x smaller kv_ag (528 B/row MXFP8; qr_fp8 stays 100% local!)
             //   - ZERO wo_a2a (COMM3 & COMM5 completely deleted!)
             //   - Local-pair 356 B comp_kv + 0 topk AG on L2, L8, L14!
@@ -3236,13 +3236,13 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             }
             }
 
-            // Pass 21A: Resolve Mode-4 W2 strategy (Unified 16K Split-AB Direct-MR vs Split W2 A+B)
+            // Resolve Mode-4 W2 strategy (Unified 16K Split-AB Direct-MR vs Split W2 A+B)
             const bool h16_p15q_ok = env_prefill_opt_enabled() && (env_batch_invariant_exact() == 0 || Ma > 1024);
             const bool h16_use_l2pin = h16_p15q_ok && env_prefill_w2_l2pin() && use_w2_p13e &&
                                        (l2_persist_max_bytes_ > 0u) && (l2_policy_max_win_bytes_ > 0u);
             const bool h16_use_discard = h16_p15q_ok && env_prefill_discard_l2();
             const bool band_sh_inline = run_shared && ((I_sh & 31) == 0) &&
-                                        ((reinterpret_cast<uintptr_t>(lw.shared_w2.weight) & 15u) == 0u);
+                                        ((ds41::dense_one::bits(lw.shared_w2.weight) & 15u) == 0u);
             if (cdf.valid) {
                 last_prefill_diag_.cdfp16_bands = cdf.cdfp16_bands;
                 // The joint CSR still has global token IDs here. Consume it
@@ -3409,7 +3409,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                         nullptr, 0u, nullptr, 0u, d_moe_act_fp8_, size_t(M) * kTopK * I_rank, stream_);
                 }
             } else {
-            // Pass 21A Path 2 (DS41_H16_UNIFIED_W2=0 or Direct-MR fallback): Split W2 A + Split W2 B
+            // Path 2 (DS41_H16_UNIFIED_W2=0 or Direct-MR fallback): Split W2 A + Split W2 B
             // (Still uses hoisted shared_w2(A) inside WAIT_moe_ag_B + DS41_H16_W2_BANDS!)
             struct PendingH16DmrDrain {
                 bool active = false;
@@ -3453,7 +3453,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                     ds41::prefill_p16b::env_w2_direct_mr_bands(),
                     /*unified_w2=*/false);
 
-                // Pass 16A+16B Synergy: Direct-MR Slot-5 TX + In-Band shared_w2 inside Hybrid-16K Split W2!
+                // Synergy: Direct-MR Slot-5 TX + In-Band shared_w2 inside Hybrid-16K Split W2!
                 return
                     (use_w2_p13e && !h16_use_l2pin &&
                      ds41::prefill_p16b::env_w2_direct_mr_tx() &&
@@ -3581,7 +3581,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                         run_shared, half_sh_inline, (sh_ptr != nullptr), 0,
                         mb.m, H, I_sh, lw.shared_w2.rows, lw.shared_w2.cols,
                         reinterpret_cast<uintptr_t>(sh_fp8), reinterpret_cast<uintptr_t>(sh_sc),
-                        reinterpret_cast<uintptr_t>(lw.shared_w2.weight),
+                        ds41::dense_one::bits(lw.shared_w2.weight),
                         reinterpret_cast<uintptr_t>(lw.shared_w2.scale), I_rank);
                     if (pp_prof.active() && mb.idx == 1) {
                         pp_prof.gates().p24a_layers += use_p24a_h16;
@@ -4079,10 +4079,10 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             // ---- MODE 1: Merge A+B -> 1x Unified M-Token MoE + m1_bands Split-AB RS ----
             const int I_rank = lw.experts.inter_per_rank;
             const int I_sh = lw.shared_w1.rows;
-            // Pass 15R/16B: Hide shared_w2(A) inside COMM6 ONLY when not using Pass 16B L2-hot in-band shared_w2!
+            // Hide shared_w2(A) inside COMM6 ONLY when not using L2-hot in-band shared_w2!
             const bool m1_inband_sh =
                 run_shared && ds41::prefill_p16b::env_prefill_inband_shared_w2() &&
-                ((I_sh & 31) == 0) && ((reinterpret_cast<uintptr_t>(lw.shared_w2.weight) & 15u) == 0u);
+                ((I_sh & 31) == 0) && ((ds41::dense_one::bits(lw.shared_w2.weight) & 15u) == 0u);
             if (run_shared && m1_shw2_ovl && !m1_inband_sh) {
                 ds41::pp_prof::ScopeGuard sg_sh(pp_prof, L, ds41::pp_prof::Stage::kW2Shared, stream_);
                 if (!check_cuda(launch_linear_fp8_prequant(d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2, d_shared_out_, false,
@@ -4161,7 +4161,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                         d_moe_act_fp8_, d_moe_act_sc_, H, I_rank);
                 }
                 }
-                // Pass 16B: Direct-MR W2 Slot-5 TX + In-Band L2-Hot shared_w2 in Mode 1 (consume agreed plan!)
+                // Direct-MR W2 Slot-5 TX + In-Band L2-Hot shared_w2 in Mode 1 (consume agreed plan!)
                 const auto mode1_direct_plan =
                     (pp_agreed_w2_plan_.active &&
                      pp_agreed_w2_plan_.mode == ds41::pingpong::PingPongMode::kAttnPingPongUnifiedMoe)
@@ -4190,7 +4190,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                     run_shared, m1_inband_sh, (sh_ptr != nullptr), 0,
                     M, H, I_sh, lw.shared_w2.rows, lw.shared_w2.cols,
                     reinterpret_cast<uintptr_t>(d_shared_act_fp8_), reinterpret_cast<uintptr_t>(d_shared_act_sc_),
-                    reinterpret_cast<uintptr_t>(lw.shared_w2.weight),
+                    ds41::dense_one::bits(lw.shared_w2.weight),
                     reinterpret_cast<uintptr_t>(lw.shared_w2.scale), I_rank);
                 const bool use_p24b_m1 = p24b_candidate && can_fuse_sh;
                 const bool use_p24a_m1 = p24a_candidate && !use_p24b_m1;
@@ -4248,7 +4248,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                     ds41::prefill_p24a::dispatch_p24a_band(m1_discard, fuse_band, fresh_w2, I_rank, launch);
                 };
                 if (m1_dmr_plan.valid) {
-                    // Pass 16B Mode 1 Direct-MR Slot-5 TX + In-Band shared_w2 + Stitch-Free Split-AB RS!
+                    // Mode 1 Direct-MR Slot-5 TX + In-Band shared_w2 + Stitch-Free Split-AB RS!
                     //   - Deletes 335.5 MB d_shared_out_ DRAM R+W (in-band L2-hot shared_w2 into d_moe_out_band_!)
                     //   - Deletes 503.3 MB ds41_ring_stage_prefill_rs_f32_kernel copy (Direct-MR slot-5 TX!)
                     //   - Deletes 83.9 MB rt_sp_stitch_nbands_bf16_kernel (fused strided Split-AB BF16 reduce!)
@@ -4784,7 +4784,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
         if (is_last) {
             ds41::pp_prof::ScopeGuard sg_fin(pp_prof, L, ds41::pp_prof::Stage::kFinalPost, stream_);
             // Close final layer FFN post-update for BOTH A and B into d_h4_a_!
-            // Pass 16B+16C: Supports Direct-MR contiguous FFN output (m1_prev_stitch_bands==0),
+            // Supports Direct-MR contiguous FFN output (m1_prev_stitch_bands==0),
             // fused Mode-1 band stitch (m1_prev_stitch_bands>0 && m_sp==m_sp_stride), AND h4_b-skip!
             const bool fin_m1_has_bands = needs_band_stitch && (m1_prev_stitch_bands > 0);
             if (!check_cuda(cudaStreamWaitEvent(stream_, mbA.ev_w2_rs, 0), "pp fin wait A w2_rs", err_out)) {

@@ -22,6 +22,7 @@
 1 08_linear_bf16.cuh: M >= tc_min_m
 1 09_engram_csa2_kv.cuh: M > kSwaWindow
 2 22_init_lifecycle.cuh: m < kDsparkLayers
+1 23_cqsp_comm.cuh: M <= ds41::p20bd::env_cert_int8_router_max_m()
 2 23_cqsp_comm.cuh: M <= sharded_max_m_
 1 24_engram_kv_write.cuh: M <= 32
 2 25_attention.cuh: M <= 1024
@@ -45,9 +46,9 @@
 1 25_attention.cuh: M_q <= 42
 1 25_attention.cuh: M_q <= 48
 1 25_attention.cuh: M_q <= ds41::comm::kRingWormholeHighMMaxM
-1 25_attention.cuh: M_q <= ds41::p20bd::env_cert_int8_router_max_m()
+1 25_attention.cuh: M_q <= ds41::dense_one::kPackedPrefillRows
 1 25_attention.cuh: M_q <= kDecodeGraphMaxM
-2 25_attention.cuh: M_q <= lctx_ws_max_m_
+3 25_attention.cuh: M_q <= lctx_ws_max_m_
 1 25_attention.cuh: M_q <= tp4_idx_max_m_
 3 25_attention.cuh: M_q > 128
 1 25_attention.cuh: M_q > ds41::comm::kRingWormholeLowMMaxM
@@ -71,6 +72,7 @@
 1 26_moe.cuh: M <= 8192
 3 26_moe.cuh: M <= 96
 1 26_moe.cuh: M <= ds41::comm::kRingWormholeHighMMaxM
+1 26_moe.cuh: M <= ds41::dense_one::kPackedPrefillRows
 1 26_moe.cuh: M <= ds41::moe_tetris::kMaxTetrisM
 1 26_moe.cuh: M <= ds41::p20bd::env_cert_int8_router_cosched_max_m()
 1 26_moe.cuh: M <= ds41::p20bd::env_cert_int8_router_max_m()
@@ -169,7 +171,9 @@
 1 29_decode_forward.cuh: M <= ds41::kPrefillBatchMaxRows
 1 29_decode_forward.cuh: M <= ds41::moe_tetris::kMaxTetrisM
 3 29_decode_forward.cuh: M <= ds41::pb_cert::kMaxSupportedM
+1 29_decode_forward.cuh: M <= ds41::router_pred::kMaxRows
 7 29_decode_forward.cuh: M <= kDecodeGraphMaxM
+1 29_decode_forward.cuh: M <= kv_layout::kMaxCopyK
 4 29_decode_forward.cuh: M > 1024
 1 29_decode_forward.cuh: M > 128
 1 29_decode_forward.cuh: M > kDecodeGraphMaxM
@@ -229,11 +233,12 @@
 1 ds41_engram_dedup.hpp: proj_m > 1024
 1 ds41_engram_dedup.hpp: proj_m > kMaxEngramDedupChunk
 1 ds41_kv_layout.hpp: kKvPageTokens = 64
-1 ds41_kv_layout.hpp: kMaxSpecEvenSlots = 8
+1 ds41_kv_layout.hpp: kMaxCopyK = 15
 1 ds41_kv_layout.hpp: kMaxSpecK = 8
 1 ds41_kv_layout.hpp: rows >= 129
 2 ds41_l2pf_windows.hpp: M <= kAgWqbMaxM
 1 ds41_l2pf_windows.hpp: M <= kAttnArMaxM
+1 ds41_l2pf_windows.hpp: M <= kGapMaxM
 1 ds41_l2pf_windows.hpp: M <= kW1PostMaxM
 1 ds41_l2pf_windows.hpp: M <= kW1QkvMaxM
 1 ds41_l2pf_windows.hpp: M <= kW1TailMaxM
@@ -243,6 +248,7 @@
 1 ds41_l2pf_windows.hpp: M >= min_m
 1 ds41_l2pf_windows.hpp: kAgWqbMaxM = 16
 1 ds41_l2pf_windows.hpp: kAttnArMaxM = 42
+1 ds41_l2pf_windows.hpp: kGapMaxM = 16
 1 ds41_l2pf_windows.hpp: kW1PostMaxM = 32
 1 ds41_l2pf_windows.hpp: kW1PostMinM = 17
 1 ds41_l2pf_windows.hpp: kW1QkvMaxM = 8

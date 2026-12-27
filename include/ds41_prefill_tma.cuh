@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_prefill_tma.cuh — Pass 16I Blackwell sm_121a (GB10)
+// include/ds41_prefill_tma.cuh — Blackwell sm_121a (GB10)
 //   Hardware TMA (`cp.async.bulk.tensor.2d` + `mbarrier`) Prefill Dense
 //   MXFP8 GEMM Kernels (0-ULP Bit-Exact, Zero Register Spills, Zero -lcuda!)
 //
@@ -38,7 +38,7 @@
 //          -> 93.5 TF (M=1024, -0.017 ms/L), 0 BIT DIFFS
 //
 // Runtime Control:
-//   DS41_PREFILL_TMA=0  -> disable all Pass 16I TMA kernels (baseline fallback)
+//   DS41_PREFILL_TMA=0  -> disable all TMA kernels (baseline fallback)
 //   DS41_PREFILL_TMA=1  -> default / auto (enable ONLY silicon-verified faster shapes)
 //   DS41_PREFILL_TMA=2  -> force TMA on eligible shapes including marginal K=576
 // ============================================================================
@@ -82,7 +82,7 @@ inline int env_prefill_tma_mode() noexcept {
     return s_mode;
 }
 
-// Pass 24C: Zero-scratch 256T 1-Sync TMA 128x128x128 2-Stage Register-Checkpoint wo_b_c4
+// Zero-scratch 256T 1-Sync TMA 128x128x128 2-Stage Register-Checkpoint wo_b_c4
 // (holds s01 + p2 + active slice in 192 FP32 regs -> 0 B L2 scratch, 0 spills, 123.5 TF, -9.28 ms/20L!).
 inline bool parse_prefill_wob_regckpt_env(const char* env_val, bool default_on = true) noexcept {
     if (!env_val || env_val[0] == '\0') return default_on;
@@ -129,7 +129,7 @@ inline constexpr bool should_use_tma_for_shape(
             }
             return (M >= 1024) && (N >= 128) && ((N & 127) == 0) && (K >= 1024) && ((K & 63) == 0);
         case TmaShapeKind::WqAWkv:
-            // Pass 18D GB10 silicon-verified winner across M=1024..16384 (N_qa=1280, N_kv=512, K=5120):
+            // GB10 silicon-verified winner across M=1024..16384 (N_qa=1280, N_kv=512, K=5120):
             //   M=1024: 93.5 vs 86.3 TF (-0.017 ms/L); M=2048: 114.9 vs 111.7 TF;
             //   M=4096: 138.4 vs 126.6 TF (-0.051 ms/L); M=16384: 147.0 vs 138.3 TF (-0.129 ms/L), 0 bit diffs!
             return (M >= 512) && (N >= 256) && ((N & 127) == 0) && (K >= 64) && ((K & 63) == 0);
@@ -1094,7 +1094,7 @@ __global__ __launch_bounds__(288, 1) void rt_tma_ws_wob_128x128_k128_s3_6mb_kern
                     tma_ws_wob_kb<1>(sm, st, wm, wn, a_lane_r, a_lane_c, b_lane_r, b_lane_c, sfa_pk, sfb_pk, d0, d1, d2, d3);
                     tma_ws_wob_kb<2>(sm, st, wm, wn, a_lane_r, a_lane_c, b_lane_r, b_lane_c, sfa_pk, sfb_pk, d0, d1, d2, d3);
                     tma_ws_wob_kb<3>(sm, st, wm, wn, a_lane_r, a_lane_c, b_lane_r, b_lane_c, sfa_pk, sfb_pk, d0, d1, d2, d3);
-                    // Pass 24B Blackwell sm_121a async-proxy ordering fix:
+                    // Blackwell sm_121a async-proxy ordering fix:
                     // Generic-proxy SMEM reads (LDS/LDSM) must be fenced via `fence.proxy.async.shared::cta`
                     // before arriving on `empty_mbar`, or Warp 8's async-proxy TMA (`cp.async.bulk.tensor.2d`)
                     // can overwrite `smA/smB/smSFA/smSFB` while a consumer lane's LDSM/LDS is still in flight!
@@ -1457,7 +1457,7 @@ __device__ __forceinline__ void tma_compute_kb_shared_w1w3(
 }
 
 // ============================================================================
-// 5c. Pass 24C: Zero-Scratch 256T 1-Sync TMA `128x128x128` 2-Stage Register-
+// 5c. Zero-Scratch 256T 1-Sync TMA `128x128x128` 2-Stage Register-
 //     Checkpoint Canonical-4 `wo_b` Kernel (0 B L2 scratch, 0 spills, 0-ULP!)
 //
 // Holds canonical binary-tree partials (`s01 = s0 + s1`, `p2 = s2`, active `d`)
@@ -1796,7 +1796,7 @@ __global__ __launch_bounds__(256, 1) void rt_tma_256t_shared_w1w3_128x128_k128_s
 }
 
 // ============================================================================
-// 6b. Pass 18D: 256T 1-Sync TMA Fused `wq_a + wkv` Dual-Output BF16 GEMM (0-ULP!)
+// 6b. 256T 1-Sync TMA Fused `wq_a + wkv` Dual-Output BF16 GEMM (0-ULP!)
 //     - N_qa and N_kv must be multiples of N_TILE so each CTA belongs cleanly to
 //       either Wqa (n_cta < N_qa) or Wkv (n_cta >= N_qa).
 //     - M-Major GROUP_M=8 swizzle keeps A_fp8 L2-hot across both projections!

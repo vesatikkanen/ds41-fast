@@ -803,7 +803,7 @@ __global__ void rt_eag3_vocab_head_final_kernel(
     }
 }
 
-// Pass 6C: L2-Resident EAGLE-3 Confidence Gate (`sigmoid(aux_head[AUX_IDX_CONFIDENCE] . h_norm)`)
+// L2-Resident EAGLE-3 Confidence Gate (`sigmoid(aux_head[AUX_IDX_CONFIDENCE] . h_norm)`)
 // Evaluates per-depth survival probability in < 5 us with ZERO extra host syncs!
 __global__ void rt_eag3_confidence_step_kernel(
     const float* __restrict__ h_norm,       // [B, H]

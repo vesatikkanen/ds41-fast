@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-// ds41_csa2_prefill_prune.cuh — Pass 16E: Higham-Certified Exact CSA2 Sub-Page
+// ds41_csa2_prefill_prune.cuh — Higham-Certified Exact CSA2 Sub-Page
 //                               Pruner for Long-Context MXFP4 Prefill Indexer
 //
 // Mathematical Guarantee (0/512 Top-K Diffs, 0-ULP Bit-Exact):

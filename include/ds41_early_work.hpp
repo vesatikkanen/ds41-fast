@@ -94,6 +94,22 @@ inline constexpr bool engram_l14_on(unsigned m, int M, bool split_graph, bool sh
     return (m & kEngramL14) != 0u && M >= 1 && M <= kMaxRows && split_graph && (!sharded || host_gather);
 }
 
+// DS41_TP2_ENGRAM_IN_WAIT, one rank with experts on the SSD: when the projections of the Engram rows start on the side
+// stream. Each reads 157 MB, and beside other work it only takes that work's bandwidth.
+//   0  layer 14's as soon as its rows are there, which is beside layer 1's, and layer 1's in its layer
+//   1  layer 14's in the first of layers 2 to 12 that will wait long enough for the drive
+//   2  also layer 1's in the wait of layer 0, the default
+// The start is all that changes, so the bits do not.
+inline constexpr int engram_in_wait_level(int world_size, unsigned m, const char* v) noexcept {
+    if (world_size != 1 || (m & kEngramL14) == 0u) return 0;
+    return v != nullptr && v[0] >= '0' && v[0] <= '2' && v[1] == '\0' ? v[0] - '0' : 2;
+}
+// Two missing experts take the drive 3 ms, of which the experts in RAM leave more than the projection needs. One leaves
+// less than half of that, so it is only taken when few layers are left.
+inline constexpr bool l14_starts_in(uint32_t layer, uint32_t missing) noexcept {
+    return layer >= 2u && (missing >= 2u || (layer >= 8u && missing >= 1u) || layer >= 12u);
+}
+
 inline constexpr int seed_row_limit(unsigned m) noexcept {
     return (m & kDsparkSeed) == 0u ? 0 : ((m & kSeedWide) != 0u ? kSeedMaxRows : kMaxRows);
 }

@@ -123,6 +123,7 @@ enum Tp2DoorbellFlags : uint32_t {
     kTp2DoorbellFlagLruOnly        = 1u << 2, // All-hot LRU update (nc == 0, fire-and-forget)
     kTp2DoorbellFlagRoleMajorSplit = 1u << 3, // Two-phase W13 (6 MiB) -> W2 (3 MiB) pipelined wakeup
     kTp2DoorbellFlagEarlyPromote   = 1u << 4, // Role-major, Mode A: promotion records come with W13, see early_promo_seq
+    kTp2DoorbellFlagRecordsTaken   = 1u << 5, // the GPU has its own copy of all earlier out_promotions[], not yet their buffers
 };
 
 enum Tp2DoorbellPhaseKind : uint16_t {

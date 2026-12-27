@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_prefill_discard_stride.cuh — Pass 15O-MiaGems
+// include/ds41_prefill_discard_stride.cuh —
 //   Strictly 0-ULP Prefill Roofline Gems for 4x NVIDIA DGX Spark GB10 (sm_121a):
 //
 //   (a) Explicit `discard.global.L2 [ptr], 128;` (`DS41_PF_DISCARD_L2=1`):

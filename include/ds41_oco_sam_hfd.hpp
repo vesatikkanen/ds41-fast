@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_oco_sam_hfd.hpp — Pass 25B (Wave 7B Action 5)
+// include/ds41_oco_sam_hfd.hpp — (Wave 7B Action 5)
 //   Strictly Per-Request (`BINV = 1` Exact!), Provably Lossless (`TVD = 0.0`)
 //   Online Speculation Boosters:
 //
@@ -187,7 +187,7 @@ struct OcoGumbelConfig {
     float logit_temp_strength = 0.50f; // smooth proposal temperature scaling damping
 
     static OcoGumbelConfig from_env() noexcept {
-        // Pass 26C: Default OFF (opt-in =1) after 29-episode live DS41TRC2 CV proved:
+        // Default OFF (opt-in =1) after 29-episode live DS41TRC2 CV proved:
         //   1. `OCO_LOGIT_TEMP=1` adds noisy [0.91..1.15] logit swings before `score_top16_bayes`
         //      (-0.0013 E[acc] / -0.0028 MP5).
         //   2. Once `score_top16_bayes` is recalibrated to ECE=0.0032, online `OCO_GUMBEL_CAL=1`
@@ -505,7 +505,7 @@ struct SamSoftPriorConfig {
     size_t  max_scan       = 512u;  // recent committed history scan window (< 4 us on CPU)
 
     static SamSoftPriorConfig from_env() noexcept {
-        // Pass 26C: Default OFF (opt-in =1) after 29-episode live DS41TRC2 evaluation proved
+        // Default OFF (opt-in =1) after 29-episode live DS41TRC2 evaluation proved
         // L>=2 w=1.25 fires on 20.0% of tokens at only 49.7% precision (below DSpark's 59.3%),
         // regressing E[acc] by -0.0042 and MP5 by -0.0042.
         SamSoftPriorConfig c{};

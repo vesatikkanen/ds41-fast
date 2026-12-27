@@ -8,8 +8,8 @@
 // ============================================================================
 
 // Pass 7A-v3/9C/13A/17B: 120-CTA Single-Pass Split-K=40 Tensor-Core mHC Projection + Last-CTA Fused Sinkhorn!
-// Pass 13A: 4-warp cooperative 2-stage cp.async for M_WARPS=1,2 (2.5x faster @ M<=32, 0-ULP exact to M=1..384!)
-// Pass 17B (`OnTheFlyF32=true`): Reads raw FP32 `hc_fn[24, 4*H]` (1.97 MB/sublayer vs 2.95 MB pre-split,
+// 4-warp cooperative 2-stage cp.async for M_WARPS=1,2 (2.5x faster @ M<=32, 0-ULP exact to M=1..384!)
+// (`OnTheFlyF32=true`): Reads raw FP32 `hc_fn[24, 4*H]` (1.97 MB/sublayer vs 2.95 MB pre-split,
 // -33.3% DRAM, -236 MB RAM/Spark!) and splits exact 3-term BF16 (hi, mid, lo) in registers with
 // 1 coalesced `float4`/thread (`tid < 128`), 0 extra SMEM, and 1 barrier/step -> 0-ULP bit-identical!
 template <int M_WARPS, bool OnTheFlyF32 = false, bool Paired = false>

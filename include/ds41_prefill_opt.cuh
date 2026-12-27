@@ -1,5 +1,5 @@
 // ============================================================================
-// include/ds41_prefill_opt.cuh — Pass 7B 0-ULP Exact Prefill Compute Kernels
+// include/ds41_prefill_opt.cuh — 0-ULP Exact Prefill Compute Kernels
 //                                (Blackwell GB10 sm_121a, M >= 129 ONLY)
 //
 // Included inside `namespace ds41::runtime { namespace { ... } }` from
@@ -1563,7 +1563,7 @@ __global__ __launch_bounds__(256, 2) void rt_prefill_shared_w1w3_64x64_k128_kern
 }
 
 // ============================================================================
-// 4. Optimized MoE Routed W1+W3 (A4 — Pass 12):
+// 4. Optimized MoE Routed W1+W3 (A4):
 //    - 2 M-warps x 6 N-warps (M_SUB=4/2, N_SUB=2): 2x fewer FP4 B expands +
 //      unbranched full-tile fast path + empty-mi skip on small tail tiles!
 //    - 2-stage K_STEP=128 pipeline (64B DRAM sector coalescing, 40 barriers)
@@ -2040,7 +2040,7 @@ __global__ __maxnreg__(144) void rt_prefill_moe_w1w3_a4_opt_kernel(
 }
 
 // ============================================================================
-// 5. Optimized MoE Routed W2 (C4-K128 — Pass 12):
+// 5. Optimized MoE Routed W2 (C4-K128):
 //    - L2-resident nt_loc-grouped scheduling (for M > 4096 processes 1 col-tile
 //      at a time -> 8-16 MiB instead of 25-50 MiB L2 spill, strictly ascending-wt
 //      per nt_loc -> 100% deadlock-free & 0-ULP bit-exact!)
@@ -2399,7 +2399,7 @@ __global__ __maxnreg__(112) void rt_prefill_moe_w2_c4_opt_kernel(
                     if (lane == 0) ready = (dev_ld_acquire_gpu_u32(tptr) == slot) ? 1 : 0;
                     ready = __shfl_sync(0xFFFFFFFFu, ready, 0);
                     if (!ready) continue;
-                    // Pass 13 audit P1-2: Establish warp-wide memory ordering after lane-0
+                    // audit P1-2: Establish warp-wide memory ordering after lane-0
                     // acquire-gpu load before any lane reads global partial sums!
                     __syncwarp();
 

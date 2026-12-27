@@ -56,23 +56,10 @@ impl EncodedPrompt {
     pub fn push_assistant_content(&mut self, s: &str) {
         let base = self.text.len();
         self.text.push_str(s);
-        let mut cursor = 0usize;
-        while cursor < s.len() {
-            let mut best: Option<(usize, usize)> = None;
-            for &gtok in &GROUNDING_TOKENS {
-                if let Some(pos) = s[cursor..].find(gtok) {
-                    let abs = cursor + pos;
-                    if best.map_or(true, |(b_pos, _)| abs < b_pos) {
-                        best = Some((abs, abs + gtok.len()));
-                    }
-                }
-            }
-            match best {
-                Some((st, en)) => {
-                    self.special_spans.push((base + st, base + en));
-                    cursor = en;
-                }
-                None => break,
+        // Each grounding token starts with '<' and contains no other '<', so one pass finds them all.
+        for (start, _) in s.match_indices('<') {
+            if let Some(token) = GROUNDING_TOKENS.iter().find(|&&tok| s[start..].starts_with(tok)) {
+                self.special_spans.push((base + start, base + start + token.len()));
             }
         }
     }
@@ -80,6 +67,13 @@ impl EncodedPrompt {
     /// The prompt ends in an open `<think>`, so the completion starts with reasoning.
     pub fn opens_thinking(&self) -> bool {
         self.special_spans.last().is_some_and(|&(s, e)| e == self.text.len() && &self.text[s..e] == THINK_START)
+    }
+
+    /// The prompt ends where a new answer starts: in an open `<think>` or right after `</think>`. False after a task token and
+    /// after text that the model is to continue (`wo_eos`).
+    pub fn starts_answer(&self) -> bool {
+        self.opens_thinking()
+            || self.special_spans.last().is_some_and(|&(s, e)| e == self.text.len() && &self.text[s..e] == THINK_END)
     }
 
     pub fn segments(&self) -> Vec<(bool, &str)> {
@@ -106,6 +100,17 @@ pub enum ContentBlock {
     ToolResult { id: String, blocks: Vec<ContentBlock> },
     /// A block type the format cannot carry, shown to the model by name.
     Unsupported(String),
+}
+
+impl ContentBlock {
+    /// About what it takes in memory, twice its place because a vector has spare room. The blocks of a tool result are not in it.
+    pub fn bytes(&self) -> usize {
+        2 * size_of::<Self>() + match self {
+            Self::Text(t) | Self::ResponseFormat(t) | Self::Unsupported(t) | Self::ToolResult { id: t, .. } => t.capacity(),
+            Self::Tools { schemas, instruction } => schemas.capacity() + instruction.capacity(),
+            Self::Image(_) => 0,
+        }
+    }
 }
 
 // 1214 render_tools. Only the fixed example contains trusted DSML markers.
@@ -162,6 +167,16 @@ pub struct ChatMessage {
     pub task: Option<String>,
     /// Leave the assistant turn open, so that the model continues it.
     pub wo_eos: bool,
+}
+
+impl ChatMessage {
+    /// About what it takes in memory without its role and the blocks of its content.
+    pub fn own_bytes(&self) -> usize {
+        let ids = self.tool_call_ids.iter().map(|id| 2 * size_of::<String>() + id.capacity()).sum::<usize>();
+        let added = self.blocks.iter().filter(|b| matches!(b, ContentBlock::Tools { .. } | ContentBlock::ResponseFormat(_)));
+        2 * size_of::<Self>() + self.reasoning.as_ref().map_or(0, String::capacity) + self.tool_call_id.capacity() + self.task.as_ref().map_or(0, String::capacity)
+            + self.tool_calls.iter().map(ToolCall::bytes).sum::<usize>() + ids + added.map(ContentBlock::bytes).sum::<usize>()
+    }
 }
 
 fn task_token(task: &str) -> Option<&'static str> {
@@ -507,6 +522,35 @@ mod tests {
         ));
         assert!(!is_system_reminder_only("<SYSTEM-REMINDER>uppercase</SYSTEM-REMINDER>"));
         assert!(!is_system_reminder_only("<system-reminder id=\"1\">attr</system-reminder>"));
+    }
+
+    #[test]
+    fn grounding_tokens_in_answers_are_found_in_one_pass() {
+        // The earliest token first, then on behind its end.
+        fn slow(s: &str) -> Vec<(usize, usize)> {
+            let (mut out, mut at) = (Vec::new(), 0);
+            while let Some((p, t)) = GROUNDING_TOKENS.iter().filter_map(|t| s[at..].find(t).map(|p| (at + p, t.len()))).min() {
+                out.push((p, p + t));
+                at = p + t;
+            }
+            out
+        }
+        assert!(GROUNDING_TOKENS.iter().all(|t| t.rfind('<') == Some(0)), "push_assistant_content relies on it");
+        let mut parts: Vec<&str> = GROUNDING_TOKENS.to_vec();
+        parts.extend(["", "<", "<<", "<｜", "<｜box", "｜>", "<｜/", "<｜BOX｜>", "a < b", "ż", "天", "\n", "10,20", "<｜box｜"]);
+        let mut x = 1u32;
+        for _ in 0..3000 {
+            let mut s = String::new();
+            for _ in 0..12 {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                s.push_str(parts[(x >> 16) as usize % parts.len()]);
+            }
+            let mut p = EncodedPrompt::new();
+            p.push_literal("ż");
+            p.push_assistant_content(&s);
+            let want: Vec<_> = slow(&s).iter().map(|&(a, b)| (a + 2, b + 2)).collect();
+            assert_eq!((p.text.strip_prefix('ż'), p.special_spans), (Some(&s[..]), want));
+        }
     }
 
     #[test]

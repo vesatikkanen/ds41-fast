@@ -4,8 +4,8 @@
 // include/ds41_kv_vmm.hpp — Elastic CUDA VMM KV Pool (`DS41_KV_VMM`)
 //
 // Pure C++17 (zero CUDA dependency) slab-granule manager, lowest-page-ID-first
-// free-page bitmap, two-vote cross-rank grow/shrink transaction protocols, and
-// elastic cold-slab shrink policy for `Ds41KvPool`.
+// free-page bitmap, cross-rank grow/shrink transactions, and elastic cold-slab
+// shrink policy for `Ds41KvPool`.
 //
 // Design invariants:
 //   1. Contiguous virtual address space for the full `max_kv_tokens` capacity is
@@ -25,18 +25,19 @@
 //      with in-flight CUDA writes.
 //   6. All transaction scratch buffers are preallocated in `init()` so grow,
 //      shrink, validation, and rollback perform zero heap allocations.
-//   7. Both grow and shrink use two-vote distributed transactions:
-//      - Grow: Vote 1 (map + zero + sync + post-map floor check), Vote 2 on
-//        rejection (all ranks confirm clean rollback).
-//      - Shrink: Vote 1 (all ranks validate slab liveness before any mutation),
-//        physical stream sync + unmap, Vote 2 (all ranks acknowledge completion
-//        before rank 0 can issue any subsequent RDMA/TCP command).
+//   7. Grow and shrink are distributed transactions (run_ring_grow, run_ring_shrink)
+//      in which all ranks vote:
+//      - Grow, 2 votes: mapped (map + zero + sync + post-map floor check), memory
+//        pressure. If a rank refuses, 3: the undo is confirmed in between.
+//      - Shrink, 4 votes: no fault, all slabs empty, unmapped, memory pressure.
+//        If a rank refuses, 3: no rank unmaps.
 // ============================================================================
 
 #include "ds41_config.h"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include "ds41_prefix_resume.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -68,9 +69,9 @@ inline constexpr int      kForkReservePages          = 64;   // covers F<=4 COW 
 inline constexpr uint32_t kMaxWireSlabs              = 16384u;
 inline constexpr size_t   kDefaultEngramReserveMiB   = 4096u;
 inline constexpr uint32_t kVmmMsgMagic               = 0x564D4D32u; // "VMM2"
-inline constexpr int64_t  kDefaultTxTimeoutMs        = 15000;       // single bounded deadline per VMM tx
-// A rank asks for no more KV pages after this time. The slowest page measured took 3.7 s, so 6.3 s of the transaction are
-// left for the rollback, the votes and the clock of a worker, which starts later than the one of rank 0.
+inline constexpr int64_t  kDefaultTxTimeoutMs        = 15000;       // longest wait in a pool transaction
+// A rank asks for no more KV pages after this time. The slowest page measured took 3.7 s, so 6.3 s of the longest wait for
+// a vote (kDefaultTxTimeoutMs) are left for the rollback.
 inline constexpr int64_t  kGrowMapMs                 = 5000;
 inline constexpr int64_t  kSlowGrowMs                = 2000;        // with free 2 MiB pages a growth takes milliseconds
 inline constexpr int64_t  kGrowPauseMs               = 30000;
@@ -976,19 +977,101 @@ private:
     bool quarantined_ = false;
 };
 
-// ============================================================================
-// Fail-Stop Rank-0 Coordinated Transaction Protocol (Grow, Shrink, Probe, Evict)
+// Rank 0 changes the pool on all ranks with one command for each growth, shrink, probe and eviction. Its tx_id only grows.
+// Behind the command the ranks vote on the ring, not over TCP: DS41_PEERS may be a Wi-Fi network, where one lost packet
+// holds the engine, and with it every request, for 200 ms or more. `ring.vote(yes, &all_yes)` is a vote of all ranks and
+// returns false if the transport failed. `ring.set_wait_ms(ms)` says how long it waits for a late rank, 0 = as usual.
 //
-// Eliminates asymmetric hypercube split-brain completely:
-//   - Every transaction carries a monotonic `tx_id`.
-//   - Rank 0 collects explicit Phase 1 results (+ worker pressure flag) from ALL
-//     workers over deadline-bounded TCP, computes ONE authoritative decision,
-//     broadcasts Phase 2 decision to ALL workers, and waits for explicit Phase 3
-//     completion/rollback ACKs from ALL workers before permitting any subsequent
-//     command (and broadcasts Phase 4 finality on rollback/shrink!).
-//   - Any transport error, mismatch, or deadline expiry fails closed (`kFatal`)
-//     and poisons the mesh + engine.
-// ============================================================================
+// If a rank dies during a vote, some of the others may already have all votes and others not. This cannot do harm:
+//   - A rank gets a result only when it holds the vote of every rank. Each rank votes after it has done its part, and the last
+//     vote (vote_pressure) decides nothing about the change. So if one rank reports kCommitted, every rank has made the
+//     change, and if one reports kRejected, none has or all have undone it.
+//   - A rank without the result reports kFatal, latches the fault and never votes or computes again. Every later vote and
+//     every token need all ranks, so rank 0 fails there at the latest and cannot send a token in between.
+// One more round of answers would not help: its last message can get lost just the same.
+enum class TxOutcome : uint8_t {
+    kCommitted = 0, // every rank did it
+    kRejected  = 1, // a rank refused, and no rank has changed anything or every rank has undone it
+    kFatal     = 2, // the transport, the GPU or an undo failed on some rank
+};
+
+// The votes of one transaction. A rank may map memory, cancel a write to the SSD or give back pages for seconds before it
+// votes, so the others wait for it longer than in a step.
+template<class Ring>
+class PatientVotes {
+public:
+    explicit PatientVotes(Ring& ring) noexcept : ring_(ring) { ring_.set_wait_ms(kDefaultTxTimeoutMs); }
+    ~PatientVotes() { ring_.set_wait_ms(0); }
+    PatientVotes(const PatientVotes&) = delete;
+    PatientVotes& operator=(const PatientVotes&) = delete;
+    bool operator()(bool yes, bool* all_yes) noexcept { return ring_.vote(yes, all_yes); }
+private:
+    Ring& ring_;
+};
+
+// The last vote of each transaction: whether a rank is short of memory. It also confirms the votes before it.
+template<class VoteFn>
+inline bool vote_pressure(bool local_pressure, VoteFn&& vote, bool* any_pressure_out) noexcept {
+    bool none_pressed = false;
+    if (!vote(!local_pressure, &none_pressed)) return false;
+    if (any_pressure_out) *any_pressure_out = !none_pressed;
+    return true;
+}
+
+// `pressed() -> bool` of the three transactions below looks at the free memory of this rank. It is called once, right before
+// the last vote, because the transaction itself takes or frees gigabytes.
+
+// The periodic probe, the end of a growth that was given up, and the end of an eviction.
+template<class PressedFn, class Ring>
+inline bool run_ring_probe(bool local_ok, PressedFn&& pressed, Ring&& ring, bool* any_pressure_out = nullptr) noexcept {
+    if (any_pressure_out) *any_pressure_out = false;
+    PatientVotes vote(ring);
+    bool all_ok = false;
+    return vote(local_ok, &all_ok) && all_ok && vote_pressure(static_cast<bool>(pressed()), vote, any_pressure_out);
+}
+
+// Growth. local_map() -> MapResult, rollback() -> bool. A rank may map for kGrowMapMs and one page longer.
+template<class PressedFn, class LocalMapFn, class RollbackFn, class Ring>
+inline TxOutcome run_ring_grow(PressedFn&& pressed, LocalMapFn&& local_map, RollbackFn&& rollback, Ring&& ring,
+                               bool* any_pressure_out = nullptr) noexcept {
+    if (any_pressure_out) *any_pressure_out = false;
+    PatientVotes vote(ring);
+    const MapResult mr = local_map();
+    const bool mapped = mr == MapResult::kOk;
+    bool all_mapped = false;
+    const bool voted = vote(mapped, &all_mapped);
+    if (!voted || !all_mapped) {
+        const bool clean = mapped ? static_cast<bool>(rollback()) : mr == MapResult::kRejectedClean;
+        bool all_clean = false;
+        if (!voted || !vote(clean, &all_clean) || !all_clean) return TxOutcome::kFatal;
+    }
+    if (!vote_pressure(static_cast<bool>(pressed()), vote, any_pressure_out)) return TxOutcome::kFatal;
+    return all_mapped ? TxOutcome::kCommitted : TxOutcome::kRejected;
+}
+
+enum class ShrinkValResult : uint8_t {
+    kValid       = 0, // Slabs validated empty & mapped on this rank
+    kRejectClean = 1, // Clean pre-mutation rejection (e.g. live page / active fork)
+    kFatal       = 2, // Terminal local GPU/VMM fault observed during validation!
+};
+
+// Shrink. validate() -> ShrinkValResult, unmap() -> bool. No rank unmaps before all ranks have found the slabs empty.
+template<class PressedFn, class ValidateFn, class UnmapFn, class Ring>
+inline TxOutcome run_ring_shrink(PressedFn&& pressed, ValidateFn&& validate, UnmapFn&& unmap, Ring&& ring,
+                                 bool* any_pressure_out = nullptr) noexcept {
+    if (any_pressure_out) *any_pressure_out = false;
+    PatientVotes vote(ring);
+    const ShrinkValResult vr = validate();
+    bool all = false;
+    if (!vote(vr != ShrinkValResult::kFatal, &all) || !all) return TxOutcome::kFatal;
+    bool all_valid = false;
+    if (!vote(vr == ShrinkValResult::kValid, &all_valid)) return TxOutcome::kFatal;
+    if (all_valid && (!vote(static_cast<bool>(unmap()), &all) || !all)) return TxOutcome::kFatal;
+    if (!vote_pressure(static_cast<bool>(pressed()), vote, any_pressure_out)) return TxOutcome::kFatal;
+    return all_valid ? TxOutcome::kCommitted : TxOutcome::kRejected;
+}
+
+// The RAM floor at the start is checked over TCP: rank 0 collects the answers of all workers and sends back the result.
 struct WireVmmMsg {
     uint32_t magic    = kVmmMsgMagic;
     uint32_t tx_id    = 0u;
@@ -999,296 +1082,6 @@ struct WireVmmMsg {
 };
 static_assert(sizeof(WireVmmMsg) == 12u && std::is_trivially_copyable<WireVmmMsg>::value);
 
-enum class GrowVoteOutcome : uint8_t {
-    kCommitted = 0, // Every rank mapped + verified floor + sent Phase 3 commit ACK
-    kRejected  = 1, // At least one rank refused; EVERY rank confirmed clean rollback (Phase 3/4)
-    kFatal     = 2, // Transport failure, timeout, stream fault, or incomplete rollback on any rank
-};
-
-enum class ShrinkVoteOutcome : uint8_t {
-    kCommitted = 0, // All ranks validated (Phase 1), synced & unmapped, and confirmed (Phase 3/4)
-    kRejected  = 1, // Pre-mutation Phase 1 rejected: ZERO ranks mutated; all workers ACKed (Phase 3)
-    kFatal     = 2, // Transport failure, timeout, or physical unmap/sync failure on any rank
-};
-
-// Coordinator (Rank 0) Grow Transaction.
-//   send_worker(int w, const WireVmmMsg& m) -> bool
-//   recv_worker(int w, WireVmmMsg& m) -> bool
-//   local_map() -> MapResult
-//   rollback() -> bool
-template<class LocalMapFn, class RollbackFn, class SendWorkerFn, class RecvWorkerFn>
-inline GrowVoteOutcome run_coord_grow_transaction(
-    uint32_t tx_id,
-    int num_workers,
-    uint8_t local_pressure,
-    LocalMapFn&& local_map,
-    RollbackFn&& rollback,
-    SendWorkerFn&& send_worker,
-    RecvWorkerFn&& recv_worker,
-    bool* any_worker_pressure_out = nullptr
-) noexcept {
-    if (any_worker_pressure_out) *any_worker_pressure_out = false;
-    const MapResult mr = local_map();
-    const bool local_ok = (mr == MapResult::kOk);
-
-    if (num_workers <= 0) {
-        if (mr == MapResult::kOk) return GrowVoteOutcome::kCommitted;
-        if (mr == MapResult::kRejectedClean) return GrowVoteOutcome::kRejected;
-        return GrowVoteOutcome::kFatal;
-    }
-
-    // Phase 1: Collect result from EVERY worker (strict binary ok in {0, 1})
-    bool all_ok = local_ok;
-    bool worker_pressure = false;
-    for (int w = 0; w < num_workers; ++w) {
-        WireVmmMsg rep{};
-        if (!recv_worker(w, rep) || rep.magic != kVmmMsgMagic || rep.tx_id != tx_id ||
-            rep.phase != 1u || rep.ok > 1u) {
-            if (local_ok) (void)rollback();
-            return GrowVoteOutcome::kFatal;
-        }
-        if (rep.ok == 0u) all_ok = false;
-        if (rep.pressure != 0u) worker_pressure = true;
-    }
-    if (any_worker_pressure_out) *any_worker_pressure_out = worker_pressure;
-
-    // Phase 2: Broadcast authoritative decision to EVERY worker
-    const WireVmmMsg dec{kVmmMsgMagic, tx_id, 2u, all_ok ? uint8_t{1} : uint8_t{0}, local_pressure, 0u};
-    for (int w = 0; w < num_workers; ++w) {
-        if (!send_worker(w, dec)) {
-            if (local_ok && !all_ok) (void)rollback();
-            return GrowVoteOutcome::kFatal;
-        }
-    }
-
-    if (all_ok) {
-        // Phase 3: Collect explicit commit ACK (ok == 1) from EVERY worker before proceeding!
-        for (int w = 0; w < num_workers; ++w) {
-            WireVmmMsg ack{};
-            if (!recv_worker(w, ack) || ack.magic != kVmmMsgMagic || ack.tx_id != tx_id ||
-                ack.phase != 3u || ack.ok != 1u) {
-                return GrowVoteOutcome::kFatal;
-            }
-        }
-        return GrowVoteOutcome::kCommitted;
-    }
-
-    // Decision == ABORT: roll back locally if mapped, collect Phase 3 rollback confirmation from all workers
-    bool my_clean = (mr == MapResult::kRejectedClean);
-    if (local_ok) {
-        my_clean = static_cast<bool>(rollback());
-    }
-    bool all_clean = my_clean;
-    for (int w = 0; w < num_workers; ++w) {
-        WireVmmMsg ack{};
-        if (!recv_worker(w, ack) || ack.magic != kVmmMsgMagic || ack.tx_id != tx_id ||
-            ack.phase != 3u || ack.ok > 1u) {
-            return GrowVoteOutcome::kFatal;
-        }
-        if (ack.ok == 0u) all_clean = false;
-    }
-
-    // Phase 4: Broadcast rollback finality to EVERY worker so workers agree on kRejected vs kFatal!
-    const WireVmmMsg fin{kVmmMsgMagic, tx_id, 4u, all_clean ? uint8_t{1} : uint8_t{0}, local_pressure, 0u};
-    bool send_fin_ok = true;
-    for (int w = 0; w < num_workers; ++w) {
-        if (!send_worker(w, fin)) send_fin_ok = false;
-    }
-    if (!all_clean || !send_fin_ok) return GrowVoteOutcome::kFatal;
-    return GrowVoteOutcome::kRejected;
-}
-
-// Worker Grow Transaction.
-template<class LocalMapFn, class RollbackFn, class SendCoordFn, class RecvCoordFn>
-inline GrowVoteOutcome run_worker_grow_transaction(
-    uint32_t tx_id,
-    bool already_faulted,
-    uint8_t local_pressure,
-    LocalMapFn&& local_map,
-    RollbackFn&& rollback,
-    SendCoordFn&& send_coord,
-    RecvCoordFn&& recv_coord
-) noexcept {
-    const MapResult mr = already_faulted ? MapResult::kFatal : local_map();
-    const bool local_ok = (!already_faulted && mr == MapResult::kOk);
-
-    // Phase 1: Send local result + pressure to coordinator
-    const WireVmmMsg p1{kVmmMsgMagic, tx_id, 1u, local_ok ? uint8_t{1} : uint8_t{0}, local_pressure, 0u};
-    if (!send_coord(p1)) {
-        if (local_ok) (void)rollback();
-        return GrowVoteOutcome::kFatal;
-    }
-
-    // Phase 2: Receive authoritative decision from coordinator (strict binary ok in {0, 1})
-    WireVmmMsg dec{};
-    if (!recv_coord(dec) || dec.magic != kVmmMsgMagic || dec.tx_id != tx_id ||
-        dec.phase != 2u || dec.ok > 1u) {
-        if (local_ok) (void)rollback();
-        return GrowVoteOutcome::kFatal;
-    }
-    if (dec.ok == 1u) {
-        if (!local_ok) return GrowVoteOutcome::kFatal; // protocol violation: coord committed despite our NO
-        const WireVmmMsg ack{kVmmMsgMagic, tx_id, 3u, 1u, local_pressure, 0u};
-        if (!send_coord(ack)) return GrowVoteOutcome::kFatal;
-        return GrowVoteOutcome::kCommitted;
-    }
-
-    // Decision == ABORT: roll back if mapped, send Phase 3 clean status, wait for Phase 4 finality
-    bool my_clean = (!already_faulted && mr == MapResult::kRejectedClean);
-    if (local_ok) {
-        my_clean = static_cast<bool>(rollback());
-    }
-    const WireVmmMsg p3{kVmmMsgMagic, tx_id, 3u, my_clean ? uint8_t{1} : uint8_t{0}, local_pressure, 0u};
-    if (!send_coord(p3)) return GrowVoteOutcome::kFatal;
-
-    WireVmmMsg fin{};
-    if (!recv_coord(fin) || fin.magic != kVmmMsgMagic || fin.tx_id != tx_id ||
-        fin.phase != 4u || fin.ok != 1u || !my_clean) {
-        return GrowVoteOutcome::kFatal;
-    }
-    return GrowVoteOutcome::kRejected;
-}
-
-enum class ShrinkValResult : uint8_t {
-    kValid       = 0, // Slabs validated empty & mapped on this rank
-    kRejectClean = 1, // Clean pre-mutation rejection (e.g. live page / active fork)
-    kFatal       = 2, // Terminal local GPU/VMM fault observed during validation!
-};
-
-// Coordinator (Rank 0) Shrink Transaction.
-// Wire `ok` encoding for Phase 1 & Phase 2: 1 = valid/commit, 0 = clean reject, 2 = terminal fatal.
-template<class ValidateFn, class UnmapFn, class SendWorkerFn, class RecvWorkerFn>
-inline ShrinkVoteOutcome run_coord_shrink_transaction(
-    uint32_t tx_id,
-    int num_workers,
-    uint8_t local_pressure,
-    ValidateFn&& validate,
-    UnmapFn&& unmap,
-    SendWorkerFn&& send_worker,
-    RecvWorkerFn&& recv_worker,
-    bool* any_worker_pressure_out = nullptr
-) noexcept {
-    if (any_worker_pressure_out) *any_worker_pressure_out = false;
-    const ShrinkValResult vr = validate();
-
-    if (num_workers <= 0) {
-        if (vr == ShrinkValResult::kFatal) return ShrinkVoteOutcome::kFatal;
-        if (vr == ShrinkValResult::kRejectClean) return ShrinkVoteOutcome::kRejected;
-        return static_cast<bool>(unmap()) ? ShrinkVoteOutcome::kCommitted : ShrinkVoteOutcome::kFatal;
-    }
-
-    // Phase 1: Collect pre-mutation validation from EVERY worker (distinguishing clean reject vs fatal!)
-    bool any_fatal = (vr == ShrinkValResult::kFatal);
-    bool all_valid = (vr == ShrinkValResult::kValid);
-    bool worker_pressure = false;
-    for (int w = 0; w < num_workers; ++w) {
-        WireVmmMsg rep{};
-        if (!recv_worker(w, rep) || rep.magic != kVmmMsgMagic || rep.tx_id != tx_id || rep.phase != 1u) {
-            return ShrinkVoteOutcome::kFatal;
-        }
-        if (rep.ok == 2u) {
-            any_fatal = true;
-            all_valid = false;
-        } else if (rep.ok == 0u) {
-            all_valid = false;
-        } else if (rep.ok != 1u) {
-            return ShrinkVoteOutcome::kFatal;
-        }
-        if (rep.pressure != 0u) worker_pressure = true;
-    }
-    if (any_worker_pressure_out) *any_worker_pressure_out = worker_pressure;
-
-    // Phase 2: Broadcast validation decision (2 = fatal, 1 = commit unmap, 0 = clean reject)
-    const uint8_t dec_code = any_fatal ? uint8_t{2} : (all_valid ? uint8_t{1} : uint8_t{0});
-    const WireVmmMsg dec{kVmmMsgMagic, tx_id, 2u, dec_code, local_pressure, 0u};
-    bool send_dec_ok = true;
-    for (int w = 0; w < num_workers; ++w) {
-        if (!send_worker(w, dec)) send_dec_ok = false;
-    }
-    if (any_fatal || !send_dec_ok) return ShrinkVoteOutcome::kFatal;
-
-    if (!all_valid) {
-        // Phase 3: Collect pre-mutation clean-reject ACK from EVERY worker
-        for (int w = 0; w < num_workers; ++w) {
-            WireVmmMsg ack{};
-            if (!recv_worker(w, ack) || ack.magic != kVmmMsgMagic || ack.tx_id != tx_id ||
-                ack.phase != 3u || ack.ok != 1u) {
-                return ShrinkVoteOutcome::kFatal;
-            }
-        }
-        return ShrinkVoteOutcome::kRejected;
-    }
-
-    // Physical sync + unmap on Rank 0, then collect Phase 3 unmap completion (ok in {0, 1}) from ALL workers
-    const bool unmap_ok = static_cast<bool>(unmap());
-    bool all_unmap_ok = unmap_ok;
-    for (int w = 0; w < num_workers; ++w) {
-        WireVmmMsg ack{};
-        if (!recv_worker(w, ack) || ack.magic != kVmmMsgMagic || ack.tx_id != tx_id ||
-            ack.phase != 3u || ack.ok > 1u) {
-            return ShrinkVoteOutcome::kFatal;
-        }
-        if (ack.ok == 0u) all_unmap_ok = false;
-        if (ack.pressure != 0u) worker_pressure = true;
-    }
-    if (any_worker_pressure_out) *any_worker_pressure_out = worker_pressure;
-
-    // Phase 4: Broadcast completion finality to ALL workers
-    const WireVmmMsg fin{kVmmMsgMagic, tx_id, 4u, all_unmap_ok ? uint8_t{1} : uint8_t{0}, local_pressure, 0u};
-    bool send_fin_ok = true;
-    for (int w = 0; w < num_workers; ++w) {
-        if (!send_worker(w, fin)) send_fin_ok = false;
-    }
-    if (!all_unmap_ok || !send_fin_ok) return ShrinkVoteOutcome::kFatal;
-    return ShrinkVoteOutcome::kCommitted;
-}
-
-// Worker Shrink Transaction.
-template<class ValidateFn, class UnmapFn, class SendCoordFn, class RecvCoordFn>
-inline ShrinkVoteOutcome run_worker_shrink_transaction(
-    uint32_t tx_id,
-    bool already_faulted,
-    uint8_t local_pressure,
-    ValidateFn&& validate,
-    UnmapFn&& unmap,
-    SendCoordFn&& send_coord,
-    RecvCoordFn&& recv_coord
-) noexcept {
-    const ShrinkValResult vr = already_faulted ? ShrinkValResult::kFatal : validate();
-    const uint8_t p1_code = (vr == ShrinkValResult::kValid)
-        ? uint8_t{1}
-        : ((vr == ShrinkValResult::kRejectClean) ? uint8_t{0} : uint8_t{2});
-    const WireVmmMsg p1{kVmmMsgMagic, tx_id, 1u, p1_code, local_pressure, 0u};
-    if (!send_coord(p1)) return ShrinkVoteOutcome::kFatal;
-
-    WireVmmMsg dec{};
-    if (!recv_coord(dec) || dec.magic != kVmmMsgMagic || dec.tx_id != tx_id || dec.phase != 2u) {
-        return ShrinkVoteOutcome::kFatal;
-    }
-    if (dec.ok == 2u) {
-        return ShrinkVoteOutcome::kFatal;
-    }
-    if (dec.ok == 0u) {
-        const bool clean = (vr != ShrinkValResult::kFatal);
-        const WireVmmMsg ack{kVmmMsgMagic, tx_id, 3u, clean ? uint8_t{1} : uint8_t{0}, local_pressure, 0u};
-        if (!send_coord(ack)) return ShrinkVoteOutcome::kFatal;
-        return clean ? ShrinkVoteOutcome::kRejected : ShrinkVoteOutcome::kFatal;
-    }
-    if (dec.ok != 1u || vr != ShrinkValResult::kValid) return ShrinkVoteOutcome::kFatal; // protocol violation
-
-    const bool unmap_ok = static_cast<bool>(unmap());
-    const WireVmmMsg p3{kVmmMsgMagic, tx_id, 3u, unmap_ok ? uint8_t{1} : uint8_t{0}, local_pressure, 0u};
-    if (!send_coord(p3)) return ShrinkVoteOutcome::kFatal;
-
-    WireVmmMsg fin{};
-    if (!recv_coord(fin) || fin.magic != kVmmMsgMagic || fin.tx_id != tx_id ||
-        fin.phase != 4u || fin.ok != 1u || !unmap_ok) {
-        return ShrinkVoteOutcome::kFatal;
-    }
-    return ShrinkVoteOutcome::kCommitted;
-}
-
-// Coordinator/Worker 1-round confirmed barrier (used for worker pressure probe and VMM eviction ACK).
 template<class SendWorkerFn, class RecvWorkerFn>
 inline bool run_coord_ack_barrier(
     uint32_t tx_id,
@@ -1336,20 +1129,6 @@ inline bool run_worker_ack_barrier(
         fin.phase != 2u || fin.ok != 1u || !local_ok) {
         return false;
     }
-    return true;
-}
-
-// The pressure probe while a request runs. DS41_PEERS may be a Wi-Fi network, where one lost TCP packet holds the
-// decode step for 200 ms or more, so the ranks vote on the ring instead. `vote(ok, &all_ok)` is a vote of all ranks
-// and returns false if the transport failed. Every rank sees the same first vote, so all of them stop or go on.
-template<class VoteFn>
-inline bool run_ring_probe(bool local_ok, bool local_pressure, VoteFn&& vote, bool* any_pressure_out = nullptr) noexcept {
-    if (any_pressure_out) *any_pressure_out = false;
-    bool all_ok = false;
-    if (!vote(local_ok, &all_ok) || !all_ok) return false;
-    bool none_pressed = false;
-    if (!vote(!local_pressure, &none_pressed)) return false;
-    if (any_pressure_out) *any_pressure_out = !none_pressed;
     return true;
 }
 

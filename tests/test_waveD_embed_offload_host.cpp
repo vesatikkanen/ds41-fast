@@ -221,7 +221,7 @@ void test_policy() {
     CHECK(eo::decide(1, nullptr, false).offload);
     CHECK(eo::decide(1, "1", false).offload && eo::decide(2, "1", false).offload);
     CHECK(!eo::decide(1, "0", false).offload && !eo::decide(1, "junk", false).offload);
-    CHECK(!eo::decide(2, nullptr, false).offload && !eo::decide(2, "0", false).offload);
+    CHECK(eo::decide(2, nullptr, false).offload && !eo::decide(2, "0", false).offload && !eo::decide(3, nullptr, false).offload);
     // Token ids that only the GPU knows: the default steps aside, an explicit request is an error.
     CHECK(!eo::decide(1, nullptr, true).offload && !eo::decide(1, nullptr, true).fatal && eo::decide(1, nullptr, true).note);
     CHECK(!eo::decide(1, "1", true).offload && eo::decide(1, "1", true).fatal);

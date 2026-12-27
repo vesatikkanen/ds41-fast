@@ -1,12 +1,12 @@
 #pragma once
 // ============================================================================
-// include/ds41_corpus_suffix.hpp — Pass 28B:
+// include/ds41_corpus_suffix.hpp — 
 //   Grace-CPU Read-Only Global `<think>` + Code Corpus Suffix Tree
 //   (`Arctic` SuffixDecoding, < 15 us CPU, < 2 MiB RAM, 100% BINV=1, 0-ULP)
 //
 // Namespace: ds41::corpus_suffix
 //
-// Scientific Motivation (Pass 25B Lesson):
+// Scientific Motivation (Lesson):
 //   On live 4-Spark `<think>` T=1.0 traces (29
 //   episodes), short L=2 suffix matches have only 48.9%–49.7% precision (far
 //   below DSpark's 59.3%–68.5%) and HURT acceptance. In contrast, 5-fold
@@ -89,7 +89,7 @@ inline constexpr uint32_t kMaxNodes          = 80000u;                   // 80,0
 inline constexpr size_t   kMaxFileBytes      = 2ull * 1024ull * 1024ull; // Strict < 2 MiB RAM cap!
 inline constexpr int32_t  kMaxTailExt        = 2;                        // K=5 -> 6..7 inside M<=8
 inline constexpr int32_t  kMaxModeBChain     = 7;                        // matches kMaxTreeK = 7
-inline constexpr int32_t  kHardFloorMinLenA  = 3;                        // NEVER allow Pass 25B noisy L=2!
+inline constexpr int32_t  kHardFloorMinLenA  = 3;                        // NEVER allow noisy L=2!
 inline constexpr int32_t  kHardFloorMinLenB  = 4;                        // Mode B hard floor L >= 4
 
 // ============================================================================

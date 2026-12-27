@@ -144,7 +144,7 @@ ds41-serve --lib /path/to/libds41_fast.so \
 - **`/v1/models` lists both models:**
   1. `<model-name>` (default `deepseek-v4.1-flash-1214`) — runs with GLP **OFF** (`0-ULP` bit-identical to running without `--glp`, zero GLP kernels executed).
   2. `<glp-model-name>` (default `<model-name>-weightless`, e.g. `deepseek-v4.1-flash-1214-weightless`) — runs with GLP **ON** (`0-ULP` bit-identical to single-model `--glp`).
-- **Routing:** Select the model via the `"model"` field on `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, and `/v1/messages`. Unknown model IDs return HTTP `404` (`model_not_found`).
+- **Routing:** Select the model via the `"model"` field on `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, and `/v1/messages`. Unknown model IDs return HTTP `404` (`model_not_found`, on `/v1/messages` `not_found_error`).
 - **Strict isolation & full speed:**
   - Stock requests use `cache_namespace_id = 0` and steered requests use the GLP namespace ID, so prefix caches, prefix resume, in-flight prefix sharing, and NVMe KV L2 entries never mix between the two models.
   - Decode CUDA Graphs are keyed by the step's GLP state (`glp_active`), keeping separate cached graphs for stock and steered steps with zero re-capture when alternating.

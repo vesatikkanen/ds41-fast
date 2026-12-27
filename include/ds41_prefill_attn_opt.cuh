@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_prefill_attn_opt.cuh — Pass 13D 0-ULP Exact Prefill Dense
+// include/ds41_prefill_attn_opt.cuh — 0-ULP Exact Prefill Dense
 //   MXFP8/BF16 GEMM & SWA-128 + CSA2 Top-512 Tensor-Core FlashAttention
 //   (NVIDIA Blackwell GB10 sm_121a: 48 SMs, 24 MiB L2)
 //
@@ -1805,7 +1805,7 @@ __global__ __launch_bounds__(256, 2) void rt_prefill_mxfp8_narrow_k64_s4_kernel(
 // 6. Clean Host Launchers for Drop-In Runtime Integration
 // ============================================================================
 
-// Pass 18D GB10 silicon receipt (Cold-L2, 64 MiB flush, 0 bit diffs):
+// GB10 silicon receipt (Cold-L2, 64 MiB flush, 0 bit diffs):
 //   M=1024 -> 256T 1-Sync TMA `128x128x64` 3S-2CTA M-Major (93.5 vs 86.3 TF, -0.017 ms/L)
 //   M=2048/4096/16384 -> 256T 1-Sync TMA `128x256x128` 2S-1CTA M-Major (114.9/138.4/147.0 TF, -0.010..-0.129 ms/L)
 inline cudaError_t launch_prefill_wq_a_wkv_fused(
@@ -1859,12 +1859,12 @@ inline cudaError_t launch_prefill_wq_b_rope_fused(
     return cudaPeekAtLastError();
 }
 
-// Pass 16C GB10 silicon receipt (M_sp=4096, 8 groups, GM=8):
+// GB10 silicon receipt (M_sp=4096, 8 groups, GM=8):
 //   A=evict_last, W=evict_last -> 2.055 ms (133.8 TF) because grid.z=8 runs 1 group at a time
 //   (4 MiB A_wave + 4 MiB W_grp = 8 MiB << 24 MiB L2) with 8x A reuse across N-tiles!
 //   A=evict_first regresses to 2.977 ms (92.3 TF, +0.922 ms). Default stays a_evict_first=false;
 //   parameterized here for reproducible 0-ULP A/B ablation.
-// Pass 16I GB10 silicon receipt: 256T 1-Sync TMA `128x256x128` 2-stage (`SWIZZLE_128B`)
+// GB10 silicon receipt: 256T 1-Sync TMA `128x256x128` 2-stage (`SWIZZLE_128B`)
 //   pushes wo_a + quant to 140.2-146.7 TF (-3.3..-6.2 ms/20L, 0 bit diffs) when DS41_PREFILL_TMA != 0.
 inline cudaError_t launch_prefill_wo_a_quant(
     const uint8_t* A_fp8, const uint8_t* A_scale,

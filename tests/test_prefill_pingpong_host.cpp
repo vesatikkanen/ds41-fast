@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_prefill_pingpong_host.cpp — Pass 15H Dual-Microbatch A/B Prefill
+// tests/test_prefill_pingpong_host.cpp — Dual-Microbatch A/B Prefill
 //   Ping-Pong Host Verification Suite
 //
 // Compiled with:
@@ -160,7 +160,7 @@ void test_1_dag_causal_and_lockstep() {
                    "Negative control: concurrent buffer alias must FAIL hazard verification");
     }
 
-    // Pass 15R: Verify arbitrary M (M % 4 in {1, 2, 3}) DAG invariants, 4-rank lockstep & exact wire conservation!
+    // Verify arbitrary M (M % 4 in {1, 2, 3}) DAG invariants, 4-rank lockstep & exact wire conservation!
     const int32_t any_m_cases[] = {4097, 4098, 4099, 4161, 8193, 16258};
     for (int32_t M : any_m_cases) {
         for (PingPongMode mode : modes) {
@@ -369,7 +369,7 @@ void test_3_memory_budget_and_policy() {
         CHECK_TRUE(s16_m2.selected_mode == PingPongMode::kFullPingPong,
                    "Auto @ M=16384 with hybrid_16k_w1w3=false must select Mode 2 Full Ping-Pong");
 
-        // Pass 16A + Pass 22A Hybrid W1W3-vs-W2 Asymmetry opt-in gate (M >= 8193)
+        // Hybrid W1W3-vs-W2 Asymmetry opt-in gate (M >= 8193)
         PingPongConfig c16_hyb = c16;
         c16_hyb.hybrid_16k_w1w3 = true;
         const auto s16_hyb = select_pingpong_mode(c16_hyb);
@@ -416,7 +416,7 @@ void test_3_memory_budget_and_policy() {
         CHECK_TRUE(sp16.valid && sp16.a_tokens == 8192 && sp16.b_tokens == 8192 && sp16.tile128_ok,
                    "M=16384 must split into 8192 A + 8192 B with full 128-row alignment");
 
-        // Pass 15R + Pass 22A: Arbitrary-M (M % 4 in {1, 2, 3}) split validity, Auto Mode 0 (<=8K) / Mode 1 (>8K) & stride conservation!
+        // Arbitrary-M (M % 4 in {1, 2, 3}) split validity, Auto Mode 0 (<=8K) / Mode 1 (>8K) & stride conservation!
         const int32_t unaligned_ms[] = {3584, 4097, 4098, 4099, 4161, 8171, 8193, 16007, 16258};
         for (int32_t um : unaligned_ms) {
             const auto spu = compute_microbatch_split(um, true, kMinPingPongChunkTokens);
@@ -440,7 +440,7 @@ void test_3_memory_budget_and_policy() {
                        "Auto policy: Mode 0 for M<3584, Mode 1 for 3584..8192, Mode 4 Hybrid for M>=8193");
         }
 
-        // Pass 16C: Cluster-wide min(MemAvailable) agreement prevents skewed-rank mode divergence!
+        // Cluster-wide min(MemAvailable) agreement prevents skewed-rank mode divergence!
         // Rank 0..2 have ample RAM (16384 MiB), Rank 3 is tight (8250 MiB):
         //   - Local-only selection would pick Mode 2 on ranks 0..2 and downgrade on rank 3 -> HANG!
         //   - Cluster-agreed min(MemAvailable) = 8250 MiB -> ALL 4 ranks pick identical mode!
@@ -485,7 +485,7 @@ void test_4_calibrated_gb10_timeline_sim() {
     };
 
     Gb10Calibration cal_l2_clean;
-    cal_l2_clean.model_16k_l2_spill = false; // Pass 15E L2-clean 16K MoE (optimistic upper bound for Single-16K)
+    cal_l2_clean.model_16k_l2_spill = false; // L2-clean 16K MoE (optimistic upper bound for Single-16K)
 
     Gb10Calibration cal_raw_16k;
     cal_raw_16k.model_16k_l2_spill = true;   // Live spark-01 measured 16K MoE (40.9 TF vs 45.6 TF @ 8K)
@@ -555,7 +555,7 @@ void test_4_calibrated_gb10_timeline_sim() {
     // 2. At M=16384:
     //    - Mode 2 @ 16K hides >= 95% of ALL 3 RoCE collectives!
     //    - Mode 2 @ 16K beats Baseline 8K (tok/s) AND decisively beats raw Single-16K & raw Mode 1 @ 16K!
-    //    - Under Pass 15E L2-clean 16K MoE, BOTH Mode 1 @ 16K and Mode 2 @ 16K beat Single-16K!
+    //    - Under L2-clean 16K MoE, BOTH Mode 1 @ 16K and Mode 2 @ 16K beat Single-16K!
     CHECK_TRUE(r_m2_16.comm_hidden_pct > 95.0,
                "Mode 2 @ 16K must hide >95% of ALL RoCE collectives (wo_a2a + sp_moe_ag + w2_rs)");
     CHECK_TRUE(r_m2_16.tokens_per_sec > r_base8.tokens_per_sec,

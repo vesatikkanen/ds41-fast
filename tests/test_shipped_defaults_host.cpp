@@ -10,7 +10,8 @@
 //   1. The default itself. Where a parser is visible to a host build, it is called with the
 //      variable unset. Where it sits in a CUDA translation unit or in Rust, the source text that
 //      sets the default is pinned instead, so that changing it fails here.
-//   2. The table in docs/tuning.md ("Shipped defaults") lists the same rows with the same values.
+//   2. The table in docs/tuning.md ("Shipped defaults") lists the same rows with the same values, and every table row in
+//      docs/ has as many cells as its header.
 //   3. Every DS41_* variable whose name looks like a test switch is in the table, and
 //      scripts/cluster.conf.example sets none of them and switches no kOn feature off.
 //
@@ -35,8 +36,12 @@
 #include "ds41_decode_fused.cuh"
 #include "ds41_decode_evict_first.hpp"
 #include "ds41_dspark_head_g16.hpp"
+#include "ds41_draft_vocab.hpp"
 #include "ds41_dspark_moe_m3_pdl.hpp"
 #include "ds41_early_publish.hpp"
+#include "ds41_attn_shard_load.hpp"
+#include "ds41_dense_one_copy.hpp"
+#include "ds41_edit_copy.hpp"
 #include "ds41_embed_nvme_cache.hpp"
 #include "ds41_first_token.hpp"
 #include "ds41_early_work.hpp"
@@ -56,6 +61,8 @@
 #include "ds41_dspark_wait_l2pf.hpp"
 #include "ds41_lmhead_g16_rt.hpp"
 #include "ds41_mhc_behind_ar.hpp"
+#include "ds41_longctx_decode.hpp"
+#include "ds41_page_kinds.hpp"
 #include "ds41_offload_step_price.hpp"
 #include "ds41_shared_prefill.hpp"
 #include "ds41_decode_share.hpp"
@@ -88,6 +95,7 @@
 #include "ds41_router_l2_prefetch.hpp"
 #include "ds41_scratch_arena.hpp"
 #include "ds41_sched.hpp"
+#include "ds41_grammar_mask.hpp"
 #include "ds41_engram_queue_lookahead.hpp"
 #include "ds41_spec.hpp"
 #include "ds41_sync_opt.hpp"
@@ -181,7 +189,7 @@ std::vector<Row> table() {
         {"DS41_PREFILL_MULTI_PAIR_CMD", "1", kOn, [] { return b(ds41::prefill_run::enabled_from_env()); }},
         {"DS41_RESPONSES_STORE_MAX", "512", kValue, {}, "front/src/response_store.rs", "env_u32(\"DS41_RESPONSES_STORE_MAX\", 512)"},
         // Decode
-        {"DS41_BATCH_INVARIANT_EXACT", "1", kOn, {}, flags, "if (!v || !*v) return 1; // Pass 12H: default ON"},
+        {"DS41_BATCH_INVARIANT_EXACT", "1", kOn, {}, flags, "if (!v || !*v) return 1; // default ON"},
         {"DS41_MHC_BEHIND_AR", "1", kOn, [] { return b(ds41::mhc_behind_ar::env_mhc_behind_ar()); }},
         {"DS41_MHC_SIDE_STREAM", "1", kOn, [] { return n(static_cast<int>(ds41::mhc_behind_ar::env_mhc_side_stream())); }},
         {"DS41_TP1_MHC_SIDE", "0", kOptIn, [] { return b(ds41::mhc_behind_ar::env_tp1_mhc_side()); }},
@@ -202,11 +210,7 @@ std::vector<Row> table() {
             return (!ds41::tp3_rank2::qtail_from_env(4).on() && p.narrow == 6 && p.wide == 4) ? std::string("auto") : std::string("other"); }},
         {"DS41_DSPARK_PREP_FAST", "1", kOn, [] { return b((ds41::early_work::mask() & ds41::early_work::kSeedWide) != 0u); }},
         {"DS41_ATTN_WINDOW_L2PF", "1", kOn, [] { return b(ds41::p20bd::env_attn_window_l2pf()); }},
-        {"DS41_ATTN_L2PF_LATE_JOIN", "1", kOn, [] {
-             // On at two nodes only.
-             using ds41::p20bd::env_attn_l2pf_late_join;
-             return b(env_attn_l2pf_late_join(true) && !env_attn_l2pf_late_join(false));
-         }},
+        {"DS41_ATTN_L2PF_LATE_JOIN", "1", kOn, [] { return b(ds41::p20bd::env_attn_l2pf_late_join()); }},
         {"DS41_ROUTER_SORT4", "1", kOn, [] { return b(ds41::decode_fused::router_sort4_enabled()); }},
         {"DS41_TP3_ROUTER_ONE_WAVE", "3", kOn, [] { return n(ds41::decode_fused::router_one_wave_mask()); }},
         {"DS41_DECODE_M32_FAST", "14", kOn, [] { return n(ds41::m32_fast::mask() & ds41::m32_fast::kAll); }},
@@ -227,6 +231,9 @@ std::vector<Row> table() {
         {"DS41_KV_PACKED_ONLY", "1", kOn, [] { return b(ds41::kv_layout::kv_packed_only_from_env()); }},
         {"DS41_CSA2_SHARED_BIGM", "1", kOn, [] { return b(ds41::runtime::csa2_shared_bigm_enabled()); }},
         {"DS41_LONGCTX_CERT_PRUNE", "1", kOn, {}, flags, "parse_env_tristate(\"DS41_LONGCTX_CERT_PRUNE\") != 0"},
+        {"DS41_KV_SEARCH_ASIDE", "3", kOn, [] { // at four nodes only
+            const auto mode = [](int w) { return static_cast<int>(ds41::longctx::kv_search_mode(std::getenv("DS41_KV_SEARCH_ASIDE"), w)); };
+            return mode(1) || mode(2) || mode(3) ? std::string("other") : n(mode(4)); }},
         // Speculation
         {"DS41_SPEC_VERIFY_MODE", "gumbel", kValue, [] {
             return std::string(ds41::bverify::parse_spec_verify_policy_env() == ds41::bverify::SpecVerifyPolicy::Gumbel ? "gumbel" : "other"); }},
@@ -272,6 +279,7 @@ std::vector<Row> table() {
         {"DS41_KV_VMM", "1", kOn, [] { return b(ds41::kv_vmm::Config::from_env().enabled); }},
         {"DS41_PREFILL_SRTF", "1", kOn, [] { return b(ds41::PrefillOrder::from_env().srtf); }},
         {"DS41_PREFILL_EVEN_ROWS", "10240", kValue, [] { return n(ds41::prefill_even_rows(std::getenv("DS41_PREFILL_EVEN_ROWS"), 2)); }},
+        {"DS41_PREFILL_LONG_ROWS", "18432", kValue, [] { return n(ds41::prefill_long_rows(std::getenv("DS41_PREFILL_LONG_ROWS"), 2, 16384)); }},
         {"DS41_PREFILL_SRTF_TIE_ROWS", "0", kOptIn, [] { return n(ds41::PrefillOrder::from_env().tie_rows); }},
         {"DS41_SP_MIN_M", "640", kValue, [] { return n(ds41::prefix_resume::sp_min_rows_from_env(/*binv=*/true, 4)); }},
         {"DS41_TP3_AG_CHUNK_KB", "4096", kValue, [] {
@@ -295,6 +303,9 @@ std::vector<Row> table() {
         {"DS41_L2PF_W1_TAIL_MIN_M", "4", kValue, [] { return n(ds41::l2pf_windows::w1_tail_min_m()); }},
         {"DS41_TP3_WQB_FULL_L2PF", "1", kOn, [] { return b(ds41::l2pf_windows::wqb_full(3, 9)); }},
         {"DS41_DSPARK_WAIT_L2PF", "0", kOptIn, [] { return b(ds41::dspark_wait_l2pf::enabled(std::getenv("DS41_DSPARK_WAIT_L2PF"), 4)); }},
+        {"DS41_GAP_L2PF", "3", kOn, [] { // one node 1, three and four 0
+             using ds41::l2pf_windows::gap_mask;
+             return n(gap_mask(1) == 1u && gap_mask(3) == 0u && gap_mask(4) == 0u ? static_cast<int>(gap_mask(2)) : -1); }},
         {"DS41_RING_WAIT_L2PF_AFTER_R1", "0", kOptIn, [] { return b(ds41::comm::ring_wait_l2pf_after_r1(3, std::getenv("DS41_RING_WAIT_L2PF_AFTER_R1"))); }},
         {"DS41_RING4_AG_MIN_BYTES", "131072", kOn, [] { return n(static_cast<long long>(ring4_ag().min_bytes)); }},
         {"DS41_RING4_AG_ARRIVAL_UNPACK", "1", kOn, [] { return b(ring4_ag().arrival_unpack); }},
@@ -310,9 +321,20 @@ std::vector<Row> table() {
         {"DS41_RING4_PAIRED_RS", "1", kOn, [] { return b(ds41::comm::ring4_paired_rs_requested(std::getenv(ds41::comm::kRing4PairedRsEnv))); }},
         {"DS41_VISION_ROCE_BCAST", "0", kOptIn, [] { return b(ds41::vision_roce::env_vision_roce_bcast()); }},
         {"DS41_RING4_VISION_ROCE", "1", kOn, [] { return b(ds41::vision_roce::env_ring4_vision_roce()); }},
-        {"DS41_TP3_VISION_ROCE", "0", kOptIn, [] { return b(ds41::vision_roce::env_tp3_vision_roce()); }},
-        {"DS41_OFFLOAD_EMBED", "0", kOptIn, [] {
-             return b(ds41::embed_offload::decide(4, std::getenv("DS41_OFFLOAD_EMBED"), false).offload);
+        {"DS41_TP3_VISION_ROCE", "1", kOn, [] { return b(ds41::vision_roce::env_tp3_vision_roce()); }},
+        {"DS41_TP2_VISION_ROCE", "1", kOn, [] { return b(ds41::vision_roce::env_tp2_vision_roce()); }},
+        {"DS41_OFFLOAD_EMBED", "1", kOn, [] {
+             return b(ds41::embed_offload::decide(2, std::getenv("DS41_OFFLOAD_EMBED"), false).offload);
+         }},
+        {"DS41_DENSE_ONE_COPY", "1", kOn, [] {
+            // On at one and two nodes.
+            const auto on = [](int w) { return ds41::dense_one::decide(w, true, std::getenv("DS41_DENSE_ONE_COPY")).on; };
+            return on(3) || on(4) || on(1) != on(2) ? "other" : b(on(1)); }},
+        {"DS41_PAGE_KINDS", "1", kOn, [] {
+            const auto value = [](int w) { return ds41::page_kinds::switch_from_env(w).value; };
+            return value(1) != value(2) || value(3) != value(2) || value(4) != value(2) ? "other" : n(value(2)); }},
+        {"DS41_SHARD_ATTN_DECODER", "1", kOn, [] {
+             return b(ds41::attn_shard_load::decide(2, std::getenv("DS41_SHARD_ATTN_DECODER"), false).on);
          }},
         {"DS41_VISION_TP", "0", kOptIn, [] { return b(ds41::vision_tp::env_vision_tp()); }},
         {"DS41_VISION_DP", "0", kOptIn, [] { return b(ds41::vision_dp::env_enabled()); }},
@@ -332,6 +354,9 @@ std::vector<Row> table() {
             return std::fabs(ds41::routing::DualConfCutoffConfig::from_env().max_temp - 0.70) < 1e-9 ? std::string("0.70") : std::string("other"); }},
         {"DS41_C1_C2T_CALIB", "0", kOptIn, [] { return b(ds41::routing::C2TCalibratorConfig::from_env().enabled); }},
         {"DS41_C1_OPT_TREE", "1", kOn, [] { return b(ds41::c1::OptTreeConfig::from_env().enabled); }},
+        {"DS41_GREEDY_LONG_DRAFTS", "1", kOn, [] {
+            const auto on = [](int world) { return ds41::c1::OptTreeConfig::from_env(world).long_drafts; };
+            return on(3) || on(4) ? std::string("on with three or four nodes") : b(on(1) && on(2)); }},
         {"DS41_C1_C2T_MAX_TEMP", "0.70", kValue, [] {
             return std::fabs(ds41::routing::C2TCalibratorConfig::from_env().max_temp - 0.70) < 1e-9 ? std::string("0.70") : std::string("other"); }},
         {"DS41_PREFILL_SWA_BOUNDARY_AG", "1", kOn, [] {
@@ -355,6 +380,11 @@ std::vector<Row> table() {
         {"DS41_C1_ADAPT_DEPTH", "1", kOn, [] { return b(ds41::c1::C1AdaptConfig::from_env().adapt_depth); }},
         {"DS41_C1_ADAPT_MAX_K", "8", kValue, [] { return n(ds41::c1::C1AdaptConfig::from_env().adapt_max_k); }},
         {"DS41_C1_PLD", "1", kOn, [] { return b(ds41::c1::C1AdaptConfig::from_env().pld_enabled); }},
+        {"DS41_EDIT_COPY", "1", kOn, [] {
+             using ds41::edit_copy::Config;
+             constexpr int k = ds41::kv_layout::kMaxCopyK;
+             return b(Config::from_env(1).max_k == k && Config::from_env(2).max_k == k &&
+                      Config::from_env(3).max_k == k && Config::from_env(4).max_k == k); }},
         {"DS41_C1_PLD_MAX_K", "8", kValue, [] {
              using ds41::c1::C1AdaptConfig; // at two nodes only; one, three and four keep the depth of the drafter
              return C1AdaptConfig::from_env(1).pld_max_k == 0 && C1AdaptConfig::from_env(3).pld_max_k == 0 &&
@@ -388,9 +418,9 @@ std::vector<Row> table() {
             const auto on = [](int world) { return ds41::c1::TreeCostV2Config::from_env({}, world).k8_unlocked; };
             return on(4) ? std::string("on at four nodes") : b(on(3)); }},
         {"DS41_OFFLOAD_ROUTER_PRED", "1", kOn, [] {
-            // On at one node only.
+            // 2 at two nodes.
             using ds41::router_pred::config_from_env;
-            return config_from_env(1).enabled && !config_from_env(2).enabled ? std::string("1") : std::string("other"); }},
+            return config_from_env(1).enabled && !config_from_env(1).by_misses && config_from_env(2).by_misses ? std::string("1") : std::string("other"); }},
         {"DS41_OFFLOAD_ROUTER_PRED_K", "5", kValue, [] {
             // One node; 3 at two.
             using ds41::router_pred::config_from_env;
@@ -405,12 +435,28 @@ std::vector<Row> table() {
         {"DS41_OFFLOAD_ROUTER_PRED_W2", "1", kOn, [] {
              // On at one node only.
              return b(ds41::router_pred::config_from_env(1).whole && !ds41::router_pred::config_from_env(2).whole); }},
+        {"DS41_OFFLOAD_ROUTER_PRED_FIRST", "2", kOn, [] {
+            // On at one and two nodes.
+            const auto start = [](int w) { return static_cast<int>(ds41::router_pred::config_from_env(w).start); };
+            return start(2) == start(1) && start(3) == 0 && start(4) == 0 ? n(start(1)) : std::string("other"); }},
+        {"DS41_OFFLOAD_ROUTER_PRED_GATE4", "0", kOptIn, [] {
+            // On at two nodes.
+            const auto on = [](int w) { return ds41::router_pred::config_from_env(w).gate4; };
+            return on(2) ? b(on(1)) : std::string("off at two nodes"); }},
+        {"DS41_OFFLOAD_ROUTER_PRED_LEARN", "0", kOptIn, [] { return b(ds41::router_pred::config_from_env(1).learn); }},
         {"DS41_OFFLOAD_DOORBELL_FIRST", "1", kOn, [] {
             // On at one node only.
             const auto on = [](int w) { return ds41::router_pred::doorbell_first_from(w, std::getenv("DS41_OFFLOAD_DOORBELL_FIRST")); };
             return on(2) || on(3) || on(4) ? "other" : b(on(1)); }},
         {"DS41_OFFLOAD_READ_AHEAD_TAIL", "0", kOptIn, [] { return b(ds41::tp2::resolve_read_ahead_tail(std::getenv("DS41_OFFLOAD_READ_AHEAD_TAIL"))); }},
         {"DS41_OFFLOAD_READ_WINDOW", "0", kOptIn, [] { return b(ds41::tp2::resolve_read_window(std::getenv("DS41_OFFLOAD_READ_WINDOW"))); }},
+        {"DS41_OFFLOAD_ALIGNED_READS", "1", kOn, [] {
+            // On at one and two nodes, and only on a drive like the measured one.
+            ds41::tp2::DriveCommandMap spark{};
+            spark.one_nvme = spark.known = spark.blocks_fit = true;
+            const auto on = [](int w, const ds41::tp2::DriveCommandMap& d) {
+                return ds41::tp2::resolve_aligned_reads(w, std::getenv("DS41_OFFLOAD_ALIGNED_READS"), d) > 0u; };
+            return on(1, spark) != on(2, spark) || on(3, spark) || on(4, spark) || on(1, {}) || on(2, {}) ? std::string("other") : b(on(1, spark)); }},
         {"DS41_TP2_COLD_SHIELD", "0", kOptIn, [] {
             using ds41::cold_shield::config_from_env;
             return b(config_from_env(1).enabled || config_from_env(2).enabled); }},
@@ -434,6 +480,9 @@ std::vector<Row> table() {
         {"DS41_TP1_DSPARK_FAST_MOE", "1", kOn, [] { return b(ds41::dspark_moe_m3::env_tp1_dspark_fast_moe()); }},
         {"DS41_TP1_DSPARK_EXPERT_CACHE", "50", kOn, {}, "include/ds41_dspark_expert_store.hpp", "inline constexpr int kDefaultPercent = 50;"},
         {"DS41_DSPARK_MK_L2_KEEP_MIB", "20", kOn, {}, "include/ds41_dspark_fast_body.cuh", "inline constexpr int kDefaultMkL2KeepMib = 20;"},
+        {"DS41_DRAFT_VOCAB", "1", kOn, [] {
+            using ds41::draft_vocab::env_mode; using ds41::draft_vocab::Mode;
+            return env_mode(3) != Mode::Off || env_mode(4) != Mode::Off ? std::string("other") : b(env_mode(1) == Mode::On && env_mode(2) == Mode::On); }},
         {"DS41_TP2_COMPACT_SLOTS", "1", kOn, {}, "src/runtime/22_init_lifecycle.cuh", "!env_flag_default_on(\"DS41_TP2_COMPACT_SLOTS\")"},
         {"DS41_TP2_PREFILL_TMA", "1", kOn, [] {
              return b(ds41::tp2_prefill_tma::enabled_for(1152) && ds41::tp2_prefill_tma::enabled_for(2304));
@@ -453,19 +502,31 @@ std::vector<Row> table() {
          }},
         {"DS41_TP2_PREFILL_SEED_ROWS", "1", kValue, [] {
              return n(ds41::tp2_wave_lm::parse_tp2_prefill_seed_rows_env(std::getenv("DS41_TP2_PREFILL_SEED_ROWS"), 1)); }},
+        {"DS41_TP2_NEW_CHAT", "1", kOn, [] {
+             const auto on = [](int w) { return ds41::tp2::parse_tp2_new_chat_env(std::getenv("DS41_TP2_NEW_CHAT"), w); };
+             return on(2) || on(3) || on(4) ? "other" : b(on(1)); }},
         {"DS41_TP2_IDLE_LOAD", "1", kOn, [] {
              return n(ds41::tp2_idle::parse_per_layer(std::getenv("DS41_TP2_IDLE_LOAD"), 1) == ds41::tp2_idle::kPerLayer ? 1 : 0); }},
         {"DS41_TP2_HOLD_MIB", "1024", kValue, {}, "include/ds41_tp4_runtime.hpp", "inline constexpr uint32_t kDefaultHoldMiB               = 1024u;"},
-        {"DS41_TP2_PREFILL_BANK_SLOTS", "48", kValue, {}, "include/ds41_tp4_runtime.hpp", // two nodes; one node: 8
+        {"DS41_TP2_PREFILL_BANK_SLOTS", "48", kValue, {}, "include/ds41_tp4_runtime.hpp", // two nodes; one node: 20
          "inline constexpr uint32_t kTwoNodePrefillBankSlots      = 48u;"},
         {"DS41_TP2_DECODE_STREAM", "1", kOn, {}, "include/ds41_tp2_split_moe.cuh", "inline constexpr bool kTp2DecodeStreamDefault = true;"},
+        {"DS41_TP2_STREAM_L2PF", "1", kOn, {}, "include/ds41_tp2_split_moe.cuh", "inline constexpr bool kTp2StreamL2pfDefault = true;"},
         {"DS41_TP2_PREFILL_LAYER_MAJOR", "0", kOptIn, {}, "include/ds41_tp2_prefill_wave_lm.cuh",
          "std::getenv(\"DS41_TP2_PREFILL_LAYER_MAJOR\"), false)"},
+        {"DS41_STREAM_PRICES", "1", kOn, {}, "include/ds41_c1_tree_cost_v2.hpp",
+         "parse_bool(\"DS41_STREAM_PRICES\", true)"},
+        {"DS41_SAMPLED_STREAM_PLAN", "1", kOn, {}, "include/ds41_c1_tree_cost_v2.hpp",
+         "parse_bool(\"DS41_SAMPLED_STREAM_PLAN\", true)"},
+        {"DS41_SAMPLED_SIBLING", "1", kOn, {}, "include/ds41_c1_tree_cost_v2.hpp",
+         "parse_bool(\"DS41_SAMPLED_SIBLING\", true)"},
         {"DS41_TP2_C1_PLANNER_DEPTH", "1", kOn, [] {
              // On at two nodes only.
-             return b(ds41::tp2::c1_planner_depth_from_env(2) && !ds41::tp2::c1_planner_depth_from_env(1)); }},
-        {"DS41_OFFLOAD_ROW_PLAN", "0", kOptIn, [] {
-             // Three and four nodes have no experts on NVMe and ignore it.
+             using ds41::tp2::PlannerDepth;
+             return b(ds41::tp2::c1_planner_depth_from_env(2) == PlannerDepth::Always &&
+                      ds41::tp2::c1_planner_depth_from_env(1) == PlannerDepth::Never); }},
+        {"DS41_OFFLOAD_ROW_PLAN", "8", kValue, [] {
+             // One node. Two have room for more rows, three and four have no experts on NVMe.
              using ds41::offload_price::row_plan_from_env;
              return row_plan_from_env(2) == 0u && row_plan_from_env(3) == 0u && row_plan_from_env(4) == 0u
                  ? n(static_cast<int>(row_plan_from_env(1))) : std::string("other");
@@ -486,6 +547,10 @@ std::vector<Row> table() {
         {"DS41_TP2_EARLY_PROMOTE", "1", kOn, {}, "include/ds41_tp2_split_moe.cuh", ": world_size == 1;"}, // off at two nodes
         {"DS41_TP2_PROMO_STREAM", "1", kOn, [] { return up_to_two_nodes([](int w) { return ds41::tp2_split_moe::promo_stream_on(true, w, std::getenv("DS41_TP2_PROMO_STREAM")); }); }},
         {"DS41_TP2_COLD_BESIDE", "1", kOn, [] { return up_to_two_nodes([](int w) { return ds41::tp2_split_moe::cold_beside_on(true, w, std::getenv("DS41_TP2_COLD_BESIDE")); }); }},
+        {"DS41_TP2_ENGRAM_IN_WAIT", "2", kOn, [] {
+             // On at one node only.
+             const auto level = [](int w) { return ds41::early_work::engram_in_wait_level(w, ds41::early_work::kAll, std::getenv("DS41_TP2_ENGRAM_IN_WAIT")); };
+             return level(2) == 0 && level(3) == 0 && level(4) == 0 ? n(level(1)) : std::string("on at more than one node"); }},
         {"DS41_TP2_COMBINE_TX", "1", kOn, [] { return only_at_two_nodes([](int w) { return ds41::tp2_split_moe::combine_tx_on(w, std::getenv("DS41_TP2_COMBINE_TX")); }); }},
         {"DS41_TP2_LOOKAHEAD_MAX", "4", kValue, [] { return n(ds41::tp2::resolve_lookahead_max(std::getenv("DS41_TP2_LOOKAHEAD_MAX"), /*is_mode_a=*/true, /*world_size=*/2)); }},
         {"DS41_TP1_LAYER_MAJOR", "1", kOn, [] {
@@ -549,6 +614,7 @@ std::vector<Row> table() {
         {"DS41_TRACE_DUMP_PATH", "0", kTest, {}, "include/ds41_res16_adapter.hpp", "std::getenv(\"DS41_TRACE_DUMP_PATH\")"},
         {"DS41_SPEC_TRACE", "0", kTest, {}, "include/ds41_spec_trace.hpp", "std::getenv(\"DS41_SPEC_TRACE\")"},
         {"DS41_SPEC_TRACE_ROOT", "0", kTest, {}, "include/ds41_spec_trace.hpp", "std::getenv(\"DS41_SPEC_TRACE_ROOT\")"},
+        {"DS41_REDRAW_TEST", "0", kTest, [] { return b(ds41::grammar::env_redraw_test()); }},
         {"DS41_W4_PRUNE_STATS", "0", kTest, [] { return b(ds41::routing::env_w4_prune_stats_enabled()); }},
         {"DS41_C1_SPEC_STATS", "0", kTest, [] { return b(ds41::c1::C1AdaptConfig::from_env().spec_stats); }},
     };
@@ -591,11 +657,47 @@ void check_docs(const std::vector<Row>& rows) {
     std::string line;
     std::smatch m;
     while (std::getline(in, line)) {
+        const bool other = line.empty() || line.rfind("<!--", 0) == 0 || line.rfind("| Variable |", 0) == 0 || line.rfind("| :--", 0) == 0;
         if (std::regex_match(line, m, row)) docs.insert(m[1].str() + " = " + m[2].str() + " (" + m[3].str() + ")");
+        else if (!other) fail("docs/tuning.md, not a row of the shipped defaults: " + line.substr(0, 80));
     }
     for (const auto& r : rows) code.insert(std::string(r.name) + " = " + r.value + " (" + kKindName[r.kind] + ")");
     for (const auto& s : code) if (!docs.count(s)) fail("docs/tuning.md misses: " + s);
     for (const auto& s : docs) if (!code.count(s)) fail("only in docs/tuning.md: " + s);
+}
+
+// Every row of a table needs as many cells as the header, or GitHub shows it in the wrong columns. The tables here have a
+// bar at both ends.
+void check_doc_tables() {
+    const auto cells = [](const std::string& s) { // -1: no bar at one of the ends
+        long bars = 0;
+        bool last = false;
+        for (size_t i = 0; i < s.size(); ++i) {
+            last = s[i] == '|' && (i == 0 || s[i - 1] != '\\');
+            if (last) ++bars;
+        }
+        return !s.empty() && s[0] == '|' && last ? bars - 1 : -1L;
+    };
+    const std::regex separator(R"(^\|?[ :|-]*-[ :|-]*\|[ :|-]*$)");
+    for (const auto& e : std::filesystem::directory_iterator("docs")) {
+        if (e.path().extension() != ".md") continue;
+        std::istringstream in(slurp(e.path().string()));
+        std::string line, before;
+        long header = 0; // cells of this table, 0 outside of one
+        bool code = false;
+        for (int n = 1; std::getline(in, line); ++n) {
+            line.erase(0, line.find_first_not_of(" \t"));
+            line.erase(line.find_last_not_of(" \t\r") + 1);
+            if (line.rfind("```", 0) == 0) code = !code;
+            if (code || line.empty() || line[0] == '<') header = 0;
+            else if (header == 0 && std::regex_match(line, separator)) header = cells(before);
+            if (header != 0 && (header < 0 || cells(line) != header)) {
+                fail(e.path().string() + ":" + std::to_string(n) + " has other cells than the header: " + line.substr(0, 60));
+                header = std::max(header, 0L);
+            }
+            before = line;
+        }
+    }
 }
 
 void check_unlisted_test_switches(const std::vector<Row>& rows) {
@@ -637,10 +739,46 @@ void check_recipe(const std::vector<Row>& rows) {
 
 } // namespace
 
+// Longer chunks are off with another value than the shipped one, so the two lists must not drift apart. The table has the
+// value of DS41_PREFILL_SHARED for one node.
+void check_long_chunk_settings(const std::vector<Row>& rows) {
+    for (const auto& s : ds41::kLongChunkSettings) {
+        for (const Row& r : rows) {
+            if (std::string(r.name) != s.name || std::string(s.name) == "DS41_PREFILL_SHARED") continue;
+            if (std::string(r.value) != s.shipped) fail(std::string(s.name) + ": kLongChunkSettings has " + s.shipped);
+        }
+    }
+    if (ds41::shared_prefill::max_parts(2, nullptr) != 0) fail("DS41_PREFILL_SHARED: kLongChunkSettings has 0 for two nodes");
+}
+
+extern char** environ;
+
+// Step times that the draft planner of one stream starts with. A change at one number of nodes must not reach the others.
+static void check_step_times() {
+    namespace price = ds41::tp3_cost;
+    using Tree = ds41::c1::TreeCostV2Config;
+    std::vector<std::string> names;
+    for (char** e = environ; *e; ++e) {
+        const std::string s = *e;
+        if (s.rfind("DS41_", 0) == 0) names.push_back(s.substr(0, s.find('=')));
+    }
+    for (const auto& name : names) ::unsetenv(name.c_str());
+    const auto digest = [](int world) {
+        return Tree::from_env(world <= 2 ? price::offload_scale_from_env(world) : price::from_env(world), world).digest_u64();
+    };
+    const uint64_t want[] = {0xd285745671d13800ULL, 0xb6393dee96f676c0ULL, 0x6db4e0e01c3631aaULL, 0xa7e8257f75ec951fULL};
+    for (int world = 1; world <= 4; ++world) {
+        if (digest(world) != want[world - 1]) fail("other step times of one stream at " + std::to_string(world) + " nodes");
+    }
+}
+
 int main() {
     const auto rows = table();
-    check_defaults(rows);
+    check_long_chunk_settings(rows);
+    check_defaults(rows); // clears the environment
+    check_step_times();
     check_docs(rows);
+    check_doc_tables();
     check_unlisted_test_switches(rows);
     check_recipe(rows);
     if (g_fail) return 1;

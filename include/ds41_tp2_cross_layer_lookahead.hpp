@@ -174,6 +174,15 @@ public:
         return plan;
     }
 
+    // How many of these misses of `layer` its last answer named to be read. Changes nothing, so it can be asked first.
+    uint32_t planned_among(uint32_t layer, const uint16_t* cold, uint32_t num_cold) const noexcept {
+        uint32_t n = 0u;
+        for (uint32_t i = 0u; prev_layer_ + 1u == layer && i < num_guesses_; ++i) {
+            n += guesses_[i].planned && std::find(cold, cold + num_cold, guesses_[i].eid) != cold + num_cold ? 1u : 0u;
+        }
+        return n;
+    }
+
     const LookaheadPredictorStats& stats() const noexcept { return stats_; }
 
 private:

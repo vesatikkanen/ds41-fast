@@ -117,6 +117,27 @@ LoanResult take_loan(int ranks, bool planned, uint64_t tag, Vote&& vote, Lend&& 
     return ranks > 1 ? LoanResult::Failed : LoanResult::Declined; // another rank has lent its slots
 }
 
+// The way back: the `n` chunks one after the other, each with bool run(int s). The cut mask in `cuts` belongs to the pass.
+// A chunk alone would stop at it too, but the check that its live rows can be parked was never made for it. So it is empty
+// until all chunks have run.
+// A chunk with stops creates its events when it has none, and then asks the other rank whether it could too. One rank may
+// have created them for this pass and the other not, so void drop_events() first leaves both without.
+template <class DropEvents, class Run>
+bool one_by_one(const uint32_t*& cuts, int n, DropEvents&& drop_events, Run&& run) {
+    static constexpr uint32_t kNoCuts = 0u;
+    struct Restore {
+        const uint32_t*& at;
+        const uint32_t*  was;
+        ~Restore() { at = was; }
+    } restore{cuts, cuts};
+    if (cuts != nullptr) cuts = &kNoCuts;
+    drop_events();
+    for (int s = 0; s < n; ++s) {
+        if (!run(s)) return false;
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Order of the launches
 //

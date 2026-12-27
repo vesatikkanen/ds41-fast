@@ -1,10 +1,14 @@
 #pragma once
 #include "ds41_pack.h"
+#include "ds41_page_kinds.hpp"
 #include "ds41_tp2_experts_format.hpp"
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace ds41::pack {
@@ -29,7 +33,9 @@ namespace ds41::pack {
 //     verification.
 //   - Optional `PackLoadOptions::external_sink` keeps single tensors out of `slab_` and hands their verified bytes
 //     to an owner that reads them on demand later (embed.weight, `ds41_embed_nvme_cache.hpp`).
-//   - Zero behavior change without either option (TP=4 and TP=3 untouched).
+//   - Optional `PackLoadOptions::block_of` keeps only one block of a raw tensor in `slab_`, for a rank that reads
+//     nothing else of it (`ds41_attn_shard_load.hpp`). The whole tensor is still read and verified.
+//   - Zero behavior change without these options (TP=4 and TP=3 untouched).
 // ============================================================================
 
 inline constexpr uint64_t kTp2ExpertSlotBytes = ds41::tp2::kExpbTp2BlobStrideBytes; // 9,437,184 B (9.000 MiB)
@@ -72,11 +78,11 @@ protected:
     ~ExternalTensorSink() = default;
 };
 
-// Two sinks behind one. A tensor goes to the first one that wants it.
+// Up to three sinks behind one. A tensor goes to the first one that wants it.
 class ExternalTensorSinks final : public ExternalTensorSink {
 public:
-    void add(ExternalTensorSink* sink) noexcept { (a_ ? b_ : a_) = sink; }
-    bool empty() const noexcept { return a_ == nullptr; }
+    void add(ExternalTensorSink* sink) noexcept { (!s_[0] ? s_[0] : !s_[1] ? s_[1] : s_[2]) = sink; }
+    bool empty() const noexcept { return s_[0] == nullptr; }
     bool wants(const TensorEntry& e) const noexcept override { return pick(e) != nullptr; }
     bool absorb(const TensorEntry& e, uint64_t off, const uint8_t* src, size_t n) override {
         ExternalTensorSink* const s = pick(e);
@@ -85,10 +91,61 @@ public:
 
 private:
     ExternalTensorSink* pick(const TensorEntry& e) const noexcept {
-        return a_ && a_->wants(e) ? a_ : b_ && b_->wants(e) ? b_ : nullptr;
+        for (ExternalTensorSink* s : s_) if (s && s->wants(e)) return s;
+        return nullptr;
     }
-    ExternalTensorSink* a_ = nullptr;
-    ExternalTensorSink* b_ = nullptr;
+    ExternalTensorSink* s_[3] = {};
+};
+
+// One block of a raw row-major tensor, in elements. A vector has one column. rows == 0: the whole tensor.
+struct TensorBlock {
+    uint64_t row = 0u, rows = 0u, col = 0u, cols = 0u;
+    uint64_t of_rows = 0u, of_cols = 0u; // the whole tensor, 0: not known
+    constexpr bool set() const noexcept { return rows != 0u; }
+};
+
+// Bytes [at, at + n) of a tensor with `cols` columns of `elem` bytes are at `src`. Copies those that belong to `b` to
+// `out`, without gaps, and returns where they go in the packed block. `out` needs at most n bytes.
+struct PackedRange { uint64_t off = 0u, n = 0u; };
+inline PackedRange copy_block_part(const TensorBlock& b, uint64_t cols, uint64_t elem, uint64_t at, const uint8_t* src,
+                                   uint64_t n, uint8_t* out) noexcept {
+    const uint64_t row_bytes = cols * elem, lead = b.col * elem, width = b.cols * elem;
+    PackedRange r{};
+    for (uint64_t row = std::max(at / row_bytes, b.row); row < b.row + b.rows && row * row_bytes < at + n; ++row) {
+        const uint64_t first = row * row_bytes + lead;
+        const uint64_t lo = std::max(first, at), hi = std::min(first + width, at + n);
+        if (lo >= hi) continue;
+        const uint64_t dst = (row - b.row) * width + (lo - first);
+        if (r.n == 0u) r.off = dst;
+        std::memcpy(out + (dst - r.off), src + (lo - at), hi - lo);
+        r.n += hi - lo;
+    }
+    return r;
+}
+
+// The scales (one byte per 32 x 32 block, s_rows x s_cols) of block `b` of an FP8 weight. False if `b` does not lie on
+// the grid or outside of `scales`, or if `scales` does not belong to a tensor of this size.
+inline bool cut_block32_scales(const TensorBlock& b, uint64_t s_rows, uint64_t s_cols, std::vector<uint8_t>& scales) {
+    const TensorBlock s{b.row / 32u, b.rows / 32u, b.col / 32u, b.cols / 32u};
+    if (((b.row | b.rows | b.col | b.cols) % 32u) != 0u || scales.size() != s_rows * s_cols || !s.set() ||
+        s.row + s.rows > s_rows || s.col + s.cols > s_cols ||
+        (b.of_cols != 0u && (s_rows * 32u != b.of_rows || s_cols * 32u != b.of_cols))) {
+        return false;
+    }
+    std::vector<uint8_t> out(scales.size());
+    out.resize(copy_block_part(s, s_cols, 1u, 0u, scales.data(), scales.size(), out.data()).n);
+    scales = std::move(out);
+    return scales.size() == s.rows * s.cols;
+}
+
+// Device memory for `slab_` from another place than cudaMalloc. `spans`: what decode steps read, and in which layer. `outside`:
+// the bytes of each layer that `external_sink` takes.
+struct SlabMemory {
+    ds41::page_kinds::Slab (*alloc)(size_t bytes, const std::vector<ds41::page_kinds::Span>& spans, const ds41::page_kinds::LayerBytes& outside,
+                                    uint64_t keep_free_mib, int rank) = nullptr;
+    void (*release)(void* p) = nullptr;
+    uint64_t keep_free_mib = 0u;
+    bool     experts       = false; // tell `alloc` where the experts are, too
 };
 
 struct PackLoadOptions {
@@ -96,6 +153,8 @@ struct PackLoadOptions {
     uint32_t skip_section_mask     = 0u;   // bit (1u << SectionKind) to skip from slab_
     bool     verify_skipped_sha256 = true; // stream-verify SHA-256 of skipped sections at boot
     ExternalTensorSink* external_sink = nullptr; // single tensors to keep out of slab_
+    TensorBlock (*block_of)(const TensorEntry& e, int rank, int world) noexcept = nullptr; // the part to keep in slab_
+    SlabMemory slab_memory{};
 };
 
 struct SectionSummary {
@@ -139,8 +198,14 @@ public:
     uint64_t skipped_payload_bytes() const { return skipped_payload_bytes_; }
     uint64_t external_payload_bytes() const { return external_payload_bytes_; } // part of skipped_payload_bytes()
     uint64_t skipped_verified_tensors() const { return skipped_verified_tensors_; }
+    // The block that `slab_` holds of a tensor, or nullptr for a whole one. find() and entries() show the shape and the
+    // size of the block, but the file offset and the SHA-256 of the whole tensor.
+    const TensorBlock* block_of(const TensorEntry* e) const;
+    uint64_t cut_payload_bytes() const { return cut_payload_bytes_; } // what the blocks save in slab_
     SectionSummary section_summary(SectionKind sec) const;
     const std::vector<TensorEntry>& entries() const { return entries_; }
+    // pack::replicated_weights_digest() of the table in the file: what this rank places of it does not count.
+    uint64_t replicated_weights_digest() const noexcept { return replicated_weights_digest_; }
 
     // Validates a companion canonical `DS41EXPB` v1 `rank{r}.experts.bin` file against this pack's
     // `checkpoint_sha256`, `rank`, and `world_size` (if loaded) plus strict alignment & bounds invariants.
@@ -166,17 +231,23 @@ public:
     );
 
 private:
+    void drop_slab() noexcept;
+
     PackHeader hdr_{};
     std::vector<TensorEntry> entries_;
+    std::vector<TensorBlock> blocks_;  // empty: every loaded tensor is whole; else one per entry
     std::vector<size_t> slab_offsets_; // empty: slab_ mirrors the file; else one per entry, SIZE_MAX = skipped
     std::unordered_map<std::string, size_t> name_map_;
     uint8_t* slab_ = nullptr;
     bool slab_is_device_ = false;
+    void (*slab_release_)(void*) = nullptr; // null: cudaFree or free
     size_t payload_bytes_ = 0;
     double last_gb_s_ = 0.0;
     uint32_t skip_section_mask_ = 0u;
     uint64_t skipped_payload_bytes_ = 0u;
     uint64_t external_payload_bytes_ = 0u;
+    uint64_t cut_payload_bytes_ = 0u;
+    uint64_t replicated_weights_digest_ = 0u;
     uint64_t skipped_verified_tensors_ = 0u;
     std::string loaded_path_;
 };

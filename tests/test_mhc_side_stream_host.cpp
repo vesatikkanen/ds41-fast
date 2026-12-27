@@ -1,7 +1,7 @@
 // tests/test_mhc_side_stream_host.cpp - DS41_MHC_SIDE_STREAM host suite.
 //
 // Models streams and events as a dependency graph and runs every AR path of
-// the Pass 17B mock mesh (1-hop, RSAG, PDL and its fallbacks, Wormhole low/high
+// the mock mesh (1-hop, RSAG, PDL and its fallbacks, Wormhole low/high
 // M, non-ring, error exit) with the deferred projection armed both ways.
 // The fork is issued at arm (mode 3, FFN in mode 1), at the attention-core hook
 // (modes 1/2), or never when the hook is not reached (inline, as flag off).

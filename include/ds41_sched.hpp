@@ -190,6 +190,12 @@ inline std::vector<RowAllocation> allocate_rows_confidence_auction(
     return out;
 }
 
+// How the chunks of a long prompt differ from full ones and a rest, see next_long_chunk(). 0 = not at all.
+struct ChunkRule {
+    int32_t even_rows = 0; // DS41_PREFILL_EVEN_ROWS
+    int32_t long_rows = 0; // DS41_PREFILL_LONG_ROWS
+};
+
 struct PrefillQueueItem {
     uint64_t request_id       = 0;
     int32_t  remaining_tokens = 0;
@@ -199,7 +205,7 @@ struct PrefillQueueItem {
     // held for its prefix can resume, 0 = nobody waits for it. Held requests are never in the queue.
     int32_t  unblock_tokens   = 0;
     uint64_t arrival          = 0; // admission order (ActiveReq::admit_serial), smaller = earlier
-    int32_t  even_rows        = 0; // for next_long_chunk(), 0 = full chunks and a rest
+    ChunkRule chunks{};            // for next_long_chunk()
     int32_t  place_tokens     = 0; // DS41_PREFIX_SPLIT: sorted as if this many rows were left, 0 = remaining_tokens
     int32_t  order_tokens() const noexcept { return place_tokens > 0 ? place_tokens : remaining_tokens; }
 };
@@ -236,6 +242,8 @@ struct PrefillOrder {
     // One and two ranks with the experts on the drive: a step may run only the first group of its plan, because the prompt in
     // it is suspended between two layers or because of DS41_DECODE_SHARE, and some steps run none.
     bool     one_group      = false;
+    // This step runs no prompt, so its queue is empty on purpose: it only decodes (hold_for_decode) or encodes images.
+    bool     no_turn        = false;
 
     bool aged(const PrefillQueueItem& q) const noexcept { return srtf && q.wait_turns >= max_wait_turns; }
 
@@ -253,6 +261,15 @@ struct PrefillOrder {
         return o;
     }
 };
+
+// Once per step that encodes no images. `held` counts the decode-only steps in a row, which come before the turn of a long
+// prompt when the answers have little in reserve. `suspended`: a chunk that stopped between two layers goes on, so nobody else
+// starts. In both cases the queue is empty on purpose and the turns of the short prompts stay counted: otherwise three of
+// them go first again, the count starts again, and with short prompts always waiting the long one never runs.
+inline void note_prefill_hold(bool hold, bool suspended, int& held, PrefillOrder& order) noexcept {
+    held = hold ? held + 1 : 0;
+    if (hold || suspended) order.no_turn = true;
+}
 
 // Index of the prompt that runs next in `longs`, which is sorted by PrefillOrder's exact rules.
 // Aged prompts and prompts that others wait for keep their place in front.
@@ -272,7 +289,7 @@ struct PrefillSlicePlan {
     bool     is_short     = false;
 };
 
-// Pass 10C: Deterministic multi-request prefill slice grouper.
+// Deterministic multi-request prefill slice grouper.
 // Packs consecutive short prefill slices (each <= max_slice_tokens, combined <= max_batch_tokens)
 // into a single batched `forward_tokens` call so C16 bursts execute 1x 40-layer pass instead of 16x!
 // Single-slot slices and >max_slice_tokens chunks remain on the exact single-slot CED path.
@@ -368,24 +385,89 @@ inline int32_t effective_prefill_chunk_cap(int32_t max_chunk, bool is_short) noe
 inline constexpr int32_t kPrefillEvenRowsTp2 = 10240;
 
 // DS41_PREFILL_EVEN_ROWS=<rows>, 0 = off: see next_long_chunk(). Two nodes only, unset or 1 takes the measured value.
-inline int32_t prefill_even_rows(const char* v, int world_size) noexcept {
-    if (world_size != 2) return 0;
+// `full_only`: DS41_PREFIX_RESUME=1 keeps what full chunks have written and has to end its first chunk where one ends.
+inline int32_t prefill_even_rows(const char* v, int world_size, bool full_only = false) noexcept {
+    if (world_size != 2 || full_only) return 0;
     const int rows = v && v[0] != '\0' ? std::atoi(v) : 1;
     return rows == 1 ? kPrefillEvenRowsTp2 : std::clamp(rows, 0, 16384);
 }
 
-// Rows of the next chunk of a long prompt that has `remaining` rows left. If the rest behind the full chunks is shorter
-// than `even_rows`, all rows go into the same number of even chunks, unless those would be shorter than that as well.
+// MiB that a start still takes after it has picked chunks of `rows`: buffers for each row, and with three and four nodes also
+// all that comes later whatever the free memory is (one and two nodes check that part themselves): first pages of the
+// context memory, drafter, packed copies, images. The Engram cache is not in it, it takes what is left. The rest adds up
+// the known buffers. A start can need more, but one that fits must not get smaller chunks, they read long prompts slower.
+inline constexpr size_t chunk_start_mib(int world_size, int32_t rows) noexcept {
+    const double per_row = world_size == 1 ? 0.28 : 0.215; // one node has all 64 heads: larger Q, O and mHC buffers
+    const size_t rest    = world_size == 3 ? 2150u : world_size == 4 ? 1800u : 0u;
+    return static_cast<size_t>(static_cast<double>(rows) * per_row + 64.0) + rest;
+}
+
+// DS41_PREFILL_LONG_ROWS=<rows>, 0 = off, unset or 1 = the longest: see next_long_chunk(). Two nodes only, and only with full
+// chunks of the usual size.
+inline int32_t prefill_long_rows(const char* v, int world_size, int32_t chunk) noexcept {
+    if (world_size != 2 || chunk != 16384) return 0;
+    const int rows = v && v[0] != '\0' ? std::atoi(v) : 1;
+    const int32_t most = (rows == 1 ? kLongChunkRows : std::clamp(rows, 0, kLongChunkRows)) / 128 * 128;
+    return most > chunk ? most : 0;
+}
+
+// Longer chunks run only with the shipped value of every setting that they rest on, unset or written out. The first three
+// lines let a row get the same bits in chunks of all lengths, the fourth keeps the buffers as small as they were measured,
+// the fifth needs full chunks. The last is set by the launcher: with a fixed number of experts, which is also what unset
+// means, nothing makes room for the larger buffers, and a start that just fitted would fail. Known before the ranks agree on the size, so nobody makes room for chunks that never come.
+struct LongChunkSetting {
+    const char* name;
+    const char* shipped; // with two nodes
+    bool        unset_ok = true;
+};
+inline constexpr LongChunkSetting kLongChunkSettings[] = {
+    {"DS41_BATCH_INVARIANT_EXACT", "1"}, {"DS41_SP_PREFILL", "1"}, {"DS41_SP_MIN_M", "640"},
+    {"DS41_PREFIX_CLASS_MIN_M", "1025"},
+    {"DS41_CED_PREFILL", "1"}, {"DS41_CED_EXACT_TRIM", "1"},
+    {"DS41_PF_SCRATCH", "1"}, {"DS41_SCRATCH_FIT", "1"}, {"DS41_PREFILL_SHARED", "0"},
+    {"DS41_PREFIX_RESUME", "2"}, {"DS41_TP2_PREFILL_LAYER_MAJOR", "0"}, {"DS41_TP2_LAYER_MAJOR", "0"},
+    {"DS41_TP2_AVG_CAP", "auto", false},
+};
+// The first setting with another value, null if there is none.
+inline const char* long_chunk_blocker() noexcept {
+    for (const auto& s : kLongChunkSettings) {
+        const char* v = std::getenv(s.name);
+        if (v == nullptr || v[0] == '\0' ? !s.unset_ok : std::strcmp(v, s.shipped) != 0) return s.name;
+    }
+    return nullptr;
+}
+
+// So many chunks at the end of a prompt may be longer than a full one. On two nodes with 128K to 256K tokens a chunk that
+// starts between two multiples of a full one took about 20 to 50 ms more, so those before stay full.
+inline constexpr int32_t kLongChunksAtEnd = 3;
+
+// Rows of the next chunk of a long prompt that has `remaining` rows left. Every chunk reads the experts again, so if the
+// last one, two or three chunks can take in the rest behind the full ones with up to `long_rows` rows each, they do, as few
+// as possible and even. Otherwise, if the rest is shorter than `even_rows`, all rows go into the same number of even
+// chunks, unless those would be shorter than that as well.
 // That leaves the bits alone: from DS41_PREFIX_CLASS_MIN_M rows on the kernels give a row the same bits in every chunk,
 // which prefix resume rests on as well (ds41_prefix_resume.hpp). A shorter rest stays as it is.
-// The result depends on the prompt alone, never on other requests.
-inline int32_t next_long_chunk(int32_t remaining, int32_t chunk, int32_t even_rows) noexcept {
+// The result depends on the prompt and the rule alone.
+inline int32_t next_long_chunk(int32_t remaining, int32_t chunk, const ChunkRule& rule) noexcept {
     constexpr int32_t kGranule = 128, kMinRest = 1025;
     if (remaining <= chunk) return remaining;
-    const int32_t n    = (remaining + chunk - 1) / chunk;
+    const int32_t n = (remaining + chunk - 1) / chunk;
     const int32_t rest = remaining - (n - 1) * chunk;
+    if (rule.long_rows > chunk) {
+        const int32_t more = rule.long_rows - chunk, last = (rest + more - 1) / more; // longer chunks that take in the rest
+        if (last <= std::min(n - 1, kLongChunksAtEnd)) {
+            if (last < n - 1) return chunk;
+            return last == 1 ? remaining : std::min(rule.long_rows, ((remaining + last - 1) / last + kGranule - 1) / kGranule * kGranule);
+        }
+    }
     const int32_t even = std::min(chunk, (remaining / n + kGranule - 1) / kGranule * kGranule);
-    return rest >= even_rows || rest < kMinRest || even < even_rows ? chunk : even;
+    return rest >= rule.even_rows || rest < kMinRest || even < rule.even_rows ? chunk : even;
+}
+// Is that a full chunk or the last one? Only such a chunk goes into a pass with those of other prompts, which takes no others
+// (DS41_PREFILL_SHARED). So a prompt has the same chunks in a pass as alone. `cap`: the most rows beside an answer.
+inline bool next_chunk_is_usual(int32_t remaining, int32_t chunk, const ChunkRule& rule, int32_t cap = INT32_MAX) noexcept {
+    const int32_t alone = next_long_chunk(remaining, effective_prefill_chunk_cap(chunk, /*is_short=*/false), rule);
+    return std::min(alone, cap) == std::min(remaining, chunk);
 }
 
 // Traffic-invariant interleaved prefill scheduler:
@@ -409,9 +491,10 @@ inline std::vector<PrefillSlicePlan> plan_interleaved_prefill(
     auto by_id = [](const PrefillQueueItem& a, const PrefillQueueItem& b) {
         return a.request_id < b.request_id;
     };
-    // With one_group: first come, first served, because newer ones with smaller IDs may keep coming.
+    // When some have to wait, newer prompts with smaller IDs must not keep passing them.
+    const bool by_arrival = order.one_group || (max_short_per_step > 0 && shorts.size() > static_cast<size_t>(max_short_per_step));
     std::sort(shorts.begin(), shorts.end(), [&](const auto& a, const auto& b) {
-        return order.one_group && a.arrival != b.arrival ? a.arrival < b.arrival : by_id(a, b);
+        return by_arrival && a.arrival != b.arrival ? a.arrival < b.arrival : by_id(a, b);
     });
     std::sort(longs.begin(), longs.end(), [&](const auto& a, const auto& b) {
         if (order.srtf) {
@@ -432,7 +515,7 @@ inline std::vector<PrefillSlicePlan> plan_interleaved_prefill(
     // At least one fixed-size long slice every four contested turns.
     // Which long prompt gets it is PrefillOrder's decision; newer requests may have smaller IDs.
     // With one_group an empty queue is no turn: a step that only decodes, or goes on with a suspended chunk, leaves it empty.
-    if (fairness && longs.empty() && !(order.one_group && shorts.empty())) fairness->consecutive_short = 0;
+    if (fairness && longs.empty() && !((order.one_group || order.no_turn) && shorts.empty())) fairness->consecutive_short = 0;
     if (!shorts.empty() && max_short_per_step > 0 &&
         (!fairness || fairness->consecutive_short < PrefillFairness::kMaxShortTurns)) {
         if (fairness && !longs.empty()) ++fairness->consecutive_short;
@@ -448,10 +531,10 @@ inline std::vector<PrefillSlicePlan> plan_interleaved_prefill(
 
     if (!longs.empty()) {
         if (fairness) fairness->consecutive_short = 0;
-        // Strict fixed even chunk size (without even_rows only the final tail can be < fixed_long_chunk)
+        // Strict fixed even chunk size (without a rule only the final tail can be < fixed_long_chunk)
         int32_t aligned_chunk = effective_prefill_chunk_cap(fixed_long_chunk, /*is_short=*/false);
         const PrefillQueueItem& next = longs[first_long_prompt(longs, order)];
-        int32_t take = next_long_chunk(next.remaining_tokens, aligned_chunk, next.even_rows);
+        int32_t take = next_long_chunk(next.remaining_tokens, aligned_chunk, next.chunks);
         plan.push_back({next.request_id, take, false});
     }
     return plan;

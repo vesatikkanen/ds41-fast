@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_pp_profile.cuh — Pass 16M Zero-Perturbation Async cudaEvent
+// include/ds41_pp_profile.cuh — Zero-Perturbation Async cudaEvent
 //   X-Ray Profiler for `forward_prefill_pingpong_range` and
 //   `forward_prefill_pingpong_paired_32k_range`
 //   (`DS41_PP_PROFILE=1` or `DS41_PROFILE_PREFILL=1`, the same switch)

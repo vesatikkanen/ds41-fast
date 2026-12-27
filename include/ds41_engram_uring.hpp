@@ -918,7 +918,7 @@ public:
     //   ALL submitted CQEs (retrying on EINTR/EAGAIN) before returning, verifies
     //   exact byte counts & absence of duplicates, and emits ARM64 `dmb osh`.
     // - On macOS or fallback: executes split segments via ::pread + DMA fence.
-    // - Pass 18B: Optional `on_first_submit` callback fires immediately after the
+    // - Optional `on_first_submit` callback fires immediately after the
     //   first io_uring SQE batch is submitted to the kernel (before CQE wait),
     //   allowing L14 NVMe submission to pipeline cleanly behind L1!
     using SubmitNotifyFn = void (*)(void*);
@@ -1674,7 +1674,7 @@ private:
                 uint32_t want_complete = 0u;
                 uint32_t enter_flags   = 0u;
                 if (to_submit > 0u) {
-                    // Pass 18B: If caller requested submit-pipelined notification and it has not
+                    // If caller requested submit-pipelined notification and it has not
                     // fired yet, issue submit-only FIRST so L1 SQEs queue ahead of L14, fire callback,
                     // then enter GETEVENTS on the next iteration!
                     const bool split_for_cb = (on_first_submit != nullptr && !submit_cb_fired && submitted_total == 0u);
@@ -2356,7 +2356,7 @@ private:
 };
 
 // ============================================================================
-// Pass 12E: Cold 4K/8K Engram Physical-Offset Sorting, Contiguous Run
+// Cold 4K/8K Engram Physical-Offset Sorting, Contiguous Run
 //           Coalescing & Deadline-Ordered Scatter (100% Lossless / 0-ULP)
 // ============================================================================
 inline constexpr uint32_t kDefaultCoalesceMaxRunBytes = 256u * 1024u;
@@ -2550,7 +2550,7 @@ public:
             dst_row_capacity, on_first_submit, on_first_submit_ctx, nullptr);
     }
 
-    // Pass 18E: Zero-copy pointer-table scatter (`dst_row_ptrs[task.raw_idx]`), eliminating
+    // Zero-copy pointer-table scatter (`dst_row_ptrs[task.raw_idx]`), eliminating
     // intermediate `raw_rows` buffer + pack copy on Sparse A2A with GPU dequant!
     bool execute_and_scatter_ptrs(RawUringEngramReader& reader,
                                   SlabLease& lease,

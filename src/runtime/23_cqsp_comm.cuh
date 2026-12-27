@@ -33,16 +33,11 @@ static bool cqsp64_shard_eligible(const LayerWeights& lw) noexcept {
 bool Ds41Tp4Runtime::init_enc_cqsp64_weights(std::string* /*err_out*/) {
     release_enc_cqsp64_weights();
     const bool is_tp2 = (weights_ != nullptr && tp_policy_.nvme_offload);
-    auto explicit_on = [](const char* name) noexcept -> bool {
-        const char* v = std::getenv(name);
-        return v && (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
-                     std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "on") == 0);
-    };
     // Two ranks run it in the encoder as well. It uses the same two-term sum over the ranks (RNE_BF16(p0 + p1) over
     // 2 x 4096 columns) as the ordinary attention path, and both gave the same text on two nodes. Two ranks never match
     // the bits of four: those add four terms. The decoder tail of two ranks runs it on request only.
     const bool enc_want = env_enc_cqsp64();
-    const bool dec_want = is_tp2 ? explicit_on("DS41_DEC_CQSP64") : ds41::prefill_cqsp64::env_dec_cqsp64_enabled();
+    const bool dec_want = is_tp2 ? ds41::attn_shard_load::dec_cqsp64_requested() : ds41::prefill_cqsp64::env_dec_cqsp64_enabled();
     if (!sp_world_ok() || (!enc_want && !dec_want)) {
         return false;
     }
@@ -789,6 +784,59 @@ l2pf_windows::Span Ds41Tp4Runtime::engram_wkv_head_span(const LayerWeights& lw, 
     return l2pf_windows::span_head({w.weight + static_cast<size_t>(rows.begin()) * kEngramFlatDim,
                                     static_cast<size_t>(rows.size()) * kEngramFlatDim},
                                    kEngramFlatDim, l2pf_windows::kSpanCapBytes);
+}
+
+// The bf16 gate, or with the certified INT8 router (opt-in) the matrix of its screen. Empty where only rank 2 routes,
+// always with the bf16 gate, and this is another rank.
+l2pf_windows::Span Ds41Tp4Runtime::router_gate_span(const LayerWeights& lw, int M, bool rank2_routes) const {
+    const DenseTensorView& gate = lw.ffn_gate_weight;
+    if (!gate.valid() || gate.dtype != ds41::pack::DTYPE_BF16) return {};
+    if (rank2_routes && weights_->rank() != ds41::tp3_rank2::kRouterRank) return {};
+    if (!rank2_routes && ds41::p20bd::env_cert_int8_router() && M <= ds41::p20bd::env_cert_int8_router_max_m() && lw.cert_router.valid()) {
+        return {lw.cert_router.w_int8, static_cast<size_t>(lw.cert_router.rows) * static_cast<size_t>(lw.cert_router.cols)};
+    }
+    return l2pf_windows::gate_span(gate.data, gate.rows, gate.cols, kNumRoutedExperts, kHiddenSize);
+}
+
+// DS41_GAP_L2PF: what the next kernels read comes into L2 on s_aux_ while the mHC steps and the collectives leave DRAM
+// idle. These are only hints, and nothing on stream_ waits for them before the next join of s_aux_.
+bool Ds41Tp4Runtime::launch_gap_l2pf(unsigned bit, int layer_id, int M, std::string* err_out, cudaEvent_t behind, const int32_t* unless) {
+    namespace lw_pf = l2pf_windows;
+    if (!lw_pf::gap_on(gap_l2pf_, bit, M) || s_aux_ == nullptr || ev_l2pf_trigger_ == nullptr) return true;
+    const int R = weights_->rank(), W = weights_->world_size();
+    const auto mine = [&](const Fp8WeightView& w, int dim) { // this rank's rows, all of them with one node
+        if (!w.valid() || w.rows < dim) return lw_pf::Span{};
+        const auto r = sharded::row_shard(dim, R, W);
+        return lw_pf::span_head({w.weight + static_cast<size_t>(r.first) * w.cols, static_cast<size_t>(r.rows) * w.cols}, 128u, lw_pf::kSpanCapBytes);
+    };
+    lw_pf::Span s[3];
+    if (bit == lw_pf::kGapAttn) {
+        s[0] = router_gate_span(weights_->layer(layer_id), M, /*rank2_routes=*/false); // that is for three nodes
+    } else if (const int next = layer_id + 1; next >= cfg_.end_layer) {
+        if (mhc_side_decode_scope_) s[0] = l2pf_head_span_; // set by the decode segment that runs now
+    } else if (weights_->has_layer(next) && !is_engram_layer(next)) {
+        const LayerWeights& lw = weights_->layer(next);
+        size_t unit = 0u;
+        const auto wqb = wq_b_slice_span(next, lw, M, unit);
+        s[0] = mine(lw.wq_a, kQLoraRank);
+        s[1] = mine(lw.wkv, kHeadDim);
+        s[2] = lw_pf::span_head(wqb, unit, lw_pf::kGapWqbBytes);
+    }
+    if (!s[0].valid()) return true;
+    if (behind == nullptr) {
+        behind = ev_l2pf_trigger_;
+        if (!check_cuda(cudaEventRecord(behind, stream_), "gap l2pf fork record", err_out)) return false;
+    }
+    if (!check_cuda(cudaStreamWaitEvent(s_aux_, behind, 0), "gap l2pf fork wait", err_out)) return false;
+    aux_stream_used_ = true;
+    const auto put = [&](lw_pf::Span a, lw_pf::Span b, int ctas) {
+        ds41::p20bd::cuda::launch_attn_window_l2pf(
+            ds41::p20bd::plan_attn_window_l2pf_spans(a.ptr, a.bytes, false, b.ptr, b.bytes, false, a.bytes + b.bytes),
+            ctas, ds41::p20bd::kAttnL2pfDefaultPaceNs, s_aux_, /*bulk=*/false, /*evict_normal=*/true, unless);
+    };
+    put(s[0], s[1], bit == lw_pf::kGapAttn ? lw_pf::kGapGateCtas : lw_pf::kGapQaWkvCtas);
+    if (s[2].valid()) put(s[2], {}, lw_pf::kGapWqbCtas);
+    return check_cuda(cudaGetLastError(), "gap l2pf", err_out);
 }
 
 bool Ds41Tp4Runtime::run_engram_wkv_proj(

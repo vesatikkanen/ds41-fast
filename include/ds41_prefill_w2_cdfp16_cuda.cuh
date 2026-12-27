@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_prefill_w2_cdfp16_cuda.cuh — Pass 16L GPU Kernels & Workspace for
+// include/ds41_prefill_w2_cdfp16_cuda.cuh — GPU Kernels & Workspace for
 //   Strict 0-ULP Piggyback Certified Direct-MR CDFP-16 W2 ReduceScatter
 //
 // Zero `cudaStreamSynchronize`, zero runtime `cudaMalloc`, 100% `comm_stream_`

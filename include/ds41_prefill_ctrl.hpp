@@ -219,6 +219,8 @@ class BurstAssembler {
 public:
     enum class Status { More, Done, Bad };
 
+    void reserve(size_t bytes) { buf_.reserve(bytes); }
+
     void reset() noexcept {
         next_ = 0u;
         done_ = false;

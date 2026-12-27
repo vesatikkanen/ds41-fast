@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-// include/ds41_decode_moe_opt.cuh — Pass 13C Blackwell GB10 (sm_121a) 0-ULP
+// include/ds41_decode_moe_opt.cuh — Blackwell GB10 (sm_121a) 0-ULP
 //   Exact Decode MoE (M=1..96) Bandwidth Optimization
 //
 // Target hardware: NVIDIA GB10 (sm_121a), 48 SMs, 24 MiB L2, 96 KiB SMEM/SM,
@@ -991,7 +991,7 @@ void rt_moe_decode_w1w3_p15i_k16seq_kernel(
 }
 
 // ============================================================================
-// 1b. Decode W1+W3 (M = 2..96): Pass 15I Sequential W1->W3 Full-Warp 512B Burst
+// 1b. Decode W1+W3 (M = 2..96): Sequential W1->W3 Full-Warp 512B Burst
 //     + `ld.global.L1::no_allocate.L2::cache_hint` + W1[0] Pre-Scale Overlap
 //     + Iter-0 Static (0 startup atomic contention) + sm_121a PDL (M <= 16)!
 //     - Streaming ALL K-steps of W1 contiguously before W3 keeps LPDDR5X banks
@@ -1316,7 +1316,7 @@ void rt_moe_decode_w1w3_p13c_k32pp_kernel(
 }
 
 // ============================================================================
-// 1c. Pass 15M Prefill/CED Streaming W1+W3 (`M_TILE=32`, 128T, 2 CTAs/SM):
+// 1c. Prefill/CED Streaming W1+W3 (`M_TILE=32`, 128T, 2 CTAs/SM):
 //     Doubles M_TILE from 16 -> 32 while staying 2 CTAs/SM on GB10 (50.4 KB SMEM),
 //     reusing each loaded smW tile across 2 x 16-row subtiles -> 1x cold MXFP4
 //     weight read for all experts with <=32 rows (M up to ~2048)! 0-ULP bit-exact!
@@ -1676,8 +1676,8 @@ void rt_moe_decode_w2_fast_p13c_kernel(
     const uint8_t* __restrict__ pair_slot   = nullptr,
     const float*   __restrict__ shared_out       = nullptr,
     uint32_t*      __restrict__ ticket           = nullptr, // [M, N/N_CTA] zero-init, self-resetting
-    uint32_t*      __restrict__ shared_done_flag = nullptr, // Pass 15M: 1-u32 device flag set by shared_w2
-    uint32_t*      __restrict__ w2_arrive_ctr    = nullptr  // Pass 15M: self-resetting grid arrive counter
+    uint32_t*      __restrict__ shared_done_flag = nullptr, // 1-u32 device flag set by shared_w2
+    uint32_t*      __restrict__ w2_arrive_ctr    = nullptr  // self-resetting grid arrive counter
 ) {
     using namespace detail;
     static_assert(ds41::moe_w2::kP13cKernelWidth<K_DIM>);
@@ -2366,7 +2366,7 @@ void rt_moe_decode_w2_fast_p13c_kernel(
 }
 
 // ============================================================================
-// 4. Clean Drop-In Dispatch Helpers for Pass 13 / Pass 15I Integration
+// 4. Clean Drop-In Dispatch Helpers for Integration
 //    - 100% backward compatible with existing callers (pdl_override defaults to
 //      -1 = auto via DS41_DECODE_PDL, default ON for M <= 16, compiled OUT
 //      strictly for M >= 17!).
@@ -2390,7 +2390,7 @@ inline cudaError_t launch_decode_w1w3_p13c(
     const bool k_mult_1024 = ((K & 1023) == 0);
 
     if (d_sparse_ei_map != nullptr && k_mult_1024) {
-        // Pass 16H: Expert-Adaptive Hybrid W1W3 sparse subset (every mapped expert has m_cnt <= 16!)
+        // Expert-Adaptive Hybrid W1W3 sparse subset (every mapped expert has m_cnt <= 16!)
         const int grid = (max_active * w1w3_ntiles < sm_count * 2) ? (max_active * w1w3_ntiles) : (sm_count * 2);
         rt_moe_decode_w1w3_p13c_k32pp_kernel<16, false><<<grid, 128, 0, stream>>>(
             d_x_fp8, d_x_scale, d_expert_rows, d_pair_rw, d_expert_offs, d_active_exp,
@@ -2452,7 +2452,7 @@ inline cudaError_t launch_decode_w1w3_p13c(
             d_w1_ptrs, d_s1_ptrs, d_s1_offs, d_w3_ptrs, d_s3_ptrs, d_s3_offs,
             d_act_fp8_out, d_act_sc_out, K, N, d_num_active, d_work_ctr);
     } else {
-        // Pass 15M: M > 768 -> M_TILE=32 (2 CTAs/SM, 1x weight read up to 32 rows/expert!)
+        // M > 768 -> M_TILE=32 (2 CTAs/SM, 1x weight read up to 32 rows/expert!)
         static bool m32_smem_set = false;
         if (!m32_smem_set) {
             (void)cudaFuncSetAttribute(

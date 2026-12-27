@@ -220,7 +220,6 @@ struct DecodeSuffixReplayInput {
     int32_t uncached_suffix_len   = 0;     // Remaining prompt tokens to prefill
     bool    is_final_chunk        = false; // Must complete prompt and sample 1st token
     bool    has_vision            = false;
-    bool    has_grammar           = false;
     bool    force_prefill_class   = false; // True when BINV prefix-resume requires prefill kernel class
     bool    slice_active          = false;
     bool    batch_invariant_exact = false; // True when BINV=1 requires prefill kernel class
@@ -239,8 +238,7 @@ inline DecodeSuffixReplayPlan plan_decode_suffix_replay(
     const DecodeSuffixReplayConfig& cfg
 ) noexcept {
     DecodeSuffixReplayPlan plan{};
-    if (!cfg.enabled || !in.is_final_chunk || in.has_vision || in.has_grammar ||
-        in.force_prefill_class || in.slice_active || in.batch_invariant_exact) {
+    if (!cfg.enabled || !in.is_final_chunk || in.has_vision || in.force_prefill_class || in.slice_active || in.batch_invariant_exact) {
         return plan;
     }
     if (in.prefix_reused_tokens < cfg.min_cached_prefix_tokens) {

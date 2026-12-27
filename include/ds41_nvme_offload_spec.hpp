@@ -266,7 +266,7 @@ struct NvmeOffloadSpec : OffloadBlobOffsets {
     uint32_t default_avg_cap       = 0u;    // 130 (W=1), 267 (W=2), 384 (W=3,4)
     uint32_t default_staging_slots = 0u;    // 32 (W=1: 576 MiB), 64 (W=2: 576 MiB)
     int      default_prefill_chunk = 16384;
-    bool     default_offload_embed = false; // DS41_OFFLOAD_EMBED when unset: on (W=1), opt-in (W=2)
+    bool     default_offload_embed = false; // DS41_OFFLOAD_EMBED when unset: on with W=1 and W=2
     uint32_t engram_floor_mib      = 0u;    // DS41_ENGRAM_SAFETY_FLOOR_MIB when unset; 0 = default of the RAM-only worlds
 
     // By value: callers use it on a temporary spec, where a reference would dangle.
@@ -302,6 +302,7 @@ struct NvmeOffloadSpec : OffloadBlobOffsets {
             s.default_avg_cap       = 267u;  // ~69.5% residency on 2x GB10
             s.default_staging_slots = 64u;   // 64 x 9 MiB = 576 MiB
             s.default_prefill_chunk = 16384;
+            s.default_offload_embed = true;  // room for about 130 more experts
         }
         return s;
     }
@@ -336,7 +337,7 @@ static_assert((kW1.off_w1 % kOffloadTmaAlignBytes) == 0ULL &&
 static_assert(kW1.min_layer_cap == 72u && kW1.default_avg_cap == 130u && kW1.default_prefill_chunk == 16384);
 static_assert(kW1.engram_floor_mib == 3072u && kW2.engram_floor_mib == 3072u && kW3.engram_floor_mib == 0u &&
               kW4.engram_floor_mib == 0u);
-static_assert(kW1.default_offload_embed && !kW2.default_offload_embed && !kW3.default_offload_embed &&
+static_assert(kW1.default_offload_embed && kW2.default_offload_embed && !kW3.default_offload_embed &&
               !kW4.default_offload_embed);
 
 static_assert(kW2.active && kW2.inter_per_rank == 1152);

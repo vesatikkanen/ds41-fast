@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_prefill_sp_a2a_kernels.cuh — Pass 15K Prefill Compute Optimization
+// include/ds41_prefill_sp_a2a_kernels.cuh — Prefill Compute Optimization
 //   0-ULP Bit-Exact Kernels for Blackwell GB10 (sm_121a: 48 SMs, 24 MiB L2)
 //
 // Self-contained header in `namespace ds41::prefill_p15k` — zero symbol
@@ -392,7 +392,7 @@ __global__ __launch_bounds__(256, 2) void rt_p15k_wo_a_quant_sp_a2a_kernel(
     }
     __syncthreads();
 
-    // Coalesced 16B stores directly into `a2a_tx[dst_row, 2112]` (Block-SP OR Pass 16H Cyclic-4)!
+    // Coalesced 16B stores directly into `a2a_tx[dst_row, 2112]` (Block-SP OR Cyclic-4)!
     const int c_kb_off = (g_c_col_off + n_cta) >> 5;
     const uint4* sm_fp8_u4 = reinterpret_cast<const uint4*>(&sm.q.fp8[0][0]);
     #pragma unroll
@@ -1786,7 +1786,7 @@ inline cudaError_t launch_p15k_sp_unpack_qkv_ag_mxfp8(
     return cudaPeekAtLastError();
 }
 
-// Pass 16H: Cyclic-4 MXFP8 QKV AllGather Unpack (1,856 B/row vs 2,352 B/row -> -21.1% wire + 0-ULP exact!)
+// Cyclic-4 MXFP8 QKV AllGather Unpack (1,856 B/row vs 2,352 B/row -> -21.1% wire + 0-ULP exact!)
 // Unpacks all W ranks from `[W, M_sp_stride, 1856]` into contiguous `kv_full[0..M_win)` and
 // trimmed `qr_fp8_q[0..M_q)` / `qr_sc_q[0..M_q)` where `delta_q = M_win - M_q`.
 template <int W = 4>

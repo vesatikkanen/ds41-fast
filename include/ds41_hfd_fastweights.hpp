@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-// include/ds41_hfd_fastweights.hpp — Pass 15N: HFD-1214
+// include/ds41_hfd_fastweights.hpp — HFD-1214
 //   Hippocampal Fast-Weights & Dopaminergic Predictive-Coding Online
 //   Distillation (Host Control, Slot Lifecycle, Config, & Exact CPU Reference)
 //

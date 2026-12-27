@@ -2,7 +2,7 @@
 #include "ds41_cuda_primitives.cuh"
 
 // ============================================================================
-// include/ds41_wormhole_roce.cuh — Pass 15O Blackwell sm_121a CUDA Kernels
+// include/ds41_wormhole_roce.cuh — Blackwell sm_121a CUDA Kernels
 //   for Symmetric 4-Wave Cut-Through / Wormhole RoCE AllReduce
 //
 // Kernels:
@@ -19,7 +19,7 @@
 //          - Optional wave-ordered `shared_w2` poll (`shared_wave_ready[4]`)
 //            before slot-0 reads `d_shared_out_`, eliminating
 //            `cudaStreamWaitEvent(ev_shared_done_)`!
-//   Begin-op, wait and unpack are the `ds41_ring_wormhole_*` kernels (Pass 15Q, below).
+//   Begin-op, wait and unpack are the `ds41_ring_wormhole_*` kernels (below).
 // ============================================================================
 
 #include "ds41_config.h"
@@ -768,7 +768,7 @@ inline cudaError_t launch_decode_w2_wormhole_p15o(
 }
 
 // ============================================================================
-// Pass 15Q: Unified GpuDirectRingControl / GpuRingDevState Wormhole Kernels
+// Unified GpuDirectRingControl / GpuRingDevState Wormhole Kernels
 //   Executes 4-Wave Cut-Through RoCE natively over the existing Direct-MR slab
 //   & GpuDirectRingProxy (zero extra MRs, zero extra QPs, 100% CUDA-Graph safe!).
 // ============================================================================
@@ -1188,7 +1188,7 @@ inline cudaError_t launch_ring_wormhole_wait_and_unpack(
 }
 
 // ============================================================================
-// Pass 17D-B: 2-Wave LPT-1K Cut-Through Wormhole Wait + Unpack Kernels
+// 2-Wave LPT-1K Cut-Through Wormhole Wait + Unpack Kernels
 //   (`WORMHOLE_2WAVE_RS_F32_AG_BF16`: symmetric 2560+2560 & asymmetric 4096+1024)
 //   Keeps 4-wave 1280/320 kernels above 100% untouched!
 // ============================================================================

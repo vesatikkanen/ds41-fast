@@ -245,10 +245,9 @@ inline constexpr int batch_prefix_sample_chunk_size(
     return (remaining < cap) ? remaining : cap;
 }
 
-// One hit has nothing to share a command or a sync with and stays on the one-slot path. A grammar
-// mask covers one slot, so any masked hit keeps the whole step there.
-inline constexpr bool use_batch_prefix_sample(bool enabled, int exact_hits, bool any_grammar) noexcept {
-    return enabled && exact_hits >= 2 && !any_grammar;
+// One hit has nothing to share a command or a sync with and stays on the one-slot path.
+inline constexpr bool use_batch_prefix_sample(bool enabled, int exact_hits) noexcept {
+    return enabled && exact_hits >= 2;
 }
 
 // Per-row wire payload bytes in CMD_SAMPLE_FROM_HIDDEN_BATCH:

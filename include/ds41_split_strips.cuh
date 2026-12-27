@@ -14,6 +14,8 @@
 //   - The four warps of a block ask for one contiguous piece together, right behind a barrier: 32 whole rows of W2, or
 //     eight whole rows of W1 and of W3. Blocks take the pieces in address order.
 //   - Two blocks per SM. More of them only make DRAM slower.
+//   - A block holds two pieces of W2, but only one of W1 and W3, so nothing is on its way while it multiplies those. With
+//     DS41_TP2_STREAM_L2PF the next one comes into the L2 meanwhile.
 //   - All weights carry the evict_first hint: the activations and partials that are read next stay in the L2.
 // Per output value the multiplications and their order (ascending blocks) are the same, so the bits are.
 //
@@ -428,8 +430,8 @@ struct SharedW13 {
 // both and multiplies when the accumulators of the quarter below have arrived. The scale of 32 columns needs four tasks:
 // each leaves its floats in the row of `d_partials` that W2 fills later, and the last of the four quantizes them.
 // W2 of any block waits for these tasks, so a block takes each of them from the queue: one that has not started yet must
-// not own any. `sm.next[0]` holds the first.
-template <int I>
+// not own any. `sm.next[0]` holds the first. kNextIntoL2 changes no value, only when the weights leave DRAM.
+template <int I, bool kNextIntoL2>
 __device__ __forceinline__ void run_w13(
     const Pass& p, const GroupTable& groups, int n_groups, SharedW13& sm, uint32_t* work_ctr, uint32_t* ready, uint32_t* strips_done
 ) {
@@ -455,6 +457,13 @@ __device__ __forceinline__ void run_w13(
         const size_t row = static_cast<size_t>(k.col + at.g) * (kH / 2);
         issue_chunk(w1, reinterpret_cast<const uint4*>(k.slot + p.raw.off_w1 + row) + quarter[0] * 4 * kN, scales(k, 0), at, ef);
         issue_chunk(w3, reinterpret_cast<const uint4*>(k.slot + p.raw.off_w3 + row) + quarter[1] * 4 * kN, scales(k, 1), at, ef);
+    };
+    auto prefetch = [&](const Task& k) {
+        constexpr int kLines = 8 * (kH / 2) / 128; // of each matrix
+        for (int u = tid; u < 2 * kLines; u += 128) {
+            const uint8_t* const from = k.slot + (u < kLines ? p.raw.off_w1 : p.raw.off_w3) + static_cast<size_t>(k.col) * (kH / 2);
+            asm volatile("prefetch.global.L2::evict_normal [%0];" :: "l"(from + static_cast<size_t>(u % kLines) * 128));
+        }
     };
     auto stage_rows = [&](int group) {
         const Group s = groups[group];
@@ -527,6 +536,9 @@ __device__ __forceinline__ void run_w13(
         const int next = sm.next[i];
         uint32_t  got  = 0u;
         if (tid == 0) got = atomicAdd(work_ctr, 1u);
+        if constexpr (kNextIntoL2) {
+            if (next < total) prefetch(open(next));
+        }
         #pragma unroll 1
         for (int q = 0; q < kWarps; ++q) {
             if (q == quarter[0]) multiply(cur, 0, w1);
@@ -563,7 +575,7 @@ __global__ __launch_bounds__(128, kCtasPerSm) void rt_split_w2_strips_kernel(Pas
 }
 
 // The three matrices in one launch.
-template <int I>
+template <int I, bool kNextIntoL2>
 __global__ __launch_bounds__(128, kCtasPerSm) void rt_split_experts_kernel(Pass p) {
     const int n_sub = *p.d_num_subset;
     if (n_sub <= 0) return;
@@ -576,7 +588,7 @@ __global__ __launch_bounds__(128, kCtasPerSm) void rt_split_experts_kernel(Pass 
     if (threadIdx.x == 0) sm.w13.next[0] = static_cast<int32_t>(atomicAdd(p.work_ctr, 1u)); // read() has the barriers
     const int n = groups.template read<kRowsAll, true>(
         n_sub, p.expert_offs, p.active_exp, p.ei_map, p.slot_ptrs, p.d_fault_out);
-    detail::run_w13<I>(p, groups, n, sm.w13, p.work_ctr, p.counters, p.counters + kMaxGroups);
+    detail::run_w13<I, kNextIntoL2>(p, groups, n, sm.w13, p.work_ctr, p.counters, p.counters + kMaxGroups);
     __syncthreads();
     detail::run_w2<I, kRowsAll, true>(p, groups, n, sm.w2, p.work_ctr + 1, p.counters);
 }
@@ -591,11 +603,13 @@ inline cudaError_t launch_by_width(int inter_rank, Launch&& launch) noexcept {
 }
 } // namespace detail
 
-// `slot_ptrs` in device memory, `work_ctr` two words.
-inline cudaError_t launch_split_experts(const Pass& p, int sm_count, cudaStream_t stream) noexcept {
+// `slot_ptrs` in device memory, `work_ctr` two words. `next_into_l2`: DS41_TP2_STREAM_L2PF.
+inline cudaError_t launch_split_experts(const Pass& p, int sm_count, cudaStream_t stream, bool next_into_l2) noexcept {
     const int grid = (sm_count > 0 ? sm_count : 48) * kCtasPerSm;
     return detail::launch_by_width(p.raw.inter_per_rank, [&](auto width) {
-        rt_split_experts_kernel<decltype(width)::value><<<grid, 128, 0, stream>>>(p);
+        constexpr int I = decltype(width)::value;
+        if (next_into_l2) rt_split_experts_kernel<I, true><<<grid, 128, 0, stream>>>(p);
+        else              rt_split_experts_kernel<I, false><<<grid, 128, 0, stream>>>(p);
     });
 }
 

@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_hfd_fastweights_host.cpp — Pass 15N HFD-1214 Host Verification
+// tests/test_hfd_fastweights_host.cpp — HFD-1214 Host Verification
 //   1. Strict W=1 == W=4 bit-exactness across 4 disjoint shards (SWR priming,
 //      dopaminergic BlockVerify update, greedy PA update, recall, R=32 & R=16)
 //   2. Online KL reduction & exact BlockVerify acceptance-rate lift on a

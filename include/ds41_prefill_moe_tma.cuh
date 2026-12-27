@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// ds41_prefill_moe_tma.cuh — Pass 18C: Blackwell sm_121a TMA 2D Prefill MoE
+// ds41_prefill_moe_tma.cuh — Blackwell sm_121a TMA 2D Prefill MoE
 //   100% lossless (0-ULP bit-exact vs a4_opt/p16a W1W3 and p16b W2, BINV=1).
 //
 //   Hardware: GB10 sm_121a (48 SMs, 99 KiB max dynamic SMEM/CTA, 24 MiB L2,
@@ -34,7 +34,7 @@
 //          AND `W2` (`SWIZZLE_64B`, `evict_first`, per-expert `d_w2_tmaps` or
 //          contiguous-stack `__grid_constant__`).
 //        - 100% feature parity with `rt_prefill_moe_w2_p16b_kernel<128,...>`:
-//          DIRECT_TX_MODE=0/1/2 (Pass 16L CDFP-16!), INPLACE_DST, DISCARD_L2_ACC,
+//          DIRECT_TX_MODE=0/1/2 (CDFP-16!), INPLACE_DST, DISCARD_L2_ACC,
 //          shared_in_band, shared_out, expert_ends, tok_sub_offset, c4_trim_off,
 //          and Hybrid Mode-1/2/3/Raw `s2` scales.
 //        - Silicon-proven on spark-01: beats `p16b<128>` by -0.21..-0.44 ms/L
@@ -58,7 +58,7 @@ namespace ds41::prefill_moe_tma {
 // ============================================================================
 // 1. Host-Compilable Dispatch Policy & Env Gates (unit-tested in test-host!)
 // ============================================================================
-inline constexpr int kMoeTmaW1W3MinMAuto = 4096; // Pass 22A GB10 real-weights receipt: Auto-ON for M >= 4096 (-2.0..-9.0 ms @ 4K/8K/16K; M<=3K stays on a4_opt/p16h)
+inline constexpr int kMoeTmaW1W3MinMAuto = 4096; // GB10 real-weights receipt: Auto-ON for M >= 4096 (-2.0..-9.0 ms @ 4K/8K/16K; M<=3K stays on a4_opt/p16h)
 inline constexpr int kMoeTmaW1W3MinMForce = 129; // When explicitly forced via DS41_PREFILL_MOE_TMA_W1W3=1
 inline constexpr int kMoeTmaW2MinM = 129;
 

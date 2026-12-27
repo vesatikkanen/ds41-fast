@@ -805,6 +805,8 @@ void test_slot_parts(const CompactSlotLayout& l) {
         CHECK(sp::decode_doorbell_flags(true, true, world, "0") == rm && sp::decode_doorbell_flags(true, true, world, "1") == early);
         CHECK(sp::decode_doorbell_flags(true, false, world, "1") == rm && sp::decode_doorbell_flags(false, true, world, "1") == 0u);
     }
+    const uint32_t taken = kTp2DoorbellFlagRecordsTaken;
+    CHECK(sp::decode_doorbell_flags(true, true, 1, nullptr, true) == (early | taken) && sp::decode_doorbell_flags(false, true, 1, nullptr, true) == taken);
 }
 
 void test_avg_cap_gain() {

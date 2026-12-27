@@ -12,7 +12,7 @@ namespace ds41::p36c {
 struct PrimaryBudget {
     int64_t credit = 0;
 
-    int limit() const noexcept { return static_cast<int>(std::min<int64_t>(7, (credit + 37) / 10)); }
+    int limit() const noexcept { return static_cast<int>(std::clamp<int64_t>((credit + 37) / 10, 0, 7)); }
 
     void commit(int k) noexcept {
         if (k > 0) credit += 37 - 10*k;

@@ -732,7 +732,7 @@ __global__ __launch_bounds__(256, 2) void rt_shared_w1w3_swiglu_quant_kernel(
     }
 }
 
-// Pass 6C: Fused Small-M (M <= 96) Contiguous-256B-Burst Shared Expert W1 + W3 + SwiGLU + Block-32 FP8 Quant!
+// Fused Small-M (M <= 96) Contiguous-256B-Burst Shared Expert W1 + W3 + SwiGLU + Block-32 FP8 Quant!
 // Eliminates 3 kernel launches & d_shared_gate_/d_shared_up_/d_shared_act_ DRAM round-trips, AND uses
 // zero-alias output buffers (d_shared_act_fp8_/sc_) so WIDE_SH=1 overlaps 100% safely on s_aux_!
 template <int M_SUB>

@@ -369,7 +369,7 @@ inline bool pack_spec_snapshot_plan_fixed(
     for (int i = 0; i < count; ++i) {
         const int s = slot_ids[i];
         const int k = max_draft_ks[i];
-        if (s < 0 || s >= max_slots || k < 0 || k > kv_layout::kMaxSpecK) {
+        if (s < 0 || s >= max_slots || k < 0 || k > kv_layout::kMaxCopyK) {
             return false;
         }
     }
@@ -410,7 +410,7 @@ inline bool build_spec_snapshot_plan(
     for (int i = 0; i < count; ++i) {
         const int s = slot_ids[i];
         const int k = max_draft_ks[i];
-        if (s < 0 || s >= max_slots || k < 0 || k > kv_layout::kMaxSpecK) {
+        if (s < 0 || s >= max_slots || k < 0 || k > kv_layout::kMaxCopyK) {
             return false;
         }
     }

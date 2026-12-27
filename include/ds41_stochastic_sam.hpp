@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_stochastic_sam.hpp — Pass 15L Exact Lossless (TVD = 0)
+// include/ds41_stochastic_sam.hpp — Exact Lossless (TVD = 0)
 //   Stochastic T > 0 SAM / PersistentSpecMemory Proposal Helpers
 //
 // Namespace: ds41::stoch_sam
@@ -87,7 +87,7 @@ DS41_SSAM_HD double ssam_logaddexp(double x, double y) noexcept {
 // ============================================================================
 
 struct StochasticSamConfig {
-    bool    enabled                   = true;  // Pass 15M: DS41_STOCHASTIC_SAM (default 1, exact TVD = 0!)
+    bool    enabled                   = true;  // DS41_STOCHASTIC_SAM (default 1, exact TVD = 0!)
     int32_t point_mass_min_order      = 5;     // order >= 5 eligible for pure point-mass (skip DSpark!)
     double  alpha_order3              = 0.35;  // match order 3 mixture weight
     double  alpha_order4              = 0.60;  // match order 4 mixture weight
@@ -141,7 +141,7 @@ struct StochasticSamConfig {
     }
 };
 
-// Pass 19A: Strictly causal optimal mixture weight alpha* for q_mix = (1-alpha)*r + alpha*delta_s
+// Strictly causal optimal mixture weight alpha* for q_mix = (1-alpha)*r + alpha*delta_s
 // using actual DSpark probability r(s) (NOT hardcoded 0.0!) and causal block weight w:
 //   alpha* = clip((w * p_hat(s) - r(s)) / max(1e-9, 1.0 - r(s)), 0.0, max_alpha)
 // Guarantees zero regression when DSpark already agrees (r(s) >= w * p_hat(s) => alpha* = 0.0)
@@ -594,7 +594,7 @@ inline bverify::CpuVerifyResult verify_sam_block_distributed_cpu(
     res.accepted_drafts = a;
 
     // Step 5: Emit residual token at depth a (if a < K) or bonus token at row K (if a == K).
-    // Pass 19A (Fix 2b): If a < K had empty FP64 residual (p_a ~= q_a cancellation), repair with
+    // (Fix 2b): If a < K had empty FP64 residual (p_a ~= q_a cancellation), repair with
     // exact 106-bit double-double sharded residual (NEVER non-exact unconditional target draw!).
     if (a < K && res_winners[a] >= 0) {
         res.final_token = res_winners[a];

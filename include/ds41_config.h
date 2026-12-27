@@ -57,6 +57,7 @@ inline constexpr int kCandidateBlockSize     = 8;
 inline constexpr int kNumRoutedExperts       = 384;
 inline constexpr int kNumSharedExperts       = 1;
 inline constexpr int kTopK                   = 6;
+inline constexpr int kLongChunkRows          = 18432; // most rows of a prompt pass (DS41_PREFILL_LONG_ROWS), a usual chunk has 16,384
 inline constexpr int kMoeInterSize           = 2304;
 inline constexpr int kMoeInterPerRank        = kMoeInterSize / kWorldSize; // 576
 inline constexpr float kRoutedScalingFactor  = 1.5f;
@@ -110,6 +111,8 @@ inline constexpr int kImageTokenId           = 129264;
 inline constexpr int kBosTokenId             = 0;
 inline constexpr int kEosTokenId             = 1;
 inline constexpr int kPadTokenId             = 2;
+inline constexpr int kUserTokenId            = 128803; // starts a message of the user in the prompt format of the model
+inline constexpr int kAssistantTokenId       = 128804; // starts an answer
 
 // GB10 hardware constants & hard safety floors
 inline constexpr double kGb10ClockCapMhz     = 2200.0;

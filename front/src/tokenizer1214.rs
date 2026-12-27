@@ -979,6 +979,10 @@ impl BpeTokenizer1214 {
         if vocab.is_empty() {
             return Err("tokenizer.json contained empty vocab".to_string());
         }
+        // Tables with a place for every ID up to the highest one would take any amount of memory.
+        if let Some(id) = vocab.values().chain(special.values()).find(|&id| !(0..crate::VOCAB_SIZE).contains(id)) {
+            return Err(format!("tokenizer.json has token ID {id}, the model has 0 to {}", crate::VOCAB_SIZE - 1));
+        }
         Ok(Self::from_parts(vocab, special, merges))
     }
 
@@ -1500,7 +1504,7 @@ impl BpeTokenizer1214 {
         out
     }
 
-    /// Pass 16J: O(delta_tokens) incremental streaming UTF-8 decoder.
+    /// O(delta_tokens) incremental streaming UTF-8 decoder.
     /// Produces the 100% byte-identical final string as `self.decode(&all_ids)` while
     /// holding at most 3 trailing incomplete UTF-8 bytes across step boundaries and
     /// avoiding O(N^2) full-history re-decoding on every SSE chunk!
@@ -1618,6 +1622,32 @@ impl BpeTokenizer1214 {
         self.special_vocab.get(name).copied()
     }
 
+    /// The text a vocabulary entry stands for.
+    fn bytes_of(&self, tok: &str) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(tok.len());
+        for ch in tok.chars() {
+            if let Some(&b) = self.char_to_byte.get(&ch) {
+                bytes.push(b);
+            } else {
+                let mut buf = [0u8; 4];
+                bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+        bytes
+    }
+
+    /// Text of every token by ID, empty for special tokens and unused IDs.
+    pub fn token_texts(&self) -> Vec<Box<[u8]>> {
+        let len = self.id_to_tok.keys().max().map_or(0, |&id| usize::try_from(id).map_or(0, |i| i + 1));
+        let mut texts = vec![Box::<[u8]>::default(); len];
+        for (&id, tok) in &self.id_to_tok {
+            if id >= 0 && self.special_vocab.get(tok) != Some(&id) {
+                texts[id as usize] = self.bytes_of(tok).into_boxed_slice();
+            }
+        }
+        texts
+    }
+
     /// Lazily build and cache the byte-level vocabulary trie for constrained JSON-schema decoding.
     /// Excludes all special tokens (BOS/EOS/DSML/think/image/grounding) from regular byte matches
     /// and passes the EOS token ID separately so documents terminate cleanly.
@@ -1633,15 +1663,7 @@ impl BpeTokenizer1214 {
                 if self.special_vocab.get(tok) == Some(&id) || id == crate::EOS_TOKEN_ID {
                     continue;
                 }
-                let mut bytes = Vec::with_capacity(tok.len());
-                for ch in tok.chars() {
-                    if let Some(&b) = self.char_to_byte.get(&ch) {
-                        bytes.push(b);
-                    } else {
-                        let mut buf = [0u8; 4];
-                        bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                    }
-                }
+                let bytes = self.bytes_of(tok);
                 if !bytes.is_empty() {
                     entries.push((id as u32, bytes));
                 }
@@ -1803,6 +1825,20 @@ mod tests {
     use super::*;
     use crate::dsml_parser::{ToolCall, ToolParam};
     use crate::encoding1214::{encode_messages_1214, ChatMessage, ContentBlock};
+
+    /// `ds41_engine_set_tokenizer`: the texts of the tokens are the text again, and special tokens have none.
+    #[test]
+    fn token_texts_give_back_the_text() {
+        let tok = rich_test_tokenizer();
+        let texts = tok.token_texts();
+        for text in ["{\"city\": \"Łódź\", \"n\": 120}\n", "    return a_b[0]  # done\r\n", "日本 and 🙂"] {
+            let back: Vec<u8> =
+                tok.encode_literal_bpe_serial(text).iter().flat_map(|&id| texts[id as usize].to_vec()).collect();
+            assert_eq!(back, text.as_bytes());
+        }
+        let think_end = tok.special_token_id(crate::encoding1214::THINK_END).unwrap();
+        assert!(texts[think_end as usize].is_empty());
+    }
 
     /// Build a rich multi-level BPE tokenizer covering all 256 byte tokens, realistic
     /// multi-pass merges (English words, code/JSON punctuation, whitespace, UTF-8 multi-byte

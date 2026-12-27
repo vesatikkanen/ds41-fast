@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_sp_prefill_exact_host.cpp — Pass 6B 0-ULP Host Verification Suite
+// tests/test_sp_prefill_exact_host.cpp — 0-ULP Host Verification Suite
 //
 // Verifies with strict 0-BIT-DIFF rigor (host-executable on macOS / ARM64 / x86):
 //   1. Exact 4-rank Rabenseifner FP32 ReduceScatter -> RNE BF16 (`reducescatter_f32_to_bf16`)

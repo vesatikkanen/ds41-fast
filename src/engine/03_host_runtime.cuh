@@ -12,7 +12,7 @@ std::unordered_map<void*, ds41::comm::GpuDirectRingAllocation>& cuda_vmm_alloc_m
     return tbl;
 }
 
-// Pass 6E: Prefer cuMemCreate(CU_MEM_LOCATION_TYPE_HOST_NUMA) (full 200+ GB/s Grace-Blackwell
+// Prefer cuMemCreate(CU_MEM_LOCATION_TYPE_HOST_NUMA) (full 200+ GB/s Grace-Blackwell
 // coherent cacheable RAM for both CPU & GPU!) with clean fallback to cudaHostAllocMapped.
 void* cuda_pinned_mapped_alloc(size_t bytes) {
     ds41::comm::GpuDirectRingAllocation alloc{};
@@ -187,7 +187,7 @@ struct StepProfileStats {
     double ctrl_bcast_ms        = 0.0;
     double finish_req_ms        = 0.0;
     double step_total_ms        = 0.0;
-    // Pass 27D: Lightweight host/ctrl/compaction breakdown (populated ONLY when DS41_PROFILE_STEP=1)
+    // Lightweight host/ctrl/compaction breakdown (populated ONLY when DS41_PROFILE_STEP=1)
     double host_plan_ms         = 0.0;
     double host_post_ms         = 0.0;
 
@@ -202,11 +202,11 @@ struct StepProfileStats {
     uint64_t last_graph_hits     = 0;
     uint64_t last_graph_captures = 0;
     uint64_t last_graph_eager    = 0;
-    // Pass 19A: Zero-overhead PB-Cert-BV telemetry (populated ONLY when DS41_PROFILE_STEP=1)
+    // Zero-overhead PB-Cert-BV telemetry (populated ONLY when DS41_PROFILE_STEP=1)
     uint64_t pb_cert_rows        = 0;
     uint64_t pb_fallback_rows    = 0;
     uint32_t pb_skip_reason      = 0;
-    // Pass 27D: Control coalescing & pre-draft compaction counters
+    // Control coalescing & pre-draft compaction counters
     uint64_t ctrl_bcast_calls       = 0;
     uint64_t ctrl_trunc_coalesced   = 0;
     uint64_t ctrl_trunc_flushed     = 0;

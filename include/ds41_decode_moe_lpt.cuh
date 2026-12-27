@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-// include/ds41_decode_moe_lpt.cuh — Pass 16F Blackwell GB10 (sm_121a) 0-ULP
+// include/ds41_decode_moe_lpt.cuh — Blackwell GB10 (sm_121a) 0-ULP
 //   Persistent LPT-Sorted Work-Stealing Hybrid MoE Decode Kernel (M = 1..96)
 //
 // Target hardware: NVIDIA GB10 (sm_121a), 48 SMs, 24 MiB L2, 100 KiB SMEM/SM.
@@ -15,7 +15,7 @@
 //        Bucket 3: m_cnt == 1
 //      Within each bucket, experts remain in strictly ascending canonical `ei`
 //      (`expert_id`) order -> 100% deterministic & CUDA-Graph capturable!
-//   2. Pass 30A: When shared W2 runs on the auxiliary stream, split routed
+//   2. When shared W2 runs on the auxiliary stream, split routed
 //      W1W3 and W2 at the shared completion event. DS41_LPT_SPLIT_SHARED_OVERLAP=0
 //      restores the event-before-fused path described below.
 //      Single-Launch Persistent W1W3 -> W2 -> Lock-Free Canonical Combine:
@@ -75,7 +75,7 @@ namespace ds41::decode_moe_lpt {
 inline constexpr int kLptMaxExperts    = ds41::kNumRoutedExperts; // 384
 inline constexpr int kLptNumBuckets    = 4;                       // >=8, 4..7, 2..3, 1
 inline constexpr int kLptMinM          = 4;
-inline constexpr int kLptAutoMaxM      = 32;                      // Pass 16J: Auto ON for M=4..32 (C1/C2/C4/C8), OFF for M>=33
+inline constexpr int kLptAutoMaxM      = 32;                      // Auto ON for M=4..32 (C1/C2/C4/C8), OFF for M>=33
 inline constexpr int kLptMaxM          = 96;
 
 // The descriptor table is a decode-only view. A null row table continues
@@ -140,7 +140,7 @@ inline constexpr int kLptStateOffDone  = 16;
 inline constexpr int kLptStateOffReady = 16 + kLptMaxExperts;
 inline constexpr int kLptStateU32Count = 16 + 2 * kLptMaxExperts; // 784 uint32_t = 3136 B
 
-// Pass 16F/16J environment gate: DS41_DECODE_MOE_LPT
+// environment gate: DS41_DECODE_MOE_LPT
 //   0 / off / false / no : Force OFF everywhere
 //   1 / on  / true  / yes: Force ON across M = 4..96
 //   2 / auto / unset     : Adaptive Auto DEFAULT -> ON for M = 4..32 (-0.53..-2.21 ms/40L on C1/C2/C4/C8),
@@ -225,7 +225,7 @@ inline constexpr int prompt_mode(bool extend, int configured) noexcept {
     return extend && configured < 0 ? 4 : -1;
 }
 
-// Pass 27B: LPT-1K Fused Kernel Mode Override (`DS41_DECODE_MOE_LPT_MODE`)
+// LPT-1K Fused Kernel Mode Override (`DS41_DECODE_MOE_LPT_MODE`)
 //   -1 / auto / unset : Silicon-verified optimal auto-dispatch per M band
 //    0 : Compact 3-CTA/SM Lock-Free       (<false, false, false>, 144 CTAs, M_TILE=16)
 //    1 : Compact 3-CTA/SM In-Place Ticket (<false, false, true>,  144 CTAs, M_TILE=16, 0 B pair_out)
@@ -254,7 +254,7 @@ inline int select_decode_moe_lpt_fused_mode(int M, int mode_override = -1, bool 
     if (mode_override >= 0 && mode_override <= kLptFusedModeMax) return mode_override;
     const int env_m = decode_moe_lpt_fused_mode_env_default();
     if (env_m >= 0 && env_m <= kLptFusedModeMax) return env_m;
-    // Pass 27B GB10 silicon-verified auto-dispatch:
+    // GB10 silicon-verified auto-dispatch:
     //   M <= 12   : mode 0 (Compact 3-CTA/SM Lock-Free, 26.1 KiB SMEM, 0 spin-waits)
     //   M 13..32  : mode 5 (M32_3CTA 3-CTA/SM Lock-Free, 30.5 KiB SMEM, LPT Wave-0 early steal) under 2-Wave Wormhole,
     //               mode 4 (M32_3CTA 3-CTA/SM In-Place Ticket, 30.5 KiB SMEM, 0 B pair_out) otherwise
@@ -277,7 +277,7 @@ inline int select_decode_moe_lpt_width_mode(int M, int I_rank, int mode_override
     return ds41::moe_w2::lpt_mode_768(M, mode, asked(mode_override) || asked(decode_moe_lpt_fused_mode_env_default()));
 }
 
-// Pass 17E: Controlled Non-Blocking Early W2 Admission in LPT-1K (`DS41_DECODE_MOE_LPT_EARLY_W2`)
+// Controlled Non-Blocking Early W2 Admission in LPT-1K (`DS41_DECODE_MOE_LPT_EARLY_W2`)
 //   Once >= k_ready experts have published `ready_exp`, a bounded fraction of CTAs
 //   attempt non-blocking CAS claims on already-ready W2 tiles (falling back immediately
 //   to W1W3 if none ready — NEVER spin-blocking!). Default ON; set =0 to disable.
@@ -4352,8 +4352,8 @@ void rt_moe_decode_lpt_fused_kernel(
     uint32_t* __restrict__ lpt_state,       // [kLptStateU32Count], zero-init, self-resetting!
     int H, int I_rank,
     uint32_t* __restrict__ shared_done_flag = nullptr,
-    int early_w2_k_ready = 0,               // Pass 17E: >= K_ready completed experts enables non-blocking early W2 steal
-    int early_w2_steal_ctas = 0,            // Pass 17E: bounded # of CTAs allowed to steal ready W2 tiles (0 => disabled)
+    int early_w2_k_ready = 0,               // >= K_ready completed experts enables non-blocking early W2 steal
+    int early_w2_steal_ctas = 0,            // bounded # of CTAs allowed to steal ready W2 tiles (0 => disabled)
     LptDirectMrSink dmr_sink = {}           // Pass 17D-A/B: Direct-MR 1-Wave / 2-Wave Wormhole sink
 ) {
     using namespace detail;
@@ -4402,7 +4402,7 @@ void rt_moe_decode_lpt_fused_kernel(
     const int total_w2_tasks   = n_act * n_w2_tiles;
 
     // ------------------------------------------------------------------------
-    // Pass 17E: Unified Persistent Work-Stealing W1W3 + Non-Blocking Early W2
+    // Unified Persistent Work-Stealing W1W3 + Non-Blocking Early W2
     //   - Claim every W1W3 tile dynamically. No pending CTA can own a producer
     //     needed by resident CTAs waiting on ready_exp.
     //   - Once >= eff_k_ready experts have published `ready_exp` (and shared_w2 is ready),

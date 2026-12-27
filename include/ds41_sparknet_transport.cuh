@@ -452,6 +452,8 @@ public:
     // Host-Side Collectives (isolated host_ctx_, thread-safe via host_mu_)
     // ========================================================================
 
+    void set_host_allgather_timeout_us(uint64_t us) noexcept { host_allgather_timeout_us_ = us; }
+
     bool host_allgather_bytes(
         const void* local_in,
         void* out_all,
@@ -477,7 +479,7 @@ public:
             std::memcpy(send, src + off, cnt);
             if (wire > cnt) std::memset(send + cnt, 0, wire - cnt);
             const uint32_t raw = wire | ((wire <= single_lane_max_bytes_) ? SPARKNET_ROCE_MODE_SINGLE_LANE : 0u);
-            if (roce_host_op(host_ctx_, seq, raw, kDefaultTimeoutUs) != 0) return false;
+            if (roce_host_op(host_ctx_, seq, raw, host_allgather_timeout_us_) != 0) return false;
             for (int p = 0; p < kWorld; ++p) {
                 if (p == cfg_.rank) continue;
                 const uint8_t* rx = static_cast<const uint8_t*>(host_region_) + host_recv_off_ +
@@ -801,6 +803,7 @@ private:
     uint64_t host_send_off_ = 0u;
     uint32_t single_lane_max_bytes_ = 24576u;
     uint32_t host_seq_ = 0u;
+    uint64_t host_allgather_timeout_us_ = kDefaultTimeoutUs;
     std::mutex host_mu_{};
 };
 

@@ -414,7 +414,7 @@ __global__ __launch_bounds__(128, 6) void rt_moe_exact1214_w2_gemv_kernel(
 }
 
 // ============================================================================
-// Pass 6C: Single-Pass Contiguous-256B-Burst Blackwell MXFP8xMXFP4 Decode MoE
+// Single-Pass Contiguous-256B-Burst Blackwell MXFP8xMXFP4 Decode MoE
 //   - W1+W3 (`rt_moe_tc_decode_w1w3_kernel`): M_TILE=16, N_TILE=32, K_STEP=512
 //     Reads W1 & W3 ONCE for ALL M <= 16 tokens per expert via 256B contiguous
 //     L2::evict_first bursts (eliminating 2-4x m_off+=4 DRAM re-reads!).
@@ -778,7 +778,7 @@ __global__ __launch_bounds__(128, (M_SUB == 1 ? 4 : 3)) void rt_moe_tc_decode_w1
     }
 }
 
-// Pass 6C: Contiguous-288B-Burst smA-Resident Blackwell MXFP8xMXFP4 Decode W2 (K <= 576, M <= 96)
+// Contiguous-288B-Burst smA-Resident Blackwell MXFP8xMXFP4 Decode W2 (K <= 576, M <= 96)
 // Grid: ((H + 63) / 64, max_active), Block: 128 (4 warps x 2 N8-loops = 64 rows/CTA -> 480..6848 CTAs!).
 // Each warp loads 256B+32B contiguous L2::evict_first bursts into warp-private smB (ZERO inner __syncthreads()!).
 template <int M_SUB>

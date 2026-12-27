@@ -66,7 +66,7 @@
 
 // Two limits that the protocol header reads from the GPU runtime.
 namespace ds41::runtime {
-inline constexpr int kMaxPrefillBatch = 16384;
+inline constexpr int kMaxPrefillBatch = 18432;
 struct Ds41KvPool { static constexpr int kMaxForkBranches = kv_layout::kMaxForkBranches; };
 } // namespace ds41::runtime
 
@@ -151,7 +151,7 @@ int free_base_port() {
 }
 
 int connect_to(int port) {
-    for (int i = 0; i < 400; ++i) {
+    for (int i = 0; i < 4000; ++i) { // 20 s: a busy machine may start the listener late
         const int s = loopback_socket();
         const sockaddr_in a = loopback(port);
         if (::connect(s, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0) return s;
@@ -289,8 +289,16 @@ void test_silent_stranger_is_dropped() {
     g_connect_sec = 3;
     std::vector<int> fds;
     std::thread s([&] {
-        for (int i = 0; i < 20; ++i) fds.push_back(connect_to(base + 101)); // more than rank 0 keeps
-        CHECK(closed_within(fds[0], 2500));
+        fds.push_back(connect_to(base + 101));
+        // More than rank 0 keeps, but no faster than it takes them: only five fit in the queue of the port, and Linux
+        // lets the next one wait a full second. Three of those, and rank 0 has stopped listening, as it should.
+        const sockaddr_in a = loopback(base + 101);
+        for (int i = 1; i < 20; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            const int fd = connect_until(a, Clock::now() + std::chrono::milliseconds(100));
+            if (fd >= 0) fds.push_back(fd);
+        }
+        CHECK(closed_within(fds[0], 2500) && closed_within(fds.back(), 2500));
     });
     const double sec = seconds_of([&] { c.run([&](Mesh& m) { return connect_rank(m, base); }, /*absent=*/1); });
     s.join();
@@ -456,6 +464,32 @@ void test_connect_has_a_limit() {
     std::printf("[PASS] a connection attempt ends at the deadline (%zu connected, the last one took %.2f s)\n", in.size(), sec);
 }
 
+// All attempts of a client together have one limit, and none follows when rank 0 has left.
+void test_link_attempts_end() {
+    int fd[2];
+    CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
+    const auto never = Clock::time_point::max();
+    const auto tries = [&](bool server, int rank0_fd, Clock::time_point until, int works_at, int ms = 0) {
+        int        n    = 0;
+        const bool done = connect_link(server, rank0_fd, until, [&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+            return ++n == works_at;
+        });
+        CHECK(done == (n == works_at));
+        return n;
+    };
+    CHECK(tries(false, fd[0], never, 3) == 3 && tries(false, -1, never, 3) == 3); // no connection to rank 0 is not a dead rank 0
+    CHECK(tries(true, fd[0], never, 3) == 1);
+    CHECK(tries(false, fd[0], Clock::now(), 1) == 1); // the first attempt always runs
+    const auto began = Clock::now();
+    CHECK(tries(false, fd[0], began + std::chrono::milliseconds(700), 21, 200) <= 3);
+    CHECK(Clock::now() - began < std::chrono::milliseconds(1500)); // without a limit 6 s
+    ::close(fd[1]);
+    CHECK(tries(false, fd[0], never, 21) == 1);
+    ::close(fd[0]);
+    std::printf("[PASS] a client stops trying at its limit, and when rank 0 has left\n");
+}
+
 void test_waiting_is_reported() {
     int fd[2];
     CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
@@ -514,6 +548,7 @@ int main() {
     test_barrier_waits_for_slow_links();
     test_agreement_with_a_rank_that_left();
     test_connect_has_a_limit();
+    test_link_attempts_end();
     test_waiting_is_reported();
     std::printf("test_startup_sockets_host: OK\n");
     return 0;

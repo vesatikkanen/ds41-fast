@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_spec_memory_host.cpp — Pass 16B Comprehensive Host Verification
+// tests/test_spec_memory_host.cpp — Comprehensive Host Verification
 //
 // Tests:
 //   Test 1: PersistentSpecMemory online learning, O(1) lookup latency (< 5 us),
@@ -864,7 +864,7 @@ void test4_engram_cache_autosizer() {
                 rows_per_rank, cluster_frac * 100.0);
     CHECK(cluster_frac > 0.25 && cluster_frac < 0.35);
 
-    // 4h. Pass 26D: Post-runtime live-MemAvailable sizing (`kPostRuntimeSafetyFloorMiB = 9216 MiB`)
+    // 4h. Post-runtime live-MemAvailable sizing (`kPostRuntimeSafetyFloorMiB = 9216 MiB`)
     //     With 13,848-14,718 MiB free after tp4_runtime.init(), auto-sizer allocates ~4.6-5.5 GiB/rank
     //     (18x-21x larger than legacy 256 MiB!) while preserving >= 9,216 MiB headroom!
     {

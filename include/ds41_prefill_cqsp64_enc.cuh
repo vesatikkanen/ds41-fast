@@ -1,10 +1,10 @@
 #pragma once
 // ============================================================================
-// include/ds41_prefill_cqsp64_enc.cuh — Pass 15M Encoder-Only (L0..L19)
+// include/ds41_prefill_cqsp64_enc.cuh — Encoder-Only (L0..L19)
 //   CQSP-64 Token-Owner Attention + Native 528 B MXFP8 kv_win Wire +
 //   Local-Pair 2:1 356 B comp_kv (100% Lossless / 0-ULP Exact on GB10 sm_121a)
 //
-// Four pillars (merges cleanly with Pass 15L Canonical-4 wo_b):
+// Four pillars (merges cleanly with Canonical-4 wo_b):
 //   1. Encoder-Only (L0..L19) wq_b + wo_a + attn_sink full-64-head replication
 //      planner & memory budget check (zero-copy when rank*.ds41 is unsharded;
 //      boot AllGather with +1.14 GiB net / fail-closed fallback if pre-sharded).
@@ -52,7 +52,7 @@ namespace ds41::prefill_cqsp64 {
 // ============================================================================
 
 inline constexpr int kEncCqsp64MaxLayer      = ds41::kNumEncoderLayers; // L0..L19 only!
-inline constexpr int kDecCqsp64StartLayer    = ds41::kNumEncoderLayers; // Pass 24B: L20..L36 Cyclic-4 CED!
+inline constexpr int kDecCqsp64StartLayer    = ds41::kNumEncoderLayers; // L20..L36 Cyclic-4 CED!
 inline constexpr int kDecCqsp64EndLayer      = 37;                      // exclusive (exits before DSpark tap L37)
 inline constexpr int kDecCqsp64NumLayers     = kDecCqsp64EndLayer - kDecCqsp64StartLayer; // 17
 inline constexpr int kCqsp64HeadsAll         = ds41::kNumHeads;         // 64
@@ -97,7 +97,7 @@ inline constexpr int kCqsp64KvPageTokens     = 64;
 //   [101120 .. 101152) : sm_wmask    (8 x 4 B)
 //   [101152 .. 101184) : sm_win_kind (32 x 1 B: 0=zero, 1=mxfp8_528, 2=bf16)
 inline constexpr size_t kCqsp64FlashSmemBytes = 101184u; // <= 101,376 B exact!
-// Pass 18D HalfRegQ 2-Stage SMEM budget (<= 101,376 B):
+// HalfRegQ 2-Stage SMEM budget (<= 101,376 B):
 //   [0      .. 32768)  : smKV0    (32 x 512 BF16; also Q_lo staging at query start)
 //   [32768  .. 65536)  : smKV1    (32 x 512 BF16; per-HG private 2 KiB float4 smExch in smKV_nxt!)
 //   [65536  .. 98304)  : smQ_hi   (64 x 256 BF16: d=256..511; d=0..255 held in 32 Q registers!)
@@ -185,7 +185,7 @@ inline bool env_enc_cqsp64_enabled() noexcept {
 }
 
 inline bool parse_dec_cqsp64_flag(const char* v) noexcept {
-    if (!v || v[0] == '\0') return true; // Pass 24B: Default ON for Cyclic-4 CED L20..L36 (0-ULP exact!)
+    if (!v || v[0] == '\0') return true; // Default ON for Cyclic-4 CED L20..L36 (0-ULP exact!)
     return !(v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
 }
 
@@ -195,7 +195,7 @@ inline bool env_dec_cqsp64_enabled() noexcept {
 
 inline bool env_cqsp64_phys_cache_enabled() noexcept {
     const char* v = std::getenv("DS41_CQSP64_PHYS_CACHE");
-    if (!v || !*v) return true; // Pass 16C: Default ON (8 MiB scratch, 0-ULP exact!)
+    if (!v || !*v) return true; // Default ON (8 MiB scratch, 0-ULP exact!)
     return std::atoi(v) != 0;
 }
 
@@ -298,7 +298,7 @@ inline EncCqsp64ReplicationBudget compute_enc_cqsp64_budget(
     return b;
 }
 
-// Pass 24B: Independent memory budget check for Decoder Cyclic-4 CQSP-64 (L20..L36, 17 layers).
+// Independent memory budget check for Decoder Cyclic-4 CQSP-64 (L20..L36, 17 layers).
 // Keeps encoder L0..L19 replication fail-closed and independent so tight RAM never disables L0..L19!
 inline EncCqsp64ReplicationBudget compute_dec_cqsp64_budget(
     int num_sharded_dec_layers,
@@ -325,7 +325,7 @@ inline EncCqsp64ReplicationBudget compute_dec_cqsp64_budget(
     return b;
 }
 
-// Pass 24B: Verify Decoder Cyclic-4 CQSP-64 scratch fits inside existing buffers with ZERO extra VRAM!
+// Verify Decoder Cyclic-4 CQSP-64 scratch fits inside existing buffers with ZERO extra VRAM!
 // Specifically checks d_o_local_ holds BOTH contiguous kv_mxfp8_contig [M, 528B] AND kv_ag_all [4, M_sp_stride, 528B].
 inline constexpr bool dec_cqsp64_scratch_fits(
     int M, int M_sp_stride, int M_sp_q, int max_M, int world_size
@@ -372,7 +372,7 @@ inline constexpr bool cqsp64_scratch_fits(
            (kv_ag_bytes <= o_cap_bytes);
 }
 
-// Pass 18E: Env kill-switch for Generalized Local-Pair 356B comp_kv on arbitrary M / odd M_sp_stride
+// Env kill-switch for Generalized Local-Pair 356B comp_kv on arbitrary M / odd M_sp_stride
 // (default ON = 1; set 0 to revert to even-M & even-M_sp_stride only).
 inline bool env_local_pair_kv_any_m() noexcept {
     const char* v = std::getenv("DS41_LOCAL_PAIR_KV_ANY_M");
@@ -380,7 +380,7 @@ inline bool env_local_pair_kv_any_m() noexcept {
     return !(v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
 }
 
-// Pass 18E: Exact 0-ULP Generalized Local-Pair 2:1 356B Plan for ANY M >= 16, even p0,
+// Exact 0-ULP Generalized Local-Pair 2:1 356B Plan for ANY M >= 16, even p0,
 // supporting BOTH odd M (saves 1-row odd-token carry) AND odd M_sp_stride (exchanges the 2
 // straddling boundary rows inside the SAME single AllGather via a <= 4.1 KB trailer!).
 struct LocalPairAnyMPlan {
@@ -543,7 +543,7 @@ inline bool can_use_local_pair_comp_kv(
     return true;
 }
 
-// Pass 16H: Check if local 1:1 comp_kv (356 B/row wire for L20, ratio == 1) is 100% legal and 0-ULP exact.
+// Check if local 1:1 comp_kv (356 B/row wire for L20, ratio == 1) is 100% legal and 0-ULP exact.
 inline bool can_use_local_r1_comp_kv(
     bool shard_kv,
     int world_size,
@@ -1688,7 +1688,7 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_kern
             const bool do_pf = (ti + 1 >= n_swa_tiles) && (ti + 1 < n_tot_tiles);
 
             // Stage 2/3 Prefetch:
-            //   - When USE_PHYS_ROWS == true (Pass 16C): physical row IDs are ALREADY in lane_cidx_next
+            //   - When USE_PHYS_ROWS == true: physical row IDs are ALREADY in lane_cidx_next
             //     with ZERO dependent page-table indirection -> issue coalesced 4x 288 B FP4 KV loads
             //     BEFORE Q@K^T so KV DRAM/L2 latency overlaps 100% with Q@K^T + Softmax + P@V!
             //     (GB10 silicon receipt: 242 regs, 0 spills, 6.772 -> 6.433 ms = -0.339 ms/L @ 16K!)
@@ -2334,7 +2334,7 @@ static __global__ void rt_prefill_csa2_scatter_356b_to_pools_kernel(
 }
 
 // ============================================================================
-// 7b. Pass 18D: Query-Tiled HalfRegQ 2-Stage CQSP-64 FlashAttention (0-ULP!)
+// 7b. Query-Tiled HalfRegQ 2-Stage CQSP-64 FlashAttention (0-ULP!)
 //     - Keeps Q_lo (d=0..255) in 32 registers + Q_hi (d=256..511) in 32 KiB smQ_hi,
 //       freeing 32 KiB SMEM for TRUE 2-stage double-buffered smKV[2] (1 sync/tile!).
 //     - Zero-byte per-HG float4 smExch overlaid inside each HG's private 8 KiB slice
@@ -2943,7 +2943,7 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_half
 }
 
 // ============================================================================
-// 7c. Pass 18E: Generalized Local-Pair 2:1 356B Kernels for Arbitrary M &
+// 7c. Generalized Local-Pair 2:1 356B Kernels for Arbitrary M &
 //     Odd M_sp_stride (0-ULP Bit-Exact!)
 // ============================================================================
 
@@ -3156,7 +3156,7 @@ inline cudaError_t init_cqsp64_kernel_attributes() {
     if (err != cudaSuccess) return err;
     err = set_smem(rt_prefill_csa2_flash_attn_cqsp64_kernel<4, true, true>, kCqsp64FlashSmemBytes);
     if (err != cudaSuccess) return err;
-    // Pass 18D HalfRegQ 2-stage kernels
+    // HalfRegQ 2-stage kernels
     err = set_smem(rt_prefill_csa2_flash_attn_cqsp64_halfregq_kernel<0, 1, false>, kCqsp64HalfRegQSmemBytes);
     if (err != cudaSuccess) return err;
     err = set_smem(rt_prefill_csa2_flash_attn_cqsp64_halfregq_kernel<0, 1, true>, kCqsp64HalfRegQSmemBytes);
@@ -3382,7 +3382,7 @@ inline cudaError_t launch_prefill_csa2_flash_attn_cqsp64(
     return cudaGetLastError();
 }
 
-// Pass 24B: Vectorized 16B Cyclic-4 Unpack for 528 B/row (33 x uint4) Native MXFP8 kv_win:
+// Vectorized 16B Cyclic-4 Unpack for 528 B/row (33 x uint4) Native MXFP8 kv_win:
 //   src_buckets [W, stride_c4, 528 B] -> dst_contig [M_active, 528 B] (0-ULP exact, ~6 us @ M=2541!)
 template <int W = 4>
 static __global__ void rt_cyclic4_unpack_kv_mxfp8_kernel(

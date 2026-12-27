@@ -48,8 +48,11 @@ while [[ $# -gt 0 ]]; do
     --config=*)  CONFIG_FILE="${1#*=}"; shift ;;
     --timeout)   [[ $# -ge 2 ]] || die "--timeout requires seconds"; CLI_TIMEOUT="$2"; shift 2 ;;
     --timeout=*) CLI_TIMEOUT="${1#*=}"; shift ;;
-    --gen)       [[ $# -ge 2 ]] || die "--gen requires a launch generation ID"; CLI_GEN="$2"; shift 2 ;;
-    --gen=*)     CLI_GEN="${1#*=}"; shift ;;
+    --gen|--gen=*)
+      [[ -z "$CLI_GEN" ]] || die "duplicate --gen option"
+      if [[ "$1" == *=* ]]; then CLI_GEN="${1#*=}"; shift
+      else [[ $# -ge 2 ]] || die "--gen requires a launch generation ID"; CLI_GEN="$2"; shift 2; fi
+      [[ "$CLI_GEN" =~ ^[A-Za-z0-9._:-]+$ && "$CLI_GEN" != --* ]] || die "invalid --gen launch generation ID: '$CLI_GEN'" ;;
     --dry-run)   DRY_RUN=1; shift ;;
     -h|--help)   usage; exit 0 ;;
     *)           die "unknown option: '$1' (use --help)" ;;
@@ -65,9 +68,6 @@ DS41_STOP_TIMEOUT="${DS41_STOP_TIMEOUT:-10}"
 load_hosts_and_ssh
 validate_hosts_and_ssh
 [[ "$DS41_STOP_TIMEOUT" =~ ^[1-9][0-9]{0,5}$ ]] || die "DS41_STOP_TIMEOUT must be a positive integer"
-if [[ -n "$CLI_GEN" ]]; then
-  [[ "$CLI_GEN" =~ ^[A-Za-z0-9._:-]+$ ]] || die "invalid --gen launch generation ID: '$CLI_GEN'"
-fi
 
 if [[ "$DRY_RUN" == 1 ]]; then
   gen_note=""

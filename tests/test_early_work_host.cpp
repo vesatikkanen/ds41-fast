@@ -43,6 +43,15 @@ int main() {
     CHECK(!ew::seed_on(18, 65, true, false, false, 128) && !ew::seed_on(18, 1, true, false, false, 64));
     CHECK(!ew::seed_on(18, 40, true, false, false, 32) && !ew::seed_on(18, 40, true, true, false, 64) && !ew::seed_on(16, 40, true, false, false, 64));
     CHECK(!ew::engram_l14_on(31, 17, true, true, true)); // the layer 14 hoist keeps its 16 rows
+    // DS41_TP2_ENGRAM_IN_WAIT: 2 at one rank with experts on the SSD unless it is exactly "0", "1" or "2", and only with the layer 14 hoist.
+    for (const char* v : {static_cast<const char*>(nullptr), "", "3", "-1", "11", "on"})
+        CHECK(ew::engram_in_wait_level(1, 15, v) == 2 && ew::engram_in_wait_level(2, 15, v) == 0 && ew::engram_in_wait_level(3, 15, v) == 0 &&
+              ew::engram_in_wait_level(4, 15, v) == 0 && ew::engram_in_wait_level(1, 14, v) == 0);
+    CHECK(ew::engram_in_wait_level(1, 15, "0") == 0 && ew::engram_in_wait_level(1, 15, "1") == 1 && ew::engram_in_wait_level(1, 1, "2") == 2);
+    CHECK(ew::engram_in_wait_level(2, 15, "2") == 0 && ew::engram_in_wait_level(4, 15, "1") == 0 && ew::engram_in_wait_level(1, 14, "2") == 0);
+    // Never beside layer 1's, and at the latest with two layers to go.
+    for (uint32_t miss = 0; miss < 5; ++miss) for (uint32_t l = 0; l < 40; ++l)
+        CHECK(ew::l14_starts_in(l, miss) == (l >= 12 || (l >= 2 && miss >= 2) || (l >= 8 && miss == 1)));
     CHECK(!ew::seed_on(2, 4, false, false, false, 64) && !ew::seed_on(2, 4, true, true, false, 64));
     CHECK(!ew::seed_on(2, 4, true, false, true, 64) && !ew::seed_on(2, 4, true, false, false, 3) && !ew::seed_on(13, 4, true, false, false, 64));
 
@@ -87,6 +96,9 @@ int main() {
     const auto ahead = make_decode_graph_segment_key(k, kDecodeGraphSegmentC, 0x43u);
     CHECK(!(serial == ahead) && serial.engram_mask == 0x02u && ahead.engram_mask == 0x42u);
     CHECK(make_decode_graph_segment_key(k, kDecodeGraphSegmentB, 0x43u) == make_decode_graph_segment_key(k, kDecodeGraphSegmentB, 0x03u));
+    // The same for layer 1 and its segment. Layer 14's does not depend on it.
+    CHECK(!(make_decode_graph_segment_key(k, kDecodeGraphSegmentB, 0x21u) == make_decode_graph_segment_key(k, kDecodeGraphSegmentB, 0x01u)));
+    CHECK(make_decode_graph_segment_key(k, kDecodeGraphSegmentC, 0x63u) == ahead);
 
     if (g_fail) { std::fprintf(stderr, "%d failures\n", g_fail); return 1; }
     std::puts("test_early_work_host: PASS");

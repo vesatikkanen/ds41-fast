@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-// include/ds41_dspark_diet_cuda.cuh — Pass 20A DSpark Diet CUDA Kernels
+// include/ds41_dspark_diet_cuda.cuh — DSpark Diet CUDA Kernels
 //   (Blackwell GB10 sm_121a — 0 nvcc warnings, 100% CUDA-Graph safe, BINV=1)
 //
 // Kernels:
@@ -1221,9 +1221,11 @@ __device__ __forceinline__ bool sl_cand_better(float va, int32_t ida, float vb, 
     return (va > vb) || (va == vb && ida < idb);
 }
 
-// Extracts Top-128 local candidates by `base_logits[j, v]` for ALL `j = 0..K-1`
+// Picks 128 local candidates by `base_logits[j, v]` for ALL `j = 0..K-1`
 // in 1 single launch (`grid = K`, `block = 256`), packing each candidate with its
 // L2-resident INT8 Markov-256 weight row into `out_cands[j * S + 0..S-1]`.
+// Nearly the Top-128: each thread keeps the best 4 of its own ids (v mod 256), so a fifth
+// good one of the same thread is lost. This can only change a draft, never the output.
 __global__ __launch_bounds__(256, 2)
 void dspark_shortlist_extract_top128_i8_kernel(
     const float* __restrict__ base_logits,   // [K, V_local]

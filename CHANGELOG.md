@@ -4,14 +4,102 @@
 
 ### Observability (sparkDash)
 
-- **ABI v4: prefill and prefix-cache token counters.** `ds41_metrics_t` gained `prefill_tokens_total` (prompt tokens that actually ran through prefill: cold chunks and prefix-resume replay) and `cached_tokens_total` (prompt tokens served from the parked prefix cache without recompute). Upstream v0.8.0–v0.11.1 already use `DS41_ABI_VERSION 3` for their own layout, so the fork's larger struct is **`4`**; `ds41-serve` and `libds41_fast.so` must be rebuilt and deployed together, as with any ABI bump.
+- **ABI v5: prefill and prefix-cache token counters.** `ds41_metrics_t` gained `prefill_tokens_total` (prompt tokens that actually ran through prefill: cold chunks and prefix-resume replay) and `cached_tokens_total` (prompt tokens served from the parked prefix cache without recompute). Upstream v0.20.0 also calls its layout `4` (with `min_p` and `ds41_tokenizer_t`), so the fork's larger struct is **`5`**; `ds41-serve` and `libds41_fast.so` must be rebuilt and deployed together, as with any ABI bump.
 - **New Prometheus series on `GET /metrics`:** `ds41_prefill_tokens_total` and `ds41_cached_tokens_total` (counters), plus `ds41_slots_total` (slot capacity) and `ds41_kv_pool_tokens` (KV pool capacity in tokens) gauges. `ds41_emitted_tokens_total` is the output-token counter; `ds41_active_slots`, `ds41_queue_depth` and `ds41_kv_used_tokens` describe the live scheduler and KV state. Upstream's `ds41_prefix_*`, `ds41_numerical_faults_total` and frontend latency series are kept alongside.
 - **`GET /v1/models` now reports `"owned_by": "ds41"`**, so clients such as sparkDash can identify the engine from the model card alone.
-- **Merged upstream v0.19.0** (v0.11.1 → v0.19.0): see the upstream sections below. The fork's `deploy/qspark/` is unchanged; the ABI v4 metrics patch is re-applied on top of upstream's v0.19.0 code.
+- **Merged upstream v0.20.2** (v0.19.0 → v0.20.2): see the upstream sections below. The fork's `deploy/qspark/` is unchanged; the ABI v5 metrics patch is re-applied on top of upstream's v0.20.2 code.
 
-## Unreleased
+## v0.20.2 — 2026-12-27
 
-- **Fixed, two to four Sparks:** a short pause of the network between the Sparks could stop the engine. The network card now keeps trying for longer. With v0.19.0, add `DS41_ROCE_QP_TIMEOUT=14` to `DS41_ENV` in your `cluster.conf` and start again. With sparknet, as on a ring of four Sparks, remove `SPARKNET_ROCE_QP_TIMEOUT=10` instead ([details](docs/running.md#two-to-four-sparks-set-a-longer-network-limit)).
+Faster answers on four Sparks. One, two and three Sparks run as with v0.20.1. The generated tokens are the same.
+
+| Four Sparks, v0.20.0 → v0.20.2 | tok/s |
+| :--- | ---: |
+| **`speedbench`, one stream** | |
+| All 30 prompts | 104.8 → **109.4** (+4.4%) |
+| Prose | 90.8 → **94.8** (+4.4%) |
+| Code | 116.4 → **121.7** (+4.5%) |
+| **`sparkDash`, several chats** | |
+| 4 chats together | 163.2 → **169.2** (+3.7%) |
+| 8 chats together | 212.9 → **228.0** (+7.1%) |
+
+Measured with v0.20.0 and these three settings, on a cable ring, with the GPU clock capped at 2,200&nbsp;MHz. On by default with four Sparks now:
+
+- **Sorted memory** ([`DS41_PAGE_KINDS`](docs/tuning.md#ds41_page_kinds)): the weights read faster. The start takes some seconds longer.
+- **Copied drafts** for edits, tools and structured text (`DS41_EDIT_COPY`).
+- **A shorter search** for old tokens (`DS41_KV_SEARCH_ASIDE`).
+
+`0` switches each of them off.
+
+**Upgrade:** replace `libds41_fast.so` on all Sparks and update `scripts/`. `ds41-serve`, packs and settings stay the same.
+
+## v0.20.1 — 2026-12-27
+
+One fix for two, three and four Sparks. Everything else is as in v0.20.0.
+
+- **A late command no longer stops the engine.** Pictures and the log probabilities of a prompt use commands over the network of `DS41_PEERS`. When one reached some of the Sparks more than 5&nbsp;s late, for example over Wi-Fi, the engine stopped. Now all Sparks wait for each other first ([details](docs/running.md#fixes-in-v0201)).
+
+**Upgrade:** replace `libds41_fast.so` on all Sparks and update `scripts/`. `ds41-serve`, packs and settings stay the same. Mixed versions refuse to start.
+
+## v0.20.0 — 2026-12-27
+
+Faster answers on one, two and three Sparks, no more long pauses on three, and more pictures per conversation. With default settings and no filters, generated tokens match v0.19.0 exactly at temperature 0 and, for the same seed, at temperatures of 0.01 or higher.
+
+| v0.19.0 → v0.20.0 | One Spark | Two Sparks | Three Sparks |
+| :--- | ---: | ---: | ---: |
+| **`speedbench`, one stream, tok/s** | | | |
+| All 30 prompts | 19.4 → **21.4** (+10.2%) | 51.3 → **57.0** (+11.2%) | 82.8 → **86.8** (+4.8%) |
+| Prose | 19.1 → **21.2** (+11.2%) | 45.8 → **50.4** (+10.0%) | 70.3 → **73.8** (+5.0%) |
+| Code | 19.8 → **22.0** (+11.0%) | 55.4 → **61.3** (+10.7%) | 94.8 → **98.0** (+3.4%) |
+| **`sparkDash`, several chats, tok/s** | | | |
+| 4 chats together | 27.6 → **28.7** (+4.0%) | 83.9 → **88.5** (+5.5%) | 130.6 → **135.0** (+3.4%) |
+| 8 chats together | 31.1 → **32.1** (+3.3%) | 113.1 → **119.8** (+5.9%) | 168.2 → **178.0** (+5.8%) |
+| **`sparkDash`, first token of a new prompt** | | | |
+| 8K tokens | 2.48 → **2.48**&nbsp;s (same) | 1.31 → **1.33**&nbsp;s (1.6% later) | 0.75 → **0.75**&nbsp;s (same) |
+| 128K tokens | 24.6 → **24.7**&nbsp;s (0.2% later) | 14.3 → **14.3**&nbsp;s (0.2% sooner) | 8.83 → **8.86**&nbsp;s (0.3% later) |
+| **Start of the server** | 100 → **44**&nbsp;s | 76 → **40**&nbsp;s | 102 → **36**&nbsp;s |
+
+Both versions ran in turn on the same Sparks, with default settings and the GPU clock capped at 2,200&nbsp;MHz. All results: [one](docs/tp1.md#results), [two](docs/tp2.md#results) and [three Sparks](docs/tp3.md#benchmarks). **Four Sparks** are as fast as with v0.19.0: 104.6 against 104.5&nbsp;tok/s over all 30 prompts, prose 90.8 against 90.7 (two runs each).
+
+### Upgrade (v0.20.0)
+
+- Packs stay valid. Update `ds41-serve` and `libds41_fast.so` together on all Sparks.
+- **With sparknet**, as on a ring of four Sparks: remove `SPARKNET_ROCE_QP_TIMEOUT=10` from your `cluster.conf` ([why](docs/running.md#two-to-four-sparks-set-a-longer-network-limit)).
+- **Token counts in chat streams** now come only on request, as with OpenAI: send `"stream_options": {"include_usage": true}`.
+- **Answers keep their spaces and new lines at both ends.** The generated tokens are the same.
+- **`/v1/messages` with `top_p` or `top_k` but no `temperature`** now uses temperature 1, the default of that API.
+- Special cases (JSON schemas, `min_p`, very low temperatures, the C interface): [all changes](docs/running.md#upgrading-to-v0200).
+
+### Faster (v0.20.0)
+
+All of this is on by default.
+
+- **One to three Sparks, all answers:** the server sorts the memory at the start, so the GPU reads the weights faster.
+- **One and two Sparks:** more experts fit into RAM, and the SSD reads the right ones earlier.
+- **Edits, tools and structured text:** drafts copy earlier text even when parts of it changed.
+- **Temperature above 0:** a better choice of drafts.
+- **Three Sparks, next turns of a chat:** the first token comes after 0.11 to 0.31 instead of 0.60 to 0.84&nbsp;s.
+- **Start:** about twice as fast on one and two Sparks.
+
+Measurements and settings: [one and two Sparks](docs/one-and-two-sparks-details.md#what-v0200-made-faster), [three Sparks](docs/tp3.md#benchmarks).
+
+### New (v0.20.0)
+
+- **`top_p`, `top_k` and `min_p`** work on one to four Sparks and all endpoints ([how](docs/tuning.md#top_p-top_k-and-min_p); `/v1/responses` has only `top_p`).
+- **More pictures:** up to 128 per request, for example 40 of 1024×1024, about 20 of them new at one time ([limits](docs/vision.md#guardrails--limits)).
+- **JSON schemas** (`DS41_JSON_SCHEMA=1`, off by default) cost 1 to 2% of the speed at temperature 0 instead of up to 26% ([how](docs/tuning.md#ds41_json_schema)).
+
+### Fixed (v0.20.0)
+
+- **Two to four Sparks:** a short pause of the network no longer stops the engine.
+- **Three Sparks:** no more long pauses when `DS41_PEERS` is on Wi-Fi.
+- **Three and four Sparks:** a long prompt no longer waits without end while short ones keep coming.
+- **A full drive** no longer stops the engine, and `/health` shows it when the engine has stopped.
+- **Many large pictures at once** use much less memory on the first Spark. Requests that are still arriving do not count yet, so limit them if many clients send large pictures ([details](docs/vision.md#guardrails--limits)).
+- **Long tool arguments:** the stream sends a sign of life, so programs and proxies do not give up.
+- **Turning thinking off** works with all documented forms.
+
+[All fixes in detail](docs/running.md#fixes-in-v0200).
 
 ## v0.19.0 — 2026-12-25
 
@@ -224,7 +312,7 @@ All results below were verified on three NVIDIA DGX Sparks in a switchless 200G 
   - `wo_b` writes straight into the send buffer of the ring up to 64 rows instead of 32, which saves a copy kernel per layer. Four nodes keep 32; their larger outputs go out in waves.
 - **Three-node host all-reduce runs on the worker pool and is profiled:** from 65,536 elements the send-buffer copies and the sum use up to eight pool threads instead of one, with the same `(r0 + r1) + r2` order. `DS41_PROFILE_STEP=1` now reports the three-node collectives too. Not measured on DGX Sparks yet.
 - **Three-rank shards checked on one GPU (`make test-tp3-shard-oracle-gpu`, new):** runs the weight slices of all three ranks one after the other on one GB10, from synthetic weights or a real pack, and compares them with one rank: attention, shared and routed experts, LM head and sampled tokens. It also puts wrong rank-2 offsets in on purpose and must notice them. Builds with CUDA 13.0 and 13.5. In the first runs on two Sparks only the rounding error of the `wo_b` sum was above its limit, 1.37 times that of four ranks. That is normal for the uneven 24/24/16 split, and the limit is now 1.45.
-- **Less attention work with 24 heads (ranks 0 and 1 of three nodes):** decode steps of 8 rows and more run two 16-head thread blocks per split, heads 0-15 and 8-23, instead of three with 8 heads, so each row loads its KV entries twice and not three times. The second block stores only heads 16-23. Prefill no longer computes heads 8-15 twice: the second launch covers heads 16-23 alone. `DS41_DECODE_ATTN_HEAD_SPLIT=8` brings the 8-head blocks back. The outputs are meant to be bit-identical; `make test-p17g-attn-swa-gpu` and `make test-tp3-shard-oracle-gpu` check that, but have not run on a GPU yet, and nothing is timed. The kernels of four nodes keep their machine code.
+- **Less attention work with 24 heads (ranks 0 and 1 of three nodes):** decode steps of 8 rows and more run two 16-head thread blocks per split, heads 0-15 and 8-23, instead of three with 8 heads, so each row loads its KV entries twice and not three times. The second block stores only heads 16-23. Prefill no longer computes heads 8-15 twice: the second launch covers heads 16-23 alone. `DS41_DECODE_ATTN_HEAD_SPLIT=8` brings the 8-head blocks back. The outputs are meant to be bit-identical; `make test-attn-swa-gpu` and `make test-tp3-shard-oracle-gpu` check that, but have not run on a GPU yet, and nothing is timed. The kernels of four nodes keep their machine code.
 - **4-bit LM head on three nodes:** `DS41_LMHEAD_G16` now works with the uneven vocabulary shards (43,104, 43,104 and 43,072 tokens) and is on by default there, as on four nodes; `DS41_LMHEAD_G16=1` no longer stops the start. The scan and filter kernels take the row count of the shard as an argument, and the threshold merge reads three ranks and never the unwritten fourth. Passes of 65 to 192 rows run in parts as well (`DS41_DECODE_M192_FAST` bit `64`). The planes need 248.6 MB per node, and the INT8 table (221.2 MB) is not loaded. In graph decode the ranks exchange their thresholds over the GPU ring, as on four nodes; with `DS41_RING_DIRECT=0` each rank screens with its own. `DS41_DSPARK_HEAD_G16=1` still needs four nodes and stays inactive. `make test-tp3-lmhead-g16-gpu` checks scores and tokens against the BF16 head, but has not run on a GPU yet. The kernels of four nodes keep their machine code.
 - **Fast decode kernels for the wider experts of three nodes:** each of three nodes holds 768 columns of an expert instead of 576. The size-sorted MoE kernels, their C1 variant with the overlapped second stage and the drafter's fast MoE chain now exist at that width and give the bits of the slower kernels they replace. QKV, Engram and drafter reads are split into the uneven shards of three nodes, and the MoE, `wo_b` and QKV kernels write straight into the send buffer of the GPU ring, as on four nodes. Both need the ring: with `DS41_RING_DIRECT=0` each node reads the full projections. `make test-tp3-width-gpu` (new) checks all of it bit for bit on one GB10. It builds with CUDA 13.0 but has not run on a GPU yet. The kernels of four nodes compile to the same machine code as before.
 - **Expert-routing-aware draft trees on three nodes, and prices for them (`DS41_TP3_COST_SCALE=1`, new, default `0`):** a single sampled stream now plans its draft tree with the same planner as on four nodes. Its inputs do not depend on the number of nodes. The planner's step times were measured on four nodes; the new flag replaces them with an estimate for the larger three-node shards. Not timed on three nodes yet. Four nodes are unchanged.
@@ -299,7 +387,7 @@ Both new defaults keep every output bit. `0` turns each off, and the launcher na
 
 ### Tests
 
-- `make test-prefill-inv-rope-gpu`, `make test-prefill-indexer-nan-gpu`, `make test-engram-wkv-cublaslt-gpu`, `make test-l20-ckpt-gpu`, `make test-m192-fast-gpu`, `make test-w1w3-pipe-single-gpu`, and expanded `test_v07_vision_gpu` / `test_vision_tp_host`.
+- `make test-prefill-inv-rope-gpu`, `make test-prefill-indexer-nan-gpu`, `make test-engram-wkv-cublaslt-gpu`, `make test-l20-ckpt-gpu`, `make test-m192-fast-gpu`, `make test-w1w3-pipe-single-gpu`, and expanded `test_vision_gpu` / `test_vision_tp_host`.
 
 ## v0.14.0 — 2026-12-22
 
@@ -345,7 +433,7 @@ Fixes silently wrong attention context in v0.13.0. **Update all four nodes.** Un
 
 ### Tests
 
-- **Mixed chunk sizes:** the choice of kernel and the certificate bookkeeping are now in functions that the runtime and the tests share, so removing the fix fails the tests. `tests/test_p16e_indexer_host.cpp` runs large, small and unevenly split chunks of one slot and of two slots on one certificate workspace per rank. `make test-prefill-indexer-fallback-gpu` runs such sequences through the real kernels on a GB10 and compares every top-512 index with `DS41_PREFILL_INDEXER_Q8=0`; verified on GB10 with both CUDA 13.5 and CUDA 13.0 (0 of 80,933,376 top-512 indices differ across same-slot, two-slot and uneven-chunk sequences, vs 1.27–2.29M differing under v0.13.0 bookkeeping; `compute-sanitizer --tool synccheck`: 0 errors; full 20-scene Q8 suite: 0 diffs). Both also run the v0.13.0 bookkeeping as a control and require it to fail.
+- **Mixed chunk sizes:** the choice of kernel and the certificate bookkeeping are now in functions that the runtime and the tests share, so removing the fix fails the tests. `tests/test_csa2_indexer_host.cpp` runs large, small and unevenly split chunks of one slot and of two slots on one certificate workspace per rank. `make test-prefill-indexer-fallback-gpu` runs such sequences through the real kernels on a GB10 and compares every top-512 index with `DS41_PREFILL_INDEXER_Q8=0`; verified on GB10 with both CUDA 13.5 and CUDA 13.0 (0 of 80,933,376 top-512 indices differ across same-slot, two-slot and uneven-chunk sequences, vs 1.27–2.29M differing under v0.13.0 bookkeeping; `compute-sanitizer --tool synccheck`: 0 errors; full 20-scene Q8 suite: 0 diffs). Both also run the v0.13.0 bookkeeping as a control and require it to fail.
 - **Launcher:** the old-binary warning now also names v0.13.0 files.
 
 ## v0.13.0 — 2026-12-22
@@ -812,7 +900,7 @@ The gain is close to the run-to-run spread: in one of the three windows Python w
 
 - New host tests: `test_engram_sp_dedup_host`, `test_prefix_gate_host`, `test_prefix_share_host`, `test_prefix_cancel_park_host` and `test_prefill_thresholds_host`. `make test-prefill-m-invariance-gpu` compares chunk layouts with four in-process ranks on one GB10. `test_default_flags_parity_host` checks the new decode defaults in both places that use them.
 - `test_early_work_host` covers the mask, row limits and commit bookkeeping of early decode work. `make test-early-work-gpu` compares it bit for bit with the serial order on one GB10.
-- `test_l2pf_windows_host` (also under ASan) covers the mask parser and defaults, the per-window row limits, the wq_b slice on the TP4 shapes, the gate-first order and the skip rule. `test_default_flags_parity_host` and `test_p20bd_l2pf_router_host` check the new defaults and off switches. `make test-l2pf-windows-gpu` checks, on GB10, the q AllGather wait with a prefetch span (eager and captured graph), stop on arrival, the timeout path, the read time saved per window, and the bulk path with both hints over misaligned bases and odd sizes.
+- `test_l2pf_windows_host` (also under ASan) covers the mask parser and defaults, the per-window row limits, the wq_b slice on the TP4 shapes, the gate-first order and the skip rule. `test_default_flags_parity_host` and `test_l2pf_router_host` check the new defaults and off switches. `make test-l2pf-windows-gpu` checks, on GB10, the q AllGather wait with a prefetch span (eager and captured graph), stop on arrival, the timeout path, the read time saved per window, and the bulk path with both hints over misaligned bases and odd sizes.
 
 ## v0.7.8 — 2026-12-18
 

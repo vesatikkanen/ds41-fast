@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_block_verify_cuda.cuh — GB10 sm_121a CUDA Kernels for Pass 8C/12C
+// include/ds41_block_verify_cuda.cuh — GB10 sm_121a CUDA Kernels
 //   Strict FP64 Distributed Exact Block Verification + GPU-Resident 2-Round
 //   Merge Kernels (Zero Full-Vocab AllGather, CUDA Graph Capturable!)
 //
@@ -58,7 +58,7 @@ __device__ __forceinline__ double bv_ordered_ull_to_double(unsigned long long or
     return __longlong_as_double(static_cast<long long>(u));
 }
 
-// Pass 13 audit P1-3: Block-scoped relaxed atomic shared-memory helpers so concurrent
+// audit P1-3: Block-scoped relaxed atomic shared-memory helpers so concurrent
 // reads/updates of `sm_cta_ord` are 100% data-race-free under Compute Sanitizer Racecheck!
 __device__ __forceinline__ unsigned long long bv_ld_shared_relaxed_ull(
     const unsigned long long* ptr
@@ -117,7 +117,7 @@ __global__ void rt_sharded_logsumexp_and_tok_part_kernel(
     const float* base_logits = is_b ? logits_b : logits_a;
     const int row = is_b ? row_idx_b[r] : row_idx_a[r];
     if (row < 0 || base_logits == nullptr) {
-        // Pass 15M / 19A: PointMass SAM depth (q = 1[v == sam_tok]) — never touch draft_logits_local!
+        // PointMass SAM depth (q = 1[v == sam_tok]) — never touch draft_logits_local!
         if (tid == 0) {
             ShardLogSumExpTok out{};
             out.max_x = 0.0;
@@ -326,8 +326,8 @@ __global__ void rt_sharded_residual_gumbel_argmax_part_kernel(
     const int32_t* __restrict__ sam_tok_arr  = nullptr,  // [N] global SAM token ID
     const double* __restrict__ sam_alpha_arr = nullptr,  // [N] mixture weight in (0, 1)
     const uint32_t* __restrict__ item_bonus_domain_arr = nullptr, // optional [N] per-row bonus domain
-    const __nv_bfloat16* __restrict__ draft_base_b = nullptr, // optional [*, V_local] raw B_v (Pass 19C)
-    const __nv_bfloat16* __restrict__ draft_mk_m   = nullptr, // optional [*, V_local] raw M_v (Pass 19C)
+    const __nv_bfloat16* __restrict__ draft_base_b = nullptr, // optional [*, V_local] raw B_v
+    const __nv_bfloat16* __restrict__ draft_mk_m   = nullptr, // optional [*, V_local] raw M_v
     ds41::propcal_p19c::PropCalMomentsShard* __restrict__ d_mom_part = nullptr, // optional [N * n_parts]
     double* __restrict__ d_psam_part = nullptr           // optional [N * n_parts] exact target p(sam_tok)
 ) {
@@ -362,7 +362,7 @@ __global__ void rt_sharded_residual_gumbel_argmax_part_kernel(
     double local_mass = 0.0;
     double best_s = -1e300;
     int32_t best_id = -1;
-    // Pass 19C: Optional 10-scalar analytical moment accumulation (0 extra vocab passes!)
+    // Optional 10-scalar analytical moment accumulation (0 extra vocab passes!)
     const bool want_mom = (d_mom_part != nullptr);
     double m_pB = 0.0, m_pM = 0.0;
     double m_rB = 0.0, m_rM = 0.0, m_rBB = 0.0, m_rBM = 0.0, m_rMM = 0.0;
@@ -374,7 +374,7 @@ __global__ void rt_sharded_residual_gumbel_argmax_part_kernel(
     constexpr double kInv2p52 = 1.0 / 4503599627370496.0;
 
     if (skind == 2u) {
-        // Pass 15M: Exact Point-Mass SAM residual (q(s_tok) = 1, q(v != s_tok) = 0, TVD = 0):
+        // Exact Point-Mass SAM residual (q(s_tok) = 1, q(v != s_tok) = 0, TVD = 0):
         //   - Strictly skips gid == s_tok (r = 0, immune to +1e-16 rounding when w*p(s_tok) ~= 1)
         //   - For gid != s_tok: r(v) = w * p(v) exactly (never reads draft_logits_local!)
         const double log_w = log_w_arr[r];
@@ -743,7 +743,7 @@ __global__ void rt_sharded_residual_gumbel_argmax_final_kernel(
     }
 }
 
-// Pass 19C: Unpack W-rank piggybacked R2 AllGather packets into standard `d_all_res`
+// Unpack W-rank piggybacked R2 AllGather packets into standard `d_all_res`
 // + canonical rank-merged `PropCalMomentsShard` & `p_sam_target` (0 extra RoCE hops!).
 __global__ void bv_unpack_r2_piggyback_kernel(
     const ds41::propcal_p19c::R2PiggybackPacket* __restrict__ d_all_piggy, // [W, N]
@@ -769,7 +769,7 @@ __global__ void bv_unpack_r2_piggyback_kernel(
 }
 
 // ============================================================================
-// Kernel 3 & 4 (Pass 12C): GPU-Resident 2-Round Distributed Block-Verify Merge
+// Kernel 3 & 4: GPU-Resident 2-Round Distributed Block-Verify Merge
 //   100% CUDA Graph Capturable (Zero Host Round-Trips Between Round 1 & Round 2!)
 // ============================================================================
 
@@ -896,7 +896,7 @@ __global__ void bv_merge4_choose_depth_and_token_kernel(
     int K_uniform,
     int total_block_items,
     int world_size,
-    const int32_t* __restrict__ d_slot_fork_item_idx = nullptr // optional [B] (Pass 15J fork sibling R2 item idx)
+    const int32_t* __restrict__ d_slot_fork_item_idx = nullptr // optional [B] (fork sibling R2 item idx)
 ) {
     const int b = static_cast<int>(blockIdx.x);
     const int lane = static_cast<int>(threadIdx.x);
@@ -1114,7 +1114,7 @@ inline void launch_bv_merge4_choose_depth_and_token(
 }
 
 // ============================================================================
-// Pass 19D: Sparse-Support Sequential `OT-ForkVerify` GPU Kernels
+// Sparse-Support Sequential `OT-ForkVerify` GPU Kernels
 //   (ZERO Round-3 RoCE Hops, Piggybacked +288 B onto Round-2 AllGather!)
 // ============================================================================
 

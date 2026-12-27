@@ -21,8 +21,10 @@
 
 #include "ds41_c1_adaptive_depth.hpp"
 #include "ds41_c1_opt_tree.hpp"
+#include "ds41_c1_routing_tree.hpp"
 #include "ds41_c1_tree_cost_v2.hpp"
 #include "ds41_profiled_budget.hpp"
+#include "ds41_sampler.hpp"
 #include "ds41_spec.hpp"
 #include "ds41_tp2_dynamic_k.hpp"
 #include "ds41_tp3_cost_scale.hpp"
@@ -417,7 +419,7 @@ void test_offload_cost_scale_one_and_two_ranks() {
 
     // Three and four ranks hold every expert in RAM.
     for (const int w : {3, 4}) CHECK(!cost::offload_scale_from_env(w).on());
-    CHECK(Tree::from_env({}, 3).digest_u64() == 0x8e1b992492841cc7ULL);
+    CHECK(Tree::from_env({}, 3).digest_u64() == 0x6db4e0e01c3631aaULL); // its own step times since v0.20.0
     CHECK(Tree::from_env({}, 4).digest_u64() == 0xa7e8257f75ec951fULL);
 
     // One rank: priced by default, off with the same switch. A miss costs twice as much as at two ranks.
@@ -535,8 +537,8 @@ void test_stream_prices() {
         CHECK(cost::stream_scale(w).more_rows_per_miss == cost::offload_scale(w).more_rows_per_miss);
         CHECK(cost::stream_scale(w).ram.more_rows > cost::offload_scale(w).ram.more_rows);
     }
-    // Three and four ranks: the same prices (digests in test 3e) and the same plans, hashed before this change.
-    CHECK(plan_hash(Tree::from_env({}, 3)) == 0x84b311a5a5067ff1ULL);
+    // Four ranks: the same prices (digest in test 3e) and the same plans, hashed before this change. Three have their own.
+    CHECK(plan_hash(Tree::from_env({}, 3)) == 0xf0d20c5347b0df66ULL);
     CHECK(plan_hash(Tree::from_env({}, 4)) == 0xd537a00bf1afe210ULL);
 
     // With many misses the ninth row still has a price: nothing is cut off at the limit.
@@ -563,6 +565,7 @@ void test_stream_prices() {
         return live_draft_depth(static_cast<uint32_t>(plan.k), conf, limit, pc, t.stream_prices);
     };
     unsetenv("DS41_TP2_DEAD_ROWS_TAU");
+    setenv("DS41_SAMPLED_STREAM_PLAN", "0", 1); // test_sampled_stream_plan() has the other one
     for (const int w : {1, 2}) {
         const double pc    = cost::stream_scale(w).init_p_cold;
         const auto   base  = Tree::from_env(cost::offload_scale_from_env(w), w);
@@ -624,6 +627,7 @@ void test_stream_prices() {
         CHECK(depth(two_live, limit, {mid}, fast, pc) == 1u);
         CHECK(depth(back, limit, {mid}, fast, pc) == 1u);
     }
+    unsetenv("DS41_SAMPLED_STREAM_PLAN");
 
     // One setting brings the former prices back, bit for bit (digests from before this change).
     setenv("DS41_STREAM_PRICES", "0", 1);
@@ -643,6 +647,243 @@ void test_stream_prices() {
 
 // Only drafts teach the governor how often drafts are accepted. At K=0 one step in 16 must draft a token, or K=0
 // would hold for good after one stretch of rejected drafts.
+// DS41_SAMPLED_STREAM_PLAN: one sampled stream plans from accept_probability() at the prices of one stream, down to no
+// draft at all. The text of a seed must not depend on it.
+void test_sampled_stream_plan() {
+    std::printf("[Test 3e3] Plan of a single sampled stream...\n");
+    namespace cost = ds41::tp3_cost;
+    namespace budget = ds41::profiled_budget;
+    using Tree = ds41::c1::TreeCostV2Config;
+    const auto config = [](int w, const char* on) {
+        if (on) setenv("DS41_SAMPLED_STREAM_PLAN", on, 1);
+        const auto t = Tree::from_env(cost::offload_scale_from_env(w), w);
+        unsetenv("DS41_SAMPLED_STREAM_PLAN");
+        return t;
+    };
+    const auto same = [](const Tree& a, const Tree& b) {
+        for (int m = 1; m <= Tree::kMaxM; ++m) if (a.step_ms[m] != b.step_ms[m]) return false;
+        return a.sibling_ms == b.sibling_ms && a.stream_prices == b.stream_prices && a.init_tps == b.init_tps;
+    };
+    unsetenv("DS41_SAMPLED_STREAM_PLAN");
+    for (const int w : {1, 2}) {
+        const auto off = config(w, "0"), on = config(w, "1");
+        CHECK(!off.sampled_stream && on.sampled_stream && config(w, nullptr).sampled_stream);
+        CHECK(off.digest_u64() != on.digest_u64());
+        for (const double p : {0.0, 0.06, 0.30, -1.0}) {
+            CHECK(same(on.for_step(p, 1, 1, false), on.for_step(p, 1, 1, true)));
+            CHECK(!same(on.for_step(p, 1, 1, false), off.for_step(p, 1, 1, false)));
+            // Greedy requests and several requests: as without the switch.
+            CHECK(same(on.for_step(p, 1, 1, true), off.for_step(p, 1, 1, true)));
+            for (const auto& [live, before] : {std::pair{2, 1}, std::pair{1, 2}, std::pair{8, 8}})
+                CHECK(same(on.for_step(p, live, before, false), off.for_step(p, live, before, false)));
+        }
+        setenv("DS41_STREAM_PRICES", "0", 1);
+        CHECK(!config(w, "1").sampled_stream && config(w, "1").digest_u64() == config(w, nullptr).digest_u64());
+        unsetenv("DS41_STREAM_PRICES");
+    }
+    for (const int w : {3, 4}) CHECK(!config(w, "1").sampled_stream && config(w, "1").digest_u64() == config(w, nullptr).digest_u64());
+
+    // The estimate: the first choice gets accept_probability(), the runner-ups keep their shares of the rest.
+    SplitMix64 rng(20);
+    for (int i = 0; i < 4000; ++i) {
+        float  conf[8];
+        double p[8], q[8], r[8], p0[8], q0[8], r0[8];
+        const float temp = i % 2 ? 1.0f : 0.7f;
+        for (int j = 0; j < 8; ++j) {
+            conf[j] = static_cast<float>(rng.u01());
+            p[j] = i == 0 ? 1.0 : i == 1 ? 0.0 : rng.u01();
+            q[j] = (1.0 - p[j]) * rng.u01();
+            r[j] = (1.0 - p[j] - q[j]) * rng.u01();
+        }
+        conf[3] = -1.0f; // no confidence for this draft
+        std::copy(p, p + 8, p0); std::copy(q, q + 8, q0); std::copy(r, r + 8, r0);
+        budget::blend_tree_probs(8, temp, conf, p, q, i % 3 ? r : nullptr);
+        for (const int j : {0, 1, 2, 4}) {
+            CHECK(p[j] == static_cast<double>(budget::accept_probability(static_cast<float>(p0[j]), conf[j], temp, j)));
+            CHECK(q[j] >= 0.0 && r[j] >= 0.0 && p[j] + q[j] <= 1.0 + 1e-12 && (i % 3 == 0 || p[j] + q[j] + r[j] <= 1.0 + 1e-12));
+            if (p0[j] < 0.999) CHECK(std::fabs(q[j] * (1.0 - p0[j]) - q0[j] * (1.0 - p[j])) < 1e-9);
+        }
+        for (const int j : {3, 5, 6, 7}) CHECK(p[j] == p0[j] && q[j] == q0[j] && r[j] == r0[j]); // the fit has five drafts
+        const double before = p[0];
+        budget::blend_tree_probs(8, temp, nullptr, p, q, r); // no confidences at all
+        CHECK(p[0] == before);
+    }
+
+    // The same text for a seed, whatever is planned: a toy target whose scores depend on the previous token, drafts that
+    // are right about half of the time, and a sibling row that can rescue a wrong one.
+    constexpr int kVocab = 16, kTokens = 256;
+    const auto target = [&](int prev, int pos, uint64_t seed) {
+        float z[kVocab];
+        for (int t = 0; t < kVocab; ++t) z[t] = static_cast<float>((prev * 17 + t * 7 + pos * 3) % 13) / 3.0f;
+        return ds41::sample_token_exact(z, kVocab, static_cast<uint64_t>(pos), {seed, 1.0f, 1.0f, 0});
+    };
+    int steps_on = 0, no_draft = 0, saved = 0, other_plan = 0, other_sibling = 0;
+    for (const int w : {1, 2}) for (uint64_t seed = 1; seed <= 40; ++seed) {
+        std::vector<int> plain;
+        for (int prev = 0, pos = 0; pos < kTokens; ++pos) plain.push_back(prev = target(prev, pos, seed));
+        std::vector<int> shape[3];
+        for (const int arm : {0, 1, 2}) { // without the plan, with it, and with DS41_SAMPLED_SIBLING too
+            const bool on = arm > 0;
+            const auto base = config(w, on ? "1" : "0");
+            ds41::c1::TreeRenewalState state{};
+            state.reset(base.for_step(-1.0, 1, 1, false));
+            std::vector<int> text;
+            while (static_cast<int>(text.size()) < kTokens) {
+                const int pos = static_cast<int>(text.size()), prev0 = pos ? text.back() : 0;
+                SplitMix64 noise(seed * 1000003u + static_cast<uint64_t>(pos));
+                const double quality = noise.u01();
+                int    draft[5], sibling[5];
+                float  conf[5];
+                double p[5], q[5], r[5]{};
+                for (int j = 0, prev = prev0; j < 5; ++j) {
+                    const int  truth = target(prev, pos + j, seed);
+                    const bool right = noise.u01() < 0.15 + 0.8 * quality;
+                    draft[j]   = right ? truth : (truth + 1 + static_cast<int>(noise.next() % (kVocab - 1))) % kVocab;
+                    sibling[j] = right || noise.u01() < 0.5 ? (draft[j] + 5) % kVocab : truth;
+                    conf[j] = static_cast<float>(std::clamp(0.1 + 0.8 * quality + 0.2 * (noise.u01() - 0.5), 0.01, 0.99));
+                    p[j] = std::clamp(0.2 + 0.75 * quality, 0.01, 0.99);
+                    q[j] = (1.0 - p[j]) * 0.5;
+                    prev = draft[j];
+                }
+                const auto prices = base.for_step(0.06, 1, 1, false);
+                const bool sampled_plan = prices.stream_prices;
+                CHECK(sampled_plan == on);
+                // Corrected here at both sizes, also where the engine does not (two nodes from 0.95 on): the text may never depend on it.
+                if (sampled_plan) budget::blend_tree_probs(5, 1.0f, conf, p, q, r, arm == 2);
+                ds41::routing::Planner planner{};
+                planner.prepare(5, p, q, r, ds41::joint_survival::Model{});
+                planner.budget  = {8, 1, sampled_plan ? 0 : 1};
+                planner.cost_v2 = prices;
+                planner.hurdle  = state.effective_hurdle(prices, planner.hurdle);
+                const auto plan = planner.plan({}, nullptr, false);
+                // Every row samples at its own position. The step ends at the first draft that differs.
+                int k = 0, prev = prev0, emitted = 0;
+                for (;; ++k) {
+                    const int next = target(prev, pos + k, seed);
+                    text.push_back(next); ++emitted;
+                    if (k >= plan.K) break;
+                    if (draft[k] != next) {
+                        if (plan.F && plan.fork_depth[0] == k && plan.fork_rank[0] == 1 && sibling[k] == next) {
+                            text.push_back(target(next, pos + k + 1, seed)); ++emitted; saved += arm == 1;
+                        }
+                        break;
+                    }
+                    prev = next;
+                }
+                state.observe_step(prices, emitted, plan.expected_emit, plan.expected_ms, true);
+                shape[arm].push_back(plan.K * 10 + plan.F);
+                if (arm == 1) { ++steps_on; no_draft += plan.K == 0; }
+            }
+            text.resize(kTokens);
+            CHECK(text == plain);
+        }
+        other_plan += shape[0] != shape[1];
+        other_sibling += shape[1] != shape[2];
+    }
+    CHECK(other_plan == 80 && other_sibling == 80 && no_draft > steps_on / 100 && saved > 0);
+    std::printf("  80 texts of %d tokens equal plain sampling; with the switch %d of %d steps check no draft, %d siblings used\n",
+                kTokens, no_draft, steps_on, saved);
+
+    // The engine: planned only for one sampled stream, no cut before the plan, and the probe of the governor keeps a draft.
+    const std::string e12 = read_text_file("src/engine/12_step_tp4.cuh");
+    CHECK(e12.find("const bool sampled_plan = routing_step && step_tree_cost_v2.enabled && step_tree_cost_v2.stream_prices &&\n"
+                   "                                          r0_mut.params.temperature > 0.0f;") != std::string::npos);
+    CHECK(e12.find("!sampled_plan ? engine->c1_tree_min_k : is_tp2_probe(dec_slots[0]) ? 1 : 0);") != std::string::npos);
+    CHECK(e12.find("if (!sampled_plan && engine->c1_c2t_calib_cfg.temp_eligible(") != std::string::npos);
+    // Next to other requests it plans at their prices from the first step on.
+    CHECK(e12.find("if (step_tree_cost_v2.sampled_stream && !step_tree_cost_v2.stream_prices && renewal.steps == 0u &&") != std::string::npos);
+    // DS41_GREEDY_LONG_DRAFTS asks for four drafts of the last step that held in a row, so a sibling does not count.
+    CHECK(e12.find("r.last_prefix_hits >= ds41::kDsparkBlockSize - 1) {") != std::string::npos);
+    CHECK(e12.find("r.last_prefix_hits = hits;") != std::string::npos);
+    // A copy from the text (DS41_EDIT_COPY) goes before them only if it is at least as long.
+    CHECK(e12.find("if (n > 0 && n >= long_draft.add && ds41::edit_copy::take(draft, n, sds.sam_chain_tokens)) {") != std::string::npos);
+}
+
+// DS41_SAMPLED_SIBLING: the plan of one sampled stream also corrects the chance of the second candidate.
+void test_sampled_sibling() {
+    std::printf("[Test 3e4] Second candidate of a single sampled stream...\n");
+    namespace cost = ds41::tp3_cost;
+    namespace budget = ds41::profiled_budget;
+    using Tree = ds41::c1::TreeCostV2Config;
+    const auto config = [](int w, const char* sibling) {
+        if (sibling) setenv("DS41_SAMPLED_SIBLING", sibling, 1);
+        const auto t = Tree::from_env(cost::offload_scale_from_env(w), w);
+        unsetenv("DS41_SAMPLED_SIBLING");
+        return t;
+    };
+    unsetenv("DS41_SAMPLED_SIBLING");
+    for (const int w : {1, 2}) {
+        CHECK(!config(w, "0").sampled_sibling && config(w, "1").sampled_sibling);
+        CHECK(config(w, nullptr).digest_u64() == config(w, "1").digest_u64()); // on by default
+        CHECK(config(w, "0").digest_u64() != config(w, "1").digest_u64()); // both nodes must agree at the start
+        CHECK(config(w, "1").for_step(0.06, 1, 1, false).sampled_sibling);
+        for (const float t : {0.1f, 0.7f, 0.94f, 0.95f, 1.0f, 1.5f}) { // two nodes: not at 0.95 and above
+            CHECK(config(w, nullptr).for_step(0.06, 1, 1, false).corrects_sibling(t) == (w == 1 || t < 0.95f));
+            CHECK(!config(w, "0").for_step(0.06, 1, 1, false).corrects_sibling(t));
+        }
+        setenv("DS41_SAMPLED_STREAM_PLAN", "0", 1); // part of that plan
+        CHECK(!config(w, "1").sampled_sibling && config(w, "1").digest_u64() == config(w, nullptr).digest_u64());
+        unsetenv("DS41_SAMPLED_STREAM_PLAN");
+    }
+    for (const int w : {3, 4}) CHECK(!config(w, "1").sampled_sibling && config(w, "1").digest_u64() == config(w, nullptr).digest_u64());
+
+    // A probability for every input, also for broken ones; higher with the share, the confidence and the temperature.
+    for (const double t : {-1.0, 0.0, 0.01, 0.5, 0.7, 1.0, 1.2, 2.0, 1e9})
+        for (const double c : {0.0, 0.2, 0.9, 1.0})
+            for (int i = 0; i <= 100; ++i) {
+                const double x = budget::sibling_probability(i / 100.0, c, t);
+                CHECK(x > 0.0 && x < 1.0);
+                if (i) CHECK(x >= budget::sibling_probability((i - 1) / 100.0, c, t));
+                CHECK(x <= budget::sibling_probability(i / 100.0, std::min(1.0, c + 0.1), t));
+                CHECK(x <= budget::sibling_probability(i / 100.0, c, t + 0.1));
+            }
+    CHECK(budget::sibling_probability(0.5, 0.5, 0.1) == budget::sibling_probability(0.5, 0.5, 0.5)); // no fit beyond the ends
+    CHECK(budget::sibling_probability(0.5, 0.5, 1.2) == budget::sibling_probability(0.5, 0.5, 5.0));
+    CHECK(std::fabs(budget::sibling_probability(0.5, 0.5, 1.0) - 1.0 / (1.0 + std::exp(0.473))) < 1e-12);
+    {   // a second candidate that is next to impossible, without and with a third one
+        const float conf = 0.5f;
+        double p = 1.0, q = std::exp(-740.0), r = 0.0;
+        budget::blend_tree_probs(1, 0.001f, &conf, &p, &q, &r, true);
+        CHECK(q > 0.0 && q < 1.0 && r == 0.0);
+        p = 0.5, q = std::exp(-740.0), r = 0.4;
+        budget::blend_tree_probs(1, 0.001f, &conf, &p, &q, &r, true);
+        CHECK(q > 0.0 && r >= 0.0 && p + q + r <= 1.0 + 1e-12);
+    }
+
+    // In the plan: the first candidate as without it, the second one by the fit, the third keeps its ratio to the second.
+    SplitMix64 rng(21);
+    for (int i = 0; i < 4000; ++i) {
+        float  conf[8];
+        double p[8], q[8], r[8];
+        const float temp = i % 3 == 0 ? 0.6f : i % 3 == 1 ? 1.0f : 1.2f;
+        for (int j = 0; j < 8; ++j) {
+            conf[j] = static_cast<float>(rng.u01());
+            p[j] = i == 0 ? 1.0 : i == 1 ? 0.0 : rng.u01();
+            q[j] = (1.0 - p[j]) * rng.u01();
+            r[j] = (1.0 - p[j] - q[j]) * rng.u01();
+        }
+        q[1] = 0.0;      // no second candidate
+        conf[3] = -1.0f; // no confidence
+        double a1[8], a2[8], a3[8], b1[8], b2[8], b3[8];
+        for (int j = 0; j < 8; ++j) { a1[j] = b1[j] = p[j]; a2[j] = b2[j] = q[j]; a3[j] = b3[j] = r[j]; }
+        budget::blend_tree_probs(8, temp, conf, a1, a2, a3);
+        budget::blend_tree_probs(8, temp, conf, b1, b2, b3, true);
+        for (int j = 0; j < 8; ++j) {
+            CHECK(b1[j] == a1[j]);
+            CHECK(b2[j] >= 0.0 && b3[j] >= 0.0 && b1[j] + b2[j] + b3[j] <= 1.0 + 1e-12);
+            if (j == 1 || j == 3 || j >= 5 || a2[j] <= 0.0) { CHECK(b2[j] == a2[j] && b3[j] == a3[j]); continue; }
+            const double left = 1.0 - a1[j];
+            CHECK(std::fabs(b2[j] - left * budget::sibling_probability(a2[j] / left, conf[j], temp)) < 1e-12);
+            CHECK(b3[j] <= a3[j] * (b2[j] / a2[j]) + 1e-12);
+        }
+        double c1[8], c2[8]; // without a third candidate
+        std::copy(p, p + 8, c1); std::copy(q, q + 8, c2);
+        budget::blend_tree_probs(8, temp, conf, c1, c2, nullptr, true);
+        for (int j = 0; j < 8; ++j) CHECK(c1[j] == b1[j] && c2[j] == b2[j]);
+    }
+    CHECK(read_text_file("src/engine/12_step_tp4.cuh").find("step_tree_cost_v2.corrects_sibling(r0_mut.params.temperature));") != std::string::npos);
+}
+
 void test_k0_probe() {
     std::printf("[Test 3f] K=0 drafts one token every 16 steps and recovers...\n");
     const auto rejecting = [](int world, uint32_t probe_steps) {
@@ -711,6 +952,7 @@ struct ConcurrentRun {
     std::vector<ds41::CensoredAcceptanceTracker> requests;
     std::vector<uint32_t>                        room;                  // Context and token limit of each request
     std::vector<uint32_t>                        probed;                // Probes per request
+    uint32_t                                     split_rows      = 0u;  // Rows of the split path, priced as DS41_OFFLOAD_ROW_PLAN=8 does
     int                                          verify_limit    = 32;
     bool                                         drafter_works   = true;
     int                                          probe           = -1;  // Of the last step
@@ -736,6 +978,8 @@ struct ConcurrentRun {
     template <typename Accepts>
     void step(Accepts&& accepts) {
         const auto n = static_cast<uint32_t>(requests.size());
+        namespace price = ds41::offload_price;
+        if (split_rows > 0u) gov.update_split_row_limit(price::planned_row_limit(1, price::kNarrowMany, n, split_rows));
         const auto d = gov.choose_k(n, 5u);
         std::vector<KnapsackStreamInput> in(n);
         for (uint32_t i = 0u; i < n; ++i) {
@@ -746,7 +990,8 @@ struct ConcurrentRun {
         std::vector<int> k(plan.slot_k.begin(), plan.slot_k.end());
         CHECK(k.size() == n);
         const int limit = keep_inside_split_limit(
-            std::min(verify_limit, static_cast<int>(d.max_reqs_per_pass)), plan.total_verify_rows_m, gov.split_row_limit());
+            std::min(verify_limit, static_cast<int>(d.max_reqs_per_pass)), plan.total_verify_rows_m,
+            split_rows > 0u ? price::step_row_limit(n, gov.split_row_limit(), split_rows) : gov.split_row_limit());
         for (uint32_t i = 0u; i < n; ++i) in[i].max_k = std::min(in[i].max_k, room[i]);
         probe = gov.reserve_probe_row(in.data(), k.data(), n, limit);
         uint32_t rows = 0u, accepted = 0u, drafting = 0u, rejects = 0u;
@@ -836,6 +1081,17 @@ void test_k0_probe_survives_knapsack() {
         CHECK((silent.probe >= 0) == (i % 16 == 0));
     }
 
+    // One node, room for twelve rows: the planners' own limit leaves nine to eleven requests no row, the split path does.
+    for (const uint32_t clients : {7u, 9u, 10u, 11u}) {
+        ConcurrentRun many(1, clients, 0.30);
+        many.split_rows = 12u;
+        many.reject_everything();
+        for (uint32_t i = 1u; i <= 64u; ++i) {
+            many.step(never);
+            CHECK((many.probe >= 0) == (i % 16u == 0u) && many.draft_rows == (i % 16u == 0u ? 1u : 0u));
+        }
+    }
+
     // Limits: requests at the end of their context or token limit, the row limit and the split decode limit.
     ConcurrentRun ends(2, 4u, 0.30);
     ends.reject_everything();
@@ -892,15 +1148,26 @@ void test_k0_probe_survives_knapsack() {
 void test_lone_request_depth_cap() {
     for (const int world : {1, 2}) {
         setenv("DS41_TP2_C1_PLANNER_DEPTH", "1", 1);
-        CHECK(c1_planner_depth_from_env(world));
-        for (const char* off : {"0", "2", "on"}) {
+        CHECK(c1_planner_depth_from_env(world) == PlannerDepth::Always);
+        setenv("DS41_TP2_C1_PLANNER_DEPTH", "2", 1);
+        CHECK(c1_planner_depth_from_env(world) == PlannerDepth::AfterFullBlock);
+        for (const char* off : {"0", "3", "on"}) {
             setenv("DS41_TP2_C1_PLANNER_DEPTH", off, 1);
-            CHECK(!c1_planner_depth_from_env(world));
+            CHECK(c1_planner_depth_from_env(world) == PlannerDepth::Never);
         }
+        const PlannerDepth unset = world == 2 ? PlannerDepth::Always : PlannerDepth::Never;
         setenv("DS41_TP2_C1_PLANNER_DEPTH", "", 1);
-        CHECK(c1_planner_depth_from_env(world) == (world == 2));
+        CHECK(c1_planner_depth_from_env(world) == unset);
         unsetenv("DS41_TP2_C1_PLANNER_DEPTH");
-        CHECK(c1_planner_depth_from_env(world) == (world == 2));
+        CHECK(c1_planner_depth_from_env(world) == unset);
+    }
+    for (const auto mode : {PlannerDepth::Never, PlannerDepth::Always, PlannerDepth::AfterFullBlock}) {
+        DynamicKConfig cfg = DynamicKConfig::for_world(1);
+        cfg.c1_planner_depth = mode;
+        const DynamicKGovernor gov(cfg);
+        CHECK(gov.c1_planner_depth() == mode);
+        CHECK(gov.c1_planner_depth(ds41::kDsparkBlockSize - 1) == (mode == PlannerDepth::Always));
+        CHECK(gov.c1_planner_depth(ds41::kDsparkBlockSize) == (mode != PlannerDepth::Never));
     }
 
     struct World { int size; uint32_t avg_cap, min_cap, split_rows; int max_k; };
@@ -966,10 +1233,10 @@ void test_row_plan() {
     namespace price = ds41::offload_price;
     const char* kEnv = "DS41_OFFLOAD_ROW_PLAN";
     unsetenv(kEnv);
-    CHECK(price::row_plan_from_env(1) == 0u && price::row_plan_from_env(2) == 0u);
+    CHECK(price::row_plan_from_env(1) == price::kNarrowMany && price::row_plan_from_env(2) == 0u);
     for (const char* bad : {"", "x", "-1", "16", "3x"}) {
         setenv(kEnv, bad, 1);
-        CHECK(price::row_plan_from_env(1) == 0u && price::row_plan_from_env(2) == 0u);
+        CHECK(price::row_plan_from_env(1) == price::kNarrowMany && price::row_plan_from_env(2) == 0u);
     }
     setenv(kEnv, "6", 1);
     CHECK(price::row_plan_from_env(1) == 6u && price::row_plan_from_env(2) == 6u);
@@ -982,6 +1249,7 @@ void test_row_plan() {
         const bool narrow = (plan & 8u) != 0u && c > 6u && c <= split;
         CHECK(got == (narrow ? std::max(8u, c) : split));
         CHECK(got <= split && (c > split || got >= c));
+        CHECK(price::step_row_limit(c, got, split) == (c <= 8u ? got : split)); // up to eight requests: the planners' number
         for (int w : {2, 3, 4}) CHECK(price::planned_row_limit(w, plan, c, split) == split);
     }
 
@@ -1097,7 +1365,8 @@ void test_engine_wiring_contracts() {
     // The depth of a lone request: read at startup, only with confidence-pruned drafts, before the final clamp
     CHECK(e14.find("dk_cfg.c1_planner_depth = ds41::tp2::c1_planner_depth_from_env(static_cast<int>(cfg->world_size));") != std::string::npos);
     const size_t lone_at = e12.find("const int tp2_k_cap = ds41::tp2::lone_request_depth_cap(");
-    const size_t gate_at = e12.find("tp2_gov_step && engine->tp2_dynamic_k.c1_planner_depth() && c1_adapt_depth_step && lone_sampled &&\n"
+    const size_t gate_at = e12.find("tp2_gov_step && c1_adapt_depth_step && lone_sampled &&\n"
+                                   "                engine->tp2_dynamic_k.c1_planner_depth(engine->reqs.at(elig_ids[0]).last_prefix_hits) &&\n"
                                    "                engine->adaptive_k_enabled && engine->c1_bayes_dynamic_tree_enabled &&\n"
                                    "                engine->tp4_runtime.gumbel_top8_active());");
     const size_t clamp_at = e12.find("if (cap > tp2_k_cap) cap = tp2_k_cap;");
@@ -1110,7 +1379,9 @@ void test_engine_wiring_contracts() {
     // The split decode limit reaches both planners at startup and on every step, and the row limit of the step
     CHECK(e14.find("dk_cfg.split_row_limit = eng->tp4_runtime.tp2_split_decode_row_limit();") != std::string::npos);
     CHECK(e12.find("static_cast<uint32_t>(active_decode), engine->tp4_runtime.tp2_split_decode_row_limit());") != std::string::npos);
-    CHECK(e12.find("verify_limit = ds41::tp2::keep_inside_split_limit(") != std::string::npos);
+    CHECK(e12.find("verify_limit, tp2_planned_rows, ds41::offload_price::step_row_limit(\n"
+                   "                    static_cast<uint32_t>(active_decode), engine->tp2_dynamic_k.split_row_limit(),\n"
+                   "                    engine->tp4_runtime.tp2_split_decode_row_limit()));") != std::string::npos);
     // Deep drafts: only behind the knapsack's plan, never in a probe step, and only when the row budget prunes them
     CHECK(after_probe("knapsack_applied && tp2_probe_idx < 0 && max_spec_k_cap > 0 &&"));
     CHECK(after_probe("profiled_budget_step && conf_gate_on_step && engine->adaptive_k_enabled;"));
@@ -1130,6 +1401,8 @@ int main() {
     test_split_row_limit();
     test_offload_cost_scale_one_and_two_ranks();
     test_stream_prices();
+    test_sampled_stream_plan();
+    test_sampled_sibling();
     test_k0_probe();
     test_k0_probe_survives_knapsack();
     test_lone_request_depth_cap();

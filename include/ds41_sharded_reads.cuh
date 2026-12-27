@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-// ds41_sharded_reads.cuh — Pass 8B TP4 Sharded Replicated Reads (0-ULP Exact!)
+// ds41_sharded_reads.cuh — TP4 Sharded Replicated Reads (0-ULP Exact!)
 //
 // Shards the 3 replicated decode FP8 weight projections across TP4 ranks on
 // exact 32-row FP8 scale boundaries + 1 small GPU-polled Direct-MR Ring
@@ -250,7 +250,7 @@ __device__ __forceinline__ void sh_mma_m16n8k32_e4m3_e4m3(
 
 } // namespace detail
 
-// Pass 8B Fused Dual-Weight Sharded `wq_a + wkv` Blackwell MXFP8 Decode MMA Kernel:
+// Fused Dual-Weight Sharded `wq_a + wkv` Blackwell MXFP8 Decode MMA Kernel:
 //   Computes BOTH rank r's `wq_a` slice (`[M, qr_local=320]`) AND `wkv` slice (`[M, kv_local=128]`)
 //   in ONE single kernel launch directly into packed TX buffer `[qr_local (M*320) ; kv_local (M*128)]`!
 //   Eliminates the 16/48-SM under-utilization of standalone sharded `wkv` AND halves launch count

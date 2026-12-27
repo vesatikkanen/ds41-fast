@@ -3,7 +3,7 @@
 #error "src/runtime/33_verify.cuh must only be included from src/ds41_tp4_runtime.cu"
 #endif
 // ============================================================================
-// Pass 8C: Distributed Exact Token/Block Verification (Sun et al. 2024)
+// Distributed Exact Token/Block Verification (Sun et al. 2024)
 //   ZERO full-vocab AllGather across TP4!
 //
 // Stage B W3 Additions (100% Native Lossless 0-ULP, BINV=1, TVD=0):
@@ -192,7 +192,7 @@ bool Ds41Tp4Runtime::ensure_block_verify_scratch(
         bv_items_cap_ = cap;
     }
 
-    // Pass 19D: Lazy 1-time allocation of tiny Sparse-Support OT-ForkVerify scratch (< 3 KB)
+    // Lazy 1-time allocation of tiny Sparse-Support OT-ForkVerify scratch (< 3 KB)
     if (need_items > 0 && (!d_bv_sparse_sup_ || !d_bv_sparse_part_ || !d_bv_sparse_dec_ || !h_bv_sparse_dec_)) {
         ds41::ot_fork::SparseForkSupport*        n_sp_sup  = nullptr;
         ds41::ot_fork::ShardSparseForkR2Payload* n_sp_part = nullptr;
@@ -1642,7 +1642,8 @@ bool Ds41Tp4Runtime::verify_dspark_block_impl(
         out_slots[s].fork_took_sib_idx   = -1;
         if (req.k_slot <= 0 || req.k_slot > kMaxSpecK ||
             req.verify_row_offset < 0 || req.verify_row_offset + req.k_slot + 1 > logits_buf_rows_ ||
-            !std::isfinite(req.target_temp) || req.target_temp <= 0.0f) {
+            !ds41::bverify::verify_temperature_ok(req.target_temp) ||
+            (req.draft_temp > 0.0 && !ds41::bverify::verify_temperature_ok(req.draft_temp))) {
             if (err_out) *err_out = "Out-of-range slot request in verify_dspark_block_distributed";
             return false;
         }
@@ -1705,7 +1706,7 @@ bool Ds41Tp4Runtime::verify_dspark_block_impl(
         return false;
     }
 
-    // Pass 15P / 19A: Outer-scope staging vectors for async HFD update (guaranteed alive past stream sync!)
+    // Outer-scope staging vectors for async HFD update (guaranteed alive past stream sync!)
     std::vector<int32_t> hfd_u_sid, hfd_u_voff, hfd_u_doff, hfd_u_kn;
     std::vector<double>  hfd_u_itp, hfd_u_itq;
     using Slab = ds41::cert_p17c::BlockVerifyMetaSlab;
@@ -1917,7 +1918,7 @@ bool Ds41Tp4Runtime::verify_dspark_block_impl(
     };
 
     // -------------------------------------------------------------------------
-    // Pass 15P / 19A: Per-Slot `PB-Cert-BV` Stage 2 (SAM Mixture/PointMass + Fork Compatible!)
+    // Per-Slot `PB-Cert-BV` Stage 2 (SAM Mixture/PointMass + Fork Compatible!)
     //   Runs when Stage 1 (`launch_pb_cert_int8_o64_gemv`) populated `d_logits_local_` with `z_hat`!
     //   Fail-closed: any uncertified row/slot runs exact BF16 `mma.m16n8k16` fallback -> 0 / N bit diffs!
     // -------------------------------------------------------------------------
@@ -2306,7 +2307,7 @@ bool Ds41Tp4Runtime::verify_dspark_block_impl(
     std::vector<int> fallback_slots;
 
     // -------------------------------------------------------------------------
-    // Pass 12H: GPU-Resident 2-Round Distributed Block Verify (`DS41_BV_GPU_MERGE=1`)
+    // GPU-Resident 2-Round Distributed Block Verify (`DS41_BV_GPU_MERGE=1`)
     //   ZERO host round-trips between Round 1 & Round 2!
     //   Round 1 LSE -> comm_.allgather_decode_bytes -> bv_merge4_lse_compute_w ->
     //   Round 2 Residual+Bonus -> comm_.allgather_decode_bytes -> bv_merge4_choose_depth_and_token ->
@@ -2362,7 +2363,7 @@ bool Ds41Tp4Runtime::verify_dspark_block_impl(
             r2_ps.push_back(req.base_pos + static_cast<uint64_t>(req.k_slot));
             r2_bdom.push_back(kDomainVerifyBonus);
         }
-        // Pass 15J / 19D: Append sibling bonus item(s) (F = 1 or F = 2) with disjoint Philox domains
+        // Append sibling bonus item(s) (F = 1 or F = 2) with disjoint Philox domains
         // in the EXACT SAME Round-2 kernel & AllGather (ZERO extra RoCE hops!).
         for (int s = 0; s < num_slots; ++s) {
             const auto& req = slots[s];
@@ -2450,8 +2451,8 @@ bool Ds41Tp4Runtime::verify_dspark_block_impl(
             any_sam_proposal ? d_bv_tok_ids_ : nullptr);
 
         // Round 2 (100% GPU-resident, ZERO host sync, ZERO Round-3 RoCE!):
-        //   When sparse_ot_active, Pass 19D piggybacks 288 B ShardSparseForkR2Payload on d_bv_res_out_.
-        //   Otherwise, Pass 19C piggybacks 10 FP64 analytical moments + exact p_target(s_j) on R2 AG!
+        //   When sparse_ot_active, piggybacks 288 B ShardSparseForkR2Payload on d_bv_res_out_.
+        //   Otherwise, piggybacks 10 FP64 analytical moments + exact p_target(s_j) on R2 AG!
         const size_t r2_piggy_bytes =
             static_cast<size_t>(total_r2_items) * sizeof(ds41::propcal_p19c::R2PiggybackPacket);
         bool collect_p19c_r2 =
@@ -2541,7 +2542,7 @@ bool Ds41Tp4Runtime::verify_dspark_block_impl(
                 total_r2_items, r2_stride_cands, W, stream_);
         }
 
-        // Pass 15P: Async HFD-1214 update on s_aux_ right after BlockVerify GPU decision BEFORE D2H + sync!
+        // Async HFD-1214 update on s_aux_ right after BlockVerify GPU decision BEFORE D2H + sync!
         if (!schedule_unpacked_hfd()) return false;
 
         // ONE single tiny pinned D2H + ONE stream sync for BOTH rounds (and Sparse-OT decision)!
@@ -2727,7 +2728,7 @@ bool Ds41Tp4Runtime::verify_dspark_block_impl(
                 r2_sd[static_cast<size_t>(s)] = req.seed;
                 r2_ps[static_cast<size_t>(s)] = req.base_pos + static_cast<uint64_t>(a);
             }
-            // Pass 15J/19D: Piggyback fork sibling bonus item(s) + sparse-OT payload into the EXACT SAME Round-2 batch!
+            // Piggyback fork sibling bonus item(s) + sparse-OT payload into the EXACT SAME Round-2 batch!
             for (int s = 0; s < num_slots; ++s) {
                 const auto& req = slots[s];
                 if (req.fork_sib_row >= 0) {
@@ -2954,7 +2955,7 @@ bool Ds41Tp4Runtime::verify_dspark_block_impl(
         }
     }
 
-    // Pass 19A (Fix 2b): Exact 106-bit Double-Double Empty-Residual Repair (`TVD = 0.0`)!
+    // (Fix 2b): Exact 106-bit Double-Double Empty-Residual Repair (`TVD = 0.0`)!
     // NEVER substitute an unconditional target `p_a` draw when `a < k_slot` had zero positive
     // FP64 residual entries due to ~1e-16 logZ/exp cancellation: recompute exact 106-bit sharded
     // residual `(w_a * p_a - q_a)_+` across all W ranks, and advance `a` only if `p_a == q_a`

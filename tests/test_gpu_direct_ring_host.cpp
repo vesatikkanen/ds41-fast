@@ -914,7 +914,7 @@ void test_rdma_direct4_mesh_adapter_and_fault_handling() {
 }
 
 // ============================================================================
-// Test 7: Pass 6E Zero-Copy Direct-MR RDMA-Write + Inline Peer Flag,
+// Test 7: Zero-Copy Direct-MR RDMA-Write + Inline Peer Flag,
 //         24 KiB Single-Rail Threshold, Staggered Peer Order,
 //         3-Slot & uint64_t Send-Credit Wraparound, and Async PREFILL_RS_F32_TO_BF16!
 // ============================================================================
@@ -1015,7 +1015,7 @@ public:
     }
 
     void release_delayed_cqes() {
-        // Pass 13 audit: Globally snapshot release generation BEFORE releasing any queue
+        // audit: Globally snapshot release generation BEFORE releasing any queue
         // so proxies woken up by an earlier rank/peer release tag subsequent-phase CQEs with
         // `gen > snapshot_gen` and are NEVER prematurely released during the same sweep!
         const bool release_all = !delay_cqes_.load(std::memory_order_acquire);
@@ -1770,7 +1770,7 @@ void test_pass6e_zero_copy_direct_mr_and_async_prefill_rs() {
 }
 
 // ----------------------------------------------------------------------------
-// Test 8: Pass 8B `ALLGATHER_BF16_1HOP` (Direct-MR + Fallback + 3-Slot Wrap + M=1,6,16,64,96)
+// Test 8: `ALLGATHER_BF16_1HOP` (Direct-MR + Fallback + 3-Slot Wrap + M=1,6,16,64,96)
 // ----------------------------------------------------------------------------
 void test_pass8b_allgather_bf16_1hop() {
     auto deterministic_bf16_bits = [](uint64_t seed, int rank, size_t idx) -> uint16_t {
@@ -2043,7 +2043,7 @@ void test_pass8b_allgather_bf16_1hop() {
 }
 
 // ----------------------------------------------------------------------------
-// Test 9: Pass 9B `ALLGATHER_BYTES_1HOP` (Small Staggered + Large >256KiB
+// Test 9: `ALLGATHER_BYTES_1HOP` (Small Staggered + Large >256KiB
 //         3-Phase Pairwise, Unaligned Byte Lengths, Multi-Chunk Stride/Offset,
 //         3-Slot Delayed-CQE & uint64_t Wraparound, Fallback 4-Thread Parity,
 //         and Fail-Closed Fault Handling!)
@@ -2373,7 +2373,7 @@ void test_pass9b_allgather_bytes_1hop() {
 }
 
 // ----------------------------------------------------------------------------
-// Test 10: Pass 11A 2-Stage 3-Slot Pipelined Multi-Chunk RS & AG + Self-Skip AG
+// Test 10: 2-Stage 3-Slot Pipelined Multi-Chunk RS & AG + Self-Skip AG
 //          + 24 MiB / 8 MiB / 2 MiB Ring Slab Allocator Verification!
 // ----------------------------------------------------------------------------
 void test_pass11a_pipelined_2stage_rs_ag_and_8mib_slab() {
@@ -2634,7 +2634,7 @@ void test_pass11a_pipelined_2stage_rs_ag_and_8mib_slab() {
 }
 
 // ============================================================================
-// Test 11: Pass 11C GpuRingDevState layout, alignment & allocator API
+// Test 11: GpuRingDevState layout, alignment & allocator API
 // ============================================================================
 void test_pass11c_dev_state_layout_and_api() {
     static_assert(DS41_RING_HAS_DEV_STATE == 1, "DS41_RING_HAS_DEV_STATE must be 1");
@@ -2673,7 +2673,7 @@ void test_pass11c_dev_state_layout_and_api() {
 }
 
 // ============================================================================
-// Test 12: Pass 12F Fused ARM64 NEON 0-ULP `ds41_ring_add4_f32_to_bf16_rn`
+// Test 12: Fused ARM64 NEON 0-ULP `ds41_ring_add4_f32_to_bf16_rn`
 //          + Exhaustive IEEE-754 Edge Cases + 1M Random + K4 1-Factorization
 //          + Strict Full-Duplex Pairwise Phase Isolation (Zero Switch Incast!)
 // ============================================================================
@@ -3035,7 +3035,7 @@ void test_pass12f_fused_neon_add4_bf16_and_1factorization() {
 }
 
 // ============================================================================
-// Test 13: Pass 14A Direct-MR 1-Factorization Pairwise `ALLTOALL_FP8_1HOP`
+// Test 13: Direct-MR 1-Factorization Pairwise `ALLTOALL_FP8_1HOP`
 //          (M=256, 1024, 4096, 8192 @ 2112 B/row = 4.125 MiB/q, odd sizes,
 //           delayed CQEs, 3-slot wraparound, fallback parity & fail-closed!)
 // ============================================================================
@@ -3446,7 +3446,7 @@ void test_pass14a_alltoall_fp8_1hop_exact() {
 }
 
 // ============================================================================
-// Test 14: Pass 14A 12 MiB Single-Chunk Slot (4-Band W2 RS 10 MiB & Packed MoE AG 10.4 MiB)
+// Test 14: 12 MiB Single-Chunk Slot (4-Band W2 RS 10 MiB & Packed MoE AG 10.4 MiB)
 //          + 32 KiB 1-CTA Byte AllGather Fast-Path (BlockVerify 6 KiB & TP4 Indexer 24 KiB)
 // ============================================================================
 void test_pass14a_12mib_slot_and_32kib_1cta() {
@@ -3684,7 +3684,7 @@ void test_pass14a_12mib_slot_and_32kib_1cta() {
 }
 
 // ============================================================================
-// Test 15: Pass 15 P1-1 Global 4-Rank Phase Isolation Under Deliberately Skewed
+// Test 15: P1-1 Global 4-Rank Phase Isolation Under Deliberately Skewed
 //          Pairs (2 ms Lag on Pair 2<->3, Pair 1<->3, Inter-Op Phase 2->0, and
 //          Asymmetric Unidirectional Skew) -> PROVES 0% CRS812 2-to-1 INCAST!
 // ============================================================================
@@ -4032,7 +4032,7 @@ void test_pass15_global_4rank_phase_isolation_zero_incast() {
 }
 
 // ============================================================================
-// Test 16: Pass 15Q Unified 4-Wave Wormhole RoCE inside GpuDirectRingProxy
+// Test 16: Unified 4-Wave Wormhole RoCE inside GpuDirectRingProxy
 //   - kClusterCapWormholeRoce capability agreement & default-ON env parser
 //   - Direct-MR Low-M (M = 1, 6, 8) 4-wave 1-hop AR (0-ULP canonical [R0,R1,R2,R3])
 //   - Direct-MR High-M (M = 12, 24, 48, 64) 4-wave RS(FP32)+AG(BF16) (0-ULP)

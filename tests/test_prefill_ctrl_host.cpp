@@ -27,6 +27,7 @@
 #include "ds41_config.h"
 #include "ds41_ctrl_fastpath.hpp"
 #include "ds41_fork_wire.hpp"
+#include "ds41_grammar_mask.hpp"
 #include "ds41_kv_layout.hpp"
 #include "ds41_kv_vmm.hpp"
 #include "ds41_nvme_kv_tier.hpp"
@@ -87,7 +88,7 @@ using Clock = std::chrono::steady_clock;
 
 // What the cut-out code needs from headers that require CUDA.
 namespace ds41::runtime {
-inline constexpr int kMaxPrefillBatch = 16384;
+inline constexpr int kMaxPrefillBatch = 18432;
 inline constexpr int kMaxDecodeBatch = 64;
 using kv_layout::kMaxSpecK;
 struct Ds41KvPool { static constexpr int kMaxForkBranches = kv_layout::kMaxForkBranches; };
@@ -265,8 +266,16 @@ public:
             return WorkerPollStatus::CmdPrefillResume;
         }
 #include "prefill_ctrl_forward.inc"
+#include "prefill_ctrl_masked.inc"
         poisoned_ = true;
         return WorkerPollStatus::Error;
+    }
+
+    // Stands for the engine's CMD_TRUNCATE.
+    bool flush_pending_truncate() {
+        pending_trunc_.clear();
+        const StepCmdHeader h{kCtrlMagic, CMD_PREFILL_RESUME, 4711u, 0u, 0u};
+        return broadcast_ctrl_packet(&h, sizeof(h));
     }
 
 #include "prefill_ctrl_methods.inc"
@@ -290,7 +299,7 @@ public:
     bool rdma_ctrl_enabled_ = false; // agreed at startup
     uint64_t ctrl_broadcast_epoch_ = 0, ctrl_synced_epoch_ = 0;
     uint32_t rdma_tx_seq_ = 0u, unacked_rdma_ctrl_ = 0u;
-    bool tcp_barrier_needed_ = false, force_tcp_next_ctrl_ = false, kv_vmm_enabled_ = false;
+    bool tcp_barrier_needed_ = false, kv_vmm_enabled_ = false;
     bool roce_prefill_ctrl_, roce_prefill_burst_logged_ = false;
     bool multi_pair_cmd_, multi_pair_logged_ = true; // no log lines here
     run::Sender pair_run_tx_{};
@@ -309,6 +318,8 @@ public:
     WirePaired32k worker_paired_32k_{};
     ds41::cold_shield::Rows worker_cold_shield_{};
     WireLayerMajor worker_layer_major_{};
+    std::vector<ds41::grammar::MaskedRow> worker_masked_rows_;
+    std::vector<uint32_t> worker_masks_;
 };
 } // namespace engine
 #undef DualRailRoceLink
@@ -702,7 +713,7 @@ void test_rows_uniform() {
 
 void test_command_matrix() {
     int commands = 0, bursts = 0;
-    for (int m : {1, 2, 128, 4096, 16384, 32768, 58000, 131072}) {
+    for (int m : {1, 2, 128, 4096, 16384, 18432, 32768, 58000, 131072}) {
         for (bool has_sp : {false, true}) {
             std::vector<Fwd> cases;
             const Fwd base = prefill(m, has_sp, uint32_t(m) + (has_sp ? 1u : 0u));
@@ -712,6 +723,11 @@ void test_command_matrix() {
                 Fwd f = base; // lookahead
                 add_lookahead(f, 16384);
                 cases.push_back(f);
+                if (m == ds41::kLongChunkRows) { // two chunks of DS41_PREFILL_LONG_ROWS behind each other
+                    f = base;
+                    add_lookahead(f, ds41::kLongChunkRows);
+                    cases.push_back(f);
+                }
                 f = base; // slice
                 f.slice = WirePrefillSlice{41u, 1u << ds41::prefill_slice::kMinCutLayer};
                 cases.push_back(f);
@@ -781,12 +797,14 @@ void test_command_matrix() {
                     std::memcpy(&flags, on.data() + 12, 4u);
                     CHECK((flags & kFwdFlagCompactPrefill) != 0u);
                 }
-                Mesh w(1, 4, true);
-                Got g;
-                CHECK(parse(w, on, g) && !w.poisoned_);
-                CHECK(same_got(g, ref));
-                CHECK((g.flags & kFwdFlagCompactPrefill) == 0u);
-                CHECK(parse(w, want, g) && same_got(g, ref)); // the long form still works while on
+                for (const int world : {4, 2}) {
+                    Mesh w(1, world, true);
+                    Got g;
+                    CHECK(parse(w, on, g) && !w.poisoned_);
+                    CHECK(same_got(g, ref));
+                    CHECK((g.flags & kFwdFlagCompactPrefill) == 0u);
+                    CHECK(parse(w, want, g) && same_got(g, ref)); // the long form still works while on
+                }
                 ++commands;
             }
         }
@@ -1074,7 +1092,7 @@ struct Step {
     bool is_forward = false;
     uint32_t serial = 0u;    // short command
     size_t fwd = 0u;         // index into the commands
-    bool force_tcp = false;
+    bool force_tcp = false;  // short command only
     bool sync_after = false; // a collective follows
 };
 struct Script {
@@ -1112,7 +1130,6 @@ void run_script(Cluster& c, const Script& s, uint32_t seed, bool slow_workers) {
     }
     for (size_t i = 0; i < s.steps.size(); ++i) {
         const Step& st = s.steps[i];
-        c.head.force_tcp_next_ctrl_ = st.is_forward && st.force_tcp;
         if (st.is_forward) {
             CHECK(broadcast(c.head, s.fwds[st.fwd]));
         } else {
@@ -1179,7 +1196,7 @@ void test_random_mix() {
         const uint32_t r = rng() % 100u;
         const bool tcp = rng() % 25u == 0u, sync = rng() % 10u == 0u;
         if (r < 80u) s.steps.push_back(Step{false, ++serial, 0u, tcp, sync});
-        else s.steps.push_back(Step{true, 0u, rng() % s.fwds.size(), tcp, sync});
+        else s.steps.push_back(Step{true, 0u, rng() % s.fwds.size(), false, sync});
     }
     std::vector<std::thread> runs;
     std::atomic<int> passed{0};
@@ -1312,17 +1329,75 @@ uint32_t put_in_flight(Cluster& c, InFlight what) {
 struct FailCase {
     const char* name;
     Fwd f;
-    bool force_tcp = false; // as for a vision chunk whose features went over TCP
-    bool send(Cluster& c) const {
-        c.head.force_tcp_next_ctrl_ = force_tcp;
-        return broadcast(c.head, f);
-    }
+    bool send(Cluster& c) const { return broadcast(c.head, f); }
 };
 std::vector<FailCase> fail_cases() {
     Fwd vision = prefill(4096, true, 41u);
     vision.vis_seq = 17u;
-    return {{"burst", pair_with_lookahead(40u)}, {"vision over TCP", vision}, {"forced TCP", prefill(300, true, 42u), true},
-            {"one message", prefill(300, true, 43u)}};
+    return {{"burst", pair_with_lookahead(40u)}, {"vision over TCP", vision}, {"one message", prefill(300, true, 43u)}};
+}
+
+// Rows that a JSON schema refused, with their masks, from 1 row to the most one command takes: over RDMA, or over TCP without
+// bursts, unchanged, behind the truncation that was still waiting and before the next command. The same for rows without masks,
+// whose logits rank 0 needs. A broken command poisons the worker.
+void test_masked_rows() {
+    namespace gm = ds41::grammar;
+    const uint32_t all_words = gm::vocab_words(ds41::kVocabSize);
+    std::mt19937 rng(20u);
+    int cases = 0, tcp = 0;
+    for (const auto& k : kNets) for (const bool bursts : {true, false}) for (const uint32_t words : {all_words, 0u}) {
+        for (int n : {1, 2, 3, gm::kMaxMaskedRows}) {
+            Cluster c(k.world, k.net, bursts);
+            std::vector<gm::MaskedRow> rows;
+            for (int i = 0; i < n; ++i) {
+                rows.push_back({(uint64_t(rng()) << 32) | rng(), int32_t(i) - 1, int32_t(rng() % 64u), int32_t(rng() % 900000u), 0.5f * float(i)});
+            }
+            std::vector<uint32_t> masks(size_t(n) * words);
+            for (auto& w : masks) w = rng();
+            const WireTruncateItem item{};
+            CHECK(c.head.pending_trunc_.stage(&item, 1, nullptr));
+            std::vector<std::thread> readers;
+            for (auto& wp : c.workers) {
+                readers.emplace_back([&, w = wp.get()] {
+                    CHECK(next_command(*w).st == WorkerPollStatus::CmdPrefillResume && w->short_cmd == 4711u);
+                    CHECK(next_command(*w).st == WorkerPollStatus::CmdGrammarMask);
+                    CHECK(same_vec(w->last_worker_masked_rows(), rows) && same_vec(w->last_worker_masks(), masks));
+                    CHECK(next_command(*w).st == WorkerPollStatus::CmdPrefillResume && w->short_cmd == 4712u);
+                });
+            }
+            const uint32_t* sent = words > 0u ? masks.data() : nullptr;
+            CHECK(c.head.broadcast_masked_rows(rows.data(), n, sent, words) && send_short(c, 4712u));
+            for (auto& t : readers) t.join();
+            const size_t bytes = gm::masked_rows_bytes(uint32_t(n), words) + sizeof(StepCmdHeader); // 129 KB for eight
+            const bool rdma = bursts || bytes <= c.head.rdma_ctrl_max_payload();
+            CHECK(rdma ? c.tcp_bytes() == 0u : c.tcp_bytes() >= bytes * size_t(k.world - 1));
+            CHECK(!c.overrun());
+            tcp += !rdma;
+            CHECK(!c.head.broadcast_masked_rows(rows.data(), 0, sent, words));
+            CHECK(!c.head.broadcast_masked_rows(rows.data(), gm::kMaxMaskedRows + 1, sent, words));
+            CHECK(!c.head.broadcast_masked_rows(rows.data(), n, sent, all_words - words)); // masks without words, words without masks
+            ++cases;
+        }
+    }
+    const uint32_t words = all_words;
+    const StepCmdHeader good{kCtrlMagic, CMD_GRAMMAR_MASK, 1u, words, 0u};
+    for (int broken = 0; broken < 6; ++broken) {
+        StepCmdHeader h = good;
+        size_t payload = gm::masked_rows_bytes(1u, words);
+        if (broken == 1) h.count = 0u;
+        if (broken == 2) h.count = gm::kMaxMaskedRows + 1u;
+        if (broken == 3) h.flags = words - 1u;
+        if (broken == 4) h.prompt_total_len = 1u;
+        if (broken == 5) --payload;
+        std::vector<uint8_t> bytes(sizeof(h) + payload);
+        std::memcpy(bytes.data(), &h, sizeof(h));
+        Mesh w(1, 2, true);
+        Got g;
+        (void)parse(w, bytes, g);
+        CHECK(g.st == (broken == 0 ? WorkerPollStatus::CmdGrammarMask : WorkerPollStatus::Error) && w.poisoned_ == (broken != 0));
+    }
+    CHECK(tcp > 0 && tcp < cases);
+    std::printf("[PASS] masked rows: %d commands of 1 to %d rows, %d over TCP\n", cases, gm::kMaxMaskedRows, tcp);
 }
 
 // The same commands while the channel is healthy: they take the paths that the test below closes.
@@ -1346,7 +1421,7 @@ void test_paths_while_healthy() {
                 const size_t tcp = c.head.tcp_tx_bytes;
                 CHECK(fc.send(c));
                 for (auto& t : readers) t.join();
-                const bool wants_tcp = fc.force_tcp || fc.f.vis_seq != 0u;
+                const bool wants_tcp = fc.f.vis_seq != 0u;
                 const uint32_t frames = (c.posted() - posted) / uint32_t(k.world - 1);
                 CHECK(wants_tcp ? frames == 0u && c.head.tcp_tx_bytes > tcp : frames > 0u || what == InFlight::TcpBarrier);
                 if (k.net == Cluster::Net::Sparknet && fc.f.pair.chunk0_tokens != 0 && what != InFlight::TcpBarrier) {
@@ -1394,7 +1469,7 @@ void test_channel_fails_during_tcp_forward() {
     for (const auto& k : kNets) {
         for (const InFlight what : kInFlight) {
             for (const FailCase& fc : fail_cases()) {
-                if (!fc.force_tcp && fc.f.vis_seq == 0u) continue;
+                if (fc.f.vis_seq == 0u) continue;
                 Cluster c(k.world, k.net, true);
                 const uint32_t before = put_in_flight(c, what);
                 std::vector<std::thread> readers;
@@ -1457,7 +1532,7 @@ void test_never_agreed_is_tcp() {
     for (const FailCase& fc : fail_cases()) s.add(fc.f);
     for (uint32_t i = 0; i < 12u; ++i) {
         s.steps.push_back(Step{false, i + 1u, 0u, false, false});
-        s.steps.push_back(Step{true, 0u, i % s.fwds.size(), i % 3u == 0u, i % 4u == 0u});
+        s.steps.push_back(Step{true, 0u, i % s.fwds.size(), false, i % 4u == 0u});
     }
     for (const auto& k : kNets) {
         for (const bool on : {false, true}) {
@@ -1637,7 +1712,7 @@ void test_run_random_schedule() {
                     if (rng() % 10u == 0u) f.trunc = {{3, 100, -1, 2, 90}};
                     r.pos += f.rows();
                     s.add(f);
-                    s.steps.push_back(Step{true, 0u, s.fwds.size() - 1u, rng() % 20u == 0u, rng() % 8u != 0u});
+                    s.steps.push_back(Step{true, 0u, s.fwds.size() - 1u, false, rng() % 8u != 0u});
                 } else if (what < 70u && r.pos + 16384 < int(r.prompt->size())) { // a chunk that ran alone
                     Fwd f = prefill(16384, true, 1000u + uint32_t(i));
                     s.add(f);
@@ -1715,12 +1790,9 @@ void test_run_plan() {
         return head.tok_count;
     };
     const auto nothing = [](Mesh&) {};
-    const auto grammar_mask = [](Mesh& m) { m.force_tcp_next_ctrl_ = true; };
     const auto unread_tcp = [](Mesh& m) { m.tcp_barrier_needed_ = true; };
     CHECK(tokens_sent(Cluster::Net::Sparknet, true, nothing) < 61440 && tokens_sent(Cluster::Net::DualRail, false, nothing) < 82000);
     CHECK(tokens_sent(Cluster::Net::Sparknet, false, nothing) == run::kMaxTokensPerCmd);
-    CHECK(tokens_sent(Cluster::Net::DualRail, false, grammar_mask) == run::kMaxTokensPerCmd);
-    CHECK(tokens_sent(Cluster::Net::Sparknet, true, grammar_mask) == run::kMaxTokensPerCmd);
     CHECK(tokens_sent(Cluster::Net::Sparknet, true, unread_tcp) == run::kMaxTokensPerCmd);
     std::printf("[PASS] which pairs continue a run, and how many token ids a command takes along\n");
 }
@@ -1885,6 +1957,7 @@ int main() {
     test_32k_without_tcp();
     test_random_mix();
     test_faults();
+    test_masked_rows();
     test_paths_while_healthy();
     test_failed_channel_on_rank0();
     test_channel_fails_during_tcp_forward();

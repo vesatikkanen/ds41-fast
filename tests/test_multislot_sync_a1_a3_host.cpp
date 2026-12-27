@@ -851,7 +851,7 @@ struct SimKvSnapshotBuffers {
         for (int b = 0; b < count; ++b) {
             const int slot_id = slot_ids[b];
             const int max_draft_k = ks[b];
-            if (slot_id < 0 || slot_id >= max_slots || max_draft_k < 0 || max_draft_k > kv_layout::kMaxSpecK) {
+            if (slot_id < 0 || slot_id >= max_slots || max_draft_k < 0 || max_draft_k > kv_layout::kMaxCopyK) {
                 return false;
             }
             const int base_pos = slot_seq_len[static_cast<size_t>(slot_id)];
@@ -1005,7 +1005,7 @@ void test_a3_bit_exact_equivalence_and_edge_cases() {
         std::vector<int32_t> ks(static_cast<size_t>(B));
         for (int i = 0; i < B; ++i) {
             slots[static_cast<size_t>(i)] = (i * 7) % 64;
-            ks[static_cast<size_t>(i)] = i % (kv_layout::kMaxSpecK + 1); // covers K = 0..8
+            ks[static_cast<size_t>(i)] = i % (kv_layout::kMaxCopyK + 1); // covers every K
         }
         assert(legacy.run_legacy_loop(slots.data(), ks.data(), B));
         assert(batched.run_batched_a3(slots.data(), ks.data(), B));
@@ -1039,7 +1039,7 @@ void test_a3_bit_exact_equivalence_and_edge_cases() {
         std::vector<int32_t> ks(100);
         for (int i = 0; i < 100; ++i) {
             slots[static_cast<size_t>(i)] = i + 20;
-            ks[static_cast<size_t>(i)] = (i * 3) % (kv_layout::kMaxSpecK + 1);
+            ks[static_cast<size_t>(i)] = (i * 3) % (kv_layout::kMaxCopyK + 1);
         }
         assert(legacy.run_legacy_loop(slots.data(), ks.data(), 100));
         assert(batched.run_batched_a3(slots.data(), ks.data(), 100));
@@ -1060,7 +1060,7 @@ void test_a3_bit_exact_equivalence_and_edge_cases() {
         assert(attempt.equals(before));
 
         const int32_t ok_slot_ids[3] = {0, 1, 2};
-        const int32_t bad_ks[3]      = {4, 4, kv_layout::kMaxSpecK + 1};
+        const int32_t bad_ks[3]      = {4, 4, kv_layout::kMaxCopyK + 1};
         assert(!attempt.run_batched_a3(ok_slot_ids, bad_ks, 3));
         assert(attempt.equals(before));
 
@@ -1089,7 +1089,7 @@ void test_a3_bit_exact_equivalence_and_edge_cases() {
         std::vector<int32_t> ks(100);
         for (int i = 0; i < 100; ++i) {
             slots[static_cast<size_t>(i)] = i + 20;
-            ks[static_cast<size_t>(i)] = (i * 3) % (kv_layout::kMaxSpecK + 1);
+            ks[static_cast<size_t>(i)] = (i * 3) % (kv_layout::kMaxCopyK + 1);
         }
         assert(legacy_first64.run_legacy_loop(slots.data(), ks.data(), kMaxBatchSnapSlots));
         assert(!partial.run_batched_a3(slots.data(), ks.data(), 100, /*fail_at_chunk=*/1));

@@ -1,4 +1,4 @@
-// tests/test_cqsp64_enc_gpu.cu — Pass 15M GB10 sm_121a 0-ULP Verification &
+// tests/test_cqsp64_enc_gpu.cu — GB10 sm_121a 0-ULP Verification &
 //   Benchmark Suite for Encoder-Only L0..L19 CQSP-64 Attention, Native 528 B
 //   MXFP8 kv_win Wire, and Local-Pair 356 B comp_kv!
 
@@ -779,6 +779,6 @@ int main() {
     test_gpu_kv_win_528b_parity();
     test_gpu_comp_kv_356b_parity();
     test_gpu_cqsp64_flash_attn_parity_and_bench();
-    std::printf("\n[PASS] ALL Pass 15M GPU 0-ULP parity checks & benchmarks PASSED!\n");
+    std::printf("\n[PASS] ALL GPU 0-ULP parity checks & benchmarks PASSED!\n");
     return 0;
 }

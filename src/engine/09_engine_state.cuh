@@ -138,27 +138,27 @@ struct ds41_engine_t {
     int num_bound_layers = 0;
     int max_prefill_chunk = 4096;
     ds41::PrefillFairness prefill_fairness{};
-    int32_t prefill_even_rows = 0; // DS41_PREFILL_EVEN_ROWS, rank 0 cuts the chunks for all
+    ds41::ChunkRule prefill_chunks{}; // DS41_PREFILL_EVEN_ROWS, DS41_PREFILL_LONG_ROWS. Rank 0 cuts the chunks for all
     ds41::PrefillOrder prefill_order = ds41::PrefillOrder::from_env(); // DS41_PREFILL_SRTF (default 1), agreed at startup
     bool engram_queue_lookahead = false; // DS41_ENGRAM_QUEUE_LOOKAHEAD: rank 0 decides, the header tells the workers
     int c64_k0_min_slots = ds41::GlobalScoredPrefixBudget::c64_k0_min_slots();
     bool c64_copy_only = ds41::conc_unify::parse_c64_copy_only_env(std::getenv("DS41_C64_COPY_ONLY")); // default 1, agreed at startup
     int spec_k = 0;            // Controlled by DS41_SPEC_K=0|3|5|6|8 (default 0 => target-only)
-    bool draft_dyn_enabled = true; // Pass 12J: DS41_DRAFT_DYN (default 1 when spec_k>=5 && has_dspark())
-    int draft_max_k = 7;           // Pass 12J: DS41_DRAFT_MAX (default 7, clamped [spec_k, kMaxSpecK])
+    bool draft_dyn_enabled = true; // DS41_DRAFT_DYN (default 1 when spec_k>=5 && has_dspark())
+    int draft_max_k = 7;           // DS41_DRAFT_MAX (default 7, clamped [spec_k, kMaxSpecK])
     double spec_gcouple = 1.0; // Controlled by DS41_SPEC_GCOUPLE (default 1.0 => exact shared Gumbel)
-    ds41::bverify::SpecVerifyMode spec_verify_mode = ds41::bverify::SpecVerifyMode::Gumbel; // Pass 8C: DS41_SPEC_VERIFY_MODE=gumbel|token|block|c1_block
-    ds41::bverify::SpecVerifyPolicy spec_verify_policy = ds41::bverify::SpecVerifyPolicy::Gumbel; // Pass 19A: supports c1_block
-    bool batch_invariant_exact = true; // Pass 19A: mirrors DS41_BATCH_INVARIANT_EXACT (default 1)
-    bool spec_fork_in_binv = false;    // Pass 19A: opt-in DS41_SPEC_FORK_IN_BINV=1 for B==1 fork in BlockVerify+BINV=1
-    ds41::bverify::ProposalCalibratorConfig prop_cal_cfg{}; // Pass 19A: template for per-request RequestSpecState
-    ds41::tage_ras::TageRasConfig tage_ras_cfg{};           // Pass 19A: template for per-request local_tage_ras in BINV=1
-    ds41::gumbel_top8::Top8SwitchConfig gumbel_top8_cfg{}; // Pass 15R/15S: DS41_GSAMPLE_TOP8 (Top-16+LSE, hard-guarded to Gumbel mode)
-    bool clairvoyant_b18_enabled = true; // Pass 15S Wave 1: DS41_CLAIRVOYANT_B18 (default 1) — Gumbel-realized C2..C16 survival
-    float clairvoyant_b18_weight = 0.80f; // Pass 15S Wave 1: DS41_CLAIRVOYANT_B18_WEIGHT (default 0.80; 1.0 when Bayes Top-16 active & unset)
+    ds41::bverify::SpecVerifyMode spec_verify_mode = ds41::bverify::SpecVerifyMode::Gumbel; // DS41_SPEC_VERIFY_MODE=gumbel|token|block|c1_block
+    ds41::bverify::SpecVerifyPolicy spec_verify_policy = ds41::bverify::SpecVerifyPolicy::Gumbel; // supports c1_block
+    bool batch_invariant_exact = true; // mirrors DS41_BATCH_INVARIANT_EXACT (default 1)
+    bool spec_fork_in_binv = false;    // opt-in DS41_SPEC_FORK_IN_BINV=1 for B==1 fork in BlockVerify+BINV=1
+    ds41::bverify::ProposalCalibratorConfig prop_cal_cfg{}; // template for per-request RequestSpecState
+    ds41::tage_ras::TageRasConfig tage_ras_cfg{};           // template for per-request local_tage_ras in BINV=1
+    ds41::gumbel_top8::Top8SwitchConfig gumbel_top8_cfg{}; // DS41_GSAMPLE_TOP8 (Top-16+LSE, hard-guarded to Gumbel mode)
+    bool clairvoyant_b18_enabled = true; // Wave 1: DS41_CLAIRVOYANT_B18 (default 1) — Gumbel-realized C2..C16 survival
+    float clairvoyant_b18_weight = 0.80f; // Wave 1: DS41_CLAIRVOYANT_B18_WEIGHT (default 0.80; 1.0 when Bayes Top-16 active & unset)
     bool clairvoyant_b18_weight_explicit = false;
-    bool wrong_path_reuse_enabled = true; // Pass 15S Wave 1: DS41_WRONG_PATH_REUSE (default 1) — stale-row target recycling (TVD=0)
-    bool wpr_v2_enabled = true;           // Pass 23B Action 4: DS41_WPR_V2 (default 1) — multi-depth stale target recycling (<=4 depths, BINV=1, TVD=0)
+    bool wrong_path_reuse_enabled = true; // Wave 1: DS41_WRONG_PATH_REUSE (default 1) — stale-row target recycling (TVD=0)
+    bool wpr_v2_enabled = true;           // Action 4: DS41_WPR_V2 (default 1) — multi-depth stale target recycling (<=4 depths, BINV=1, TVD=0)
     bool wpr_no_stale_promo = true;       // Wave 4: DS41_WPR_NO_STALE_PROMO (default 1; =0 rollback) — suppress WPR Case 4/5 synthetic stale insertions (TVD=0)
     bool w4_prune_stats = false;          // Diagnostic-only opt-in: DS41_W4_PRUNE_STATS (default 0) — rank-0 Wave-4 provenance counters & summary log
     uint64_t wpr_agree_primary = 0;       // WPR provenance: Case 1 primary agreement boosts (candidate-level)
@@ -205,7 +205,7 @@ struct ds41_engine_t {
             static_cast<unsigned long long>(dual_conf_cut_depth[7]));
     }
 
-    bool c1_bayes_dynamic_tree_enabled = true; // Pass 23A: DS41_C1_BAYES_DYNAMIC_TREE (default 1) — C1 exact renewal tree K=0..7, F=0..2
+    bool c1_bayes_dynamic_tree_enabled = true; // DS41_C1_BAYES_DYNAMIC_TREE (default 1) — C1 exact renewal tree K=0..7, F=0..2
     int32_t c1_tree_max_forks = 1;             // DS41_C1_TREE_MAX_FORKS (default 1; =2..4 wider; =0 off)
     int32_t c1_tree_min_k = 1;                 // DS41_C1_TREE_MIN_K (default 1, supports 0..7)
     bool c1_tree_ratio_plan = true;
@@ -215,7 +215,10 @@ struct ds41_engine_t {
     ds41::c1::TreePlantIdTable c1_tree_plant_id{};
     ds41::c1::C1AdaptConfig c1_adapt_cfg{}; // v0.11.0 C=1 adaptive depth (K5..8) + indexed PLD (default ON) + spec stats
     ds41::c1::C1SpecStats   c1_spec_stats{};
+    ds41::edit_copy::Config edit_copy_cfg{}; // DS41_EDIT_COPY, rank 0
+    ds41_tokenizer_t        tokenizer{};     // set by the server
     ds41::spec_trace::Tracer spec_trace; // DS41_SPEC_TRACE, rank 0, test only
+    bool redraw_test = false;            // DS41_REDRAW_TEST, rank 0, test only
     void log_c1_spec_stats(const char* tag) const noexcept {
         if (!c1_adapt_cfg.spec_stats || cfg.rank != 0) return;
         c1_spec_stats.log_summary(tag);
@@ -232,42 +235,42 @@ struct ds41_engine_t {
     ds41::routing::C2TCalibratorConfig c1_c2t_calib_cfg{};  // Opt-in: DS41_C1_C2T_CALIB (default 0, 30-param logistic, TVD=0, BINV=1)
     ds41::c1::OptTreeConfig c1_opt_tree_cfg{};              // DS41_C1_OPT_TREE (default 1 since v0.13.0, joint T=0 depth + sibling plan)
     ds41::p36c::TreePolicy tree_policy{};
-    ds41::StaticSpecCostTable static_spec_cost{}; // Pass 23A: Calibrated GB10 deterministic latency table (env-overridable, BINV=1 exact)
-    ds41::gumbel_top8::C1BayesRenewalTreeController c1_bayes_tree_ctrl{}; // Pass 16G/16N/23A: causal EMA lambda_ema + online-calibrated latency curve
-    ds41::ytree_p28a::YTreeForkContConfig ytree_fork_cont_cfg{}; // Pass 28A: DS41_YTREE_FORK_CONT (default 1 = ON; L_fork = 1..3)
-    bool copy_draft_enabled = true;  // Pass 5C Task C1: DS41_COPY_DRAFT (default 1)
-    int copy_draft_min_len = 2;      // Pass 5C Task C1: DS41_COPY_DRAFT_MIN_LEN (default 2)
-    bool sam_chain_enabled = true;   // Pass 11A: DS41_SAM_CHAIN (default 1) — DSpark->SAM greedy chaining
-    int sam_chain_max = 4;           // Pass 11A: DS41_SAM_CHAIN_MAX (default 4)
-    int sam_chain_max_b = 2;         // Pass 17H: DS41_SAM_CHAIN_MAX_B (default 2: enable SAM_CHAIN only for B <= 2!)
-    bool adaptive_k_enabled = true;  // Pass 5C/11D/12G: DS41_ADAPTIVE_K (default 1) — Expert-Union E[w_j] auction
+    ds41::StaticSpecCostTable static_spec_cost{}; // Calibrated GB10 deterministic latency table (env-overridable, BINV=1 exact)
+    ds41::gumbel_top8::C1BayesRenewalTreeController c1_bayes_tree_ctrl{}; // causal EMA lambda_ema + online-calibrated latency curve
+    ds41::ytree_p28a::YTreeForkContConfig ytree_fork_cont_cfg{}; // DS41_YTREE_FORK_CONT (default 1 = ON; L_fork = 1..3)
+    bool copy_draft_enabled = true;  // Task C1: DS41_COPY_DRAFT (default 1)
+    int copy_draft_min_len = 2;      // Task C1: DS41_COPY_DRAFT_MIN_LEN (default 2)
+    bool sam_chain_enabled = true;   // DS41_SAM_CHAIN (default 1) — DSpark->SAM greedy chaining
+    int sam_chain_max = 4;           // DS41_SAM_CHAIN_MAX (default 4)
+    int sam_chain_max_b = 2;         // DS41_SAM_CHAIN_MAX_B (default 2: enable SAM_CHAIN only for B <= 2!)
+    bool adaptive_k_enabled = true;  // DS41_ADAPTIVE_K (default 1) — Expert-Union E[w_j] auction
     int decode_max_m = ds41::conc_unify::decode_max_m(std::getenv("DS41_DECODE_MAX_M"));
     int adaptive_max_rows = decode_max_m;
     ds41::MeasuredStepCurve step_curve = ds41::MeasuredStepCurve::gb10_default();
-    ds41::spec_fork::OnlineProposalScaleController proposal_scale_ctrl; // Pass 15G (audit P1-4): device-staged online proposal scale ctrl
+    ds41::spec_fork::OnlineProposalScaleController proposal_scale_ctrl; // (audit P1-4): device-staged online proposal scale ctrl
     uint64_t proposal_step_id = 0u;
-    bool proposal_calibrate_enabled = false; // Pass 15J: DS41_PROPOSAL_CALIBRATE (default 0 / OFF unless =1)
-    bool spec_fork_enabled = true;           // Pass 15G/15J: DS41_SPEC_FORK (default 1, selective 1-row fork-verify for B==1)
-    ds41::spec_fork::SelectiveForkConfig spec_fork_cfg{}; // Pass 15J/15L: DS41_SPEC_FORK_P1_MAX / P2_MIN
-    ds41::ot_fork::SparseOtForkConfig sparse_ot_fork_cfg{}; // Pass 19D: DS41_BV_SPARSE_OT_FORK=1, DS41_BV_FORK_MAX_F=1/2
-    ds41::c1_dink::C1DinkelbachController c1_dink_ctrl{}; // Pass 15L: DS41_C1_DINKELBACH causal C1 Dynamic-K + Joint Fork
-    ds41::stoch_sam::StochasticSamConfig stoch_sam_cfg{}; // Pass 15L: DS41_STOCHASTIC_SAM config
-    ds41::propcal_p19c::PropCalP19cConfig propcal_p19c_cfg{}; // Pass 19C: DS41_PROPCAL_5X4 / ONLINE / QMIX_ALL_DEPTHS
-    ds41::p25b::OcoGumbelConfig oco_gumbel_cfg{};             // Pass 25B: DS41_OCO_GUMBEL_CAL / DS41_OCO_LOGIT_TEMP
-    ds41::p25b::SamSoftPriorConfig sam_soft_prior_cfg{};      // Pass 25B: DS41_SAM_SOFT_PRIOR
-    ds41::p25b::HfdThinkGuardConfig hfd_think_guard_cfg{};    // Pass 25B: DS41_HFD_THINK_GUARD
-    int b18_policy = ds41::GlobalScoredPrefixBudget::kPolicyScored; // Pass 15B: DS41_B18_POLICY (default 3)
-    bool b18_snap_canonical_m = true; // Pass 17I: DS41_B18_SNAP_CANONICAL_M (default 1) — causal M snap to canonical CUDA-Graph buckets
-    ds41::moe_tetris::TetrisConfig moe_tetris_cfg{}; // Pass 27A: DS41_MOE_TETRIS (default 1) + DS41_B18_RENEWAL_STOP (default 1)
+    bool proposal_calibrate_enabled = false; // DS41_PROPOSAL_CALIBRATE (default 0 / OFF unless =1)
+    bool spec_fork_enabled = true;           // DS41_SPEC_FORK (default 1, selective 1-row fork-verify for B==1)
+    ds41::spec_fork::SelectiveForkConfig spec_fork_cfg{}; // DS41_SPEC_FORK_P1_MAX / P2_MIN
+    ds41::ot_fork::SparseOtForkConfig sparse_ot_fork_cfg{}; // DS41_BV_SPARSE_OT_FORK=1, DS41_BV_FORK_MAX_F=1/2
+    ds41::c1_dink::C1DinkelbachController c1_dink_ctrl{}; // DS41_C1_DINKELBACH causal C1 Dynamic-K + Joint Fork
+    ds41::stoch_sam::StochasticSamConfig stoch_sam_cfg{}; // DS41_STOCHASTIC_SAM config
+    ds41::propcal_p19c::PropCalP19cConfig propcal_p19c_cfg{}; // DS41_PROPCAL_5X4 / ONLINE / QMIX_ALL_DEPTHS
+    ds41::p25b::OcoGumbelConfig oco_gumbel_cfg{};             // DS41_OCO_GUMBEL_CAL / DS41_OCO_LOGIT_TEMP
+    ds41::p25b::SamSoftPriorConfig sam_soft_prior_cfg{};      // DS41_SAM_SOFT_PRIOR
+    ds41::p25b::HfdThinkGuardConfig hfd_think_guard_cfg{};    // DS41_HFD_THINK_GUARD
+    int b18_policy = ds41::GlobalScoredPrefixBudget::kPolicyScored; // DS41_B18_POLICY (default 3)
+    bool b18_snap_canonical_m = true; // DS41_B18_SNAP_CANONICAL_M (default 1) — causal M snap to canonical CUDA-Graph buckets
+    ds41::moe_tetris::TetrisConfig moe_tetris_cfg{}; // DS41_MOE_TETRIS (default 1) + DS41_B18_RENEWAL_STOP (default 1)
     ds41::conc_unify::EffectiveConfig conc_unify_cfg{}; // Opt-in DS41_CONC_UNIFY=1 (default off)
     ds41::profiled_budget::Config   profiled_budget_cfg{}; // DS41_PROFILED_BUDGET (default 0): 2..16 (2..64 under DS41_CONC_UNIFY=1)
     ds41::profiled_budget::SweepLog budget_sweep{};
-    bool dspark_slot_compact_enabled = true;  // Pass 27D: DS41_DSPARK_SLOT_COMPACT (default 1) — Level-1 whole-slot DSpark compaction
+    bool dspark_slot_compact_enabled = true;  // DS41_DSPARK_SLOT_COMPACT (default 1) — Level-1 whole-slot DSpark compaction
     bool dspark_blk_by_chats = false;         // DS41_DSPARK_BLK_BY_CHATS (one and two nodes)
-    int  dspark_c16_blk = 0;                  // Pass 27D: DS41_DSPARK_C16_BLK (default 0=5, opt-in 2|3 for B>=8 A/B)
-    bool ctrl_coalesce_trunc_enabled = true;  // Pass 27D: DS41_CTRL_COALESCE_TRUNC (default 1) — piggyback truncate onto next draft/fwd
+    int  dspark_c16_blk = 0;                  // DS41_DSPARK_C16_BLK (default 0=5, opt-in 2|3 for B>=8 A/B)
+    bool ctrl_coalesce_trunc_enabled = true;  // DS41_CTRL_COALESCE_TRUNC (default 1) — piggyback truncate onto next draft/fwd
     ds41::predraft_p27d::StragglerLeadParams predraft_straggler_params{};
-    ds41::BatchConfidenceSchedule conf_sched = ds41::BatchConfidenceSchedule::default_schedule(); // Pass 15B: DS41_CONF_SCHED
+    ds41::BatchConfidenceSchedule conf_sched = ds41::BatchConfidenceSchedule::default_schedule(); // DS41_CONF_SCHED
     uint64_t b18_epoch = 0u;
     uint64_t exact_bv_rr_cursor[2] = {}; // Rotation of the BINV exact-BV microbatches, [1] for steps with steering: with one
                                          // cursor for both, steps that alternate could pass over the same requests forever
@@ -275,27 +278,27 @@ struct ds41_engine_t {
     bool spec_mem_enabled = ds41::explicit_opt_in("DS41_SPEC_MEM");
     std::string spec_mem_path;
     ds41::spec_mem::PersistentSpecMemory spec_memory;
-    ds41::corpus_suffix::CorpusSuffixConfig corpus_suffix_cfg{};        // Pass 28B: DS41_CORPUS_SUFFIX / PATH
-    ds41::corpus_suffix::ReadOnlyCorpusSuffixTree corpus_suffix_tree{}; // Pass 28B: Immutable Read-Only Corpus Suffix Tree (< 2 MiB, 100% BINV=1)
-    std::unique_ptr<ds41::tage_ras::TageRasPredictor> tage_ras; // Pass 15P: Grace L3 TAGE + Structural-RAS (3.36 MiB, DS41_TAGE_RAS=1)
-    bool smdp_rls_enabled = false;                              // Pass 15P: DS41_SMDP_RLS=0 default opt-in for clean A/B
-    ds41::smdp_ctrl::C1SmdpController c1_smdp_ctrl{};           // Pass 15P: C1 SMDP-RLS controller
+    ds41::corpus_suffix::CorpusSuffixConfig corpus_suffix_cfg{};        // DS41_CORPUS_SUFFIX / PATH
+    ds41::corpus_suffix::ReadOnlyCorpusSuffixTree corpus_suffix_tree{}; // Immutable Read-Only Corpus Suffix Tree (< 2 MiB, 100% BINV=1)
+    std::unique_ptr<ds41::tage_ras::TageRasPredictor> tage_ras; // Grace L3 TAGE + Structural-RAS (3.36 MiB, DS41_TAGE_RAS=1)
+    bool smdp_rls_enabled = false;                              // DS41_SMDP_RLS=0 default opt-in for clean A/B
+    ds41::smdp_ctrl::C1SmdpController c1_smdp_ctrl{};           // C1 SMDP-RLS controller
     ds41::smdp_ctrl::BatchSmdpController batch_smdp_ctrl =
-        ds41::smdp_ctrl::BatchSmdpController::for_concurrency(4, 64); // Pass 15P: C2..C16 Polymatroid + HJB controller
-    int32_t batch_smdp_last_b = 0;                              // Pass 15P: last concurrency B seen by batch_smdp_ctrl
-    // Note (Pass 19A): `beta_sam_cal`, `proposal_scale_ctrl` (Rank 0), and BINV=1 `local_tage_ras`
+        ds41::smdp_ctrl::BatchSmdpController::for_concurrency(4, 64); // C2..C16 Polymatroid + HJB controller
+    int32_t batch_smdp_last_b = 0;                              // last concurrency B seen by batch_smdp_ctrl
+    // Note: `beta_sam_cal`, `proposal_scale_ctrl` (Rank 0), and BINV=1 `local_tage_ras`
     // now live exclusively inside per-request `ActiveReq::spec_state` (`ds41::RequestSpecState`).
     // Default on: reuses KV across requests of the same cache namespace. Cross-request state
     // is meant for single-tenant deployments; set DS41_PREFIX_PARK=0 for multi-tenant serving.
     bool prefix_park_enabled = ds41::default_on_unless_zero("DS41_PREFIX_PARK");
     bool terminal_fault = false;     // latched on fatal cluster teardown to block subsequent graph/step execution
-    bool step_committed_mutation = false; // set once a step irreversibly mutates request/output state
-    bool end_early_enabled = true;   // Pass 6A: DS41_END_EARLY (default 1) — immediate DONE flush & slot release!
-    // Pass 19E: Opt-in live W=128 <think> trace collector (`DS41_TRACE_DUMP_PATH`, strictly OFF by default!)
+    bool step_committed_mutation = false; // set once a step irreversibly mutates request/output state or starts to draft
+    bool end_early_enabled = true;   // DS41_END_EARLY (default 1) — immediate DONE flush & slot release!
+    // Opt-in live W=128 <think> trace collector (`DS41_TRACE_DUMP_PATH`, strictly OFF by default!)
     bool trace_dump_enabled = false;
     std::ofstream trace_dump_file;
     uint64_t trace_dump_step = 0u;
-    bool batch_prefill_enabled = true; // Pass 10C: DS41_BATCH_PREFILL (default 1) — pack multi-request short prefill!
+    bool batch_prefill_enabled = true; // DS41_BATCH_PREFILL (default 1) — pack multi-request short prefill!
     bool paired_32k_ready = false;     // Opt-in DS41_PREFILL_PAIRED_32K_W1W3=1 cluster-agreed 32K W1/W3 scratch ready.
     uint64_t end_early_releases = 0;
     ds41::ParkedSlotPrefixManager parked_mgr{ds41::ParkedSlotPrefixManager::kDefaultMinPrefixTokens};
@@ -373,6 +376,7 @@ struct ds41_engine_t {
     ds41::pack::PackVmmLoader vmm_loader;
     ds41::embed_offload::EmbedNvmeCache embed_cache; // DS41_OFFLOAD_EMBED; tp4_weights points to it
     ds41::dspark_expert_cache::DsparkExpertStore draft_experts; // DS41_TP1_DSPARK_EXPERT_CACHE; tp4_weights points to it
+    ds41::dense_one::HostStore dense_store; // DS41_DENSE_ONE_COPY; tp4_weights points to it
     ds41::runtime::Ds41ModelWeights tp4_weights;
     ds41::runtime::Ds41Tp4Runtime tp4_runtime;
     ClusterMesh cluster;
@@ -386,7 +390,7 @@ struct ds41_engine_t {
     std::vector<std::array<ds41::runtime::SlotStateCheckpoint,
                            ds41::ParkedSlotPrefixManager::kMaxCheckpointsPerSlot>> slot_checkpoints;
 
-    // Pass 27D: Preallocated per-step host scratch vectors (eliminates decode/worker heap allocs & jitter)
+    // Preallocated per-step host scratch vectors (eliminates decode/worker heap allocs & jitter)
     struct DecodeHostScratch {
         std::vector<uint64_t> req_ids;
         std::vector<uint64_t> finished_ids;
@@ -412,10 +416,22 @@ struct ds41_engine_t {
         std::vector<int32_t> win_rows;
         std::vector<int32_t> win_pos;
         std::vector<ds41_step_token_t> step_produced;
+        std::vector<ds41::grammar::SampledPath<ds41::runtime::TokenSampleOutput>> grammar_paths; // requests with a JSON schema only
+        std::vector<ds41::grammar::SampledPath<ds41::runtime::TokenSampleOutput>> filter_paths;  // with top_p, top_k or min_p
+        ds41::grammar::MaskedRedraw<ds41::runtime::TokenSampleOutput> grammar_redraw;
+        ds41::grammar::FilteredRedraw<ds41::runtime::TokenSampleOutput> filter_redraw;
+        int    redrawn   = 0;   // of the last check_tokens_locked(): rows, and the time for their masks and draws
+        double redraw_ms = 0.0;
+        std::vector<ds41::grammar::MaskedRow> test_rows; // DS41_REDRAW_TEST: rows of the pass
+        std::vector<const ds41::runtime::TokenSampleOutput*> test_want; // and what it drew, nullptr where another way verifies
+        uint64_t test_equal = 0u, test_apart = 0u; // rows equal to those of the pass, and rows for which the pass draws no token (every request in exact block verify)
 
-        void reserve_for(size_t max_slots, size_t max_rows) {
-            const size_t s = std::max<size_t>(max_slots, 32u);
-            const size_t r = std::max<size_t>(max_rows, 128u);
+        void reserve_for(const ds41_engine_t& engine) {
+            // Up to 16 chats can fill the whole pass even with a smaller adaptive limit.
+            const size_t slots = engine.cfg.max_slots;
+            const size_t rows = std::max(slots, static_cast<size_t>(std::max(engine.decode_max_m, 0)));
+            const size_t s = std::max<size_t>(slots, 32u);
+            const size_t r = std::max<size_t>(rows, 128u);
             req_ids.reserve(s);
             finished_ids.reserve(s);
             elig_ids.reserve(s);
@@ -438,7 +454,15 @@ struct ds41_engine_t {
             win_slots.reserve(r);
             win_rows.reserve(r);
             win_pos.reserve(r);
-            step_produced.reserve(r);
+            step_produced.reserve(r + s);
+            grammar_paths.reserve(s);
+            filter_paths.reserve(s);
+            if (engine.cfg.rank == 0u) {
+                grammar_redraw.reserve(ds41::kVocabSize, slots, rows);
+                filter_redraw.reserve(ds41::kVocabSize, rows);
+                test_rows.reserve(rows);
+                test_want.reserve(rows);
+            }
         }
     };
     DecodeHostScratch decode_scratch;

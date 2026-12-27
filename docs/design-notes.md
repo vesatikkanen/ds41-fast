@@ -60,7 +60,7 @@ The following approaches were evaluated via GB10 hardware benchmarks, real `1214
 
 Anthropic clients mark cache breakpoints with `cache_control: {"type": "ephemeral"}`. The server finds shared prefixes by comparing tokens and ignores the markers. The question was whether `ds41-serve` could pass their token offsets to the engine as an optional hint, so that a conversation branching at a marker continues from a checkpoint there instead of replaying about 5,100 rows (`DS41_PREFIX_RESUME`).
 
-**The C API is not the obstacle.** A new optional symbol, resolved with `dlsym` like `ds41_engine_set_request_grammar`, keeps ABI 3. The `reserved` bytes of `ds41_submit_opts_t` cannot carry the hint: released libraries refuse a non-zero value.
+**The C API is not the obstacle.** A new optional symbol, resolved with `dlsym` like `ds41_engine_set_request_grammar`, needs no new ABI number. The `reserved` bytes of `ds41_submit_opts_t` cannot carry the hint: released libraries refuse a non-zero value.
 
 **The engine is.** A hint alone would change nothing, because no usable state exists at a marker inside a prompt:
 

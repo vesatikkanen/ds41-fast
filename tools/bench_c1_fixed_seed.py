@@ -89,6 +89,7 @@ def run_suite(
             "top_p": 1.0,
             "seed": seed_base + i,
             "stream": True,
+            "stream_options": {"include_usage": True},
         }
         req = urllib.request.Request(
             f"{base_url}/v1/chat/completions",
@@ -98,7 +99,8 @@ def run_suite(
         )
         t0 = time.perf_counter()
         ttft = None
-        tok_cnt = 0
+        tok_cnt = None
+        done = False
         with urllib.request.urlopen(req, timeout=120.0) as resp:
             for raw in resp:
                 s = raw.decode("utf-8", errors="replace").strip()
@@ -106,20 +108,23 @@ def run_suite(
                     continue
                 payload_str = s[5:].strip()
                 if payload_str == "[DONE]":
+                    done = True
                     break
                 obj = json.loads(payload_str)
+                if obj.get("error"):
+                    raise SystemExit(f"prompt {tag}#{i} failed: {obj['error']}")
                 choices = obj.get("choices") or []
                 if choices:
                     delta = choices[0].get("delta") or {}
                     if delta.get("content") or delta.get("reasoning_content"):
                         if ttft is None:
                             ttft = time.perf_counter() - t0
-                        tok_cnt += 1
                 usage = obj.get("usage")
                 if usage and usage.get("completion_tokens"):
                     tok_cnt = int(usage["completion_tokens"])
+        if not done or tok_cnt is None or ttft is None:
+            raise SystemExit(f"prompt {tag}#{i} is not complete: no [DONE], no token count or no text")
         dt = time.perf_counter() - t0
-        ttft = dt if ttft is None else ttft
         dec_dt = max(1e-6, dt - ttft)
         total_tok += tok_cnt
         total_ttft += ttft

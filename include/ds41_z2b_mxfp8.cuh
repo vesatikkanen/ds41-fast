@@ -1,6 +1,6 @@
 #pragma once
 
-// Pass 37D companion to the existing v1 codec. No format or bridge changes.
+// companion to the existing v1 codec. No format or bridge changes.
 #include "ds41_z2b_mxfp8.hpp"
 #include <type_traits>
 #ifdef __CUDACC__

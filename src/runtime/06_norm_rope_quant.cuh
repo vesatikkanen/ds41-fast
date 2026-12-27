@@ -7,7 +7,7 @@
 // ============================================================================
 // Fused RMSNorm + Block-32 MXFP8 Quantizer for small/medium D (e.g. d_qr_ [M, 1280], D <= 2048, D%32==0)!
 // Single pass over DRAM (holds normalized row in 2.5 KB SMEM -> eliminates 2nd DRAM read + 1 launch/layer!).
-// Pass 24C: WRITE_BF16=false skips dead BF16 writeback when caller only consumes MXFP8+scale (e.g., SP `qr_sp`).
+// WRITE_BF16=false skips dead BF16 writeback when caller only consumes MXFP8+scale (e.g., SP `qr_sp`).
 template <bool WRITE_BF16 = true>
 __global__ void rt_rmsnorm_bf16_and_quant_fp8_inplace_kernel(
     __nv_bfloat16* __restrict__ x,  // [M, D] in-place

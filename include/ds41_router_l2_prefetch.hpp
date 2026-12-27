@@ -1,15 +1,15 @@
 #pragma once
 
 // ============================================================================
-// include/ds41_router_l2_prefetch.hpp — Pass 20B + 20D Host Policy & Math
+// include/ds41_router_l2_prefetch.hpp — Host Policy & Math
 //
 // Pure C++17 (no CUDA dependency) covering all three 0-ULP lossless wins:
-//   1. Pass 20B — Attention-Window `wo_a + wo_b` Z2B L2 Prefetch
+//   1. Attention-Window `wo_a + wo_b` Z2B L2 Prefetch
 //      (`DS41_ATTN_WINDOW_L2PF`, default ON since v0.7.9: 2 MiB, 1 CTA, 128 ns pace;
 //       `DS41_Z2B_BULK_L2_PREFETCH=1` adds the Z2B bulk form, default OFF)
-//   2. Pass 20D-1 — Certified 0-ULP INT8 Router Screen + Exact BF16 Rescore
+//   2. Certified 0-ULP INT8 Router Screen + Exact BF16 Rescore
 //      (`DS41_CERT_INT8_ROUTER=1`, default ON for M <= 32, BINV=1 exact)
-//   3. Pass 20D-2 — Split-Nibble (`DS41_CERT_SPLIT_NIBBLE`) Decoupling from
+//   3. Split-Nibble (`DS41_CERT_SPLIT_NIBBLE`) Decoupling from
 //      `dspark_svd_head` and `dspark_int4_head` (0-ULP exact byte-pair decode)
 // ============================================================================
 
@@ -47,7 +47,7 @@ inline constexpr int      kAttnL2pfLongCtas         = 4;
 
 // Silicon-verified default M caps on GB10 (sm_121a):
 //   - Standalone (Ranks 1..3): M <= 6 strictly beats BF16 (-0.328 ms/40L @ M=1, -0.074 ms/40L @ M=6).
-//   - Co-scheduled inside Pass 17E (Rank 0): M <= 4 beats P17E-BF16 (-0.172 ms/40L @ M=1),
+//   - Co-scheduled inside (Rank 0): M <= 4 beats P17E-BF16 (-0.172 ms/40L @ M=1),
 //     avoiding rescore tail when Role A is already hidden behind Role B at M >= 5.
 //   - Hard cap M <= 32 (env-overridable via DS41_CERT_INT8_ROUTER_MAX_M=32, 100% 0-ULP verified).
 inline constexpr int      kCertRouterDefaultMaxM        = 6;
@@ -99,7 +99,7 @@ inline bool router_ldg256_enabled() noexcept {
     return enabled;
 }
 
-// Pass 20B: Attention-Window wo_a + wo_b L2 Prefetch. Default ON since v0.7.9 (`0` = off) with
+// Attention-Window wo_a + wo_b L2 Prefetch. Default ON since v0.7.9 (`0` = off) with
 // the paced 2 MiB / 1 CTA / 128 ns budget and the evict_normal hint (DS41_L2PF_WINDOWS bit 4):
 // chosen by a four-node single-stream A/B against v0.7.8. (It was default OFF after task-10158, which measured the old
 // unpaced 9 MiB / 2 CTA / evict_last form while the deferred mHC still filled the windows.)
@@ -137,12 +137,9 @@ inline size_t env_attn_l2pf_cap_bytes(bool long_core = false) noexcept {
     return raw & ~static_cast<size_t>(127u); // 128B cache-line aligned
 }
 
-// DS41_ATTN_L2PF_LATE_JOIN (`0` or `1`; default on with two nodes, off with one): wo_a may start while the attention-core
+// DS41_ATTN_L2PF_LATE_JOIN (default on, `0` = off; read with one and two nodes): wo_a may start while the attention-core
 // prefetch still runs, as always with three and four. It only reads weights, so only the end of the segment waits for it.
-inline bool env_attn_l2pf_late_join(bool long_core = false) noexcept {
-    const char* v = std::getenv("DS41_ATTN_L2PF_LATE_JOIN");
-    return v != nullptr && (v[0] == '0' || v[0] == '1') && v[1] == '\0' ? v[0] == '1' : long_core;
-}
+inline bool env_attn_l2pf_late_join() noexcept { return env_flag_default_on("DS41_ATTN_L2PF_LATE_JOIN"); }
 
 inline int env_attn_l2pf_ctas(bool long_core = false) noexcept {
     const char* v = std::getenv("DS41_ATTN_L2PF_CTAS");
@@ -190,7 +187,7 @@ inline constexpr size_t clamp_attn_l2pf_cap_bytes(size_t cap_bytes, int ctas, ui
     return static_cast<size_t>(capped) & ~static_cast<size_t>(127u);
 }
 
-// Pass 20D-1: Certified 0-ULP INT8 Router (opt-in via DS41_CERT_INT8_ROUTER=1;
+// Certified 0-ULP INT8 Router (opt-in via DS41_CERT_INT8_ROUTER=1;
 // default OFF after live 4-Spark A/B task-10158 lifted C1_prose & C2)
 inline bool env_cert_int8_router() noexcept {
     return env_flag_default_off("DS41_CERT_INT8_ROUTER");
@@ -209,11 +206,11 @@ inline int env_cert_int8_router_cosched_max_m() noexcept {
     if (!v || v[0] == '\0') return kCertRouterCoschedDefaultMaxM;
     const int m = std::atoi(v);
     if (m <= 0) return 0;
-    return std::min(m, 16); // Pass 17E co-scheduled grid supports M <= 16
+    return std::min(m, 16); // co-scheduled grid supports M <= 16
 }
 
 // ============================================================================
-// Pass 20B: Attention-Window L2 Prefetch Span Planner
+// Attention-Window L2 Prefetch Span Planner
 // ============================================================================
 inline constexpr size_t kZ2bBulkChunkBytes = 128u * 1024u;
 
@@ -312,7 +309,7 @@ inline bool should_launch_attn_window_l2pf(
 }
 
 // ============================================================================
-// Pass 20D-1: Certified 0-ULP INT8 Router View & Exact Certification Math
+// Certified 0-ULP INT8 Router View & Exact Certification Math
 // ============================================================================
 struct CertInt8RouterView {
     const int8_t* w_int8    = nullptr; // [E, K] symmetric per-row INT8
@@ -515,7 +512,7 @@ inline void canonical_router_topk6_host(
     }
 }
 
-// Host reference of Pass 20D-1 Certified INT8 Router Screen + Exact BF16 Rescore
+// Host reference of Certified INT8 Router Screen + Exact BF16 Rescore
 // Accepts an optional custom exact dot function `exact_dot_fn(e)` so tests can inject
 // simulated MMA rounding perturbation or exact FP32/BF16 ascending-K dot products!
 template <class ExactDotFn, class ScreenDotFn>
@@ -613,7 +610,7 @@ inline CertRouterHostResult cert_router_screen_and_rescore_host(
 }
 
 // ============================================================================
-// Pass 20D-2: Split-Nibble Exact Byte-Pair Reconstruction Helper
+// Split-Nibble Exact Byte-Pair Reconstruction Helper
 //   In 2-plane Split-Nibble layout:
 //     hi_byte = (h0 & 0xF) | ((h1 & 0xF) << 4)
 //     lo_byte = (l0 & 0xF) | ((l1 & 0xF) << 4)
@@ -647,7 +644,7 @@ DS41_P20BD_HD uint32_t split_nibble_reconstruct_i8x4_u32(
     return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
 }
 
-// Decoupled DSpark head eligibility checks (Pass 20D-2):
+// Decoupled DSpark head eligibility checks:
 // Both DSpark INT4 head build AND DSpark SVD Stage-3 rescore now work seamlessly
 // regardless of whether `cert_int8_head.split_nibble` is true or false!
 inline bool dspark_int4_head_compatible_with_cert_head(

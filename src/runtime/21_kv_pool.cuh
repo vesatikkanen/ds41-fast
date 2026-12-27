@@ -477,7 +477,7 @@ bool Ds41KvPool::init(int max_slots, int kv_pool_tokens, int num_layers, int max
             d_idx_k_pool_    = reinterpret_cast<__nv_bfloat16*>(vmm_cuda_->va[3]);
         }
 #endif
-        // Fixed (non-paged) buffers stay regular cudaMalloc (~365 MiB total at 64 slots)
+        // Fixed (non-paged) buffers stay regular cudaMalloc (~383 MiB total at 64 slots)
         if (!alloc_z(&d_win_ring_, layout.win) ||
             !alloc_z(&d_page_tables_, layout.tables) ||
             !alloc_z(&d_carry_ckv_, layout.carry) ||
@@ -512,6 +512,11 @@ bool Ds41KvPool::init(int max_slots, int kv_pool_tokens, int num_layers, int max
             return false;
         }
     } else {
+        // Without VMM nothing counts this memory, so no sorted pages wait for the packed weights beside it.
+        if (!ds41::page_kinds::give_back_rest()) {
+            destroy();
+            return false;
+        }
         if (!alloc_z(&d_win_ring_, layout.win) ||
             (layout.comp && !alloc_z(&d_comp_kv_pool_, layout.comp)) ||
             !alloc_z(&d_comp_kv_fp4_pool_, layout.comp_fp4) ||
@@ -817,7 +822,7 @@ bool Ds41KvPool::reset_slot(int slot_id, cudaStream_t stream) {
 }
 
 bool Ds41KvPool::snapshot_slot_for_spec(int slot_id, int max_draft_k, cudaStream_t stream) {
-    if (slot_id < 0 || slot_id >= max_slots_ || max_draft_k < 0 || max_draft_k > kMaxSpecK) return false;
+    if (slot_id < 0 || slot_id >= max_slots_ || max_draft_k < 0 || max_draft_k > kv_layout::kMaxCopyK) return false;
     const int base_pos = slot_seq_len_[slot_id];
     const int snap_cnt = std::min(kMaxSpecSnapRing, max_draft_k + 1);
 
@@ -1302,7 +1307,7 @@ bool Ds41KvPool::prepare_fork_slots(
         fk.shared_pages.fill(0);
         fk.cow_page_idx.fill(-1);
 
-        // Pass 17G Part 2: ZERO-COPY Historical SWA Ring!
+        // Part 2: ZERO-COPY Historical SWA Ring!
         // Eliminates the 2 x 5 MiB = 10 MiB D2D SWA ring copy: historical reads (< base_pos)
         // read directly from `src_slot`'s ring via `d_slot_swa_src_[fork_slot] = src_slot`,
         // while `rt_kv_win_ring_commit_kernel` writes ONLY the sibling's new token(s) to
@@ -1323,7 +1328,7 @@ bool Ds41KvPool::prepare_fork_slots(
                     3 * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
                 return fail_cuda_fork();
             }
-            // Pass 28A: When evaluating multi-token continuation (`flen > 1`), arm `d_slot_snap_base_[fork_slot]`
+            // When evaluating multi-token continuation (`flen > 1`), arm `d_slot_snap_base_[fork_slot]`
             // so the already-running `rt_csa2_record_spec_even_kernel` captures every even position in
             // `[pos_s .. pos_s + flen - 1]` for exact 0-ULP partial-continuation 2:1 carry commit!
             if (flen > 1 && d_slot_snap_base_ != nullptr && d_spec_even_pos_ != nullptr) {
@@ -1399,7 +1404,7 @@ bool Ds41KvPool::prepare_fork_slots(
             slot_seq_len_[fork_slot] = pos_s;
         }
 
-    // Pass 17G Part 2: Publish 1-int per-slot SWA read-source mapping (e.g. 64 B async H2D vs 10 MiB D2D!)
+    // Part 2: Publish 1-int per-slot SWA read-source mapping (e.g. 64 B async H2D vs 10 MiB D2D!)
     if (h_slot_swa_src_ != nullptr && d_slot_swa_src_ != nullptr) {
         ds41::p17g::apply_fork_slot_swa_src(h_slot_swa_src_, max_slots_, src_slot, num_forks, fork_slots);
         if (cudaMemcpyAsync(d_slot_swa_src_, h_slot_swa_src_,

@@ -33,7 +33,7 @@ public:
     explicit HostWorkerPool(int total_threads = 8)
         : total_threads_(std::max(1, total_threads)) {
 #ifdef __linux__
-        // Pass 13B: Capture process CPU affinity BEFORE step-thread pinning (`DS41_PIN_CPU=5`)!
+        // Capture process CPU affinity BEFORE step-thread pinning (`DS41_PIN_CPU=5`)!
         // `ar_pool_` starts lazily inside `ds41_engine_step` AFTER core-5 pinning; without
         // restoring full multi-core affinity, all 7 workers inherit `{core 5}` and serialize!
         CPU_ZERO(&worker_affinity_);
