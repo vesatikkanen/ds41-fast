@@ -28,7 +28,6 @@ enum class Stage : int {
     kUnpackShCsrB,
     kLocalB,
     kSharedW1W3,
-    kHoistSharedW2,
     kCsrHist,
     kCsrScan,
     kCsrScatter,
@@ -77,7 +76,6 @@ inline const char* stage_name(Stage s) noexcept {
         case Stage::kUnpackShCsrB:    return "unpack_csr_B";
         case Stage::kLocalB:          return "shared_w1w3_Bloc";
         case Stage::kSharedW1W3:      return "shared_w1w3";
-        case Stage::kHoistSharedW2:   return "hoist_shared_w2";
         case Stage::kCsrHist:         return "csr_hist";
         case Stage::kCsrScan:         return "csr_scan";
         case Stage::kCsrScatter:      return "csr_scatter";

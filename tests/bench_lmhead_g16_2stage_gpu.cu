@@ -19,7 +19,8 @@
 // The shards run one after another on this GPU. A small kernel fills in what the ring would gather, so the
 // NETWORK part of the threshold exchange is NOT in the time: the report prints what is left for it. With three
 // ranks it also writes a huge threshold where a fourth rank would be: a merge that reads it loses every row.
-// With --wide the g16 head must beat the INT8 head at every M.
+// With --wide the g16 head must beat the INT8 head at every M. The lists for top_p, top_k and min_p that a pass leaves behind
+// (DS41_FILTER_PASS_LIST) are compared with all logits of the dense head; their time is printed only.
 // Exit code: 0 pass, 1 inexact or error, 3 exact but too slow.
 #include "ds41_tp4_runtime.hpp"
 #include "ds41_cert_head_tc_cuda.cuh"
@@ -59,9 +60,6 @@ namespace cert = ds41::cert_p17c;
 // What the production head takes from runtime fragments 02 and 04. Those pull in all of prefill
 // (ten minutes of compilation), hence the shipped flag defaults and the short definitions here.
 inline bool env_cert_p17c_enabled() { return true; }
-inline bool env_cert_hi4_low_m() { return false; }
-inline int env_cert_hi4_low_m_max_m() { return 12; }
-inline bool env_cert_hi4_low_m_i8_refine() { return false; }
 __device__ __forceinline__ int dev_float_to_ordered_int(float f) {
     const int i = __float_as_int(f);
     return i >= 0 ? i : (i ^ 0x7FFFFFFF);
@@ -345,7 +343,7 @@ struct Bench {
     std::array<std::array<const double*, 2>, 3> remote{};  // [temperature][k = 1, 8]
     std::array<std::vector<std::array<TopK, kMaxRanks>>, 3> ref; // [temperature][row][rank]
     Work w;
-    cudaEvent_t ev[2];
+    cudaEvent_t ev[3];
 
     void load_batch(int first, int M, int cfg, const double* thresholds) const {
         load_batch_kernel<<<M, kXRow, 0, S>>>(hidden + static_cast<size_t>(first) * kXRow, seeds + first, pos + first, temps[cfg] + first,
@@ -382,9 +380,11 @@ struct Bench {
     void reference();
     void thresholds();
     void screen_exactness(const std::vector<int>& Ms);
+    void lists(const std::vector<int>& Ms);
     void audit(int M);
     void poison(int M);
     void pick_variant();
+    void sweep_warps();
     bool timing();
     bool timing_wide();
 };
@@ -475,6 +475,118 @@ void Bench::screen_exactness(const std::vector<int>& Ms) {
         if (main_m) std::printf("   %2d  %8.0f -> %6.1f   %8.0f -> %6.1f   %8.0f -> %6.1f\n", M, n1[0], n2[0], n1[1], n2[1], n1[2], n2[2]);
     }
     std::printf("exactness: PASS, %ld row results bit-identical to the dense BF16 head (scores and ids), M = %d..%d\n", checked, Ms.front(), Ms.back());
+}
+
+// The best tokens that a pass leaves behind (DS41_FILTER_PASS_LIST), as every rank of a cluster does it, against all logits of the
+// dense head: the bits, the order, no token ahead of the winner missing, and what the lists settle.
+void Bench::lists(const std::vector<int>& Ms) {
+    const int rows = n_rows; // 1,024 of a real file: 530 MB of logits on the host
+    std::vector<float> full(static_cast<size_t>(rows) * kVocab);
+    for (const Shard& s : shards) for (int first = 0; first < rows; first += 16) {
+        dense_kernel<<<(s.V / 8 + 7) / 8, 256, 0, S>>>(reinterpret_cast<const __nv_bfloat16*>(hidden + static_cast<size_t>(first) * kXRow), s.head, w.logits, s.V);
+        sync();
+        CUDA(cudaMemcpy2D(full.data() + static_cast<size_t>(first) * kVocab + s.off, kVocab * sizeof(float), w.logits, s.V * sizeof(float),
+                          s.V * sizeof(float), 16, cudaMemcpyDeviceToHost));
+    }
+    const auto seed = download(seeds, rows), at = download(pos, rows);
+    long checked = 0, usable = 0, listed = 0, sampled = 0, draws = 0;
+    std::array<long, std::size(ds41::grammar::kRedrawTestFilters)> settled{};
+    std::vector<ds41::RankedToken> kept, want;
+    auto* winners = dev<DistributedArgmaxCandidate>(kCap);
+    auto* out     = dev<token_list::List>(kCap);
+    std::puts("lists behind a pass, slowest rank of each step, T=1, ms: median (p95), worst; all-gather and copy to the host are not in it");
+    for (const int M : Ms) {
+    std::vector<double> ms_one, ms_all, ms_pass;
+    for (const int cfg : {1, 2}) for (int first = 0; first + M <= rows; first += M <= 16 ? 16 : 64) {
+        const auto temp = download(temps[cfg] + first, M);
+        std::vector<DistributedArgmaxCandidate> best(kCap);
+        for (int m = 0; m < M; ++m) {
+            const Cand c = merge(ref[cfg][first + m].data()).c[0];
+            best[m].score = c.s;
+            best[m].token_id = c.id;
+        }
+        CUDA(cudaMemcpy(winners, best.data(), kCap * sizeof(best[0]), cudaMemcpyHostToDevice));
+        // One row, all rows, and two of three.
+        for (int kind = 0; kind < 3; ++kind) {
+            uint64_t wanted = 0u;
+            for (int m = 0; m < M; ++m) wanted |= static_cast<uint64_t>(kind == 0 ? m == M / 2 : kind == 1 || (m + first / 16) % 3 != 0) << m;
+            const int n = __builtin_popcountll(wanted);
+            if (n == 0) continue;
+            std::vector<token_list::List> all;
+            float slowest = 0.0f, pass = 0.0f;
+            for (int r = 0; r < g_ranks; ++r) {
+                load_batch(first, M, cfg, remote[cfg][0]);
+                CUDA(cudaEventRecord(ev[2], S));
+                launch_g16(w, shards[r], M, 1);
+                CUDA(cudaEventRecord(ev[0], S));
+                CUDA(g16rt::launch_lists(w.pass(shards[r], M), wanted, winners, out));
+                CUDA(cudaEventRecord(ev[1], S));
+                sync();
+                float ms = 0.0f;
+                CUDA(cudaEventElapsedTime(&ms, ev[0], ev[1]));
+                slowest = std::max(slowest, ms);
+                CUDA(cudaEventElapsedTime(&ms, ev[2], ev[0]));
+                pass = std::max(pass, ms);
+                const auto part = download(out, n);
+                all.insert(all.end(), part.begin(), part.end());
+            }
+            if (cfg == 1 && first > 0 && kind < 2) { // the first batch warms up
+                (kind ? ms_all : ms_one).push_back(slowest);
+                if (kind) ms_pass.push_back(pass);
+            }
+            for (int m = 0, k = 0; m < M; ++m) {
+                if (!(wanted >> m & 1u)) continue;
+                const token_list::View view{all.data() + k++, n, g_ranks};
+                const std::string where = "lists: M=" + std::to_string(M) + " " + kTempNames[cfg] + " row " + std::to_string(first + m) + ": ";
+                const float* z = full.data() + static_cast<size_t>(first + m) * kVocab;
+                const ds41::RankedToken winner{z[best[m].token_id], best[m].token_id, 0u};
+                ++checked;
+                for (int r = 0; r < g_ranks; ++r) {
+                    const token_list::List& l = view.first[r * view.stride];
+                    if (temp[m] == 0.0f && (l.ok || l.n)) fail(where + "a list at T=0");
+                    if (!l.ok) continue;
+                    want.clear();
+                    for (int v = shards[r].off; v < shards[r].off + shards[r].V; ++v)
+                        if (!ds41::ranks_ahead(winner, {z[v], v, 0u})) want.push_back({z[v], v, 0u}); // the winner and all ahead of it
+                    std::sort(want.begin(), want.end(), ds41::ranks_ahead);
+                    if (l.n < std::min<int>(want.size(), token_list::kSize) || l.n > token_list::kSize) fail(where + "tokens are missing");
+                    for (int i = 0; i < l.n; ++i) {
+                        const int id = l.id[i];
+                        if (id < shards[r].off || id >= shards[r].off + shards[r].V || std::memcmp(&l.logit[i], &z[id], sizeof(float)) != 0) fail(where + "wrong logit");
+                        if (i < static_cast<int>(want.size()) ? id != want[i].id : i > 0 && !ds41::ranks_ahead({l.logit[i - 1], l.id[i - 1], 0u}, {z[id], id, 0u})) fail(where + "wrong order");
+                    }
+                    listed += l.n;
+                }
+                if (temp[m] == 0.0f) continue;
+                const ds41::TokenRace race{seed[first + m], at[first + m], 1.0 / static_cast<double>(temp[m])};
+                const ds41::FilteredDraw drawn{best[m].token_id, best[m].score, false};
+                ++sampled;
+                usable += token_list::Merged(view, nullptr, race, drawn).n > 0;
+                if (m >= 8) continue;
+                ++draws;
+                for (size_t k = 0; k < settled.size(); ++k) {
+                    const auto& f = ds41::grammar::kRedrawTestFilters[k];
+                    const auto quick = token_list::settle(view, nullptr, race, f, drawn, kept);
+                    if (quick.token < 0) continue;
+                    ++settled[k];
+                    const auto slow = ds41::draw_filtered(z, kVocab, nullptr, race, f, drawn, kept);
+                    if (quick.token != slow.token || !same_bits(quick.score, slow.score)) fail(where + "another draw than the full filter");
+                }
+            }
+        }
+    }
+    if (ms_all.empty()) continue;
+    std::printf("  M=%-2d one row %.4f (%.4f), %.4f   all rows %.4f (%.4f), %.4f   head of the pass %.4f   %zu steps\n", M, quantile(ms_one, 0.5), quantile(ms_one, 0.95),
+                quantile(ms_one, 1.0), quantile(ms_all, 0.5), quantile(ms_all, 0.95), quantile(ms_all, 1.0), quantile(ms_pass, 0.5), ms_all.size());
+    }
+    std::printf("lists: PASS, %ld rows on %d ranks compared with the dense logits, bits and order the same; %.1f tokens per row and rank; %ld of %ld rows with T > 0 usable\n",
+                checked, g_ranks, static_cast<double>(listed) / static_cast<double>(checked * g_ranks), usable, sampled);
+    for (size_t k = 0; k < settled.size(); ++k) {
+        const auto& f = ds41::grammar::kRedrawTestFilters[k];
+        std::printf("lists: top_p %g top_k %d min_p %g: %ld of %ld draws settled, all as the full filter\n", static_cast<double>(f.top_p), f.top_k,
+                    static_cast<double>(f.min_p), settled[k], draws);
+    }
+    if (usable == 0) fail("lists: none was usable");
 }
 
 // Open threshold: every row passes both stages. Checks both bounds and all exact products.
@@ -568,6 +680,80 @@ void Bench::pick_variant() {
         }
         chosen = winner;
     }
+}
+
+void Bench::sweep_warps() {
+    constexpr int kSweepM[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 16};
+    const int saved8 = g_warps8, saved16 = g_warps16;
+    std::printf("\nper-M stage-1 & full g16 warp sweep (%s data, %d ranks, median [p95] in us):\n",
+                real ? "real" : "SYNTHETIC", g_ranks);
+    std::printf("   M   warps    scan_us (p95)      full_T0_us (p95)    full_T1_us (p95)    exact\n");
+    int best_warps_for_m[17]{};
+    for (const int M : kSweepM) {
+        double best_us = 1e30;
+        int best_w = 16;
+        for (const int warps : kVariants) {
+            g_warps8 = warps;
+            g_warps16 = warps;
+            // Verify 0-ULP exactness across all ranks for both T=0 and T=1 before timing.
+            for (int cfg = 0; cfg < 2; ++cfg) {
+                for (int first = 0; first < n_rows; first += 16) {
+                    std::vector<std::array<TopK, kMaxRanks>> got(M);
+                    for (int r = 0; r < g_ranks; ++r) {
+                        load_batch(first, M, cfg, remote[cfg][0]);
+                        launch_g16(w, shards[r], M, 1);
+                        sync();
+                        const auto top = results(M, 1);
+                        for (int m = 0; m < M; ++m) got[m][r] = top[m];
+                    }
+                    for (int m = 0; m < M; ++m) {
+                        if (!same(merge(got[m].data()), merge(ref[cfg][first + m].data()), 1)) {
+                            fail("sweep_warps exactness mismatch at M=" + std::to_string(M) +
+                                 " warps=" + std::to_string(warps) + " " + kTempNames[cfg]);
+                        }
+                    }
+                }
+            }
+            const Graph g_scan([&] { launch_g16(w, shards[0], M, 1, Upto::kScan); });
+            std::vector<std::unique_ptr<Graph>> g_full;
+            for (const Shard& s : shards) {
+                g_full.push_back(std::make_unique<Graph>([&] { launch_g16(w, s, M, 1); }));
+            }
+            std::vector<double> scan_us;
+            for (int rep = -4; rep < 24; ++rep) {
+                const int row = (std::max(rep, 0) * 16) % n_rows;
+                const double us = timed(g_scan, row, M, 1) * 1000.0;
+                if (rep >= 0) scan_us.push_back(us);
+            }
+            std::vector<double> full_us[2];
+            for (int cfg = 0; cfg < 2; ++cfg) {
+                for (int first = -32; first < n_rows; first += 16) {
+                    const int row = std::max(first, 0);
+                    double worst = 0.0;
+                    for (const auto& g : g_full) worst = std::max(worst, timed(*g, row, M, cfg) * 1000.0);
+                    if (first >= 0) full_us[cfg].push_back(worst);
+                }
+            }
+            const double s_med = quantile(scan_us, 0.5), s_p95 = quantile(scan_us, 0.95);
+            const double f0_med = quantile(full_us[0], 0.5), f0_p95 = quantile(full_us[0], 0.95);
+            const double f1_med = quantile(full_us[1], 0.5), f1_p95 = quantile(full_us[1], 0.95);
+            std::printf("  %2d    %2d     %7.1f (%7.1f)    %7.1f (%7.1f)    %7.1f (%7.1f)    0-ULP\n",
+                        M, warps, s_med, s_p95, f0_med, f0_p95, f1_med, f1_p95);
+            const double score_us = std::max(f0_med, f1_med);
+            if (score_us < best_us) {
+                best_us = score_us;
+                best_w = warps;
+            }
+        }
+        if (M >= 1 && M <= 16) best_warps_for_m[M] = best_w;
+    }
+    g_warps8 = saved8;
+    g_warps16 = saved16;
+    std::printf("\nRecommended DS41_LMHEAD_G16_WARPS_BY_M=");
+    for (int m = 1; m <= 9; ++m) {
+        std::printf("%s%d", m == 1 ? "" : ",", best_warps_for_m[m] ? best_warps_for_m[m] : 16);
+    }
+    std::printf(" (M=16 best=%d)\n", best_warps_for_m[16] ? best_warps_for_m[16] : 16);
 }
 
 bool Bench::timing() {
@@ -713,13 +899,15 @@ int bench_main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IOLBF, 0); // progress is visible in a log file
     const char *head_path = nullptr, *hidden_path = nullptr;
     bool wide = false;
+    bool sweep_warps_mode = false;
     for (int i = 1; i < argc; i += 2) {
         const std::string a = argv[i];
         if (a == "--wide") { wide = true; --i; continue; }
+        if (a == "--sweep-warps") { sweep_warps_mode = true; --i; continue; }
         if (i + 1 < argc && a == "--head") head_path = argv[i + 1];
         else if (i + 1 < argc && a == "--hidden") hidden_path = argv[i + 1];
         else if (i + 1 < argc && a == "--ranks" && (!std::strcmp(argv[i + 1], "3") || !std::strcmp(argv[i + 1], "4"))) g_ranks = argv[i + 1][0] - '0';
-        else fail("usage: bench_lmhead_g16_2stage_gpu [--ranks 3|4] [--wide] [--head FILE --hidden FILE]");
+        else fail("usage: bench_lmhead_g16_2stage_gpu [--ranks 3|4] [--wide] [--sweep-warps] [--head FILE --hidden FILE]");
     }
     if (!head_path != !hidden_path) fail("--head and --hidden go together");
 
@@ -732,6 +920,7 @@ int bench_main(int argc, char** argv) {
     b.real = head_path != nullptr;
     CUDA(cudaEventCreate(&b.ev[0]));
     CUDA(cudaEventCreate(&b.ev[1]));
+    CUDA(cudaEventCreate(&b.ev[2]));
     for (int r = 0; r < g_ranks; ++r) {
         b.shards.push_back(make_shard(r));
         const int V = b.shards[r].V; // as the runtime of this rank: its own row count, buffers of the same size
@@ -779,8 +968,15 @@ int bench_main(int argc, char** argv) {
     std::vector<int> Ms(kWideM, kWideM + sizeof(kWideM) / sizeof(kWideM[0]));
     if (!wide) { Ms.resize(16); for (int i = 0; i < 16; ++i) Ms[i] = i + 1; }
     b.screen_exactness(Ms);
+    b.lists(Ms);
     for (int M : wide ? std::vector<int>{17, 32, 48, 64} : std::vector<int>{16}) b.audit(M); // every tile count
     b.poison(Ms.back());
+    if (sweep_warps_mode) {
+        b.sweep_warps();
+        std::printf("SWEEP-WARPS EXACTNESS PASS (%s data, M = 1..9, 16 x warps = {8, 16, 24})\n",
+                    b.real ? "real" : "synthetic");
+        return 0;
+    }
     if (wide) {
         const bool fast = b.timing_wide();
         std::printf("EXACTNESS PASS, SPEED %s (%s data, M = 17..64)\n", fast ? "PASS" : "KILL", b.real ? "real" : "synthetic");

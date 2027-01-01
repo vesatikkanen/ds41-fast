@@ -74,13 +74,15 @@ static void test_commit_buckets_and_policy() {
     assert(ds41::dspark_p17f::can_use_p17f_mhc_behind_ar(true, 4, true, true, true, 5, 5120));
     assert(ds41::dspark_p17f::can_use_p17f_mhc_behind_ar(true, 4, true, true, true, 80, 5120));
     assert(ds41::dspark_p17f::can_use_p17f_mhc_behind_ar(true, 4, true, true, true, 128, 5120));
+    assert(ds41::dspark_p17f::can_use_p17f_mhc_behind_ar(true, 4, true, true, true, 129, 5120));
+    assert(ds41::dspark_p17f::can_use_p17f_mhc_behind_ar(true, 4, true, true, true, ds41::kMaxVerifyRows, 5120));
     assert(!ds41::dspark_p17f::can_use_p17f_mhc_behind_ar(false, 4, true, true, true, 5, 5120));
     assert(!ds41::dspark_p17f::can_use_p17f_mhc_behind_ar(true, 1, true, true, true, 5, 5120));
     assert(!ds41::dspark_p17f::can_use_p17f_mhc_behind_ar(true, 4, false, true, true, 5, 5120));
     assert(!ds41::dspark_p17f::can_use_p17f_mhc_behind_ar(true, 4, true, false, true, 5, 5120));
     assert(!ds41::dspark_p17f::can_use_p17f_mhc_behind_ar(true, 4, true, true, false, 5, 5120));
     assert(!ds41::dspark_p17f::can_use_p17f_mhc_behind_ar(true, 4, true, true, true, 0, 5120));
-    assert(!ds41::dspark_p17f::can_use_p17f_mhc_behind_ar(true, 4, true, true, true, 129, 5120));
+    assert(!ds41::dspark_p17f::can_use_p17f_mhc_behind_ar(true, 4, true, true, true, ds41::kMaxVerifyRows + 1, 5120));
     assert(!ds41::dspark_p17f::can_use_p17f_mhc_behind_ar(true, 4, true, true, true, 5, 4096));
 
     // 17F.2 prologue commit policy gates

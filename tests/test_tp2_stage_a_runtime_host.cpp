@@ -36,7 +36,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -224,12 +226,14 @@ static void test_stage_a_gates_and_env_resolution() {
     REQ_CHECK(!sa::allow_missing_pack_routed_experts(4, false));
     REQ_CHECK(!sa::allow_missing_pack_routed_experts(4, true));
 
-    // Stage A CUDA graph gate: W=3/W=4 untouched, W=2 offload eager by default, opt-in via env
+    // Stage A CUDA graph gate: W=3/W=4 untouched, W<=2 offload CUDA Graph on by default ("0" forces eager)
     REQ_CHECK(sa::effective_cuda_graph_enabled(true, false, nullptr));
     REQ_CHECK(!sa::effective_cuda_graph_enabled(false, false, "1"));
-    REQ_CHECK(!sa::effective_cuda_graph_enabled(true, true, nullptr));
+    REQ_CHECK(sa::effective_cuda_graph_enabled(true, true, nullptr));
+    REQ_CHECK(sa::effective_cuda_graph_enabled(true, true, ""));
     REQ_CHECK(!sa::effective_cuda_graph_enabled(true, true, "0"));
     REQ_CHECK(sa::effective_cuda_graph_enabled(true, true, "1"));
+    REQ_CHECK(!sa::effective_cuda_graph_enabled(false, true, nullptr));
     REQ_CHECK(!sa::effective_cuda_graph_enabled(false, true, "1"));
 
     // Defaults and clamping
@@ -244,6 +248,17 @@ static void test_stage_a_gates_and_env_resolution() {
     REQ_CHECK(sa::resolve_tp2_avg_cap("999") == 384u);
     REQ_CHECK(sa::resolve_tp2_avg_cap("240") == 240u);
     REQ_CHECK(sa::resolve_tp2_avg_cap("notanumber") == 267u);
+
+    REQ_CHECK(sa::resolve_tp2_extra_headroom_mib(2, "auto", nullptr) == 0u);
+    for (const char* raw : {"", "0", "-1", " -1", "2048MiB"}) {
+        REQ_CHECK(sa::resolve_tp2_extra_headroom_mib(2, "auto", raw) == 0u);
+    }
+    REQ_CHECK(sa::resolve_tp2_extra_headroom_mib(2, "AUTO", "2048") == 2048u);
+    REQ_CHECK(sa::resolve_tp2_extra_headroom_mib(2, "auto", "8192") == 8192u);
+    REQ_CHECK(sa::resolve_tp2_extra_headroom_mib(2, "auto", "8193") == 8192u);
+    REQ_CHECK(sa::resolve_tp2_extra_headroom_mib(2, "252", "2048") == 0u);
+    REQ_CHECK(sa::resolve_tp2_extra_headroom_mib(2, nullptr, "2048") == 0u);
+    for (int world : {1, 3, 4}) REQ_CHECK(sa::resolve_tp2_extra_headroom_mib(world, "auto", "2048") == 0u);
 
     // Pool mode selector: Mode A (`HybridCudaMallocHostNuma`) default ON, Mode B clean fallback
     REQ_CHECK(sa::resolve_tp2_pool_mode(nullptr) == ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma);
@@ -317,6 +332,9 @@ static void test_stage_a_gates_and_env_resolution() {
         REQ_CHECK(auto_cap == 255u);
         static_assert(sa::auto_headroom_mib(1) == 8704ULL && sa::auto_headroom_mib(2) == 9728ULL);
         static_assert(sa::auto_headroom_mib(1, true) == 8832ULL && sa::auto_headroom_mib(2, true) == 9728ULL && sa::auto_headroom_mib(4, true) == 8704ULL);
+        static_assert(sa::auto_headroom_mib(2, false, false) == 8704ULL && sa::auto_headroom_mib(2, true, false) == 8704ULL);
+        static_assert(sa::auto_headroom_mib(1, false, false) == 7680ULL && sa::auto_headroom_mib(1, true, false) == 7808ULL);
+        static_assert(sa::auto_headroom_mib(4, false, false) == 8704ULL);
         // Two nodes leave 1 GiB more: three places of 9 MiB per layer fewer.
         REQ_CHECK(auto_cap - sa::compute_auto_tp2_avg_cap(101000ULL, 3072ULL, aux_b, 0ULL, slot_b, sa::auto_headroom_mib(2)) <= 3u);
         const uint64_t auto_res_b = static_cast<uint64_t>(auto_cap) * 40ULL * slot_b;
@@ -591,6 +609,7 @@ static void test_exact_total_slot_residency() {
     REQ_CHECK(own_total(uneven) >= 10520u && own_total(peer) == 10519u);
     const std::array<sa::AutoSlotBudget, 2> pair{uneven, peer};
     const uint32_t common = sa::solve_common_auto_total_slots(pair.data(), 2);
+    REQ_CHECK(common == sa::solve_common_auto_total_slots(pair.data(), 2, entropy, 8u));
     REQ_CHECK(common == sa::solve_common_auto_total_slots(std::array<sa::AutoSlotBudget, 2>{peer, uneven}.data(), 2));
     REQ_CHECK(common < 10519u && uneven.fits(common, entropy) && peer.fits(common, entropy));
     for (uint32_t t = common + 1u; t <= 10519u; ++t) REQ_CHECK(!uneven.fits(t, entropy) || !peer.fits(t, entropy));
@@ -616,6 +635,30 @@ static void test_exact_total_slot_residency() {
                 }
             }
         }
+    }
+    // DS41_TP1_ROTATE_SLOTS: 8 slots of each layer are not in its slab. The carve-out holds the shorter slabs, and the total is the
+    // largest one for which these and all other slots fit. Counted as whole slabs, some totals would need more RAM than there is.
+    for (const auto profile : {ds41::tp2_budget::CapProfile::Routed, entropy}) { // the shipped one and the other
+        const auto     spec   = ds41::tp::NvmeOffloadSpec::for_world(1);
+        const uint64_t slot_b = tp2::compact_slot_layout(2304u).stride_bytes;
+        uint32_t       wrong  = 0u;
+        for (uint32_t i = 0u; i < 200u; ++i) {
+            auto b = budget_of(34000ULL + 337ULL * i, 200ULL + (i * 977ULL) % 6500ULL, slot_b, spec.min_layer_cap);
+            const uint32_t whole = sa::solve_common_auto_total_slots(&b, 1, profile);
+            const uint32_t total = sa::solve_common_auto_total_slots(&b, 1, profile, 8u);
+            const uint64_t ram = (34000ULL + 337ULL * i) << 20;
+            const auto fits = [&](uint32_t n) { // as the start allocates it, to the byte
+                std::array<uint32_t, tp2::kNumLayers> caps{};
+                uint32_t least = 0u, most = 0u;
+                REQ_CHECK(sa::compute_stage_a_layer_caps_for_total(n, caps, least, most, b.min_layer_cap, profile));
+                if (least >= 16u) for (uint32_t& c : caps) c -= 8u;
+                return n * slot_b <= ram + sa::plan_carveout_resident_bytes(caps, slot_b, b.carveout_remaining_bytes);
+            };
+            REQ_CHECK(fits(total));
+            for (uint32_t n = total + 1u; n <= (ram + b.carveout_remaining_bytes) / slot_b; ++n) REQ_CHECK(!fits(n));
+            wrong += fits(whole) ? 0u : 1u;
+        }
+        REQ_CHECK(wrong > 0u);
     }
     // A rank without /proc/meminfo takes part with its fallback cap, one without RAM stops everybody.
     std::array<sa::AutoSlotBudget, 2> odd{uneven, sa::AutoSlotBudget{}};
@@ -701,12 +744,14 @@ static void test_budget_counts_engram_buffers() {
             }
         }
     }
-    // At the launcher's 3072 + 512 MiB floor the exact common total must stay the same; a raised floor takes experts.
-    for (const int world : {1, 2}) {
+    // At the launcher's 3072 + 512 MiB floor the exact common total must stay the same, also with rotation or a retry without it.
+    for (const int world : {1, 2}) for (const uint32_t writable : {0u, 8u}) {
+        if (world == 2 && writable) continue;
         const auto spec = ds41::tp::NvmeOffloadSpec::for_world(world);
         const uint64_t slot = tp2::compact_slot_layout(spec.blob_offsets()).stride_bytes;
         const uint64_t head = sa::auto_headroom_mib(world, true) - (world == 2 ? 334ULL : 0ULL); // two nodes with long chunks
-        const uint64_t later = whole_b + (world == 1 ? 654258176ULL : 255148032ULL);
+        const uint64_t later = whole_b + tp2::writable_slab_count(writable, slot) * 2ULL * kMiB +
+                               (world == 1 ? 654258176ULL : 255148032ULL);
         const auto profile = ds41::tp2_budget::CapProfile::Routed;
         std::array<sa::AutoSlotBudget, 2> old{}, now{}, raised{};
         for (int rank = 0; rank < world; ++rank) {
@@ -721,9 +766,88 @@ static void test_budget_counts_engram_buffers() {
             raised[rank].reserve_startup(later, hidden);
             now[rank].reserve_startup(later, hidden);
         }
-        const auto total = sa::solve_common_auto_total_slots(now.data(), world, profile);
-        REQ_CHECK(total == sa::solve_common_auto_total_slots(old.data(), world, profile));
-        REQ_CHECK(total > sa::solve_common_auto_total_slots(raised.data(), world, profile));
+        const auto total = sa::solve_common_auto_total_slots(now.data(), world, profile, writable);
+        REQ_CHECK(total == sa::solve_common_auto_total_slots(old.data(), world, profile, writable));
+        REQ_CHECK(total > sa::solve_common_auto_total_slots(raised.data(), world, profile, writable));
+
+        // With the same admission floor, only the two-node plan gives up slots for extra headroom.
+        auto extra = now;
+        for (int rank = 0; rank < world; ++rank) {
+            extra[rank].target_headroom_mib += sa::resolve_tp2_extra_headroom_mib(world, "auto", "2048");
+        }
+        const auto fewer = sa::solve_common_auto_total_slots(extra.data(), world, profile, writable);
+        REQ_CHECK(world == 2 ? fewer > 0u && fewer < total : fewer == total);
+        if (world == 2) REQ_CHECK(extra[0].fits(fewer, profile) && extra[1].fits(fewer, profile));
+    }
+    // With DS41_TP1_ROTATE_SLOTS, 8 slots of each layer lie in slabs of their own. The slabs of the layers are shorter, so others of them
+    // fit into the display memory. An automatic plan knows that. A fixed cap that starts without these slots may not start with them:
+    // then the runtime plans again without them.
+    {
+        const auto     spec    = ds41::tp::NvmeOffloadSpec::for_world(1);
+        const uint64_t slot    = tp2::compact_slot_layout(2304u).stride_bytes;
+        const uint64_t aux_8   = 920ULL * kMiB, later_b = 654258176ULL, page = 2ULL * kMiB; // 8 places for prompts
+        const uint64_t aux_20  = aux_8 + 2ULL * (sa::large_prefill_bank_slots(1) - sa::kDefaultModeBPrefillBankSlots) * slot;
+        const uint64_t floor   = 3584ULL;
+        const auto     profile = ds41::tp2_budget::CapProfile::Routed;
+        const auto     pages   = [&](uint32_t writable) { return whole_b + tp2::writable_slab_count(writable, slot) * page; };
+        const auto     up      = [&](uint64_t bytes) { return (bytes + page - 1ULL) / page * page; };
+        REQ_CHECK(tp2::writable_slab_count(0u, slot) == 0u && tp2::writable_slab_count(8u, slot) == 6u && tp2::writable_slots_in_slab(slot) == 59u);
+        const auto needs = [&](uint32_t total, uint64_t display, uint64_t aux_b, uint32_t writable) -> uint64_t { // the least MemAvailable
+            std::array<uint32_t, tp2::kNumLayers> caps{};
+            uint32_t least = 0u, most = 0u;
+            REQ_CHECK(sa::compute_stage_a_layer_caps_for_total(total, caps, least, most, spec.min_layer_cap, profile));
+            if (!tp2::rotate_slots_fit(writable, least)) return 0ULL; // the server runs without them
+            for (uint32_t& n : caps) n -= writable;
+            const uint64_t inside = sa::plan_carveout_resident_bytes(caps, slot, display);
+            // What the slabs take, in whole pages, is not more than what is counted for them.
+            std::array<uint32_t, tp2::kNumLayers> so_far{};
+            uint64_t taken = 0ULL, in_display = 0ULL;
+            for (uint32_t l = 0u; l < tp2::kNumLayers; ++l) {
+                so_far[l] = caps[l];
+                const uint64_t before = std::exchange(in_display, sa::plan_carveout_resident_bytes(so_far, slot, display));
+                if (in_display == before) taken += up(caps[l] * slot);
+            }
+            for (uint32_t left = tp2::kNumLayers * writable, n = 0u; left > 0u; left -= n) {
+                n = std::min(left, tp2::writable_slots_in_slab(slot));
+                taken += up(n * slot);
+            }
+            const uint64_t resident = uint64_t{total} * slot;
+            REQ_CHECK(in_display == inside && taken <= resident - inside + pages(writable));
+            const uint64_t edge = floor + sa::mib_up(resident - inside + aux_b + pages(writable) + later_b);
+            for (const uint64_t avail : {edge, edge - uint64_t{1}}) {
+                REQ_CHECK((avail == edge) == sa::check_tp2_mem_budget(avail, floor, resident, aux_b + pages(writable), slot, 0u, nullptr, nullptr, inside, later_b));
+            }
+            return edge;
+        };
+        const auto plan = [&](uint64_t avail, uint64_t display, uint64_t aux_b, uint64_t head, uint32_t writable) {
+            const sa::AutoSlotBudget b{avail, floor + sa::mib_up(pages(writable) + later_b), aux_b, display, slot, head, spec.min_layer_cap, spec.default_avg_cap};
+            return sa::solve_common_auto_total_slots(&b, 1, profile, writable);
+        };
+        uint32_t planned = 0u, again = 0u;
+        for (const uint64_t aux_b : {aux_8, aux_20}) for (const uint64_t display : {0ULL, 1ULL * kMiB, 831ULL * kMiB, 2500ULL * kMiB, 6400ULL * kMiB}) {
+            for (uint64_t avail = 60000ULL; avail < 110000ULL; avail += 397ULL) for (const uint64_t head : {sa::auto_headroom_mib(1), sa::auto_headroom_mib(1, true), floor}) {
+                for (const uint32_t writable : {0u, 8u}) {
+                    const uint64_t edge = needs(plan(avail, display, aux_b, head, writable), display, aux_b, writable);
+                    REQ_CHECK(edge <= avail);
+                    planned += edge > 0ULL ? 1u : 0u;
+                }
+            }
+            for (uint32_t cap = 16u; cap <= 160u; ++cap) { // DS41_TP2_AVG_CAP
+                const uint32_t total = tp2::kNumLayers * sa::residents_for_avg_cap(cap, slot);
+                const uint64_t with = needs(total, display, aux_b, 8u), without = needs(total, display, aux_b, 0u);
+                REQ_CHECK(display > 1ULL * kMiB || with <= without + 13ULL); // the six slabs
+                again += with > without + 13ULL ? 1u : 0u;
+                if (cap == 40u && display == 831ULL * kMiB) REQ_CHECK(with >= without + 138ULL);
+            }
+        }
+        REQ_CHECK(planned > 6000u && again > 20u);
+        // One Spark as shipped with 4M tokens of context, measured on 26 December: 100871 MiB available, 1 MiB of display memory left for
+        // experts. The larger prompt buffers and the reserve for sorted slots cost about 33 places, the slots that the drive can write one more at most.
+        const uint32_t before = plan(100871ULL, 1ULL * kMiB, aux_8, sa::auto_headroom_mib(1), 0u), now = plan(100871ULL, 1ULL * kMiB, aux_20, sa::auto_headroom_mib(1, true), 0u),
+                       with = plan(100871ULL, 1ULL * kMiB, aux_20, sa::auto_headroom_mib(1, true), 8u);
+        const uint64_t edge = needs(with, 1ULL * kMiB, aux_20, 8u);
+        std::printf("  one Spark, 4M tokens: %u places before, %u now, %u with 8 of each layer for the drive, that start needs %llu MiB of 100871\n", before, now, with, static_cast<unsigned long long>(edge));
+        REQ_CHECK(before - now >= 30u && before - now <= 36u && now - with <= 1u && edge + 4096ULL <= 100871ULL);
     }
     // Two ranks with different free memory name different numbers. The smaller one passes on both.
     {
@@ -1037,6 +1161,139 @@ static void test_mode_a_cuda_malloc_residency_bootstrap() {
     sa_pair[1] = make_base_agreement(2u);
     ds41::apply_tp2_residency_startup_agreement(sa_pair[1], dig_r1_rev);
     REQ_CHECK(!ds41::verify_cluster_agreement(sa_pair, 2, &agree_err));
+
+    // Verify pipelined ping-pong Mode A preload matches non-pipelined Mode A bit-for-bit,
+    // enforces wait-before-reuse across halves, handles 1-slot fallback, and always drains on error.
+    {
+        auto run_pipelined = [&](uint32_t staging_slots, uint32_t fail_on_copy_call) {
+            constexpr uint64_t kSlotBytes = 65536ULL;
+            const auto idx = make_synthetic_expb_index(0u, 2u, kSlotBytes, false);
+            std::array<uint32_t, tp2::kNumLayers> caps{};
+            for (uint32_t l = 0u; l < tp2::kNumLayers; ++l) caps[l] = (l % 3u == 0u) ? 13u : 7u;
+
+            tp2::Tp2HostNumaSlab stg_ref{}, stg_pipe{}, pad_slab{};
+            REQ_CHECK(stg_ref.alloc(static_cast<size_t>(staging_slots * kSlotBytes), false, true));
+            REQ_CHECK(stg_pipe.alloc(static_cast<size_t>(staging_slots * kSlotBytes), false, true));
+            REQ_CHECK(pad_slab.alloc(tp2::kPageBytes, true, true));
+
+            std::array<std::vector<uint8_t>, tp2::kNumLayers> res_ref{}, res_pipe{};
+            auto make_backing = [&](std::array<std::vector<uint8_t>, tp2::kNumLayers>& res,
+                                    tp2::Tp2HostNumaSlab& stg) {
+                tp2::Tp2PoolBacking b{};
+                b.mode                   = tp2::PoolBackingMode::HybridCudaMallocHostNuma;
+                b.slot_bytes             = kSlotBytes;
+                b.file_data_offset       = idx.hdr.data_offset;
+                b.demand_staging_base    = stg.bytes_ptr();
+                b.demand_staging_slots   = staging_slots;
+                b.demand_staging_buf_idx = sa::kModeAStagingBufIdx;
+                b.resident_is_device_mem = false;
+                for (uint32_t l = 0u; l < tp2::kNumLayers; ++l) {
+                    res[l].assign(static_cast<size_t>(caps[l]) * static_cast<size_t>(kSlotBytes), 0u);
+                    b.resident_layer_bases[l] = res[l].data();
+                }
+                return b;
+            };
+
+            auto sim_read = [&](uint64_t file_off, void* dst, uint32_t len) -> bool {
+                REQ_CHECK(len == kSlotBytes);
+                const uint64_t rel = (file_off - idx.hdr.data_offset) / kSlotBytes;
+                const uint32_t l = static_cast<uint32_t>(rel / tp2::kNumExperts);
+                const uint32_t ds = static_cast<uint32_t>(rel % tp2::kNumExperts);
+                const uint8_t tag = static_cast<uint8_t>(((l * 29u) ^ (ds * 13u) ^ 0x5Au) & 0xFFu);
+                std::memset(dst, tag, len);
+                return true;
+            };
+
+            auto init_uring = [&](tp2::Tp2NvmeUringEngine& u, tp2::Tp2HostNumaSlab& stg) {
+                std::vector<tp2::RegisteredBufDesc> bufs;
+                REQ_CHECK(sa::build_mode_a_registered_buffers(stg, pad_slab, bufs));
+                tp2::Tp2NvmeEngineConfig ucfg{};
+                ucfg.enable_apst_keepalive = false;
+                REQ_CHECK(u.init(ucfg, std::make_unique<tp2::SimUringBackend>(sim_read),
+                                 bufs, sa::kModeAPadBufIdx, pad_slab.data()));
+            };
+
+            tp2::Tp2PoolBacking b_ref = make_backing(res_ref, stg_ref);
+            tp2::Tp2PoolBacking b_pipe = make_backing(res_pipe, stg_pipe);
+            tp2::Tp2NvmeUringEngine u_ref{}, u_pipe{};
+            init_uring(u_ref, stg_ref);
+            init_uring(u_pipe, stg_pipe);
+
+            auto st_ref = std::make_unique<tp2::Tp2SplitSlotTable>();
+            auto st_pipe = std::make_unique<tp2::Tp2SplitSlotTable>();
+            tp2::Tp2ExpertCacheDir cd_ref{}, cd_pipe{};
+            uint64_t dig_ref = 0ULL, dig_pipe = 0ULL;
+            std::string err;
+
+            REQ_CHECK(sa::preload_mode_a_residency_from_expb(
+                idx, caps, 4096u, u_ref, b_ref, *st_ref, cd_ref, dig_ref,
+                [](uint8_t* dst, const uint8_t* src, size_t n) -> bool {
+                    std::memcpy(dst, src, n);
+                    return true;
+                },
+                &err));
+
+            const uint32_t halves = staging_slots >= 2u ? 2u : 1u;
+            const uint32_t half_slots = std::min<uint32_t>(staging_slots, 16u) / halves;
+            bool busy[2] = {false, false};
+            std::vector<uint32_t> marked_halves;
+            uint32_t waits = 0u, drains = 0u, copies = 0u;
+
+            const bool ok = sa::preload_mode_a_residency_from_expb_pipelined(
+                idx, caps, 4096u, u_pipe, b_pipe, *st_pipe, cd_pipe, dig_pipe,
+                [&](uint8_t* dst, const uint8_t* src, size_t n) -> bool {
+                    ++copies;
+                    if (fail_on_copy_call != 0u && copies == fail_on_copy_call) return false;
+                    // Verify `src` belongs to a half that is NOT currently busy (wait ran before overwrite).
+                    const uintptr_t off = static_cast<uintptr_t>(src - stg_pipe.bytes_ptr());
+                    const uint32_t slot_idx = static_cast<uint32_t>(off / kSlotBytes);
+                    const uint32_t h = slot_idx / half_slots;
+                    REQ_CHECK(h < halves && !busy[h]);
+                    std::memcpy(dst, src, n);
+                    return true;
+                },
+                [&](uint32_t h) -> bool {
+                    REQ_CHECK(h < halves && busy[h]);
+                    busy[h] = false;
+                    ++waits;
+                    return true;
+                },
+                [&](uint32_t h) -> bool {
+                    REQ_CHECK(h < halves && !busy[h]);
+                    busy[h] = true;
+                    marked_halves.push_back(h);
+                    return true;
+                },
+                [&]() -> bool {
+                    REQ_CHECK(!busy[0] && !busy[1]);
+                    ++drains;
+                    return true;
+                },
+                &err);
+
+            if (fail_on_copy_call == 0u) {
+                REQ_CHECK(ok && dig_pipe == dig_ref && res_pipe == res_ref);
+                REQ_CHECK(drains == 1u && waits == marked_halves.size());
+                if (halves == 2u) {
+                    REQ_CHECK(marked_halves.size() >= 4u);
+                    for (size_t i = 0u; i < marked_halves.size(); ++i) {
+                        REQ_CHECK(marked_halves[i] == static_cast<uint32_t>(i & 1u));
+                    }
+                }
+            } else {
+                REQ_CHECK(!ok && dig_pipe == 0ULL);
+                // Even on mid-stream error, any previously marked half must be waited and drained!
+                REQ_CHECK(!busy[0] && !busy[1] && drains == 1u);
+            }
+            u_ref.shutdown();
+            u_pipe.shutdown();
+        };
+
+        run_pipelined(16u, 0u);  // standard 16-slot staging -> 2 x 8 ping-pong
+        run_pipelined(8u, 0u);   // 8-slot staging -> 2 x 4 ping-pong
+        run_pipelined(1u, 0u);   // degenerate 1-slot staging -> 1 x 1 fallback
+        run_pipelined(16u, 15u); // injected mid-stream failure after half 0 marked -> must drain!
+    }
 }
 
 static void test_compact_votes_and_split_row_limit() {
@@ -1152,6 +1409,291 @@ static void test_ewma_fault_propagation_and_arbiter() {
     REQ_CHECK(arb.kv_l2_writes_allowed());
 }
 
+// With DS41_TP1_ROTATE_SLOTS=0, the memory plan and page hold at the
+// read-ahead refusal threshold must match the release on both 1 and 2 Sparks.
+static void test_rotation_off_read_ahead_threshold() {
+    namespace sa  = ds41::runtime::tp2_stage_a;
+    namespace tp2 = ds41::tp2;
+    constexpr uint64_t kMiB      = 1ULL << 20;
+    constexpr uint64_t kPage     = 2ULL << 20; // ds41::page_kinds::kPageBytes
+    constexpr uint64_t kHandle   = 64ULL << 10; // ds41::page_kinds::kHandleBytes
+    constexpr uint64_t kWhole    = tp2::kNumLayers * kPage;
+    constexpr uint64_t kFloor    = 3584ULL;
+    constexpr uint64_t kFirstUse = uint64_t{sa::kDefaultHoldMiB} << 20;
+
+    for (const int world : {1, 2}) {
+        for (const char* env : {static_cast<const char*>(nullptr), "", "0"}) {
+            REQ_CHECK(tp2::rotate_slots_from_env(world, env) == (world == 1 && (!env || !env[0]) ? 8u : 0u)); // unset: on with one node
+        }
+        const uint64_t slot        = tp2::compact_slot_layout(world == 1 ? 2304u : 1152u).stride_bytes;
+        const uint32_t avg_cap     = world == 1 ? 110u : 250u;
+        const uint64_t resident    = uint64_t{tp2::kNumLayers} * avg_cap * slot;
+        const uint64_t aux_slots   = world == 1 ? 72ULL : 128ULL;
+        const uint64_t aux_bytes   = aux_slots * slot + (128ULL << 20);
+        const uint64_t later_bytes = world == 1 ? 654258176ULL : 227426304ULL;
+        const uint64_t ahead_bytes = 16ULL * slot; // read-ahead slab + predictor extras
+        const uint64_t fit_edge    = kFloor + sa::mib_up(resident + aux_bytes + kWhole + later_bytes);
+        const uint64_t ahead_edge  = kFloor + sa::mib_up(resident + aux_bytes + kWhole + ahead_bytes + later_bytes);
+        REQ_CHECK(ahead_edge > fit_edge + 100ULL);
+        // At avail in [fit_edge, ahead_edge - 1], residents fit but read-ahead is refused.
+        const uint64_t avail_tight = fit_edge;
+        const uint64_t avail_loose = ahead_edge - 1ULL;
+        for (const uint64_t avail : {avail_tight, avail_loose}) {
+            REQ_CHECK(sa::check_tp2_mem_budget(avail, kFloor, resident, aux_bytes + kWhole, slot, avg_cap,
+                                               nullptr, nullptr, 0ULL, later_bytes));
+            REQ_CHECK(!sa::check_tp2_mem_budget(avail, kFloor, resident, aux_bytes + kWhole + ahead_bytes, slot, avg_cap,
+                                                nullptr, nullptr, 0ULL, later_bytes));
+        }
+        const auto calc_hold = [&](uint64_t avail, uint64_t kv, uint64_t first_use, bool sort_slots, uint64_t kept_ahead) {
+            const uint64_t wanted = kv + aux_slots * slot + kept_ahead + first_use;
+            const uint64_t extra  = kWhole + (sort_slots ? (1ULL << 30) : 0ULL) + (wanted / kPage) * kHandle;
+            return sa::hold_bytes_above_floor(avail, kFloor, resident + extra, 0ULL, wanted);
+        };
+        // Clearing ahead_bytes changes the hold in BOTH directions on 1 and 2 Sparks depending on whether the floor limits it:
+        // floor-limited (default sort_slots=true on both 1 and 2 Sparks): smaller handle overhead increases held bytes;
+        // wanted-limited (sort_slots=false, kv=0, 128 MiB hold): smaller wanted strictly decreases held bytes.
+        const uint64_t rel_tight = calc_hold(avail_tight, 4096ULL * kMiB, kFirstUse, /*sort_slots=*/true, ahead_bytes);
+        const uint64_t bug_tight = calc_hold(avail_tight, 4096ULL * kMiB, kFirstUse, /*sort_slots=*/true, 0ULL);
+        REQ_CHECK(bug_tight > rel_tight);
+        const uint64_t rel_loose = calc_hold(avail_loose, 0ULL, 128ULL * kMiB, /*sort_slots=*/false, ahead_bytes);
+        const uint64_t bug_loose = calc_hold(avail_loose, 0ULL, 128ULL * kMiB, /*sort_slots=*/false, 0ULL);
+        REQ_CHECK(rel_loose > bug_loose);
+        // With rotation off, writable_slab_count(0, slot) == 0 leaves whole_pages and caps identical to release.
+        REQ_CHECK(tp2::writable_slab_count(0u, slot) == 0u);
+    }
+
+    // Verify src/runtime/22_init_lifecycle.cuh preserves const ahead_bytes across read-ahead refusal.
+    std::ifstream ifs("src/runtime/22_init_lifecycle.cuh");
+    REQ_CHECK(ifs.is_open());
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    const std::string src = oss.str();
+    const size_t decl = src.find("const uint64_t ahead_bytes = ahead_slab_bytes + tp2_router_pred_.extra_bytes();");
+    REQ_CHECK(decl != std::string::npos);
+    const size_t refuse = src.find("next-layer read-ahead off: no room for its", decl);
+    REQ_CHECK(refuse != std::string::npos);
+    const size_t hold = src.find("vmm_hold_pages(", refuse);
+    REQ_CHECK(hold != std::string::npos && src.substr(refuse, hold - refuse).find("ahead_bytes = 0") == std::string::npos);
+    std::printf("  rotation-off read-ahead threshold: 1 and 2 Sparks match release hold calculation\n");
+}
+
+// Failed slab cleanup must quarantine without discarding handles, stop startup naming DS41_TP1_ROTATE_SLOTS,
+// and clean fallback must refresh MemAvailable before retrying.
+static void test_writable_slab_fallback_and_cleanup() {
+    namespace sa  = ds41::runtime::tp2_stage_a;
+    namespace tp2 = ds41::tp2;
+    // 1. Tp2HostNumaSlab clean vs quarantined free() semantics.
+    {
+        void* leaked_raw = nullptr;
+        {
+            tp2::Tp2HostNumaSlab slab;
+            REQ_CHECK(slab.alloc(tp2::kPageBytes, true, true));
+            REQ_CHECK(static_cast<bool>(slab));
+            REQ_CHECK(slab.free() && !static_cast<bool>(slab) && !slab.is_quarantined());
+            REQ_CHECK(slab.free()); // empty slab is cleanly freed
+            REQ_CHECK(slab.alloc(tp2::kPageBytes, true, true));
+            leaked_raw = slab.data();
+            slab.quarantine();
+            REQ_CHECK(!static_cast<bool>(slab) && slab.is_quarantined());
+            REQ_CHECK(!slab.free());
+            REQ_CHECK(slab.is_quarantined());
+            REQ_CHECK(!slab.alloc(tp2::kPageBytes, true, true)); // refuses to overwrite quarantined slab
+        }
+        // ~Tp2HostNumaSlab() must not free a quarantined pointer; touch and release it here for LSan/ASan cleanliness.
+        REQ_CHECK(leaked_raw != nullptr);
+        static_cast<uint8_t*>(leaked_raw)[0] = 0x5Au;
+        std::free(leaked_raw);
+    }
+    // 2. Checked VMM slab alloc/free state machine across every failure mode.
+    struct MockVmm {
+        bool ready_ok = true, addr_res_ok = true, create_ok = true, map_ok = true, set_acc_ok = true;
+        bool unmap_ok = true, release_ok = true, addr_free_ok = true;
+        uint64_t next_dptr = 0x100000ULL, next_handle = 100ULL;
+        int unmaps = 0, releases = 0, addr_frees = 0;
+        bool ready() const noexcept { return ready_ok; }
+        bool addr_res(uint64_t* out, size_t, size_t) noexcept {
+            if (!addr_res_ok) return false;
+            *out = next_dptr;
+            next_dptr += 0x100000ULL;
+            return true;
+        }
+        bool create(uint64_t* out, size_t) noexcept {
+            if (!create_ok) return false;
+            *out = next_handle++;
+            return true;
+        }
+        bool map(uint64_t, size_t, uint64_t) noexcept { return map_ok; }
+        bool set_acc(uint64_t, size_t) noexcept { return set_acc_ok; }
+        bool unmap(uint64_t, size_t) noexcept { ++unmaps; return unmap_ok; }
+        bool release(uint64_t) noexcept { ++releases; return release_ok; }
+        bool addr_free(uint64_t, size_t) noexcept { ++addr_frees; return addr_free_ok; }
+    };
+    {
+        // Clean alloc + clean free
+        MockVmm m;
+        tp2::VmmSlabState st{};
+        REQ_CHECK(tp2::vmm_slab_alloc(st, 2u << 20, 2u << 20, m));
+        REQ_CHECK(st.dptr != 0ULL && st.handle != 0ULL && st.mapped && !st.quarantined);
+        REQ_CHECK(tp2::vmm_slab_free(st, m));
+        REQ_CHECK(st.dptr == 0ULL && st.handle == 0ULL && !st.mapped && !st.quarantined);
+        REQ_CHECK(m.unmaps == 1 && m.releases == 1 && m.addr_frees == 1);
+    }
+    {
+        // unmap failure preserves dptr, handle, mapped, marks quarantined, and skips release/addr_free
+        MockVmm m;
+        tp2::VmmSlabState st{};
+        REQ_CHECK(tp2::vmm_slab_alloc(st, 2u << 20, 2u << 20, m));
+        const uint64_t dptr = st.dptr, handle = st.handle;
+        m.unmap_ok = false;
+        REQ_CHECK(!tp2::vmm_slab_free(st, m));
+        REQ_CHECK(st.quarantined && st.dptr == dptr && st.handle == handle && st.mapped);
+        REQ_CHECK(m.unmaps == 1 && m.releases == 0 && m.addr_frees == 0);
+        REQ_CHECK(!tp2::vmm_slab_free(st, m) && m.unmaps == 1); // idempotent once quarantined
+    }
+    {
+        // release failure preserves handle & dptr, marks quarantined, skips addr_free
+        MockVmm m;
+        tp2::VmmSlabState st{};
+        REQ_CHECK(tp2::vmm_slab_alloc(st, 2u << 20, 2u << 20, m));
+        const uint64_t dptr = st.dptr, handle = st.handle;
+        m.release_ok = false;
+        REQ_CHECK(!tp2::vmm_slab_free(st, m));
+        REQ_CHECK(st.quarantined && st.dptr == dptr && st.handle == handle && !st.mapped);
+        REQ_CHECK(m.unmaps == 1 && m.releases == 1 && m.addr_frees == 0);
+    }
+    {
+        // addr_free failure preserves dptr, marks quarantined
+        MockVmm m;
+        tp2::VmmSlabState st{};
+        REQ_CHECK(tp2::vmm_slab_alloc(st, 2u << 20, 2u << 20, m));
+        const uint64_t dptr = st.dptr;
+        m.addr_free_ok = false;
+        REQ_CHECK(!tp2::vmm_slab_free(st, m));
+        REQ_CHECK(st.quarantined && st.dptr == dptr && st.handle == 0ULL && !st.mapped);
+    }
+    {
+        // !ready() preserves handles and marks quarantined
+        MockVmm m;
+        tp2::VmmSlabState st{};
+        REQ_CHECK(tp2::vmm_slab_alloc(st, 2u << 20, 2u << 20, m));
+        m.ready_ok = false;
+        REQ_CHECK(!tp2::vmm_slab_free(st, m));
+        REQ_CHECK(st.quarantined && st.dptr != 0ULL && st.handle != 0ULL && st.mapped);
+    }
+    {
+        // set_acc failure + unmap failure during alloc leaves slab quarantined so free() returns false
+        MockVmm m;
+        m.set_acc_ok = false;
+        m.unmap_ok   = false;
+        tp2::VmmSlabState st{};
+        REQ_CHECK(!tp2::vmm_slab_alloc(st, 2u << 20, 2u << 20, m));
+        REQ_CHECK(st.quarantined && st.dptr != 0ULL && st.handle != 0ULL && st.mapped);
+        REQ_CHECK(!tp2::vmm_slab_free(st, m));
+    }
+    {
+        // map failure + release failure during alloc leaves handle preserved and quarantined
+        MockVmm m;
+        m.map_ok     = false;
+        m.release_ok = false;
+        tp2::VmmSlabState st{};
+        REQ_CHECK(!tp2::vmm_slab_alloc(st, 2u << 20, 2u << 20, m));
+        REQ_CHECK(st.quarantined && st.handle != 0ULL && !st.mapped);
+        REQ_CHECK(!tp2::vmm_slab_free(st, m));
+    }
+    {
+        // create failure + clean addr_free leaves slab clean
+        MockVmm m;
+        m.create_ok = false;
+        tp2::VmmSlabState st{};
+        REQ_CHECK(!tp2::vmm_slab_alloc(st, 2u << 20, 2u << 20, m));
+        REQ_CHECK(!st.quarantined && st.dptr == 0ULL && st.handle == 0ULL);
+        REQ_CHECK(tp2::vmm_slab_free(st, m));
+    }
+    // 3. Fallback orchestration: refresh MemAvailable on clean drop; stop + quarantine on cleanup or refresh failure.
+    struct MockSlab {
+        MockVmm*          vmm = nullptr;
+        tp2::VmmSlabState st{};
+        bool alloc() noexcept { return tp2::vmm_slab_alloc(st, 2u << 20, 2u << 20, *vmm); }
+        bool free() noexcept { return tp2::vmm_slab_free(st, *vmm); }
+        void quarantine() noexcept { st.quarantined = true; }
+    };
+    {
+        // Clean cleanup refreshes MemAvailable so retry sees the reduced free memory.
+        MockVmm m;
+        std::vector<MockSlab> slabs(4);
+        for (auto& s : slabs) s.vmm = &m;
+        REQ_CHECK(slabs[0].alloc() && slabs[1].alloc() && slabs[2].alloc());
+        m.create_ok = false;
+        REQ_CHECK(!slabs[3].alloc()); // 4th slab fails cleanly
+        uint64_t avail_mib = 90000ULL;
+        const auto fb = tp2::drop_writable_slabs_and_refresh_mem(slabs, avail_mib, [] { return 72000ULL; });
+        REQ_CHECK(fb == tp2::WritableFallbackStatus::Ok && slabs.empty() && avail_mib == 72000ULL);
+        const uint64_t slot = tp2::compact_slot_layout(2304u).stride_bytes;
+        const uint64_t res  = 40ULL * 110ULL * slot; // ~76 GiB: fits 90000 MiB, exceeds refreshed 72000 MiB
+        REQ_CHECK(sa::check_tp2_mem_budget(90000ULL, 3584ULL, res, 1024ULL << 20, slot, 110u));
+        REQ_CHECK(!sa::check_tp2_mem_budget(avail_mib, 3584ULL, res, 1024ULL << 20, slot, 110u));
+    }
+    {
+        // Failed unmap during cleanup -> CleanupFailed, slabs retained and quarantined, avail_mib untouched.
+        MockVmm m;
+        std::vector<MockSlab> slabs(3);
+        for (auto& s : slabs) s.vmm = &m;
+        REQ_CHECK(slabs[0].alloc() && slabs[1].alloc() && slabs[2].alloc());
+        m.unmap_ok = false;
+        uint64_t avail_mib = 90000ULL;
+        int mem_reads = 0;
+        const auto fb = tp2::drop_writable_slabs_and_refresh_mem(slabs, avail_mib, [&] { ++mem_reads; return 70000ULL; });
+        REQ_CHECK(fb == tp2::WritableFallbackStatus::CleanupFailed && !slabs.empty() && mem_reads == 0 && avail_mib == 90000ULL);
+        for (const auto& s : slabs) REQ_CHECK(s.st.quarantined && s.st.handle != 0ULL);
+    }
+    {
+        // Dirty alloc failure on 4th slab -> CleanupFailed.
+        MockVmm m;
+        std::vector<MockSlab> slabs(4);
+        for (auto& s : slabs) s.vmm = &m;
+        REQ_CHECK(slabs[0].alloc() && slabs[1].alloc() && slabs[2].alloc());
+        m.set_acc_ok = false;
+        m.unmap_ok   = false;
+        REQ_CHECK(!slabs[3].alloc());
+        m.unmap_ok = true; // earlier slabs free cleanly, but 4th slab is already dirty/quarantined
+        uint64_t avail_mib = 90000ULL;
+        const auto fb = tp2::drop_writable_slabs_and_refresh_mem(slabs, avail_mib, [] { return 72000ULL; });
+        REQ_CHECK(fb == tp2::WritableFallbackStatus::CleanupFailed && slabs[3].st.quarantined && slabs[3].st.handle != 0ULL);
+    }
+    {
+        // Clean drop but MemAvailable refresh returns 0 -> MemRefreshFailed.
+        MockVmm m;
+        std::vector<MockSlab> slabs(2);
+        for (auto& s : slabs) s.vmm = &m;
+        REQ_CHECK(slabs[0].alloc() && slabs[1].alloc());
+        uint64_t avail_mib = 90000ULL;
+        const auto fb = tp2::drop_writable_slabs_and_refresh_mem(slabs, avail_mib, [] { return 0ULL; });
+        REQ_CHECK(fb == tp2::WritableFallbackStatus::MemRefreshFailed && slabs.empty() && avail_mib == 90000ULL);
+    }
+    // 4. Verify src/tp2_expert_offload.cpp checks VMM cleanup and 22_init_lifecycle.cuh wires checked fallback + refresh.
+    auto read_all = [](const char* path) {
+        std::ifstream f(path);
+        REQ_CHECK(f.is_open());
+        std::ostringstream s;
+        s << f.rdbuf();
+        return s.str();
+    };
+    const std::string offload_src = read_all("src/tp2_expert_offload.cpp");
+    REQ_CHECK(offload_src.find("(void)api.unmap") == std::string::npos);
+    REQ_CHECK(offload_src.find("(void)api.release") == std::string::npos);
+    REQ_CHECK(offload_src.find("(void)api.addr_free") == std::string::npos);
+    REQ_CHECK(offload_src.find("vmm_slab_alloc(") != std::string::npos);
+    REQ_CHECK(offload_src.find("vmm_slab_free(") != std::string::npos);
+    const std::string init_src = read_all("src/runtime/22_init_lifecycle.cuh");
+    const size_t alloc_call = init_src.find("alloc_writable_slabs(writable, slot_bytes)");
+    REQ_CHECK(alloc_call != std::string::npos);
+    const std::string after_alloc = init_src.substr(alloc_call, 1200u);
+    REQ_CHECK(after_alloc.find("drop_writable_slabs_and_refresh_mem") != std::string::npos);
+    REQ_CHECK(after_alloc.find("mark_teardown_quarantined()") != std::string::npos);
+    REQ_CHECK(after_alloc.find("DS41_TP1_ROTATE_SLOTS") != std::string::npos);
+    std::printf("  writable slab fallback: checked VMM cleanup, quarantine on error, fresh MemAvailable on retry\n");
+}
+
 } // namespace
 
 int main() {
@@ -1161,6 +1703,8 @@ int main() {
     test_mixed_cache_settings_are_refused();
     test_exact_total_slot_residency();
     test_budget_counts_engram_buffers();
+    test_rotation_off_read_ahead_threshold();
+    test_writable_slab_fallback_and_cleanup();
     test_expb_validation_and_mode_b_residency_bootstrap();
     test_mode_a_cuda_malloc_residency_bootstrap();
     test_ewma_fault_propagation_and_arbiter();

@@ -88,7 +88,7 @@ inline constexpr int      kWormholeWobCtasPerWave  = kWormholeWaveCols / 16;    
 inline constexpr int      kWormholeWobCtasPerSubQ  = kWormholeSubQuarterCols / 16;       // 20
 
 inline constexpr int      kWormholeLowMMaxM       = 8;                                   // M <= 8 -> 1-Hop AR per wave (<= 40 KiB/wave)
-inline constexpr int      kWormholeHighMMaxM      = static_cast<int>(ds41::comm::kRingWormholeHighMMaxM); // Largest decode batch (192)
+inline constexpr int      kWormholeHighMMaxM      = static_cast<int>(ds41::comm::kRingWormholeHighMMaxM); // 4-wave High-M capacity (512, decoupled from kMaxVerifyRows)
 
 static_assert(kWormholeHiddenSize == kWormholeNumWaves * kWormholeWaveCols,
               "Hidden size must divide evenly into 4 waves");
@@ -101,18 +101,28 @@ static_assert((kWormholeSubQuarterCols % 16) == 0,
 static_assert((kWormholeSubQuarterCols % 8) == 0,
               "320-col sub-quarter must be an exact multiple of 8 for 128-bit BF16 vector loads");
 
-// High-M bytes per slot at the largest batch: all of TX, then the FP32 ReduceScatter and BF16
-// AllGather halves of each peer RX buffer, and the BF16 quarter this rank keeps in AUX.
-static_assert(kWormholeHighMMaxM == ds41::kMaxVerifyRows,
+// High-M bytes per slot at the largest 4-wave batch (512 rows):
+//   TX  = 512 * 5120 * 4 = 10,485,760 B <= 36 MiB (kRingSlotTxBytes)
+//   RS  = 512 * 1280 * 4 =  2,621,440 B <=  6 MiB (kRingSlotRxBytes / 2)
+//   AG  = 512 * 1280 * 2 =  1,310,720 B <=  6 MiB (kRingSlotRxBytes / 2)
+//   AUX = 512 * 1280 * 2 =  1,310,720 B <=  3 MiB (kRingSlotAuxBytes)
+static_assert(kWormholeHighMMaxM >= ds41::kMaxVerifyRows,
               "Wormhole must cover every verify batch");
-static_assert(static_cast<size_t>(kWormholeHighMMaxM) * kWormholeHiddenSize * sizeof(float) <= ds41::comm::kRingSlotTxBytes,
-              "High-M TX exceeds the ring slot");
-static_assert(static_cast<size_t>(kWormholeHighMMaxM) * kWormholeWaveCols * sizeof(float) <= ds41::comm::kRingSlotRxBytes / 2u,
-              "High-M ReduceScatter rows exceed their half of the peer RX buffer");
-static_assert(static_cast<size_t>(kWormholeHighMMaxM) * kWormholeWaveCols * sizeof(uint16_t) <= ds41::comm::kRingSlotRxBytes / 2u,
-              "High-M AllGather rows exceed their half of the peer RX buffer");
+static_assert(kWormholeHighMMaxM == 512,
+              "4-wave Wormhole high-M capacity must extend safely to 512 rows");
+static_assert(static_cast<size_t>(kWormholeHighMMaxM) * kWormholeHiddenSize * sizeof(float) == 10485760u &&
+              static_cast<size_t>(kWormholeHighMMaxM) * kWormholeHiddenSize * sizeof(float) <= ds41::comm::kRingSlotTxBytes,
+              "High-M TX exceeds the 36 MiB ring slot");
+static_assert(static_cast<size_t>(kWormholeHighMMaxM) * kWormholeWaveCols * sizeof(float) == 2621440u &&
+              static_cast<size_t>(kWormholeHighMMaxM) * kWormholeWaveCols * sizeof(float) <= ds41::comm::kRingSlotRxBytes / 2u,
+              "High-M ReduceScatter rows exceed their 6 MiB half of the peer RX buffer");
+static_assert(static_cast<size_t>(kWormholeHighMMaxM) * kWormholeWaveCols * sizeof(uint16_t) == 1310720u &&
+              static_cast<size_t>(kWormholeHighMMaxM) * kWormholeWaveCols * sizeof(uint16_t) <= ds41::comm::kRingSlotRxBytes / 2u,
+              "High-M AllGather rows exceed their 6 MiB half of the peer RX buffer");
 static_assert(static_cast<size_t>(kWormholeHighMMaxM) * kWormholeWaveCols * sizeof(uint16_t) <= ds41::comm::kRingSlotAuxBytes,
-              "High-M BF16 quarter exceeds the AUX buffer");
+              "High-M BF16 quarter exceeds the 3 MiB AUX buffer");
+static_assert(static_cast<size_t>(kWormholeHighMMaxM) * kWormholeSubQuarterCols * sizeof(float) == 655360u,
+              "High-M per-wave sub-quarter RS payload must be 655,360 B");
 
 // ============================================================================
 // Env Gate (`DS41_WORMHOLE_ROCE=1`) & Dual-Regime Mode Selection
@@ -503,9 +513,9 @@ inline void wormhole_add4_f32_to_bf16_rn(
 struct WormholeSlabConfig {
     int      rank                   = 0;
     int      world_size             = static_cast<int>(kWormholeWorldSize);
-    size_t   slot_tx_bytes          = 4u * 1024u * 1024u; // Covers M up to 192 FP32 (3.93 MiB)
-    size_t   slot_rx_bytes          = 4u * 1024u * 1024u; // 2 MiB R1 upper + 2 MiB R2 lower
-    size_t   slot_aux_bytes         = 1u * 1024u * 1024u; // Own BF16 sub-quarters across 4 waves
+    size_t   slot_tx_bytes          = 12u * 1024u * 1024u; // Covers M up to 512 FP32 (10.0 MiB)
+    size_t   slot_rx_bytes          = 6u * 1024u * 1024u;  // 3 MiB R1 upper (>=2.5 MiB RS) + 3 MiB R2 lower (>=1.25 MiB AG)
+    size_t   slot_aux_bytes         = 2u * 1024u * 1024u;  // Own BF16 sub-quarters across 4 waves (1.25 MiB at M=512)
     uint64_t initial_seq            = 0ull;
     bool     prefer_cuda_mapped     = true;
 };
@@ -956,7 +966,7 @@ private:
             for (uint32_t rail = 0u; rail < 2u; ++rail) {
                 if (peer_rail_pending_[k][rail] == 0u) continue;
                 const int n = transport_->poll_direct_send_cq(peer, rail, wr_ids, 32);
-                if (n < 0) {
+                if (n < 0 || n > 32) {
                     ds41::comm::ring_host_latch_fault_release_u32(&ctrl_->fault, ds41::comm::kRingStatusTransportFailed);
                     return false;
                 }
@@ -975,7 +985,8 @@ private:
                     peer_rail_pending_[k][rail] -= 1u;
                     total_pending_sends_ -= 1u;
                     slot_pending_sends_[sidx] -= 1u;
-                    if (slot_pending_sends_[sidx] == 0u && slot_posting_complete_[sidx]) {
+                    if (slot_pending_sends_[sidx] == 0u && slot_posting_complete_[sidx] &&
+                        ds41::comm::ring_host_load_acquire_u32(&ctrl_->fault) == 0u) {
                         ds41::comm::ring_host_store_release(
                             &ctrl_->slots[sidx].send_done_seq, slot_pending_seq_[sidx]);
                     }
@@ -1177,7 +1188,8 @@ private:
 
         slot_posting_complete_[slot_idx] = true;
         if (!reap_direct_send_cqes()) return ds41::comm::kRingStatusTransportFailed;
-        if (slot_pending_sends_[slot_idx] == 0u) {
+        if (slot_pending_sends_[slot_idx] == 0u &&
+            ds41::comm::ring_host_load_acquire_u32(&ctrl_->fault) == 0u) {
             ds41::comm::ring_host_store_release(&slot.send_done_seq, seq);
         }
         slot.last_wire_rounds = 1u;
@@ -1425,7 +1437,8 @@ private:
 
         slot_posting_complete_[slot_idx] = true;
         if (!reap_direct_send_cqes()) return ds41::comm::kRingStatusTransportFailed;
-        if (slot_pending_sends_[slot_idx] == 0u) {
+        if (slot_pending_sends_[slot_idx] == 0u &&
+            ds41::comm::ring_host_load_acquire_u32(&ctrl_->fault) == 0u) {
             ds41::comm::ring_host_store_release(&slot.send_done_seq, seq);
         }
         slot.last_wire_rounds = 2u;
@@ -1491,7 +1504,9 @@ private:
                     ds41::comm::ring_host_latch_fault_release_u32(&ctrl_->fault, st);
                     ds41::comm::ring_host_to_gpu_dma_fence();
                     ds41::comm::ring_host_store_release(&slot.cpu_done_seq, expected_seq);
-                    ds41::comm::ring_host_store_release(&slot.send_done_seq, expected_seq);
+                    // Do NOT publish send_done_seq on failure: partial-post DMA (e.g. rail 0
+                    // posted before rail 1 failed) may still be reading slot.tx_buf; send-credit
+                    // waiters unblock fail-closed via ctrl_->fault != 0 (matching gpu_direct_ring.cpp).
                 } else if (!direct_peer_flag_done) {
                     ds41::comm::ring_host_to_gpu_dma_fence();
                     ds41::comm::ring_host_store_release(&slot.cpu_done_seq, expected_seq);
@@ -1577,6 +1592,7 @@ inline bool wormhole_host_begin_op(
     uint32_t timeout_ms = 5000u
 ) noexcept {
     if (!ctrl || !seq_out) return false;
+    if (ds41::comm::ring_host_load_acquire_u32(&ctrl->fault) != 0u) return false;
     const uint64_t next_seq = ctrl->gpu_seq_counter + 1ull;
     const uint32_t sidx = wormhole_slot_index(next_seq, ctrl->initial_seq);
     WormholeSlot& slot = ctrl->slots[sidx];
@@ -1593,6 +1609,7 @@ inline bool wormhole_host_begin_op(
             ds41::comm::ring_cpu_pause();
         }
     }
+    if (ds41::comm::ring_host_load_acquire_u32(&ctrl->fault) != 0u) return false;
 
     ctrl->gpu_seq_counter = next_seq;
     slot.mode      = mode;

@@ -7,6 +7,7 @@
 // Runs the methods of ClusterMesh that ship (tests/cut_ctrl_mesh.awk cuts them out), no GPU.
 #include "ds41_config.h"
 #include "ds41_gpu_direct_ring.hpp"
+#include "ds41_rdma.hpp"
 
 #include <sys/socket.h>
 #include <unistd.h>
@@ -176,7 +177,9 @@ void test_names_of_mixed_codes() {
             CHECK((name.rfind("mixed: ", 0) == 0) == ((first | code) > kRingStatusTimeout), "%u|%u: %s", first, code, name.c_str());
         }
     }
-    CHECK(std::string(ring_status_name(8u)) == "unknown", "8 is no code");
+    CHECK(std::string(ring_status_name(kRingStatusBadRow)).find("damaged expert numbers") == 0u, "the code of a damaged row");
+    CHECK(std::string(ring_status_name(kRingStatusBadRow | kRingStatusTimeout)).rfind("mixed: ", 0) == 0u, "a damaged row and a timeout");
+    CHECK(std::string(ring_status_name(16u)) == "unknown", "16 is no code");
 }
 
 // The background Engram thread finds SparkNet down: it latches the fault, and leaves the proxy to the engine thread.
@@ -255,6 +258,124 @@ void test_two_threads() {
     }
 }
 
+// First-cause RoCE CQ fault attribution across all 5 channels, all WC classes, secondary FLUSH
+// non-overwrite, concurrent threads, and Linux rdma-core enum IBV_ACCESS_RELAXED_ORDERING detection.
+void test_first_rdma_cq_fault_latch_and_ro_enum_probe() {
+    // Verify WC classification matches ibv_wc_status constants
+    constexpr int kRetry = 12;
+    constexpr int kRnr   = 13;
+    constexpr int kFlush = 5;
+    CHECK(classify_ibv_wc_status(kRetry, kRetry, kRnr, kFlush) == RdmaCqFaultKind::kRetryExceeded, "retry exc");
+    CHECK(classify_ibv_wc_status(kRnr, kRetry, kRnr, kFlush) == RdmaCqFaultKind::kRnrRetryExceeded, "rnr retry exc");
+    CHECK(classify_ibv_wc_status(kFlush, kRetry, kRnr, kFlush) == RdmaCqFaultKind::kWrFlushed, "wr flush");
+    CHECK(classify_ibv_wc_status(9, kRetry, kRnr, kFlush) == RdmaCqFaultKind::kOtherWcError, "other wc");
+
+    // Verify all 5 channels + secondary FLUSH non-overwrite
+    const RdmaCqChannel all_ch[5] = {
+        RdmaCqChannel::kDataExchange,
+        RdmaCqChannel::kDirectPoll,
+        RdmaCqChannel::kDirectRetry,
+        RdmaCqChannel::kCtrlSend,
+        RdmaCqChannel::kCtrlRecv,
+    };
+    for (int i = 0; i < 5; ++i) {
+        FirstRdmaCqFaultLatch latch;
+        FirstRdmaCqFault out{};
+        CHECK(!latch.has_fault() && !latch.load(&out), "fresh latch must be empty");
+
+        FirstRdmaCqFault primary{};
+        primary.kind         = (i == 0) ? RdmaCqFaultKind::kRetryExceeded
+                             : (i == 1) ? RdmaCqFaultKind::kRnrRetryExceeded
+                             : (i == 2) ? RdmaCqFaultKind::kPollError
+                             : (i == 3) ? RdmaCqFaultKind::kOtherWcError
+                                        : RdmaCqFaultKind::kRetryExceeded;
+        primary.channel      = all_ch[i];
+        primary.local_rank   = 1;
+        primary.peer_rank    = 2;
+        primary.rail         = static_cast<uint32_t>(i & 1);
+        primary.wc_status    = (primary.kind == RdmaCqFaultKind::kPollError) ? -5 : kRetry;
+        primary.vendor_err   = 0x81u + static_cast<uint32_t>(i);
+        primary.qp_num       = 0x100u + static_cast<uint32_t>(i);
+        primary.wr_id        = 0xABCD0000ull + static_cast<uint64_t>(i);
+        primary.monotonic_ns = 123456789ull + static_cast<uint64_t>(i);
+
+        CHECK(latch.latch(primary), "first latch must win for channel %s", rdma_cq_channel_name(all_ch[i]));
+
+        // Secondary WR_FLUSH_ERR on another channel/rail must NOT overwrite primary!
+        FirstRdmaCqFault secondary{};
+        secondary.kind      = RdmaCqFaultKind::kWrFlushed;
+        secondary.channel   = RdmaCqChannel::kDirectPoll;
+        secondary.local_rank = 1;
+        secondary.peer_rank = 3;
+        secondary.rail      = 1u;
+        secondary.wc_status = kFlush;
+        secondary.vendor_err = 0xFFu;
+        CHECK(!latch.latch(secondary), "secondary FLUSH must not overwrite first cause");
+
+        CHECK(latch.load(&out), "load must succeed");
+        CHECK(out.kind == primary.kind && out.channel == primary.channel &&
+              out.local_rank == 1 && out.peer_rank == 2 &&
+              out.rail == primary.rail && out.wc_status == primary.wc_status &&
+              out.vendor_err == primary.vendor_err && out.qp_num == primary.qp_num &&
+              out.wr_id == primary.wr_id && out.monotonic_ns == primary.monotonic_ns,
+              "first cause fields must remain intact");
+        CHECK(std::string(rdma_cq_channel_name(out.channel)) != "none", "channel name");
+        CHECK(std::string(rdma_cq_fault_kind_name(out.kind)) != "none", "kind name");
+
+        latch.reset();
+        CHECK(!latch.has_fault() && !latch.load(&out), "reset must clear latch");
+    }
+
+    // Concurrent multi-thread latch: exactly 1 thread wins, readers see a complete consistent record.
+    for (int trial = 0; trial < 200; ++trial) {
+        FirstRdmaCqFaultLatch latch;
+        std::atomic<int> wins{0};
+        std::atomic<int> ready{4};
+        std::vector<std::thread> ths;
+        for (int t = 0; t < 4; ++t) {
+            ths.emplace_back([&, t]() {
+                ready.fetch_sub(1);
+                while (ready.load() > 0) std::this_thread::yield();
+                FirstRdmaCqFault f{};
+                f.kind       = (t == 0) ? RdmaCqFaultKind::kRetryExceeded : RdmaCqFaultKind::kWrFlushed;
+                f.channel    = all_ch[t];
+                f.local_rank = t;
+                f.peer_rank  = (t + 1) % 4;
+                f.vendor_err = 0x10u + static_cast<uint32_t>(t);
+                f.qp_num     = 0x200u + static_cast<uint32_t>(t);
+                if (latch.latch(f)) wins.fetch_add(1, std::memory_order_relaxed);
+            });
+        }
+        for (auto& th : ths) th.join();
+        FirstRdmaCqFault out{};
+        CHECK(wins.load() == 1 && latch.load(&out), "exactly one concurrent winner");
+        CHECK(out.vendor_err == 0x10u + static_cast<uint32_t>(out.local_rank) &&
+              out.qp_num == 0x200u + static_cast<uint32_t>(out.local_rank),
+              "winning record must not be torn");
+    }
+
+    // Regression test for Linux rdma-core (libibverbs-dev 50.0 on DGX Spark):
+    // IBV_ACCESS_RELAXED_ORDERING is an enum enumerator `= IBV_ACCESS_OPTIONAL_FIRST`, NOT a #define macro.
+    {
+        #define DS41_SIM_OPTIONAL_FIRST (1 << 20)
+        enum SimIbvAccessFlags { DS41_SIM_RELAXED_ORDERING = DS41_SIM_OPTIONAL_FIRST };
+        #ifdef DS41_SIM_RELAXED_ORDERING
+        constexpr bool bare_ifdef = true;
+        #else
+        constexpr bool bare_ifdef = false;
+        #endif
+        #if defined(DS41_SIM_RELAXED_ORDERING) || defined(DS41_SIM_OPTIONAL_FIRST)
+        constexpr int detected_flag = static_cast<int>(DS41_SIM_RELAXED_ORDERING);
+        #else
+        constexpr int detected_flag = 0;
+        #endif
+        #undef DS41_SIM_OPTIONAL_FIRST
+        CHECK(!bare_ifdef, "bare #ifdef fails on enum enumerator (matches verbs.h:621)");
+        CHECK(detected_flag == (1 << 20), "macro+OPTIONAL_FIRST guard recovers exact enum flag");
+        CHECK(DS41_IBV_RO_ENUM_DETECTED(0, 1) && !DS41_IBV_RO_ENUM_DETECTED(0, 0), "helper macro logic");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -265,6 +386,7 @@ int main() {
     test_sparknet_background();
     test_without_ring_and_closed_sockets();
     test_two_threads();
+    test_first_rdma_cq_fault_latch_and_ro_enum_probe();
     std::printf("%s test_ring_fault_latch_host (%d checks, %d failures)\n", g_failures ? "[FAIL]" : "[PASS]", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

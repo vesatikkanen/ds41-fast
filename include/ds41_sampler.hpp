@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <numeric>
 #include <vector>
@@ -181,25 +182,32 @@ struct TokenRace { // the draw of one row
 
 // The cheap way. `top`: the n best allowed tokens of the row, in order; `all`: there are no others. `unfiltered`: token and score
 // of the race without filters, or none if a grammar refused it. Settles the row if that token is certainly kept, or if every
-// token that is kept is in the list.
+// token that is kept is in the list. `kept`: room for n tokens.
+// `sure` >= 0: only the first `sure` tokens are the best ones without a hole. Behind them tokens of the row can be missing, so
+// these only count for the total, which then is a bound from below, as it is with a list that is not `all`.
 inline FilteredDraw settle_from_top(const RankedToken* top, int n, bool all, const TokenRace& race, const TokenFilter& f,
-                                    const FilteredDraw& unfiltered) {
+                                    const FilteredDraw& unfiltered, std::vector<RankedToken>& kept, int sure = -1) {
+    kept.clear();
     if (unfiltered.bad) return unfiltered;
-    if (f.top_k > 0 && n >= f.top_k) {
-        n = f.top_k;
+    if (sure < 0) sure = n;
+    if (sure == 0 && !all) return {};
+    if (f.top_k > 0 && sure >= f.top_k) {
+        sure = f.top_k;
         all = true;
     }
-    std::vector<RankedToken> kept;
+    if (f.top_k > 0) n = std::min(n, f.top_k);
     const double floor = f.floor();
     uint64_t total = 0;
     for (int i = 0; i < n; ++i) {
         const double ln_ratio = race.ln_ratio(top[i].logit, top[0].logit);
         if (ln_ratio < floor) {
-            all = true;
+            if (i < sure) all = true;
             break;
         }
-        kept.push_back({top[i].logit, top[i].id, token_mass(ln_ratio)});
-        total += kept.back().mass;
+        const uint64_t mass = token_mass(ln_ratio);
+        if (i < sure) kept.push_back({top[i].logit, top[i].id, mass});
+        // With top_k the token in this place may be another one. Its logit is not smaller, but exp() need not follow the last digit.
+        total += i >= sure && f.top_k > 0 && mass > 0u ? mass - 1u : mass;
     }
     const uint64_t border = f.border(total); // not above the one of the whole row
     uint64_t ahead = 0;
@@ -262,6 +270,70 @@ inline FilteredDraw draw_filtered(const float* logits, int32_t vocab_size, const
         if (allowed == nullptr || ((allowed[v >> 5] >> (v & 31)) & 1u) != 0u) kept.push_back({logits[v], v, 0u});
     }
     return filtered_winner(kept, race, f, unfiltered);
+}
+
+// The best allowed tokens of a row, in order.
+struct ShortList {
+    static constexpr int kSize = 8;
+    RankedToken top[kSize];
+    int  n   = 0;
+    bool bad = false; // a logit is not finite, also one the grammar refuses. Then the list says nothing
+
+    // One run over the logits. Most blocks hold nothing better than the list and are only looked at for their two ends.
+    static ShortList of(const float* logits, int32_t vocab_size, const uint32_t* allowed) noexcept {
+        // The bits of a float as a whole number that grows with it (-0 just below +0), because compilers turn the least and the
+        // greatest of whole numbers into vector code.
+        const auto order = [](float z) {
+            int32_t bits;
+            std::memcpy(&bits, &z, sizeof bits);
+            return bits ^ ((bits >> 31) & 0x7FFFFFFF);
+        };
+        constexpr int32_t kBlock = 64;
+        const int32_t most = order(std::numeric_limits<float>::max()), least = order(std::numeric_limits<float>::lowest());
+        ShortList out;
+        int32_t last = std::numeric_limits<int32_t>::min(); // order of the last token of a full list
+        for (int32_t first = 0; first < vocab_size; first += kBlock) {
+            const int32_t end = std::min(vocab_size, first + kBlock);
+            int32_t lo = std::numeric_limits<int32_t>::max(), hi = std::numeric_limits<int32_t>::min();
+            for (int32_t v = first; v < end; ++v) {
+                const int32_t o = order(logits[v]);
+                lo = std::min(lo, o);
+                hi = std::max(hi, o);
+            }
+            if (lo < least || hi > most) {
+                out.bad = true;
+                return out;
+            }
+            if (hi <= last) continue;
+            for (int32_t v = first; v < end; ++v) {
+                if (allowed != nullptr && ((allowed[v >> 5] >> (v & 31)) & 1u) == 0u) continue;
+                const RankedToken t{logits[v], v, 0u};
+                if (out.n == kSize && !ranks_ahead(t, out.top[kSize - 1])) continue;
+                int at = out.n < kSize ? out.n++ : kSize - 1;
+                for (; at > 0 && ranks_ahead(t, out.top[at - 1]); --at) out.top[at] = out.top[at - 1];
+                out.top[at] = t;
+            }
+            if (out.n == kSize) last = order(out.top[kSize - 1].logit);
+        }
+        return out;
+    }
+};
+
+// draw_filtered() with the short list in front: the same token, score and fault. Only a row that the list does not settle takes the
+// exact way. `settled` counts the others. Then `kept` holds a part of the tokens that are left, not all of them.
+inline FilteredDraw draw_filtered_short(const float* logits, int32_t vocab_size, const uint32_t* allowed, const TokenRace& race,
+                                        const TokenFilter& f, const FilteredDraw& unfiltered, std::vector<RankedToken>& kept, int& settled) {
+    if (unfiltered.bad) return unfiltered;
+    // A grammar that refuses the drawn token: eight tokens rarely settle such a row, and the full way is short with few allowed ones.
+    if (allowed != nullptr && (unfiltered.token < 0 || ((allowed[unfiltered.token >> 5] >> (unfiltered.token & 31)) & 1u) == 0u))
+        return draw_filtered(logits, vocab_size, allowed, race, f, unfiltered, kept);
+    const ShortList list = ShortList::of(logits, vocab_size, allowed);
+    if (list.bad) return {-1, -1e300, true};
+    // A list with free places holds every allowed token.
+    const FilteredDraw out = settle_from_top(list.top, list.n, list.n < ShortList::kSize, race, f, unfiltered, kept);
+    if (out.token < 0) return draw_filtered(logits, vocab_size, allowed, race, f, unfiltered, kept);
+    ++settled;
+    return out;
 }
 
 // Reference for tests and the mock engine. A logit that is not finite counts as -inf here; the engine ends such a request.

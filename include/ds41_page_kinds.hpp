@@ -36,16 +36,15 @@ inline constexpr size_t kSparePages = 512u;
 inline constexpr uint64_t kStartMiB = 8192u;
 
 // DS41_PAGE_KINDS. 2: the dense weights and the matrices of the draft model. 1, the default: the
-// experts of each layer, too, which are slots with one and two nodes and in the slab of the weights with more. 0: off, but the
-// log tells how fast the memory of the weights and experts reads.
+// experts of each layer, too, which are slots with one and two nodes and in the slab of the weights with more. 0: off.
+// While it is on, the log also tells how fast the memory of the weights and experts reads.
 struct Switch {
     int value = -1;
     bool weights() const noexcept { return value == 1 || value == 2; }
     bool experts() const noexcept { return value == 1; }
-    bool speeds() const noexcept { return value >= 0; }
 };
 inline Switch switch_of(const char* env, int /*world_size*/) noexcept {
-    return {env ? std::atoi(env) : 1};
+    return {env && env[0] ? std::atoi(env) : 1};
 }
 inline Switch switch_from_env(int world_size) noexcept { return switch_of(std::getenv("DS41_PAGE_KINDS"), world_size); }
 
@@ -116,6 +115,20 @@ struct Piles {
         for (int l = 0; l < kLayers; ++l) need[kind_for(l)] += wanted[static_cast<size_t>(l)];
         draft = page[1].size() * kPageBytes + need[2] >= page[2].size() * kPageBytes + need[1] ? 1u : 2u;
     }
+    // How many places get no page of their kind.
+    size_t missing(const LayerBytes& wanted) const noexcept {
+        size_t need[3] = {}, out = 0u;
+        for (int l = 0; l <= kDraft; ++l) need[kind_for(l)] += wanted[static_cast<size_t>(l)];
+        for (const size_t k : {size_t{1}, size_t{2}}) out += pages_for(need[k]) - std::min(pages_for(need[k]), page[k].size());
+        return out;
+    }
+    // Is that worth sorting? Yes if at most 2 % of the pages are unclear, or if at most 2 % of the places get no page of their
+    // kind. Some machines leave 5 % unclear, but have far more pages than places.
+    bool enough(const LayerBytes& wanted) const noexcept {
+        size_t places = 0u;
+        for (const size_t bytes : wanted) places += bytes;
+        return page[0].size() * 50u <= page[0].size() + page[1].size() + page[2].size() || missing(wanted) * 50u <= pages_for(places);
+    }
     size_t kind_for(int layer) const noexcept { return layer == kDraft ? draft : layer < border ? 1u : 2u; }
     // A page of the kind of this layer, else an unclear one, else the other kind. False: none is left.
     bool pick(int layer, uint32_t& out) noexcept {
@@ -129,6 +142,16 @@ struct Piles {
         return false;
     }
 };
+
+// Experts in the slab: the next cudaMalloc calls tend to get the last pages back first.
+// Put the draft kind there if it does not shorten the run. 2 logs the old order.
+inline int postload_mode(const char* v) noexcept {
+    return v && *v && !v[1] && (*v == '1' || *v == '2') ? *v - '0' : 0;
+}
+inline std::array<size_t, 3> return_order(const Piles& p, int mode) noexcept {
+    if (mode == 1 && p.draft == 1u && !p.page[2].empty() && p.page[1].size() >= p.page[2].size()) return {0, 2, 1};
+    return {0, 1, 2};
+}
 
 // ---- src/ds41_page_kinds.cu ----
 

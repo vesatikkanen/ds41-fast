@@ -30,6 +30,7 @@
 // ============================================================================
 
 #include "ds41_nvme_offload_spec.hpp"
+#include "ds41_tp_policy.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -52,9 +53,13 @@ struct PackedShortPrefillConfig {
     uint32_t num_layers               = 40u;
     uint64_t expert_slot_bytes        = 9437184ULL; // 9.000 MiB
 
+    static constexpr int32_t kTp4DefaultMaxTotalTokens = 8192;
+
     static PackedShortPrefillConfig from_env(int world_size = 2, bool tp2_offload = true) noexcept {
         PackedShortPrefillConfig cfg{};
-        cfg.enabled = tp2_offload && ds41::tp::uses_nvme_offload(world_size);
+        const auto pol = ds41::tp::tp_feature_policy(world_size);
+        cfg.enabled = (tp2_offload && ds41::tp::uses_nvme_offload(world_size)) || pol.default_packed_short;
+        if (pol.packed_short_8k_burst) cfg.max_total_tokens = kTp4DefaultMaxTotalTokens;
         if (const char* e = std::getenv("DS41_PACKED_SHORT_PREFILL"); e && *e) {
             cfg.enabled = (std::atoi(e) != 0);
         }
@@ -67,6 +72,25 @@ struct PackedShortPrefillConfig {
             if (v >= 512 && v <= 8192) cfg.max_total_tokens = v;
         }
         return cfg;
+    }
+
+    // Effective runtime prefill batch/tap capacity target when TP4 cold burst packing is active.
+    // Preserves explicit DS41_PREFILL_BATCH_CAP overrides, widens to 8,192 strictly on W=4, and
+    // leaves W=1..3 / disabled paths at `base_batch_cap` (4,096 on W=3, 0 extra VRAM on W=1..3).
+    static constexpr int runtime_burst_batch_cap(
+        int world_size,
+        bool packed_short_enabled,
+        bool followup_cap_on,
+        int env_batch_cap,
+        int base_batch_cap,
+        int max_m
+    ) noexcept {
+        if (env_batch_cap > 0) return std::min(max_m, env_batch_cap);
+        if (ds41::tp::tp_feature_policy(world_size).packed_short_8k_burst &&
+            packed_short_enabled && followup_cap_on) {
+            return std::min(max_m, std::max(base_batch_cap, static_cast<int>(kTp4DefaultMaxTotalTokens)));
+        }
+        return base_batch_cap;
     }
 };
 

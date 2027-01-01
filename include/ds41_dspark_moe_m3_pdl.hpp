@@ -54,8 +54,7 @@ enum DsparkM3ControlFlags : uint32_t {
     kCtrlPdlEnabled           = 1u << 0, // DS41_DECODE_PDL
     kCtrlMtp2DemandPrune      = 1u << 1, // DS41_DSPARK_MTP2_DEMAND_PRUNE
     kCtrlDsparkDirectMrEnv    = 1u << 2, // DS41_DSPARK_DIRECT_MR
-    kCtrlDsparkDenseFp4Env    = 1u << 3, // DS41_DSPARK_DENSE_FP4 requested
-    kCtrlDsparkDenseFp4Ready  = 1u << 4, // dspark_dense_fp4_ready_ effective
+    // bits 3..4 reserved
     kCtrlDsparkBodyOpt        = 1u << 5, // DS41_DSPARK_BODY_OPT
     kCtrlDecodeDirectMrActive = 1u << 6, // comm_.decode_direct_mr_enabled && decode_moe_lpt::decode_direct_mr_enabled()
     kCtrlFastP17f             = 1u << 7, // DS41_DSPARK_FAST_P17F
@@ -74,8 +73,6 @@ inline constexpr uint32_t pack_dspark_m3_control_flags(
     bool pdl_enabled,
     bool mtp2_demand_prune,
     bool dspark_direct_mr_env,
-    bool dspark_dense_fp4_env,
-    bool dspark_dense_fp4_ready,
     bool dspark_body_opt,
     bool decode_direct_mr_active,
     bool fast_p17f,
@@ -90,8 +87,7 @@ inline constexpr uint32_t pack_dspark_m3_control_flags(
     if (pdl_enabled)             f |= kCtrlPdlEnabled;
     if (mtp2_demand_prune)       f |= kCtrlMtp2DemandPrune;
     if (dspark_direct_mr_env)    f |= kCtrlDsparkDirectMrEnv;
-    if (dspark_dense_fp4_env)    f |= kCtrlDsparkDenseFp4Env;
-    if (dspark_dense_fp4_ready)  f |= kCtrlDsparkDenseFp4Ready;
+    // bits 3..4 reserved
     if (dspark_body_opt)         f |= kCtrlDsparkBodyOpt;
     if (decode_direct_mr_active) f |= kCtrlDecodeDirectMrActive;
     if (fast_p17f)               f |= kCtrlFastP17f;
@@ -357,7 +353,6 @@ struct DsparkMoeM3DispatchParams {
     int      sm_count                   = 0;
     bool     run_shared                 = false;
     bool     shared_replicated          = false;
-    bool     use_dense_fp4              = false;
     bool     hybrid_scales_valid        = true;
     bool     gate_weight_bf16_valid     = false;
     bool     gate_bias_valid            = false;
@@ -385,7 +380,6 @@ inline constexpr bool can_use_dspark_moe_m3_pdl(const DsparkMoeM3DispatchParams&
     if (p.E_mtp <= 0 || p.E_mtp > kDsparkM3MaxExperts || (p.E_mtp & 7) != 0) return false;
     if (p.sm_count <= 0) return false;
     if (!p.run_shared || p.shared_replicated) return false;
-    if (p.use_dense_fp4) return false;
     if (!p.hybrid_scales_valid) return false;
     if (!p.gate_weight_bf16_valid || !p.gate_bias_valid) return false;
     if (!p.shared_weights_valid || !p.experts_ptrs_valid || !p.scratch_ptrs_valid) return false;

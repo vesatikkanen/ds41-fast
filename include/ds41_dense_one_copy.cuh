@@ -2,6 +2,7 @@
 // GPU side of ds41_dense_one_copy.hpp: packed FP8 weights back to the raw bytes, and the comparison at the start.
 
 #include "ds41_dense_one_copy.hpp"
+#include "ds41_host_pretouch.hpp"
 #include "ds41_page_kinds.hpp"
 #include "ds41_z2b_mxfp8.hpp"
 #include "ds41_z2b_mxfp8_cuda.cuh"
@@ -75,6 +76,7 @@ inline cudaError_t place_raw(HostStore& store, int layer, int kind, std::vector<
     cudaError_t              st = cudaMalloc(&p, m->bytes());
     if (st != cudaSuccess) return st;
     owned.push_back(p);
+    ds41::pretouch_host_pages(m->raw, static_cast<size_t>(m->bytes()));
     st = cudaMemcpy(p, m->raw, m->bytes(), cudaMemcpyHostToDevice);
     if (st == cudaSuccess) store.stays_raw(layer, kind, static_cast<const uint8_t*>(p));
     return st;

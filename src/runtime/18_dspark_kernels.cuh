@@ -168,6 +168,94 @@ __global__ void rt_capture_last_hidden_kernel(
     ds41::prim::pdl_launch_dependents<USE_PDL>();
 }
 
+// Compact live-row SP tap pack & scatter kernels (0-ULP match to rt_sp_mhc_mean_tap_local_kernel / rt_sp_scatter_taps_kernel!)
+__global__ void rt_sp_compact_mhc_mean_tap_local_kernel(
+    const __nv_bfloat16* __restrict__ h4_all,         // [M, 4, H]
+    const int32_t* __restrict__ live_rows_self,       // [cnt]
+    __nv_bfloat16* __restrict__ out_q,                // [cnt, H]
+    int cnt, int H
+) {
+    const int r = static_cast<int>(blockIdx.y);
+    const int d = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (r >= cnt || d >= H) return;
+    const size_t g = static_cast<size_t>(live_rows_self[r]);
+    const size_t base = g * 4 * H;
+    const float avg = 0.25f * (
+        __bfloat162float(h4_all[base + 0 * H + d]) +
+        __bfloat162float(h4_all[base + 1 * H + d]) +
+        __bfloat162float(h4_all[base + 2 * H + d]) +
+        __bfloat162float(h4_all[base + 3 * H + d]));
+    out_q[static_cast<size_t>(r) * H + d] = __float2bfloat16(avg);
+}
+
+__global__ void rt_sp_compact_scatter_taps_kernel(
+    const __nv_bfloat16* __restrict__ packed_all,     // [W, max_live, H]
+    const int32_t* __restrict__ live_rows_all,        // [total_live]
+    SpCompactRankMeta4 meta,
+    int max_live,
+    const int32_t* __restrict__ tap_slot_dst,         // [M]
+    __nv_bfloat16* __restrict__ batch_taps,           // [max_tap_rows, num_taps, H] (nullable)
+    __nv_bfloat16* __restrict__ slot_taps,            // [max_slots, num_taps, H] (nullable)
+    int max_tap_rows, int num_taps, int tap_idx, int H,
+    __nv_bfloat16* __restrict__ seed_taps = nullptr,  // [<=128, num_taps, H] (nullable)
+    int seed_tail_off = 0
+) {
+    const int src = static_cast<int>(blockIdx.z);
+    const int r   = static_cast<int>(blockIdx.y);
+    const int d   = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (r >= meta.cnt[src] || d >= H) return;
+    const int g = live_rows_all[meta.off[src] + r];
+    const __nv_bfloat16 bv = packed_all[(static_cast<size_t>(src) * max_live + r) * H + d];
+    if (batch_taps != nullptr && g < max_tap_rows) {
+        batch_taps[(static_cast<size_t>(g) * num_taps + tap_idx) * H + d] = bv;
+    }
+    if (seed_taps != nullptr && g >= seed_tail_off) {
+        const int sr = g - seed_tail_off;
+        if (sr < kSwaWindow) {
+            seed_taps[(static_cast<size_t>(sr) * num_taps + tap_idx) * H + d] = bv;
+        }
+    }
+    if (slot_taps != nullptr && tap_slot_dst != nullptr) {
+        const int dst_slot = tap_slot_dst[g];
+        if (dst_slot >= 0) {
+            slot_taps[(static_cast<size_t>(dst_slot) * num_taps + tap_idx) * H + d] = bv;
+        }
+    }
+}
+
+// Capture collapsed final hidden state `[num_live, H]` BF16 for indexed live rows only
+__global__ void rt_capture_last_hidden_indexed_kernel(
+    const __nv_bfloat16* __restrict__ h4,
+    const float* __restrict__ pre_mix,
+    const int32_t* __restrict__ live_rows,
+    const int32_t* __restrict__ tap_slot_dst,
+    __nv_bfloat16* __restrict__ batch_hidden, // [max_tap_rows, H] (nullable)
+    __nv_bfloat16* __restrict__ slot_hidden,  // [max_slots, H] (nullable)
+    int num_live, int max_tap_rows, int H
+) {
+    const int idx = static_cast<int>(blockIdx.y);
+    const int d   = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (idx >= num_live || d >= H) return;
+    const int m = live_rows[idx];
+    const size_t base = static_cast<size_t>(m) * 4 * H;
+    const float acc =
+        pre_mix[m * 4 + 0] * __bfloat162float(h4[base + 0 * H + d]) +
+        pre_mix[m * 4 + 1] * __bfloat162float(h4[base + 1 * H + d]) +
+        pre_mix[m * 4 + 2] * __bfloat162float(h4[base + 2 * H + d]) +
+        pre_mix[m * 4 + 3] * __bfloat162float(h4[base + 3 * H + d]);
+    const __nv_bfloat16 bv = __float2bfloat16(acc);
+
+    if (batch_hidden != nullptr && m < max_tap_rows) {
+        batch_hidden[static_cast<size_t>(m) * H + d] = bv;
+    }
+    if (slot_hidden != nullptr && tap_slot_dst != nullptr) {
+        const int dst_slot = tap_slot_dst[m];
+        if (dst_slot >= 0) {
+            slot_hidden[static_cast<size_t>(dst_slot) * H + d] = bv;
+        }
+    }
+}
+
 // Snapshot SWA ring slots `(base_pos + j) & 127` for `j = 0..snap_cnt-1` before speculative verify
 __global__ void rt_kv_win_ring_snapshot_kernel(
     const __nv_bfloat16* __restrict__ win_ring, // [max_slots, num_layers, 128, 512]
@@ -250,9 +338,81 @@ __global__ void rt_kv_spec_snapshot_batch_kernel(
             slot_snap_base[slot_id] = base_pos;
         }
         constexpr int kEvenPosSlots = 3 * kMaxSpecEvenSlots;
-        if (tid < kEvenPosSlots) {
+        for (int i = tid; i < kEvenPosSlots; i += static_cast<int>(blockDim.x)) {
             spec_even_pos[static_cast<size_t>(slot_id) * static_cast<size_t>(kEvenPosSlots) +
-                          static_cast<size_t>(tid)] = -1;
+                          static_cast<size_t>(i)] = -1;
+        }
+    }
+}
+
+// Stream-ordered by-value update of `d_slot_swa_src_` (1..4 slots, zero pinned H2D DMA race).
+__global__ void rt_kv_update_slot_swa_src_kernel(
+    int32_t* __restrict__ d_slot_swa_src,
+    ds41::fork_tail::SwaSrcUpdate4 upd
+) {
+    const int i = static_cast<int>(threadIdx.x);
+    if (i < upd.count) {
+        d_slot_swa_src[upd.slot[i]] = upd.val[i];
+    }
+}
+
+// All destinations are private until the next kernel on the same stream.
+__global__ void rt_kv_fork_copy_kernel(
+    const __grid_constant__ ds41::multislot_sync::ForkCopies copies, int32_t* snap_base, int32_t* even_pos,
+    int slot, int pos
+) {
+    const auto span = copies.spans[blockIdx.y];
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    for (int i = tid; i < span.words; i += stride) {
+        memcpy(span.dst + i, span.src + i, sizeof(uint32_t));
+    }
+    if (pos >= 0 && blockIdx.y == 0) {
+        if (tid == 0) snap_base[slot] = pos;
+        for (int i = tid; i < 3 * kMaxSpecEvenSlots; i += stride) {
+            even_pos[slot * 3 * kMaxSpecEvenSlots + i] = -1;
+        }
+    }
+}
+
+// Stream-ordered by-value arm of speculative even-position recording for one slot
+// (eliminates pageable stack H2D + separate cudaMemsetAsync on C=1 & Y-tree fork steps).
+__global__ void rt_kv_arm_spec_even_kernel(
+    int32_t* __restrict__ slot_snap_base,
+    int32_t* __restrict__ spec_even_pos,
+    int slot_id,
+    int32_t base_pos
+) {
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid == 0) {
+        slot_snap_base[slot_id] = base_pos;
+    }
+    const size_t base = static_cast<size_t>(slot_id) * 3u * static_cast<size_t>(kMaxSpecEvenSlots);
+    for (int i = tid; i < 3 * kMaxSpecEvenSlots; i += static_cast<int>(blockDim.x)) {
+        spec_even_pos[base + static_cast<size_t>(i)] = -1;
+    }
+}
+
+// Single-launch vectorized commit of both slot taps and last hidden state from batch buffers
+// (replaces 2 separate small D2D cudaMemcpyAsync calls on every speculative commit).
+__global__ void rt_commit_slot_tap_and_hidden_kernel(
+    uint4* __restrict__ dst_taps_v4,
+    const uint4* __restrict__ src_taps_v4,
+    size_t tap_vec4,
+    uint4* __restrict__ dst_hidden_v4,
+    const uint4* __restrict__ src_hidden_v4,
+    size_t hidden_vec4
+) {
+    const size_t tid = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
+                       static_cast<size_t>(threadIdx.x);
+    const size_t stride = static_cast<size_t>(gridDim.x) * static_cast<size_t>(blockDim.x);
+    const size_t total = tap_vec4 + hidden_vec4;
+    for (size_t i = tid; i < total; i += stride) {
+        if (i < tap_vec4) {
+            dst_taps_v4[i] = src_taps_v4[i];
+        } else {
+            const size_t h = i - tap_vec4;
+            dst_hidden_v4[h] = src_hidden_v4[h];
         }
     }
 }
@@ -314,6 +474,7 @@ __global__ void rt_csa2_record_spec_even_kernel(
 // Validate even-token 2:1 carry inputs (ckv + cscore) at their original even position before
 // saving into carry/spec_even buffers, so a speculative rollback that drops odd position p+1
 // while retaining even position p cannot clear a fault originating in p's saved carry!
+template <int kFaultCap = kMaxActiveRequests>
 __global__ void rt_csa2_check_even_carry_kernel(
     const float* __restrict__ ckv,          // [M, kHeadDim]
     const float* __restrict__ cscore,       // [M, wgate_rows]
@@ -345,7 +506,7 @@ __global__ void rt_csa2_check_even_carry_kernel(
     }
     if (__syncthreads_or(bad ? 1 : 0) != 0 && tid == 0) {
         const int slot = (slot_ids != nullptr) ? slot_ids[m] : fixed_slot;
-        if (slot >= 0 && slot < kMaxSlots) {
+        if (slot >= 0 && slot < kFaultCap) {
             if (slot_fault_pos != nullptr) {
                 const uint32_t fpos = (pos >= 0) ? static_cast<uint32_t>(pos) : 0u;
                 atomicMin_system(slot_fault_pos + slot, fpos);
@@ -417,6 +578,190 @@ __global__ void rt_kv_restore_carry_kernel(
     } else if (tid == 0) {
         carry_pos[cp_idx] = -1;
     }
+}
+
+// ============================================================================
+// Per-Pass Staged SWA-128 & 2:1 Carry Transaction Kernels (K > 15, up to 191)
+// ============================================================================
+
+// Snapshot pre-pass 2:1 odd-token carry state for `meta.count` slots in a staged pass.
+// Live SWA ring is NOT modified during a staged forward pass, so no ring snapshot is needed.
+__global__ void rt_kv_staged_snapshot_carry_kernel(
+    const float* __restrict__ carry_ckv,       // [max_slots, 3, 512]
+    const float* __restrict__ carry_cscore,    // [max_slots, 3, 512]
+    const int32_t* __restrict__ carry_pos,     // [max_slots, 3]
+    float* __restrict__ snap_carry_ckv,        // [max_slots, 3, 512]
+    float* __restrict__ snap_carry_cscore,     // [max_slots, 3, 512]
+    int32_t* __restrict__ snap_carry_pos,      // [max_slots, 3]
+    ds41::multislot_sync::SpecSnapshotBatchMeta meta
+) {
+    static_assert((kHeadDim % 4) == 0, "kHeadDim must be divisible by 4");
+    const int b = static_cast<int>(blockIdx.x);
+    if (b >= meta.count) return;
+    const int slot_id = meta.items[b].slot_id;
+    const int tid = static_cast<int>(threadIdx.x); // 256 threads
+    constexpr int kCarryVec4 = (3 * kHeadDim) / 4; // 384 uint4s
+    const size_t carry_slot_vec4 = static_cast<size_t>(slot_id) * static_cast<size_t>(kCarryVec4);
+    const uint4* src_ckv4 = reinterpret_cast<const uint4*>(carry_ckv) + carry_slot_vec4;
+    uint4* dst_ckv4 = reinterpret_cast<uint4*>(snap_carry_ckv) + carry_slot_vec4;
+    const uint4* src_cs4 = reinterpret_cast<const uint4*>(carry_cscore) + carry_slot_vec4;
+    uint4* dst_cs4 = reinterpret_cast<uint4*>(snap_carry_cscore) + carry_slot_vec4;
+    for (int i = tid; i < kCarryVec4; i += static_cast<int>(blockDim.x)) {
+        dst_ckv4[i] = src_ckv4[i];
+        dst_cs4[i] = src_cs4[i];
+    }
+    if (tid < 3) {
+        const size_t pos_idx = static_cast<size_t>(slot_id) * 3u + static_cast<size_t>(tid);
+        snap_carry_pos[pos_idx] = carry_pos[pos_idx];
+    }
+}
+
+// Stage layer's sliding-window KV rows [0..M-1] into per-pass buffer [num_layers, max_rows, 512] BF16.
+// Leaves live d_win_ring_ completely untouched during forward.
+__global__ void rt_kv_win_stage_write_kernel(
+    const __nv_bfloat16* __restrict__ kv_win_cur, // [M, 512]
+    __nv_bfloat16* __restrict__ staged_win,       // [num_layers, max_rows, 512]
+    int M, int layer_id, int max_rows
+) {
+    static_assert((kHeadDim % 8) == 0 && (kHeadDim / 8) == 64, "kHeadDim must be 512");
+    const int m = static_cast<int>(blockIdx.y);
+    const int lane = static_cast<int>(threadIdx.x); // 64 threads = 512 BF16 via uint4
+    if (m >= M || m >= max_rows || lane >= 64) return;
+    const uint4* src4 = reinterpret_cast<const uint4*>(kv_win_cur + static_cast<size_t>(m) * kHeadDim);
+    uint4* dst4 = reinterpret_cast<uint4*>(
+        staged_win + (static_cast<size_t>(layer_id) * static_cast<size_t>(max_rows) + static_cast<size_t>(m)) * kHeadDim);
+    dst4[lane] = src4[lane];
+}
+
+// Commit ONLY the final `keep_count <= 128` retained rows `j in [first_j, first_j + keep_count)`
+// from per-pass `staged_win` into live `win_ring[(slot_id, layer, (base_pos + j) & 127)]`.
+// Every retained j maps to a distinct ring cell -> one writer per cell, 0 write races, 0-ULP exact!
+__global__ void rt_kv_win_stage_commit_kernel(
+    const __nv_bfloat16* __restrict__ staged_win, // [num_layers, max_rows, 512]
+    __nv_bfloat16* __restrict__ win_ring,         // [max_slots, num_layers, 128, 512]
+    int slot_id, int base_pos, int batch_start_row,
+    int first_j, int keep_count, int num_layers, int max_rows
+) {
+    static_assert((kHeadDim % 8) == 0 && (kHeadDim / 8) == 64, "kHeadDim must be 512");
+    const int layer = static_cast<int>(blockIdx.x);
+    if (layer >= num_layers) return;
+    const int tid = static_cast<int>(threadIdx.x); // 256 threads = 4 rows x 64 uint4 lanes
+    const int grp = tid >> 6;  // 0..3
+    const int lane = tid & 63; // 0..63
+    const size_t src_layer_base = static_cast<size_t>(layer) * static_cast<size_t>(max_rows);
+    const size_t dst_layer_base =
+        (static_cast<size_t>(slot_id) * static_cast<size_t>(num_layers) + static_cast<size_t>(layer)) *
+        static_cast<size_t>(kSwaWindow);
+    for (int t = grp; t < keep_count; t += 4) {
+        const int j = first_j + t;
+        const int m = batch_start_row + j;
+        if (m >= max_rows) continue;
+        const int ring_slot = (base_pos + j) & (kSwaWindow - 1);
+        const uint4* src4 = reinterpret_cast<const uint4*>(
+            staged_win + (src_layer_base + static_cast<size_t>(m)) * kHeadDim);
+        uint4* dst4 = reinterpret_cast<uint4*>(
+            win_ring + (dst_layer_base + static_cast<size_t>(ring_slot)) * kHeadDim);
+        dst4[lane] = src4[lane];
+    }
+}
+
+// Record even-position `(ckv, cscore)` inputs by global batch row `m` in a staged pass.
+// Overwrites odd-row metadata with -1 so replay inside CUDA Graphs never reads stale entries.
+__global__ void rt_csa2_record_staged_even_kernel(
+    const float* __restrict__ ckv,
+    const float* __restrict__ cscore,
+    const int32_t* __restrict__ slot_ids,
+    const int32_t* __restrict__ positions,
+    float* __restrict__ staged_even_ckv,    // [3, max_rows, 512]
+    float* __restrict__ staged_even_cscore, // [3, max_rows, 512]
+    int32_t* __restrict__ staged_even_pos,  // [3, max_rows]
+    int32_t* __restrict__ staged_even_slot, // [3, max_rows]
+    int M, int src_idx, int wgate_rows, int max_rows
+) {
+    const int m = static_cast<int>(blockIdx.y);
+    const int d = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (m >= M || m >= max_rows || d >= kHeadDim) return;
+
+    const int pos = positions[m];
+    const size_t meta_idx = static_cast<size_t>(src_idx) * static_cast<size_t>(max_rows) + static_cast<size_t>(m);
+    if ((pos & 1) != 0) {
+        if (d == 0) {
+            staged_even_pos[meta_idx] = -1;
+            staged_even_slot[meta_idx] = -1;
+        }
+        return;
+    }
+
+    const size_t dst_base = meta_idx * static_cast<size_t>(kHeadDim);
+    staged_even_ckv[dst_base + d] = ckv[static_cast<size_t>(m) * kHeadDim + d];
+    if (d < wgate_rows) {
+        staged_even_cscore[dst_base + d] = cscore[static_cast<size_t>(m) * wgate_rows + d];
+    }
+    if (d == 0) {
+        staged_even_pos[meta_idx] = pos;
+        staged_even_slot[meta_idx] = slot_ids[m];
+    }
+}
+
+// O(1) exact 2:1 odd-token carry restore for a staged speculative verify pass (K up to 191).
+__global__ void rt_kv_restore_staged_carry_kernel(
+    const float* __restrict__ snap_carry_ckv,     // [max_slots, 3, 512]
+    const float* __restrict__ snap_carry_cscore,  // [max_slots, 3, 512]
+    const int32_t* __restrict__ snap_carry_pos,   // [max_slots, 3]
+    const float* __restrict__ staged_even_ckv,    // [3, max_rows, 512]
+    const float* __restrict__ staged_even_cscore, // [3, max_rows, 512]
+    const int32_t* __restrict__ staged_even_pos,  // [3, max_rows]
+    const int32_t* __restrict__ staged_even_slot, // [3, max_rows]
+    float* __restrict__ carry_ckv,                // [max_slots, 3, 512]
+    float* __restrict__ carry_cscore,             // [max_slots, 3, 512]
+    int32_t* __restrict__ carry_pos,              // [max_slots, 3]
+    int slot_id, int base_pos, int batch_start_row, int batch_row_count, int new_len, int max_rows
+) {
+    const int src_idx = static_cast<int>(blockIdx.x); // 0, 1, 2
+    const int tid = static_cast<int>(threadIdx.x);    // 256 threads
+    if (src_idx >= 3) return;
+
+    const int cp_idx = slot_id * 3 + src_idx;
+    if ((new_len & 1) == 0) {
+        if (tid == 0) carry_pos[cp_idx] = -1;
+        return;
+    }
+
+    const int target_even = new_len - 1;
+    __shared__ int sm_skip;
+    if (tid == 0) sm_skip = (carry_pos[cp_idx] == target_even) ? 1 : 0;
+    __syncthreads();
+    if (sm_skip) return;
+
+    const size_t dst_base = static_cast<size_t>(cp_idx) * kHeadDim;
+    if (snap_carry_pos[cp_idx] == target_even) {
+        for (int d = tid; d < kHeadDim; d += blockDim.x) {
+            carry_ckv[dst_base + d] = snap_carry_ckv[dst_base + d];
+            carry_cscore[dst_base + d] = snap_carry_cscore[dst_base + d];
+        }
+        __syncthreads();
+        if (tid == 0) carry_pos[cp_idx] = target_even;
+        return;
+    }
+
+    const int rel = target_even - base_pos;
+    if (rel >= 0 && rel < batch_row_count) {
+        const int m = batch_start_row + rel;
+        if (m >= 0 && m < max_rows) {
+            const size_t meta_idx = static_cast<size_t>(src_idx) * static_cast<size_t>(max_rows) + static_cast<size_t>(m);
+            if (staged_even_slot[meta_idx] == slot_id && staged_even_pos[meta_idx] == target_even) {
+                const size_t src_base = meta_idx * static_cast<size_t>(kHeadDim);
+                for (int d = tid; d < kHeadDim; d += blockDim.x) {
+                    carry_ckv[dst_base + d] = staged_even_ckv[src_base + d];
+                    carry_cscore[dst_base + d] = staged_even_cscore[src_base + d];
+                }
+                __syncthreads();
+                if (tid == 0) carry_pos[cp_idx] = target_even;
+                return;
+            }
+        }
+    }
+    if (tid == 0) carry_pos[cp_idx] = -1;
 }
 
 // Fused 0-ULP exact DSpark KV post-processing:

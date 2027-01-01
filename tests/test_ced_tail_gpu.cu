@@ -140,6 +140,8 @@ struct Arena {
     }
 };
 
+int g_embed_rows = 1024; // token ids that the synthetic embedding knows
+
 // Build 4-rank sharded synthetic model: each rank r in 0..3 has distinct wq_b/wo_a/sink/expert shards!
 void build_sharded_tp4_models(
     Arena& arena,
@@ -183,7 +185,7 @@ void build_sharded_tp4_models(
     };
 
     // Replicated global embed + final_norm
-    const int V_embed = 1024;
+    const int V_embed = g_embed_rows;
     auto* d_embed = make_bf16(static_cast<size_t>(V_embed) * H, 101u, 0.25f);
     auto* d_fnorm = make_bf16_ones(H);
 
@@ -351,6 +353,9 @@ struct InProcTp4DirectMrComm {
     std::array<std::array<std::vector<float>, 4>, ds41::comm::kGpuDirectRingSlots> h_dmr_tx; // [slot][src_rank] -> 3 * q_elems
     std::array<size_t, ds41::comm::kGpuDirectRingSlots> slot_q_elems{};
 
+    // Planted fault: `swap.rank` gets rows a and b of an all-gather of this size in the wrong order, after `skip` others of that size.
+    struct RowSwap { int rank = -1; size_t q_bytes = 0, row_bytes = 0; int a = 0, b = 0, skip = 0, done = 0; } swap;
+
     uint64_t ag_calls = 0, rs_calls = 0, a2a_calls = 0, dmr_calls = 0, dmr_decoupled_calls = 0, ar_calls = 0;
 
     void init() {
@@ -445,6 +450,11 @@ struct InProcTp4DirectMrComm {
             std::vector<uint8_t> full(4u * q_bytes);
             for (int r = 0; r < 4; ++r) {
                 std::memcpy(full.data() + static_cast<size_t>(r) * q_bytes, bufs[r].data(), q_bytes);
+            }
+            if (rank == swap.rank && q_bytes == swap.q_bytes && !swap.done && swap.skip-- == 0) {
+                uint8_t* const a = full.data() + static_cast<size_t>(swap.a) * swap.row_bytes;
+                std::swap_ranges(a, a + swap.row_bytes, full.data() + static_cast<size_t>(swap.b) * swap.row_bytes);
+                swap.done = 1;
             }
             barrier_run([]() {});
             CHECK_CUDA(cudaMemcpy(d_out, full.data(), 4u * q_bytes, cudaMemcpyHostToDevice));
@@ -876,7 +886,6 @@ int main(int argc, char** argv) {
         const std::string path = "/tmp/ds41_p42d_" + std::to_string(getpid()) + ".bin";
         auto run = [&](bool candidate) {
             setenv("DS41_CED_P42D_FUSE_SHARED", candidate ? "1" : "0", 1);
-            setenv("DS41_CED_P42D_PERSIST_M32", candidate ? "1" : "0", 1);
             setenv("DS41_CED_W2_P24B_MIN_M", candidate ? "320" : "577", 1);
             setenv("DS41_PREFILL_INBAND_SHARED_W2", "1", 1);
             spawn_worker(argv[0], candidate ? "P42D" : "P24B", path.c_str(),

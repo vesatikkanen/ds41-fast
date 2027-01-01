@@ -68,8 +68,6 @@ NO_DEVICE_CODE = "does not contain device code"
 ManifestEntry = Tuple[int, int, FrozenSet[str]]  # (max_per_occ, max_total, allowed_opcodes)
 
 _ENL2_LDG = frozenset({"LDG.E.ENL2.256"})
-_ENL2_STG = frozenset({"STG.E.ENL2.256"})
-_ENL2_LDG_STG = frozenset({"LDG.E.ENL2.256", "STG.E.ENL2.256"})
 
 DEFAULT_SM121_SASS_256_MANIFEST: Dict[str, ManifestEntry] = {
     "_ZN4ds4112decode_fused39rt_fused_qkv_post_norms_pdl_p15i_kernelILb0ELb0EEEvPK13__nv_bfloat16PS2_S5_PKvjS7_jPKiPKfPhSC_ifPKNS_4comm20GpuDirectRingControlEPKNSD_15GpuRingDevStateE": (2, 4, _ENL2_LDG),
@@ -86,8 +84,6 @@ DEFAULT_SM121_SASS_256_MANIFEST: Dict[str, ManifestEntry] = {
     "_ZN4ds414comm47ds41_ring_wait_and_unpack_allgather_bf16_kernelEPNS0_20GpuDirectRingControlEP13__nv_bfloat16mmmmjPKvmS6_m": (1, 2, _ENL2_LDG),
     "_ZN4ds414comm52ds41_ring_wait_and_unpack_allgather_bf16_1cta_kernelEPNS0_20GpuDirectRingControlEP13__nv_bfloat16mmmmjmPNS0_15GpuRingDevStateEPKvmS8_m": (1, 2, _ENL2_LDG),
     "_ZN4ds414comm53ds41_ring_wait_and_unpack_allgather_bytes_1cta_kernelEPNS0_20GpuDirectRingControlEPhmmmjjmPNS0_15GpuRingDevStateEPKvmS7_m": (1, 2, _ENL2_LDG),
-    "_ZN4ds417c1_pipe15verify_and_seedINS_7runtime26DistributedArgmaxCandidateEEEvNS0_4PlanEPKT_iiPNS0_6DeviceE": (7, 7, _ENL2_STG),
-    "_ZN4ds417c1_pipe16publish_verifiedILi0EEEvPNS0_6DeviceEPNS0_4SlotEm": (16, 16, _ENL2_LDG_STG),
     "_ZN4ds418wormhole39ds41_ring_wormhole_unpack_reduce_kernelILb0EEEvPKNS_4comm20GpuDirectRingControlEPKNS2_15GpuRingDevStateEP13__nv_bfloat16Pfm": (1, 2, _ENL2_LDG),
     "_ZN4ds418wormhole39ds41_ring_wormhole_unpack_reduce_kernelILb1EEEvPKNS_4comm20GpuDirectRingControlEPKNS2_15GpuRingDevStateEP13__nv_bfloat16Pfm": (1, 2, _ENL2_LDG),
     "_ZN4ds418wormhole39ds41_wormhole_unpack_bf16_reduce_kernelILb0ELb0EEEvPNS0_15WormholeControlEPKNS0_16WormholeDevStateEP13__nv_bfloat16Pfmj": (1, 2, _ENL2_LDG),
@@ -95,8 +91,6 @@ DEFAULT_SM121_SASS_256_MANIFEST: Dict[str, ManifestEntry] = {
 }
 
 _PTX_LD_V4_64 = frozenset({"ld.global.v4.b64", "ld.global.v4.u64"})
-_PTX_VERIFY_SEED = frozenset({"st.global.v4.b64", "st.global.v4.f64", "st.global.v8.b32", "st.global.v8.u32"})
-_PTX_PUBLISH_VERIFIED = frozenset({"ld.global.v8.b32", "st.global.v8.b32", "ld.global.v8.u32", "st.global.v8.u32"})
 
 DEFAULT_SM121_PTX_256_MANIFEST: Dict[str, ManifestEntry] = {
     "_ZN4ds4112decode_fused39rt_fused_qkv_post_norms_pdl_p15i_kernelILb0ELb0EEEvPK13__nv_bfloat16PS2_S5_PKvjS7_jPKiPKfPhSC_ifPKNS_4comm20GpuDirectRingControlEPKNSD_15GpuRingDevStateE": (2, 4, _PTX_LD_V4_64),
@@ -113,8 +107,6 @@ DEFAULT_SM121_PTX_256_MANIFEST: Dict[str, ManifestEntry] = {
     "_ZN4ds414comm47ds41_ring_wait_and_unpack_allgather_bf16_kernelEPNS0_20GpuDirectRingControlEP13__nv_bfloat16mmmmjPKvmS6_m": (1, 2, _PTX_LD_V4_64),
     "_ZN4ds414comm52ds41_ring_wait_and_unpack_allgather_bf16_1cta_kernelEPNS0_20GpuDirectRingControlEP13__nv_bfloat16mmmmjmPNS0_15GpuRingDevStateEPKvmS8_m": (1, 2, _PTX_LD_V4_64),
     "_ZN4ds414comm53ds41_ring_wait_and_unpack_allgather_bytes_1cta_kernelEPNS0_20GpuDirectRingControlEPhmmmjjmPNS0_15GpuRingDevStateEPKvmS7_m": (1, 2, _PTX_LD_V4_64),
-    "_ZN4ds417c1_pipe15verify_and_seedINS_7runtime26DistributedArgmaxCandidateEEEvNS0_4PlanEPKT_iiPNS0_6DeviceE": (7, 7, _PTX_VERIFY_SEED),
-    "_ZN4ds417c1_pipe16publish_verifiedILi0EEEvPNS0_6DeviceEPNS0_4SlotEm": (16, 16, _PTX_PUBLISH_VERIFIED),
     "_ZN4ds418wormhole39ds41_ring_wormhole_unpack_reduce_kernelILb0EEEvPKNS_4comm20GpuDirectRingControlEPKNS2_15GpuRingDevStateEP13__nv_bfloat16Pfm": (1, 2, _PTX_LD_V4_64),
     "_ZN4ds418wormhole39ds41_ring_wormhole_unpack_reduce_kernelILb1EEEvPKNS_4comm20GpuDirectRingControlEPKNS2_15GpuRingDevStateEP13__nv_bfloat16Pfm": (1, 2, _PTX_LD_V4_64),
     "_ZN4ds418wormhole39ds41_wormhole_unpack_bf16_reduce_kernelILb0ELb0EEEvPNS0_15WormholeControlEPKNS0_16WormholeDevStateEP13__nv_bfloat16Pfmj": (1, 2, _PTX_LD_V4_64),

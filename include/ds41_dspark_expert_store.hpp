@@ -11,8 +11,11 @@
 //   end      Every request has one time limit for all it does, so stop() returns soon even if the drive never answers.
 //            The memory of a read that is still on its way then stays until the process ends.
 //
-// The thread needs neither the engine's lock nor a CUDA call. Reads of the main model that the GPU waits for go first.
+// The thread needs neither the engine's lock nor a CUDA call. Its lists and its messages have a fixed size, because a
+// refused heap request would cost the answer. An exception ends the thread with a fault, not the process. Reads of the
+// main model that the GPU waits for go first.
 
+#include "ds41_arm64_wfet.hpp"
 #include "ds41_dspark_expert_cache.hpp"
 #include "ds41_embed_nvme_cache.hpp"
 #include "ds41_engram_uring.hpp"
@@ -91,10 +94,12 @@ public:
     bool open(const std::string& path) override {
         ds41::engram::ReaderOptions opts{};
         opts.slab_bytes      = 0u; // reads go straight into the slots
-        opts.pad_mod8_mode   = ds41::engram::UringPadMode::Off;
+        opts.never_pad       = true; // a padding read that never ends could lose its buffer
         opts.submit_retry_ms = 1000u;
         opts.enforce_o_direct_alignment = true;
-        return reader_.open(path, opts) && reader_.supports_async();
+        if (!reader_.open(path, opts) || !reader_.supports_async()) return false;
+        reader_.reserve_async();
+        return true;
     }
     uint64_t file_size() const override { return reader_.file_size(); }
     bool submit(int slot, uint64_t offset, void* dst, uint32_t bytes) override {
@@ -107,6 +112,7 @@ public:
         return st == S::Pending ? State::Pending : st == S::Done ? State::Done : State::Failed;
     }
     bool settled() const override { return !reader_.is_ring_poisoned(); }
+    bool pads() const noexcept { return reader_.pad_mod8_active(); }
 
 private:
     ds41::engram::RawUringEngramReader reader_;
@@ -229,7 +235,14 @@ public:
         if (!ready_ || started_) return false;
         started_ = true;
         arbiter_ = arbiter;
-        thread_ = std::thread([this] { run(); });
+        thread_ = std::thread([this] {
+            try {
+                run();
+            } catch (...) {
+                reads_lost_ = true; // some may still be on their way
+                fail("the thread that reads them has failed");
+            }
+        });
         return true;
     }
 
@@ -316,15 +329,21 @@ private:
         return (p.offset + p.nbytes + Geometry::kPage - 1u) / Geometry::kPage * Geometry::kPage;
     }
 
-    void latch(uint32_t f) noexcept { __atomic_fetch_or(&page_->fault, f, __ATOMIC_RELEASE); }
-    void fail(const std::string& why) noexcept {
-        std::fprintf(stderr, "[ds41_dspark] FATAL: %s ('%s')\n", why.c_str(), path_.c_str());
+    void latch(uint32_t f) noexcept {
+        __atomic_fetch_or(&page_->fault, f, __ATOMIC_RELEASE);
+        ds41::arm64_dsb_sy();
+    }
+    void fail(const char* why, const char* what = "", const char* then = "") noexcept {
+        std::fprintf(stderr, "[ds41_dspark] FATAL: %s%s%s ('%s')\n", why, what, then, path_.c_str());
         latch(kFaultRead);
     }
-    static std::string name(int id) {
+    struct Name { char text[64]; };
+    static Name name(int id) noexcept {
         static constexpr const char* kPart[kParts] = {"w1", "w3", "w2"};
-        return "mtp." + std::to_string(id / kParts / kExperts) + ".ffn.experts." + std::to_string(id / kParts % kExperts) +
-               "." + kPart[id % kParts] + ".weight";
+        Name n;
+        std::snprintf(n.text, sizeof(n.text), "mtp.%d.ffn.experts.%d.%s.weight", id / kParts / kExperts, id / kParts % kExperts,
+                      kPart[id % kParts]);
+        return n;
     }
 
     void run() {
@@ -353,16 +372,16 @@ private:
 
     // Slots for `n` experts of `layer`: the ones not used for the longest time, never one of the current call.
     bool pick_slots(int layer, uint32_t call, int n, int* out) const {
-        std::vector<std::pair<uint32_t, int>> age; // calls since the last use, slot
-        age.reserve(owner_.size());
+        std::array<std::pair<uint32_t, int>, kAllExperts> age; // calls since the last use, slot
+        int used = 0;
         for (int s = 0; s < slots_; ++s) {
             const int x = owner_[static_cast<size_t>(s)];
             const uint32_t last = __atomic_load_n(&page_->last_call[x / kExperts][x % kExperts], __ATOMIC_RELAXED);
             if (x / kExperts == layer && last == call) continue;
-            age.emplace_back(call - last, s);
+            age[static_cast<size_t>(used++)] = {call - last, s};
         }
-        if (static_cast<int>(age.size()) < n) return false;
-        std::partial_sort(age.begin(), age.begin() + n, age.end(),
+        if (used < n) return false;
+        std::partial_sort(age.begin(), age.begin() + n, age.begin() + used,
                           [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
         for (int i = 0; i < n; ++i) out[i] = age[static_cast<size_t>(i)].second;
         return true;
@@ -381,15 +400,14 @@ private:
         bool known = n > 0;
         for (int i = 0; i < n; ++i) known = known && slot_of_[static_cast<size_t>(want[static_cast<size_t>(i)])] < 0;
         if (!known || !pick_slots(static_cast<int>(layer), call, n, slot.data())) {
-            fail("request " + std::to_string(seq) + " of the GPU makes no sense");
+            fail("a request of the GPU makes no sense");
             return false;
         }
-        std::vector<Job> jobs;
-        jobs.reserve(static_cast<size_t>(n * kParts));
-        for (int i = 0; i < n; ++i) {
-            for (int k = 0; k < kParts; ++k) jobs.push_back({want[static_cast<size_t>(i)] * kParts + k, slot[static_cast<size_t>(i)]});
+        std::array<Job, kExperts * kParts> jobs;
+        for (int i = 0; i < n * kParts; ++i) {
+            jobs[static_cast<size_t>(i)] = {want[static_cast<size_t>(i / kParts)] * kParts + i % kParts, slot[static_cast<size_t>(i / kParts)]};
         }
-        if (!read(jobs)) return false;
+        if (!read(jobs.data(), n * kParts)) return false;
 
         std::memset(page_->evict, 0, sizeof(page_->evict));
         for (int i = 0; i < n; ++i) {
@@ -403,6 +421,7 @@ private:
         }
         ds41::engram::host_to_gpu_dma_fence();
         __atomic_store_n(&page_->done_seq, seq, __ATOMIC_RELEASE);
+        ds41::arm64_dsb_sy();
 
         const uint64_t ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count());
         n_requests_.fetch_add(1u, std::memory_order_relaxed);
@@ -412,38 +431,55 @@ private:
         return true;
     }
 
-    // Reads and checks all jobs. The next tensors are on their way while one is checked. On false a fault is set. A read
+    // What the reads on their way have taken from the arbiter. All of it goes back at the end, also after an exception.
+    struct Credits {
+        ds41::tp2::NvmeArbiter* arbiter;
+        uint64_t                room;
+        int                     held = 0;
+        static constexpr auto   kPrio = ds41::tp2::NvmePriority::P1_W2_L1Engram;
+        ~Credits() { while (held > 0) give(); }
+        bool take() noexcept {
+            if (arbiter && !arbiter->try_acquire_bytes(kPrio, room)) return false;
+            ++held;
+            return true;
+        }
+        void give() noexcept {
+            if (arbiter) arbiter->release_bytes(kPrio, room);
+            --held;
+        }
+    };
+
+    // Reads and checks `n` jobs. The next tensors are on their way while one is checked. On false a fault is set. A read
     // that is still on its way at the time limit is left alone, and its memory is never used again.
-    bool read(const std::vector<Job>& jobs) {
-        constexpr auto kPrio = ds41::tp2::NvmePriority::P1_W2_L1Engram;
-        const auto     limit = Clock::now() + std::chrono::milliseconds(limit_ms_);
-        const uint64_t room  = g_.part_room();
-        const int      n = static_cast<int>(jobs.size());
+    bool read(const Job* jobs, int n) {
+        const auto limit = Clock::now() + std::chrono::milliseconds(limit_ms_);
+        Credits    credits{arbiter_, g_.part_room()};
         int  sent = 0, done = 0;
         bool ok = true;
-        const auto give_up = [&](const std::string& why) {
-            if (ok) fail(why);
+        const auto give_up = [&](const char* why, const char* what, const char* then = "") {
+            if (ok) fail(why, what, then);
             ok = false;
         };
         const auto nap = [] { std::this_thread::sleep_for(std::chrono::microseconds(10)); };
         while (done < sent || (ok && sent < n)) {
             if (Clock::now() > limit) {
-                const std::string what = name(jobs[static_cast<size_t>(done)].id);
-                give_up(sent > done ? "the drive did not deliver " + what + " in time" : "other reads left no room for " + what);
+                const Name what = name(jobs[done].id);
+                if (sent > done) give_up("the drive did not deliver ", what.text, " in time");
+                else give_up("other reads left no room for ", what.text);
                 if (sent > done) reads_lost_ = true;
                 break;
             }
             if (ok && sent < n && sent - done < ExpertReads::kSlots) {
-                if (!arbiter_ || arbiter_->try_acquire_bytes(kPrio, room)) {
-                    const Job&  j = jobs[static_cast<size_t>(sent)];
+                if (credits.take()) {
+                    const Job&  j = jobs[sent];
                     const Part& p = parts_[static_cast<size_t>(j.id)];
                     const uint64_t first = p.offset / Geometry::kPage * Geometry::kPage;
                     if (reads_->submit(sent % ExpertReads::kSlots, first, address(j.slot, j.id) - (p.offset - first),
                                        static_cast<uint32_t>(last_page(p) - first))) {
                         ++sent;
                     } else {
-                        if (arbiter_) arbiter_->release_bytes(kPrio, room);
-                        give_up("cannot read " + name(j.id));
+                        credits.give();
+                        give_up("cannot read ", name(j.id).text);
                     }
                     continue;
                 }
@@ -456,22 +492,21 @@ private:
                     continue;
                 }
             }
-            const Job& j = jobs[static_cast<size_t>(done)];
+            const Job& j = jobs[done];
             const auto st = reads_->poll(done % ExpertReads::kSlots);
             if (st == ExpertReads::State::Pending) {
                 nap();
                 continue;
             }
-            if (arbiter_) arbiter_->release_bytes(kPrio, room);
+            credits.give();
             ++done;
             if (st == ExpertReads::State::Failed) {
-                give_up("cannot read " + name(j.id));
+                give_up("cannot read ", name(j.id).text);
             } else if (ok && embed_offload::row_checksum(address(j.slot, j.id), static_cast<size_t>(g_.part_bytes())) !=
                                  parts_[static_cast<size_t>(j.id)].sum) {
-                give_up(name(j.id) + " changed since the start");
+                give_up("", name(j.id).text, " changed since the start");
             }
         }
-        for (; done < sent; ++done) if (arbiter_) arbiter_->release_bytes(kPrio, room);
         if (!reads_->settled()) reads_lost_ = true;
         return ok;
     }

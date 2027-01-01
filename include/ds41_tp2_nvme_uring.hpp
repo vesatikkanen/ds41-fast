@@ -143,10 +143,101 @@ bool pin_io_thread(int cpu_id, int sched_fifo_prio = 45) noexcept;
 // HOST_NUMA VMM / 64 KiB Aligned Slab Wrapper (CUDA VMM on GB10, posix on host)
 // ============================================================================
 
+// Checked CUDA VMM slab allocation/release state machine (used by Tp2HostNumaSlab and host tests).
+// On any unmap, release, or address-free failure, preserves unresolved state and marks quarantined
+// so callers never discard leaked handles or retry assuming memory was returned.
+struct VmmSlabState {
+    uint64_t dptr        = 0ULL;
+    size_t   alloc_bytes = 0u;
+    uint64_t handle      = 0ULL;
+    bool     mapped      = false;
+    bool     quarantined = false;
+};
+
+template <typename Ops>
+inline bool vmm_slab_alloc(VmmSlabState& st, size_t aligned, size_t gran, Ops&& ops) noexcept {
+    if (st.quarantined || st.dptr != 0ULL || st.handle != 0ULL) return false;
+    uint64_t dptr = 0ULL;
+    if (!ops.addr_res(&dptr, aligned, gran) || dptr == 0ULL) return false;
+    uint64_t handle = 0ULL;
+    if (!ops.create(&handle, aligned)) {
+        if (!ops.addr_free(dptr, aligned)) {
+            st.dptr        = dptr;
+            st.alloc_bytes = aligned;
+            st.quarantined = true;
+        }
+        return false;
+    }
+    if (!ops.map(dptr, aligned, handle)) {
+        const bool rel_ok = ops.release(handle);
+        const bool va_ok  = ops.addr_free(dptr, aligned);
+        if (!rel_ok || !va_ok) {
+            st.dptr        = va_ok ? 0ULL : dptr;
+            st.alloc_bytes = va_ok ? 0u : aligned;
+            st.handle      = rel_ok ? 0ULL : handle;
+            st.mapped      = false;
+            st.quarantined = true;
+        }
+        return false;
+    }
+    if (!ops.set_acc(dptr, aligned)) {
+        const bool unmap_ok = ops.unmap(dptr, aligned);
+        const bool rel_ok   = unmap_ok && ops.release(handle);
+        const bool va_ok    = unmap_ok && ops.addr_free(dptr, aligned);
+        if (!unmap_ok || !rel_ok || !va_ok) {
+            st.dptr        = va_ok ? 0ULL : dptr;
+            st.alloc_bytes = va_ok ? 0u : aligned;
+            st.handle      = rel_ok ? 0ULL : handle;
+            st.mapped      = !unmap_ok;
+            st.quarantined = true;
+        }
+        return false;
+    }
+    st.dptr        = dptr;
+    st.alloc_bytes = aligned;
+    st.handle      = handle;
+    st.mapped      = true;
+    st.quarantined = false;
+    return true;
+}
+
+template <typename Ops>
+inline bool vmm_slab_free(VmmSlabState& st, Ops&& ops) noexcept {
+    if (st.quarantined) return false;
+    if (st.dptr == 0ULL && st.handle == 0ULL) return true;
+    if (!ops.ready()) {
+        st.quarantined = true;
+        return false;
+    }
+    if (st.mapped) {
+        if (!ops.unmap(st.dptr, st.alloc_bytes)) {
+            st.quarantined = true;
+            return false;
+        }
+        st.mapped = false;
+    }
+    if (st.handle != 0ULL) {
+        if (!ops.release(st.handle)) {
+            st.quarantined = true;
+            return false;
+        }
+        st.handle = 0ULL;
+    }
+    if (st.dptr != 0ULL) {
+        if (!ops.addr_free(st.dptr, st.alloc_bytes)) {
+            st.quarantined = true;
+            return false;
+        }
+        st.dptr        = 0ULL;
+        st.alloc_bytes = 0u;
+    }
+    return true;
+}
+
 class Tp2HostNumaSlab {
 public:
     Tp2HostNumaSlab() = default;
-    ~Tp2HostNumaSlab() { free(); }
+    ~Tp2HostNumaSlab() { (void)free(); }
 
     Tp2HostNumaSlab(const Tp2HostNumaSlab&)            = delete;
     Tp2HostNumaSlab& operator=(const Tp2HostNumaSlab&) = delete;
@@ -155,10 +246,10 @@ public:
     Tp2HostNumaSlab& operator=(Tp2HostNumaSlab&& other) noexcept;
 
     bool alloc(size_t req_bytes, bool zero_init = true, bool for_uring_register = false) noexcept;
-    void free() noexcept;
+    bool free() noexcept;
 
     // Quarantines the slab (intentionally retains backing allocation on teardown) if
-    // IORING_UNREGISTER_BUFFERS returned -EBUSY so in-flight kernel DMA cannot cause UAF.
+    // IORING_UNREGISTER_BUFFERS returned -EBUSY or VMM cleanup failed, preventing UAF/double-free.
     void quarantine() noexcept { quarantined_ = true; }
     bool is_quarantined() const noexcept { return quarantined_; }
 
@@ -169,13 +260,14 @@ public:
     size_t      requested_bytes() const noexcept { return req_bytes_; }
     size_t      alloc_bytes() const noexcept { return alloc_bytes_; }
     bool        is_cuda_vmm() const noexcept { return is_cuda_vmm_; }
-    explicit operator bool() const noexcept { return ptr_ != nullptr && alloc_bytes_ > 0u; }
+    explicit operator bool() const noexcept { return ptr_ != nullptr && alloc_bytes_ > 0u && !quarantined_; }
 
 private:
     void*    ptr_         = nullptr;
     size_t   req_bytes_   = 0u;
     size_t   alloc_bytes_ = 0u;
     uint64_t vmm_handle_  = 0ULL;
+    bool     vmm_mapped_  = false;
     bool     is_cuda_vmm_ = false;
     bool     quarantined_ = false;
 };
@@ -1637,7 +1729,7 @@ private:
 // for them. It goes out at once and shares the drive with the few chunks in flight, which is what an io_uring request
 // that is already on the drive costs, because it cannot be called back.
 //
-// DS41_OFFLOAD_READ_AHEAD_TAIL=1, opt-in: the lane of decode starts while the last W2 bytes of a
+// DS41_OFFLOAD_READ_AHEAD_TAIL=1, the default on one node: the lane of decode starts while the last W2 bytes of a
 // demand read are still on their way, so the drive does not run empty in between, and it holds 8 chunks. The drive
 // needs 4 MiB in flight for its full speed (12.8 GB/s; 10.5 at 2 MiB); more only delays the next demand read.
 inline constexpr uint32_t kReadAheadChunkBytes = 512u * 1024u;
@@ -1646,15 +1738,38 @@ inline constexpr uint32_t kReadAheadTailChunks = 8u;
 inline constexpr uint32_t kReadAheadLane       = 16u; // what a ring can be configured to
 inline constexpr uint64_t kReadAheadTailBytes  = 6ULL * 1024ULL * 1024ULL; // W2 of one expert at W=1, of two at W=2
 
-inline bool resolve_read_ahead_tail(const char* env) noexcept {
-    return env != nullptr && env[0] == '1' && env[1] == '\0';
+inline bool resolve_read_ahead_tail(const char* env, bool by_default) noexcept {
+    return env != nullptr && env[0] != '\0' ? env[0] == '1' && env[1] == '\0' : by_default;
 }
 
-// DS41_OFFLOAD_READ_WINDOW=1, opt-in: a demand read that does not fit under the 96 MiB ceiling (six experts at W=1,
-// twelve at W=2) keeps the drive full: the next request goes out as soon as an earlier one has landed. Without it, such
-// a read waits for the read-ahead chunks, reads all W13, waits until the drive is empty, and then reads W2.
+// DS41_OFFLOAD_READ_WINDOW=1 (default on; "0" opts out): a demand read that does not fit under the 96 MiB ceiling
+// (six experts at W=1, twelve at W=2) keeps the drive full: the next request goes out once the queue opens past the
+// phase refill watermark (2 MiB while unsent W13 SQEs remain, 4 MiB during W2 tail). Without it, such a read waits
+// for the read-ahead chunks, reads all W13, waits until the drive is empty, and then reads W2.
+inline constexpr uint64_t kReadWindowRefillW13Bytes = 2ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kReadWindowRefillW2Bytes  = 4ULL * 1024ULL * 1024ULL;
+
 inline bool resolve_read_window(const char* env) noexcept {
-    return env != nullptr && env[0] == '1' && env[1] == '\0';
+    if (env == nullptr || env[0] == '\0') return true;
+    return env[0] == '1' && env[1] == '\0';
+}
+
+inline constexpr bool should_refill_read_window(
+    uint32_t sent,
+    uint32_t w13_real,
+    uint32_t combined_real,
+    uint64_t used_bytes,
+    uint64_t next_sqe_len,
+    uint32_t total_inflight_reads,
+    uint64_t ceiling_bytes = kBlkMqMaxInflightBytes
+) noexcept {
+    if (sent >= combined_real) return true;
+    if (total_inflight_reads == 0u) return true;
+    if (used_bytes + next_sqe_len > ceiling_bytes) return false;
+    if (sent + 1u == w13_real) return true;
+    const uint64_t watermark = (sent < w13_real) ? kReadWindowRefillW13Bytes : kReadWindowRefillW2Bytes;
+    const uint64_t free_bytes = ceiling_bytes - used_bytes;
+    return free_bytes >= watermark || next_sqe_len >= watermark;
 }
 
 struct Tp2NvmeEngineConfig {
@@ -1752,9 +1867,12 @@ public:
     ) {
         shutdown();
         std::lock_guard<std::mutex> lk(io_mu_);
+        if (buffers_quarantined_.load(std::memory_order_acquire)) {
+            latch_fault_locked(NvmeFaultCode::RingSetupFailed);
+            return false;
+        }
         ring_faulted_.store(false, std::memory_order_release);
         last_fault_code_.store(static_cast<uint32_t>(NvmeFaultCode::None), std::memory_order_release);
-        buffers_quarantined_.store(false, std::memory_order_release);
 
         if (!backend) {
             latch_fault_locked(NvmeFaultCode::RingSetupFailed);
@@ -1789,6 +1907,9 @@ public:
         }
 
         if (!backend->init(cfg_.backend_cfg, bufs, data_fd)) {
+            if (backend->buffers_quarantined()) {
+                buffers_quarantined_.store(true, std::memory_order_release);
+            }
             if (owned_keepalive_fd >= 0) ::close(owned_keepalive_fd);
             latch_fault_locked(NvmeFaultCode::RingSetupFailed);
             return false;
@@ -2368,7 +2489,15 @@ public:
                     if (in_pieces) arb_guard.release(exp_len);
                     if (g == gen_w13) notify_w13();
                 }
-                if (sent < combined_sqes && !send_next()) return false;
+                if (sent < combined_sqes) {
+                    const uint64_t ours = bytes_inflight + read_ahead_inflight_bytes_locked();
+                    const uint64_t used = std::max<uint64_t>(ours, arbiter_ ? arbiter_->total_inflight_bytes() : 0u);
+                    const uint64_t next_len = (sent < combined_real) ? wave_scratch_[sent].len : 0ULL;
+                    const uint32_t inflight_total = reads_inflight + read_ahead_inflight_locked();
+                    if (!window || should_refill_read_window(sent, w13_real, combined_real, used, next_len, inflight_total)) {
+                        if (!send_next()) return false;
+                    }
+                }
             }
 
             arb_guard.release_all();

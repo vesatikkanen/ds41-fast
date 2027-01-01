@@ -19,6 +19,7 @@
 #include "ds41_sched.hpp"
 #include "ds41_spec.hpp"
 #include "ds41_startup_agree.hpp"
+#include "ds41_vision_inject.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -594,8 +595,8 @@ static void test_env_and_startup_agreement() {
             REQUIRE((pr::startup_proto_tag(level, share, park, true) != off) == (level > 0));
         }
     }
-    REQUIRE(pr::startup_proto_tag(2, true, true) == 0x5052534D02300800ULL);
-    REQUIRE(pr::startup_proto_tag(2, true, true, true) == 0x5052534D02700800ULL);
+    REQUIRE(pr::startup_proto_tag(2, true, true) == 0x5052534D02300900ULL);
+    REQUIRE(pr::startup_proto_tag(2, true, true, true) == 0x5052534D02700900ULL);
 
     // One rank with another setting: the cluster refuses to start.
     auto cluster_agrees = [](int odd_rank, std::string* err) {
@@ -754,6 +755,64 @@ static void test_choice_image_cap() {
     REQUIRE(with({a}, {b}).plan.keep_len <= 30000);
     a.start = b.start = 5000;
     REQUIRE(with({a}, {b}).action == pr::InflightAction::kNone);
+}
+
+// A request whose images do not fit without a prefix must not wait: it gets what the donor holds now, or nothing.
+static void test_choice_without_waiting() {
+    DonorFixture f;
+    const pr::InflightChoice done = f.choose();
+    f.rq.may_hold = false;
+    REQUIRE(f.choose().action == pr::InflightAction::kAttach && f.choose().plan.keep_len == done.plan.keep_len);
+    for (const int32_t n : {0, kC, 2 * kC}) {
+        f.done(n);
+        f.rq.may_hold = true;
+        REQUIRE(f.choose().action == pr::InflightAction::kHold);
+        f.rq.may_hold = false;
+        const pr::InflightChoice now = f.choose();
+        REQUIRE(now.action == (n > 0 ? pr::InflightAction::kAttach : pr::InflightAction::kNone));
+        REQUIRE(now.plan.keep_len <= n && now.plan.replay_start <= now.plan.keep_len);
+    }
+}
+
+// 13 full HD images are being read, and a request with the same ones and 13 new ones comes. A replay needs some of the old ones
+// again, too many for 256 MiB of pixels. Behind the checkpoint that the running request leaves only the new ones count.
+static void test_images_that_fit_behind_a_running_request() {
+    namespace pi = ds41::prefix_image;
+    constexpr int32_t kImage = 968, kStep = kImage + 20;
+    const Tokens base = prompt_of(1, 26 * kStep, 0, 1);
+    Tokens donor(base.begin(), base.begin() + 13 * kStep), prompt = base;
+    pi::Marks marks(26);
+    for (size_t i = 0; i < marks.size(); ++i) {
+        marks[i] = {static_cast<int32_t>(i) * kStep, kImage, 69, 122, {}};
+        marks[i].id[0] = static_cast<uint8_t>(i + 1);
+    }
+    const pi::Marks donor_marks(marks.begin(), marks.begin() + 13);
+    const auto cap = [&](const pr::LiveDonor&, int32_t common) { return pi::reuse_cap(donor_marks, marks, common, kC, false).cap; };
+    const auto fit = [&](int32_t start) {
+        ds41::vision::NewImages n{};
+        for (const auto& m : marks) {
+            if (m.end() <= start) continue;
+            ++n.images; ++n.missing; n.rows += kImage; n.patches += 69u * 122u;
+        }
+        return n.fit_at_once(256u);
+    };
+    DonorFixture f;
+    f.d.tokens = donor.data(); f.d.prompt_len = static_cast<int32_t>(donor.size());
+    f.rq.prompt = prompt.data(); f.rq.prompt_len = static_cast<int32_t>(prompt.size());
+    f.done(0);
+    const auto later = pr::choose_live_donor(f.rq, {f.d}, cap);
+    REQUIRE(later.action == pr::InflightAction::kHold && !fit(later.plan.replay_start));
+    for (const int32_t n : {0, f.d.prompt_len}) { // it reads its prompt, or it answers already
+        f.done(n);
+        REQUIRE(pr::shared_with_running(f.rq, {f.d}, cap) == f.d.prompt_len && fit(f.d.prompt_len));
+    }
+    f.d.waiting = true; // also if it waits for another one itself
+    REQUIRE(pr::shared_with_running(f.rq, {f.d}, cap) == f.d.prompt_len);
+    f.d.no_reuse = true; // it leaves nothing
+    REQUIRE(pr::shared_with_running(f.rq, {f.d}, cap) == 0 && !fit(0));
+    f.d.no_reuse = false;
+    f.d.salt_id = 5;
+    REQUIRE(pr::shared_with_running(f.rq, {f.d}, cap) == 0 && pr::shared_with_running(f.rq, {}, cap) == 0);
 }
 
 static void test_choice_prefers_best_donor() {
@@ -1291,6 +1350,8 @@ int main() {
         test_choice_isolation_and_eligibility();
         test_choice_thresholds();
         test_choice_image_cap();
+        test_choice_without_waiting();
+        test_images_that_fit_behind_a_running_request();
         test_choice_prefers_best_donor();
         test_predicted_provenance_is_exact();
         test_case_a_attach_to_decoding_leader();

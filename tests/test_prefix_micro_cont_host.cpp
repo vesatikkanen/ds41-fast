@@ -398,7 +398,9 @@ static void test_fuzz(const pr::DispatchThresholds& th) {
                 continue;
             }
             REQUIRE(g.micro == (n <= pr::kBinvSmallMaxM));
-            REQUIRE(!g.force_prefill_class || (g.micro && pr::force_prefill_rows_ok(g.first_chunk, hit, static_cast<uint64_t>(P))));
+            REQUIRE(!g.force_prefill_class ||
+                    (g.first_chunk <= pr::kBinvSmallMaxM &&
+                     pr::force_prefill_rows_ok(g.first_chunk, hit, static_cast<uint64_t>(P))));
             int32_t at = hit, m = g.first_chunk;
             if (g.micro && at + m < P) ++crossing;
             if (g.force_prefill_class && P - (P - 1) / C * C <= pr::kBinvSmallMaxM && at + m == P) ++inside;
@@ -413,8 +415,9 @@ static void test_fuzz(const pr::DispatchThresholds& th) {
             hit = P;
         }
     }
-    REQUIRE(forced > 1000 && boundary > 100 && crossing > 100 && inside > 100 && long_ok > 100 && long_refused > 100);
-    REQUIRE(th.kernel_min_m == pr::kDefaultClassMinRows ? refused == 0 : refused > 1000);
+    REQUIRE(forced > 1000 && boundary > 100 && crossing > 100 && inside > 100 && long_ok > 100);
+    REQUIRE(th.kernel_min_m == pr::kDefaultClassMinRows ? (refused == 0 && long_refused == 0)
+                                                        : (refused > 1000 && long_refused > 100));
     std::printf("  micro fuzz, class from %d rows: %d forced (%d inside a small last chunk), %d at a boundary, %d crossing, "
                 "%d refused; long: %d taken, %d refused\n",
                 th.kernel_min_m, forced, inside, boundary, crossing, refused, long_ok, long_refused);

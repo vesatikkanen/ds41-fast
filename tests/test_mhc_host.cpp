@@ -24,6 +24,8 @@
 
 #include "ds41_config.h"
 #include "ds41_mhc_behind_ar.hpp"
+#include "ds41_pdl_fused_epilogue.cuh"
+#include "ds41_wide_decode.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -462,6 +464,88 @@ void test_env_gates() {
     unsetenv("DS41_MHC_BEHIND_AR");
 }
 
+void test_wide_m512_mhc_and_fused_epilogue_gates() {
+    using namespace ds41::mhc_behind_ar;
+    using namespace ds41::pdl_epilogue;
+    using namespace ds41::wide_decode;
+
+    // 1. wide_mhc_max_m_limit: strictly 192 unless TP4 + BINV + Active-128 (ordinary decode or Wide-Verify).
+    CHECK(ds41::tp::tp_feature_policy(4).wide_mhc_epilogue, "W=4 enables wide_mhc_epilogue");
+    for (int w : {1, 2, 3}) {
+        CHECK(!ds41::tp::tp_feature_policy(w).wide_mhc_epilogue, "W<=3 keeps wide_mhc_epilogue off");
+    }
+    CHECK(wide_mhc_max_m_limit(512, 128, true,  true,  false, false, false) == 512, "Active-128 TP4 BINV -> 512");
+    CHECK(wide_mhc_max_m_limit(384, 128, true,  true,  false, false, false) == 384, "Active-128 decode_max_m=384 -> 384");
+    CHECK(wide_mhc_max_m_limit(768, 128, true,  true,  false, false, false) == 512, "Clamped to 512");
+    CHECK(wide_mhc_max_m_limit(512,  64, true,  true,  false, false, false) == 192, "Legacy max_active=64 stays 192");
+    CHECK(wide_mhc_max_m_limit(192, 128, true,  true,  false, false, false) == 192, "decode_max_m=192 stays 192");
+    CHECK(wide_mhc_max_m_limit(512, 128, false, true,  false, false, false) == 192, "Non-TP4 stays 192");
+    CHECK(wide_mhc_max_m_limit(512, 128, true,  false, false, false, false) == 192, "Non-BINV stays 192");
+    CHECK(wide_mhc_max_m_limit(512, 128, true,  true,  true,  false, false) == 512, "Wide-Verify tx -> 512");
+    CHECK(wide_mhc_max_m_limit(512, 128, true,  true,  false, true,  false) == 192, "Forced prefill stays 192");
+    CHECK(wide_mhc_max_m_limit(512, 128, true,  true,  false, false, true ) == 192, "SP prefill stays 192");
+
+    // 2. Sweep critical row boundaries for both mhc_behind_ar & 1-CTA fused Ring-mHC epilogue.
+    const int ms[] = {127, 128, 129, 191, 192, 193, 224, 255, 256, 257, 320, 383, 384, 385, 448, 511, 512, 513};
+    MhcBehindArPolicyInput pin{};
+    pin.env_enabled           = true;
+    pin.force_prefill_kernels = false;
+    pin.sp_active             = false;
+    pin.H                     = 5120;
+    pin.world_size            = 4;
+    pin.ar_overlap_supported  = true;
+    pin.hc_fn_is_f32          = true;
+    pin.norm_is_bf16          = true;
+    pin.has_dedicated_scratch = true;
+
+    for (int m : ms) {
+        pin.M = m;
+        pin.M_q = m;
+        // Legacy cap (192)
+        pin.max_m_override = 192;
+        CHECK(can_defer_mhc_behind_ar(pin) == (m <= 192), "legacy override admits strictly M<=192");
+        CHECK(fused_epilogue_enabled_for_m_wide(m, 192, 192, 0) == (m <= 192),
+              "legacy wide_cap=192 fused epilogue admits strictly M<=192");
+
+        // Active-128 cap (512)
+        pin.max_m_override = 512;
+        CHECK(can_defer_mhc_behind_ar(pin) == (m <= 512), "Active-128 override admits M<=512 and rejects 513");
+        CHECK(fused_epilogue_enabled_for_m_wide(m, 512, 192, 0) == (m <= 512),
+              "Active-128 wide_cap=512 fused epilogue admits M<=512 and rejects 513");
+        // PDL must remain strictly OFF above 16, and MCTA strictly OFF above 28!
+        CHECK(!pdl_enabled_for_m(m), "PDL must stay strictly OFF for M>=127");
+        CHECK(m > kFusedEpilogueMctaMaxM, "Wide rows always use zero-workspace 1-CTA/row kernel");
+
+        // Explicit DS41_FUSED_EPILOGUE_MAX_M override (=0, =96, =192) MUST disable wide extension!
+        CHECK(!fused_epilogue_enabled_for_m_wide(m, 512, 0, 1), "Explicit =0 disables all fused epilogue");
+        CHECK(!fused_epilogue_enabled_for_m_wide(m, 512, 96, 1), "Explicit =96 disables M>=127");
+        CHECK(fused_epilogue_enabled_for_m_wide(m, 512, 192, 1) == (m <= 192),
+              "Explicit =192 strictly caps fused epilogue at 192 even with wide_cap=512");
+
+        // Sequential 128-row scratch plan covers all M<=512 with <=4 chunks and zero overrun.
+        const auto plan = plan_mhc_split40_chunks(m);
+        if (m <= 512) {
+            CHECK(plan.num_chunks >= 1 && plan.num_chunks <= kMhcMaxWideChunks, "chunk count in 1..4");
+            int sum = 0;
+            for (int c = 0; c < plan.num_chunks; ++c) {
+                CHECK(plan.chunk_m0[c] == sum, "contiguous chunk start");
+                CHECK(plan.chunk_mc[c] >= 1 && plan.chunk_mc[c] <= kMhcSplitScratchMaxM, "chunk <= 128 rows");
+                sum += plan.chunk_mc[c];
+            }
+            CHECK(sum == m, "chunk sum equals exact M");
+        } else {
+            CHECK(plan.num_chunks == 0, "M=513 rejected by split40 chunk planner");
+        }
+    }
+
+    // Explicit parser checks
+    CHECK(!parse_fused_epilogue_max_m_explicit(nullptr), "nullptr is not explicit");
+    CHECK(!parse_fused_epilogue_max_m_explicit(""), "empty is not explicit");
+    CHECK(!parse_fused_epilogue_max_m_explicit("bogus"), "malformed is not explicit");
+    CHECK(parse_fused_epilogue_max_m_explicit("0"), "0 is explicit");
+    CHECK(parse_fused_epilogue_max_m_explicit("192"), "192 is explicit");
+}
+
 } // namespace
 
 int main() {
@@ -470,6 +554,7 @@ int main() {
     test_40layer_carry_and_engram_boundaries();
     test_ar_overlap_exactly_once_and_order();
     test_env_gates();
+    test_wide_m512_mhc_and_fused_epilogue_gates();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test_mhc_host: FAILED (%d failures)\n", g_failures);

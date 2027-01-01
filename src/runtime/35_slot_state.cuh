@@ -70,6 +70,7 @@ bool Ds41Tp4Runtime::checkpoint_slot_state(
         }
         sync_dspark_slot_state(slot_id);
         out_snap.resident_in_place = true;
+        out_snap.pre_think.invalidate();
         (void)out_snap.resident_meta.mark_resident(
             slot_id,
             kv_pool_.slot_reset_epoch(slot_id),
@@ -91,6 +92,7 @@ bool Ds41Tp4Runtime::checkpoint_slot_state(
 
     out_snap.resident_in_place = false;
     out_snap.resident_meta.invalidate();
+    out_snap.pre_think.invalidate();
     const size_t ring_elems = static_cast<size_t>(n_layers) * kSwaWindow * kHeadDim;
     const size_t carry_elems = static_cast<size_t>(3 * kHeadDim);
     out_snap.win_ring_bf16.resize(ring_elems);
@@ -114,6 +116,30 @@ bool Ds41Tp4Runtime::checkpoint_slot_state(
                                     static_cast<size_t>(kHiddenSize) * sizeof(uint16_t),
                                     cudaMemcpyDeviceToHost, stream_), "D2H ckpt last_hidden", err_out)) {
         return false;
+    }
+    bool pt_needs_carry = false;
+    if (pre_think_ready_for_ckpt(slot_id, seq_len, &pt_needs_carry)) {
+        out_snap.pre_think.seq_len = seq_len - 1;
+        if (pt_needs_carry) {
+            out_snap.pre_think.carry_pos.fill(seq_len - 2);
+            out_snap.pre_think.carry_ckv.resize(carry_elems);
+            out_snap.pre_think.carry_cscore.resize(carry_elems);
+            if (!check_cuda(cudaMemcpyAsync(out_snap.pre_think.carry_ckv.data(),
+                                            d_pre_think_carry_ckv_ + carry_off,
+                                            carry_elems * sizeof(float), cudaMemcpyDeviceToHost, stream_),
+                            "D2H ckpt pre_think carry_ckv", err_out) ||
+                !check_cuda(cudaMemcpyAsync(out_snap.pre_think.carry_cscore.data(),
+                                            d_pre_think_carry_cscore_ + carry_off,
+                                            carry_elems * sizeof(float), cudaMemcpyDeviceToHost, stream_),
+                            "D2H ckpt pre_think carry_cscore", err_out)) {
+                out_snap.pre_think.invalidate();
+                return false;
+            }
+        } else {
+            out_snap.pre_think.carry_pos.fill(-1);
+            out_snap.pre_think.carry_ckv.clear();
+            out_snap.pre_think.carry_cscore.clear();
+        }
     }
     if (tap_elems > 0u) {
         if (!check_cuda(cudaMemcpyAsync(out_snap.taps_bf16.data(),
@@ -158,6 +184,24 @@ bool Ds41Tp4Runtime::checkpoint_slot_state(
         return false;
     }
     inflight_win_guard.retire_synced();
+    kept_keep(slot_id, out_snap.seq_len);
+    return true;
+}
+
+bool Ds41Tp4Runtime::ensure_ckpt_host_stage(size_t total_bytes) noexcept {
+    if (total_bytes == 0u) return true;
+    if (h_ckpt_stage_ != nullptr && h_ckpt_stage_cap_ >= total_bytes) return true;
+    uint8_t* new_buf = nullptr;
+    if (cudaHostAlloc(reinterpret_cast<void**>(&new_buf), total_bytes, cudaHostAllocDefault) != cudaSuccess ||
+        new_buf == nullptr) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    if (h_ckpt_stage_ != nullptr) {
+        (void)cudaFreeHost(h_ckpt_stage_);
+    }
+    h_ckpt_stage_ = new_buf;
+    h_ckpt_stage_cap_ = total_bytes;
     return true;
 }
 
@@ -232,9 +276,12 @@ bool Ds41Tp4Runtime::begin_async_checkpoint_slot_state(
     sync_dspark_slot_state(slot_id);
     const bool has_dspark_win = has_dspark() && dspark_win_valid_count_[static_cast<size_t>(slot_id)] > 0;
     const int dspark_n_mtp = has_dspark_win ? weights_->dspark().num_layers : 0;
+    bool pt_needs_carry = false;
+    const bool pt_ready = pre_think_ready_for_ckpt(slot_id, seq_len, &pt_needs_carry);
 
     const auto lay = ds41::sync_opt::compute_async_ckpt_layout(
-        n_layers, kSwaWindow, kHeadDim, kHiddenSize, num_taps, dspark_n_mtp);
+        n_layers, kSwaWindow, kHeadDim, kHiddenSize, num_taps, dspark_n_mtp,
+        pt_ready && pt_needs_carry);
     if (!lay.valid) {
         if (err_out) *err_out = "Invalid async checkpoint staging layout";
         return false;
@@ -318,6 +365,20 @@ bool Ds41Tp4Runtime::begin_async_checkpoint_slot_state(
             return false;
         }
     }
+    if (lay.has_pre_think) {
+        if (!check_cuda(cudaMemcpyAsync(h_ckpt_stage_ + lay.off_pre_think_ckv,
+                                        d_pre_think_carry_ckv_ + carry_off,
+                                        lay.carry_elems * sizeof(float),
+                                        cudaMemcpyDeviceToHost, s_ckpt_),
+                        "D2H async ckpt pre_think carry_ckv", err_out) ||
+            !check_cuda(cudaMemcpyAsync(h_ckpt_stage_ + lay.off_pre_think_cscore,
+                                        d_pre_think_carry_cscore_ + carry_off,
+                                        lay.carry_elems * sizeof(float),
+                                        cudaMemcpyDeviceToHost, s_ckpt_),
+                        "D2H async ckpt pre_think carry_cscore", err_out)) {
+            return false;
+        }
+    }
     if (!check_cuda(cudaEventRecord(ev_ckpt_done_, s_ckpt_), "record ev_ckpt_done", err_out)) {
         return false;
     }
@@ -333,6 +394,10 @@ bool Ds41Tp4Runtime::begin_async_checkpoint_slot_state(
     }
     async_ckpt_meta_.resident_in_place = false;
     async_ckpt_meta_.resident_meta.invalidate();
+    if (pt_ready) {
+        async_ckpt_meta_.pre_think.seq_len = seq_len - 1;
+        async_ckpt_meta_.pre_think.carry_pos.fill(pt_needs_carry ? (seq_len - 2) : -1);
+    }
     if (has_dspark_win) {
         async_ckpt_meta_.dspark_num_layers = dspark_n_mtp;
         async_ckpt_meta_.dspark_win_last_pos = dspark_win_last_pos_[static_cast<size_t>(slot_id)];
@@ -363,6 +428,7 @@ bool Ds41Tp4Runtime::finish_pending_async_checkpoint(std::string* err_out) {
     }
     if (!async_ckpt_fsm_.active) return true;
     const cudaError_t serr = ev_ckpt_done_ ? cudaEventSynchronize(ev_ckpt_done_) : cudaSuccess;
+    const int async_slot = async_ckpt_fsm_.slot_id;
     SlotStateCheckpoint* dst = async_ckpt_dst_;
     const auto lay = async_ckpt_layout_;
     const auto meta = async_ckpt_meta_;
@@ -418,6 +484,23 @@ bool Ds41Tp4Runtime::finish_pending_async_checkpoint(std::string* err_out) {
         std::memcpy(dst->dspark_win_kv_bf16.data(), h_ckpt_stage_ + lay.off_dspark_win,
                     lay.dspark_elems * sizeof(uint16_t));
     }
+    if (meta.pre_think.seq_len > 0 && meta.pre_think.seq_len + 1 == meta.seq_len) {
+        dst->pre_think.seq_len = meta.pre_think.seq_len;
+        dst->pre_think.carry_pos = meta.pre_think.carry_pos;
+        if (lay.has_pre_think && dst->pre_think.needs_carry()) {
+            dst->pre_think.carry_ckv.resize(lay.carry_elems);
+            dst->pre_think.carry_cscore.resize(lay.carry_elems);
+            std::memcpy(dst->pre_think.carry_ckv.data(), h_ckpt_stage_ + lay.off_pre_think_ckv,
+                        lay.carry_elems * sizeof(float));
+            std::memcpy(dst->pre_think.carry_cscore.data(), h_ckpt_stage_ + lay.off_pre_think_cscore,
+                        lay.carry_elems * sizeof(float));
+        } else {
+            dst->pre_think.carry_ckv.clear();
+            dst->pre_think.carry_cscore.clear();
+        }
+    } else {
+        dst->pre_think.invalidate();
+    }
 
     dst->seq_len = meta.seq_len;
     dst->num_layers = meta.num_layers;
@@ -429,6 +512,7 @@ bool Ds41Tp4Runtime::finish_pending_async_checkpoint(std::string* err_out) {
     dst->dspark_win_last_pos = meta.dspark_win_last_pos;
     dst->dspark_win_valid_count = meta.dspark_win_valid_count;
 
+    kept_keep(async_slot, dst->seq_len);
     if (cb) cb();
     dst_guard.committed = true;
     return true;
@@ -455,12 +539,15 @@ bool Ds41Tp4Runtime::cancel_pending_async_checkpoint(int slot_id) noexcept {
 bool Ds41Tp4Runtime::restore_slot_state(
     int slot_id,
     const SlotStateCheckpoint& snap,
-    std::string* err_out
+    std::string* err_out,
+    int32_t pre_think_seq_len,
+    int32_t kept_seq_len
 ) {
     if (!initialized_ || slot_id < 0 || slot_id >= cfg_.max_slots || !snap.valid()) {
         if (err_out) *err_out = "Invalid runtime/slot_id/snapshot in restore_slot_state";
         return false;
     }
+    clear_pre_think_slot_state(slot_id);
     tp2_run_key_.slot_changes_owner(slot_id); // the next request takes over no corrected guesses of the last one
     auto_seed_overlapped_pending_ = false;
     if (async_ckpt_faulted_ || async_ckpt_fsm_.active) {
@@ -469,7 +556,13 @@ bool Ds41Tp4Runtime::restore_slot_state(
     // Flush and sync any unrelated pending/inflight DSpark window commits BEFORE recoverable
     // per-slot validation so a rank-local restore failure never invalidates another active slot.
     if (!flush_and_sync_pending_dspark_window(err_out)) return false;
-    if (auto* ps = h_c1_) ps->discard();
+    const bool use_pre_think = pre_think_seq_len > 0;
+    if (use_pre_think) {
+        if (!pre_think_ckpt_enabled_ || !snap.pre_think_valid_for(pre_think_seq_len)) {
+            if (err_out) *err_out = "Invalid or disabled pre-<think> checkpoint in restore_slot_state";
+            return false;
+        }
+    }
     if (snap.resident_in_place) {
         // Zero-copy adopt of resident in-place parked slot (`ckpt 1`):
         // Verify `(slot_id, reset_epoch, committed_len, num_layers, comp_len[])` strictly -> 0 bytes H2D, 0 sync!
@@ -500,27 +593,104 @@ bool Ds41Tp4Runtime::restore_slot_state(
         }
         return true;
     }
-    if (snap.num_layers != kv_pool_.num_layers() || snap.seq_len > kv_pool_.slot_seq_len(slot_id)) {
+    const bool use_kept = !use_pre_think && kept_seq_len > 0;
+    const bool earlier = use_pre_think || use_kept; // restoring a position before that of the snapshot
+    const int32_t target_seq_len = use_pre_think ? pre_think_seq_len : (use_kept ? kept_seq_len : snap.seq_len);
+    if (snap.num_layers != kv_pool_.num_layers() || target_seq_len > kv_pool_.slot_seq_len(slot_id)) {
         if (err_out) *err_out = "Checkpoint geometry or seq_len mismatch in restore_slot_state";
         return false;
     }
 
-    // 1. Truncate trailing compressed KV pages past `snap.seq_len` back to the free page pool
-    if (!kv_pool_.truncate_slot(slot_id, snap.seq_len, stream_)) {
+    // 1. Truncate trailing compressed KV pages past `target_seq_len` back to the free page pool
+    if (!kv_pool_.truncate_slot(slot_id, target_seq_len, stream_)) {
         if (err_out) *err_out = "truncate_slot failed in restore_slot_state";
         return false;
     }
-    l20_store_.cut(slot_id, snap.seq_len); // other tokens may follow from here
+    l20_store_.cut(slot_id, target_seq_len); // other tokens may follow from here
+    kept_end_.drop(slot_id);
+    const auto target_comp = earlier
+        ? ds41::pre_think_ckpt::comp_lens_for_seq_len(target_seq_len)
+        : snap.comp_len;
     for (int src = 0; src < kNumKvSources; ++src) {
-        kv_pool_.set_slot_comp_len(slot_id, src, snap.comp_len[src]);
+        kv_pool_.set_slot_comp_len(slot_id, src, target_comp[static_cast<size_t>(src)]);
     }
-    kv_pool_.set_slot_seq_len(slot_id, snap.seq_len);
+    kv_pool_.set_slot_seq_len(slot_id, target_seq_len);
 
-    // 2. Restore exact 128-slot SWA ring, 2:1 odd-token carry, taps, and last_hidden
+    // 2. Restore exact 128-slot SWA ring, 2:1 odd-token carry, taps, and last_hidden.
+    // Stage pageable snapshot vectors through reusable pinned `h_ckpt_stage_` (idle since
+    // finish_pending_async_checkpoint() above) so every H2D is genuinely asynchronous on stream_,
+    // joined by the single final cudaStreamSynchronize(stream_) below (zero UAF/race across
+    // back-to-back slot adoptions). Falls back to direct pointers if pinned allocation fails.
     const size_t ring_elems = static_cast<size_t>(snap.num_layers) * kSwaWindow * kHeadDim;
     const size_t carry_elems = static_cast<size_t>(3 * kHeadDim);
     const size_t ring_off = static_cast<size_t>(slot_id) * ring_elems;
     const size_t carry_off = static_cast<size_t>(slot_id) * carry_elems;
+    const bool restore_taps = !earlier &&
+        d_slot_taps_ && snap.num_taps > 0 && snap.num_taps == dspark_num_taps_ &&
+        snap.taps_bf16.size() == static_cast<size_t>(dspark_num_taps_) * kHiddenSize;
+    const auto dspark_rew = earlier
+        ? ds41::pre_think_ckpt::dspark_window_at(
+              target_seq_len, snap.seq_len, snap.dspark_win_last_pos, snap.dspark_win_valid_count)
+        : ds41::pre_think_ckpt::DsparkWindowRewind{snap.dspark_win_last_pos, snap.dspark_win_valid_count};
+    const bool restore_dspark_win =
+        has_dspark() && snap.dspark_num_layers == weights_->dspark().num_layers &&
+        dspark_rew.valid_count > 0 &&
+        snap.dspark_win_kv_bf16.size() ==
+            static_cast<size_t>(snap.dspark_num_layers) * kSwaWindow * kHeadDim;
+
+    const auto stage_lay = ds41::sync_opt::compute_async_ckpt_layout(
+        snap.num_layers, kSwaWindow, kHeadDim, kHiddenSize,
+        restore_taps ? snap.num_taps : 0,
+        restore_dspark_win ? snap.dspark_num_layers : 0,
+        /*include_pre_think=*/false);
+    const bool use_pinned_stage = stage_lay.valid && ensure_ckpt_host_stage(stage_lay.total_bytes);
+
+    auto stage_or_direct = [&](size_t off, const void* src, size_t bytes) noexcept -> const void* {
+        if (!use_pinned_stage) return src;
+        uint8_t* dst = h_ckpt_stage_ + off;
+        std::memcpy(dst, src, bytes);
+        return dst;
+    };
+
+    const void* src_ring = stage_or_direct(
+        stage_lay.off_ring, snap.win_ring_bf16.data(), ring_elems * sizeof(uint16_t));
+    const void* src_carry_ckv = nullptr;
+    const void* src_carry_cscore = nullptr;
+    const void* src_carry_pos = nullptr;
+    const void* src_last_hidden = nullptr;
+    const void* src_taps = nullptr;
+    const void* src_dspark_win = nullptr;
+    if (earlier) {
+        if (use_pre_think && snap.pre_think.needs_carry()) {
+            src_carry_ckv = stage_or_direct(
+                stage_lay.off_carry_ckv, snap.pre_think.carry_ckv.data(), carry_elems * sizeof(float));
+            src_carry_cscore = stage_or_direct(
+                stage_lay.off_carry_cscore, snap.pre_think.carry_cscore.data(), carry_elems * sizeof(float));
+        }
+        static constexpr std::array<int32_t, 3> kNoCarry{{-1, -1, -1}}; // a kept position is even
+        src_carry_pos = stage_or_direct(
+            stage_lay.off_carry_pos,
+            use_pre_think ? snap.pre_think.carry_pos.data() : kNoCarry.data(),
+            3u * sizeof(int32_t));
+    } else {
+        src_carry_ckv = stage_or_direct(
+            stage_lay.off_carry_ckv, snap.carry_ckv.data(), carry_elems * sizeof(float));
+        src_carry_cscore = stage_or_direct(
+            stage_lay.off_carry_cscore, snap.carry_cscore.data(), carry_elems * sizeof(float));
+        src_carry_pos = stage_or_direct(
+            stage_lay.off_carry_pos, snap.carry_pos.data(), 3u * sizeof(int32_t));
+        src_last_hidden = stage_or_direct(
+            stage_lay.off_last_hidden, snap.last_hidden_bf16.data(), static_cast<size_t>(kHiddenSize) * sizeof(uint16_t));
+        if (restore_taps) {
+            src_taps = stage_or_direct(
+                stage_lay.off_taps, snap.taps_bf16.data(), snap.taps_bf16.size() * sizeof(uint16_t));
+        }
+    }
+    if (restore_dspark_win) {
+        src_dspark_win = stage_or_direct(
+            stage_lay.off_dspark_win, snap.dspark_win_kv_bf16.data(),
+            snap.dspark_win_kv_bf16.size() * sizeof(uint16_t));
+    }
 
     auto check_vmm_cuda = [&](cudaError_t err, const char* what) -> bool {
         if (err == cudaSuccess) return true;
@@ -528,51 +698,82 @@ bool Ds41Tp4Runtime::restore_slot_state(
         mark_teardown_quarantined();
         return check_cuda(err, what, err_out);
     };
-    if (!check_vmm_cuda(cudaMemcpyAsync(kv_pool_.d_win_ring() + ring_off, snap.win_ring_bf16.data(),
-                                        ring_elems * sizeof(uint16_t), cudaMemcpyHostToDevice, stream_), "H2D restore ring") ||
-        !check_vmm_cuda(cudaMemcpyAsync(kv_pool_.d_carry_ckv() + carry_off, snap.carry_ckv.data(),
-                                        carry_elems * sizeof(float), cudaMemcpyHostToDevice, stream_), "H2D restore carry_ckv") ||
-        !check_vmm_cuda(cudaMemcpyAsync(kv_pool_.d_carry_cscore() + carry_off, snap.carry_cscore.data(),
-                                        carry_elems * sizeof(float), cudaMemcpyHostToDevice, stream_), "H2D restore carry_cscore") ||
-        !check_vmm_cuda(cudaMemcpyAsync(kv_pool_.d_carry_pos() + static_cast<size_t>(slot_id) * 3u, snap.carry_pos.data(),
-                                        3u * sizeof(int32_t), cudaMemcpyHostToDevice, stream_), "H2D restore carry_pos") ||
-        !check_vmm_cuda(cudaMemcpyAsync(d_slot_last_hidden_ + static_cast<size_t>(slot_id) * kHiddenSize,
-                                        snap.last_hidden_bf16.data(),
-                                        static_cast<size_t>(kHiddenSize) * sizeof(uint16_t),
-                                        cudaMemcpyHostToDevice, stream_), "H2D restore last_hidden")) {
+    if (!check_vmm_cuda(cudaMemcpyAsync(kv_pool_.d_win_ring() + ring_off, src_ring,
+                                        ring_elems * sizeof(uint16_t), cudaMemcpyHostToDevice, stream_), "H2D restore ring")) {
         return false;
     }
-    if (d_slot_taps_ && snap.num_taps > 0 && snap.num_taps == dspark_num_taps_ &&
-        snap.taps_bf16.size() == static_cast<size_t>(dspark_num_taps_) * kHiddenSize) {
-        const size_t tap_elems = snap.taps_bf16.size();
-        if (!check_vmm_cuda(cudaMemcpyAsync(d_slot_taps_ + static_cast<size_t>(slot_id) * tap_elems,
-                                            snap.taps_bf16.data(),
-                                            tap_elems * sizeof(uint16_t),
-                                            cudaMemcpyHostToDevice, stream_), "H2D restore taps")) {
+    if (earlier) {
+        if (use_pre_think && snap.pre_think.needs_carry()) {
+            if (!check_vmm_cuda(cudaMemcpyAsync(kv_pool_.d_carry_ckv() + carry_off, src_carry_ckv,
+                                                carry_elems * sizeof(float), cudaMemcpyHostToDevice, stream_),
+                                "H2D restore pre_think carry_ckv") ||
+                !check_vmm_cuda(cudaMemcpyAsync(kv_pool_.d_carry_cscore() + carry_off, src_carry_cscore,
+                                                carry_elems * sizeof(float), cudaMemcpyHostToDevice, stream_),
+                                "H2D restore pre_think carry_cscore")) {
+                return false;
+            }
+        } else {
+            if (!check_vmm_cuda(cudaMemsetAsync(kv_pool_.d_carry_ckv() + carry_off, 0,
+                                                carry_elems * sizeof(float), stream_),
+                                "zero pre_think carry_ckv") ||
+                !check_vmm_cuda(cudaMemsetAsync(kv_pool_.d_carry_cscore() + carry_off, 0,
+                                                carry_elems * sizeof(float), stream_),
+                                "zero pre_think carry_cscore")) {
+                return false;
+            }
+        }
+        if (!check_vmm_cuda(cudaMemcpyAsync(kv_pool_.d_carry_pos() + static_cast<size_t>(slot_id) * 3u,
+                                            src_carry_pos,
+                                            3u * sizeof(int32_t), cudaMemcpyHostToDevice, stream_),
+                            "H2D restore pre_think carry_pos")) {
             return false;
         }
+    } else {
+        if (!check_vmm_cuda(cudaMemcpyAsync(kv_pool_.d_carry_ckv() + carry_off, src_carry_ckv,
+                                            carry_elems * sizeof(float), cudaMemcpyHostToDevice, stream_), "H2D restore carry_ckv") ||
+            !check_vmm_cuda(cudaMemcpyAsync(kv_pool_.d_carry_cscore() + carry_off, src_carry_cscore,
+                                            carry_elems * sizeof(float), cudaMemcpyHostToDevice, stream_), "H2D restore carry_cscore") ||
+            !check_vmm_cuda(cudaMemcpyAsync(kv_pool_.d_carry_pos() + static_cast<size_t>(slot_id) * 3u, src_carry_pos,
+                                            3u * sizeof(int32_t), cudaMemcpyHostToDevice, stream_), "H2D restore carry_pos") ||
+            !check_vmm_cuda(cudaMemcpyAsync(d_slot_last_hidden_ + static_cast<size_t>(slot_id) * kHiddenSize,
+                                            src_last_hidden,
+                                            static_cast<size_t>(kHiddenSize) * sizeof(uint16_t),
+                                            cudaMemcpyHostToDevice, stream_), "H2D restore last_hidden")) {
+            return false;
+        }
+        if (restore_taps) {
+            const size_t tap_elems = snap.taps_bf16.size();
+            if (!check_vmm_cuda(cudaMemcpyAsync(d_slot_taps_ + static_cast<size_t>(slot_id) * tap_elems,
+                                                src_taps,
+                                                tap_elems * sizeof(uint16_t),
+                                                cudaMemcpyHostToDevice, stream_), "H2D restore taps")) {
+                return false;
+            }
+        }
     }
-    if (has_dspark() && snap.dspark_num_layers == weights_->dspark().num_layers &&
-        snap.dspark_win_valid_count > 0 &&
-        snap.dspark_win_kv_bf16.size() ==
-            static_cast<size_t>(snap.dspark_num_layers) * kSwaWindow * kHeadDim) {
+    if (restore_dspark_win) {
         const size_t per_layer_elems = static_cast<size_t>(kSwaWindow) * kHeadDim;
+        const auto* dspark_src_u16 = static_cast<const uint16_t*>(src_dspark_win);
         for (int m = 0; m < snap.dspark_num_layers; ++m) {
             if (!check_vmm_cuda(cudaMemcpyAsync(
                     d_dspark_win_kv_[static_cast<size_t>(m)] + static_cast<size_t>(slot_id) * per_layer_elems,
-                    snap.dspark_win_kv_bf16.data() + static_cast<size_t>(m) * per_layer_elems,
+                    dspark_src_u16 + static_cast<size_t>(m) * per_layer_elems,
                     per_layer_elems * sizeof(uint16_t),
                     cudaMemcpyHostToDevice, stream_), "H2D restore dspark_win_kv")) {
                 return false;
             }
         }
         dspark_win_slot_epoch_[static_cast<size_t>(slot_id)] = kv_pool_.slot_reset_epoch(slot_id);
-        dspark_win_last_pos_[static_cast<size_t>(slot_id)] = snap.dspark_win_last_pos;
-        dspark_win_valid_count_[static_cast<size_t>(slot_id)] = snap.dspark_win_valid_count;
+        dspark_win_last_pos_[static_cast<size_t>(slot_id)] = dspark_rew.last_pos;
+        dspark_win_valid_count_[static_cast<size_t>(slot_id)] = dspark_rew.valid_count;
     } else {
         reset_dspark_window_slot(slot_id);
     }
-    return check_vmm_cuda(cudaStreamSynchronize(stream_), "sync restore_slot_state");
+    if (!check_vmm_cuda(cudaStreamSynchronize(stream_), "sync restore_slot_state")) {
+        return false;
+    }
+    kv_pool_.note_stream_synced();
+    return true;
 }
 
 // DS41_PREFIX_RESUME (include/ds41_prefix_resume.hpp): turn a slot that holds exactly
@@ -609,7 +810,6 @@ bool Ds41Tp4Runtime::arm_prefix_resume(
     }
     // Flush and sync any unrelated pending/inflight DSpark window commits BEFORE per-slot resume mutations.
     if (!flush_and_sync_pending_dspark_window(err_out)) return false;
-    if (auto* ps = h_c1_) ps->discard();
 
     // 1. Drop compressed pages past keep_len (comp_len = keep_len / ratio per source).
     if (!kv_pool_.truncate_slot(slot_id, keep_len, stream_, /*device_committed=*/true)) {
@@ -897,7 +1097,7 @@ bool Ds41Tp4Runtime::sample_from_slot_last_hidden(
     DistributedArgmaxCandidate cand{h_score, h_id, 0};
     if (weights_->world_size() > 1) {
         const uint32_t seq = comm_seq_++;
-        if (!comm_.allreduce_argmax || !comm_.allreduce_argmax(&cand, 1, seq)) {
+        if (!reduce_lm_head_argmax(&cand, 1, seq)) {
             if (err_out) *err_out = "TP4 allreduce_argmax failed in sample_from_slot_last_hidden";
             return false;
         }
@@ -1142,7 +1342,7 @@ bool Ds41Tp4Runtime::sample_from_slots_last_hidden_batch(
         }
         if (weights_->world_size() > 1) {
             const uint32_t seq = comm_seq_++;
-            if (!comm_.allreduce_argmax || !comm_.allreduce_argmax(h_lm_arg_out_, B, seq)) {
+            if (!reduce_lm_head_argmax(h_lm_arg_out_, B, seq)) {
                 if (err_out) *err_out = "TP4 allreduce_argmax failed in sample_from_slots_last_hidden_batch";
                 return false;
             }
@@ -1172,6 +1372,9 @@ bool Ds41Tp4Runtime::stored_rows_ready(const ds41::grammar::MaskedRow* rows, int
     for (int i = 0; i < n; ++i) {
         const auto& r = rows[i];
         if (r.slot < 0 || r.slot >= cfg_.max_slots || r.position < 0 || r.batch_row >= pass_rows) return fail("row out of range");
+        if (r.batch_row >= 0 && !batch_row_validity_.hidden_valid(r.batch_row, dspark_max_tap_rows_)) {
+            return fail("row not captured in compact SP pass");
+        }
         in.seeds[i]  = r.seed;
         in.pos[i]    = static_cast<uint64_t>(r.position);
         in.temps[i]  = r.temperature;
@@ -1282,7 +1485,7 @@ bool Ds41Tp4Runtime::sample_rows_masked(
     }
     if (weights_->world_size() > 1) {
         const uint32_t seq = comm_seq_++;
-        if (!comm_.allreduce_argmax || !comm_.allreduce_argmax(best, n, seq)) return fail("allreduce_argmax failed");
+        if (!reduce_lm_head_argmax(best, n, seq)) return fail("allreduce_argmax failed");
     }
     for (int i = 0; i < n; ++i) {
         out[i].token_id   = best[i].token_id;

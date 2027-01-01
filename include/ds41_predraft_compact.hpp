@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-// include/ds41_predraft_compact.hpp — 
+// include/ds41_predraft_compact.hpp —
 //   Level-1 Exact Whole-Slot DSpark Compaction (`DS41_DSPARK_SLOT_COMPACT=1`)
 //   & Level-3 Opt-In Short-Block Multi-User Proposal (`DS41_DSPARK_C16_BLK=0|2|3`)
 //
@@ -88,16 +88,25 @@ inline int resolve_c16_short_blk(
     return 0;
 }
 
-// Helper for resolving DSpark body `blk` size when Level-3 short-block is active.
+// Helper for resolving DSpark body `blk` size when Level-3 short-block or
+// per-step physical block 2 override is active.
 inline int resolve_dspark_body_blk(
     int B,
     int K,
     bool use_causal_refiner,
     int requested_c16_blk,
     int max_batch_tokens,
-    bool wide_step = false // the step has kC16ShortBlkMinBatch chats or more, although only B of them draft
+    bool wide_step = false, // the step has kC16ShortBlkMinBatch chats or more, although only B of them draft
+    int physical_blk_override = 0 // explicit per-step physical block (0 = default/configured, 2 = force blk=2 when K <= 2)
 ) noexcept {
     if (use_causal_refiner) return kStandardDsparkBlk;
+    if (physical_blk_override == 2 && K > 0 && K <= 2 && B > 0) {
+        int blk = 2;
+        if (max_batch_tokens > 0 && B * blk > max_batch_tokens) {
+            blk = K;
+        }
+        return blk;
+    }
     const int short_blk = ((wide_step || B >= kC16ShortBlkMinBatch) && (requested_c16_blk == 2 || requested_c16_blk == 3))
         ? requested_c16_blk
         : 0;
@@ -136,6 +145,18 @@ inline bool wide_step_mark(bool on, int chats, int drafting, int max_k, int step
 inline uint64_t fold_dspark_blk_by_chats_agreement(uint64_t digest, bool on) noexcept {
     if (!on) return digest;
     constexpr uint32_t tag = 0x424B4348u; // "BKCH"
+    for (int shift = 0; shift < 32; shift += 8) {
+        digest ^= static_cast<uint64_t>((tag >> shift) & 0xFFu);
+        digest *= 1099511628211ULL;
+    }
+    return digest;
+}
+
+// Startup agreement for per-step physical block-2 draft wire flag (kDraftFlagBodyBlk2).
+// Off leaves the digest unchanged so non-TP4 / no-DSpark clusters keep identical digests.
+inline uint64_t fold_dspark_body_blk2_agreement(uint64_t digest, bool on) noexcept {
+    if (!on) return digest;
+    constexpr uint32_t tag = 0x424C4B32u; // "BLK2"
     for (int shift = 0; shift < 32; shift += 8) {
         digest ^= static_cast<uint64_t>((tag >> shift) & 0xFFu);
         digest *= 1099511628211ULL;

@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include "ds41_roce_gid.hpp"
 #if defined(__aarch64__) && !defined(__CUDACC__)
 #include <arm_neon.h>
 #endif
@@ -109,7 +110,10 @@ inline int rdma_setup_timeout_ms() noexcept {
 struct DualRailConfig {
     std::string rail0_dev        = "rocep1s0f0";
     std::string rail1_dev        = "roceP2p1s0f0";
-    int         gid_idx          = 3;
+    int         gid_idx          = kRoceGidDefault;      // Rail 0 GID index (0..255, or kRoceGidAuto = -1)
+    int         gid_idx_rail1    = kRoceGidInheritRail0; // Rail 1 GID index (default: inherit gid_idx)
+    bool        gid_explicit_rail0 = false;              // True if caller/user explicitly pinned rail 0 GID
+    bool        gid_explicit_rail1 = false;              // True if caller/user explicitly pinned rail 1 GID
     std::string peer_ip          = "198.51.100.12";
     int         tcp_port         = 29610;
     bool        is_server        = false;
@@ -123,7 +127,122 @@ struct DualRailConfig {
     void  (*free_fn)(void* ptr)     = nullptr;
     std::string local_ip; // TCP listener address. Standalone benchmarks may omit it.
     int world_size = 0;   // Selects how the QPs post (roce_verbs_policy). Standalone benchmarks: 0, as on three and four nodes.
+    int local_rank = -1;  // Optional local rank identity for first-cause CQ fault attribution.
+    int peer_rank  = -1;  // Optional remote peer rank identity for first-cause CQ fault attribution.
 };
+
+// ============================================================================
+// First-Cause RoCE CQ Fault Attribution (lock-free, zero overhead on healthy path)
+// ============================================================================
+enum class RdmaCqChannel : uint8_t {
+    kNone         = 0u,
+    kDataExchange = 1u, // wait_both() on data QP CQ
+    kDirectPoll   = 2u, // poll_direct_send_cq() on Direct-MR ring_cq
+    kDirectRetry  = 3u, // drain_ring_cq_for_retry() on Direct-MR ring_cq
+    kCtrlSend     = 4u, // wait_ctrl_send() on Rail-0 ctrl_cq
+    kCtrlRecv     = 5u, // try_poll_ctrl_recv() on Rail-0 ctrl_cq
+};
+
+enum class RdmaCqFaultKind : uint8_t {
+    kNone             = 0u,
+    kPollError        = 1u, // ibv_poll_cq() returned < 0
+    kRetryExceeded    = 2u, // IBV_WC_RETRY_EXC_ERR
+    kRnrRetryExceeded = 3u, // IBV_WC_RNR_RETRY_EXC_ERR
+    kWrFlushed        = 4u, // IBV_WC_WR_FLUSH_ERR
+    kOtherWcError     = 5u, // any other non-SUCCESS ibv_wc_status
+};
+
+inline const char* rdma_cq_channel_name(RdmaCqChannel ch) noexcept {
+    switch (ch) {
+        case RdmaCqChannel::kDataExchange: return "data_exchange";
+        case RdmaCqChannel::kDirectPoll:   return "direct_poll";
+        case RdmaCqChannel::kDirectRetry:  return "direct_retry_drain";
+        case RdmaCqChannel::kCtrlSend:     return "ctrl_send";
+        case RdmaCqChannel::kCtrlRecv:     return "ctrl_recv";
+        case RdmaCqChannel::kNone:
+        default:                           return "none";
+    }
+}
+
+inline const char* rdma_cq_fault_kind_name(RdmaCqFaultKind kind) noexcept {
+    switch (kind) {
+        case RdmaCqFaultKind::kPollError:        return "poll_cq_error";
+        case RdmaCqFaultKind::kRetryExceeded:    return "retry_exceeded";
+        case RdmaCqFaultKind::kRnrRetryExceeded: return "rnr_retry_exceeded";
+        case RdmaCqFaultKind::kWrFlushed:        return "wr_flushed";
+        case RdmaCqFaultKind::kOtherWcError:     return "wc_error";
+        case RdmaCqFaultKind::kNone:
+        default:                                 return "none";
+    }
+}
+
+inline constexpr RdmaCqFaultKind classify_ibv_wc_status(
+    int wc_status,
+    int retry_exc_code,
+    int rnr_retry_exc_code,
+    int wr_flush_code
+) noexcept {
+    if (wc_status == retry_exc_code)     return RdmaCqFaultKind::kRetryExceeded;
+    if (wc_status == rnr_retry_exc_code) return RdmaCqFaultKind::kRnrRetryExceeded;
+    if (wc_status == wr_flush_code)      return RdmaCqFaultKind::kWrFlushed;
+    return RdmaCqFaultKind::kOtherWcError;
+}
+
+struct FirstRdmaCqFault {
+    RdmaCqFaultKind kind         = RdmaCqFaultKind::kNone;
+    RdmaCqChannel   channel      = RdmaCqChannel::kNone;
+    int32_t         local_rank   = -1;
+    int32_t         peer_rank    = -1;
+    uint32_t        rail         = 0u;
+    int32_t         wc_status    = 0;
+    uint32_t        vendor_err   = 0u;
+    uint32_t        qp_num       = 0u;
+    uint64_t        wr_id        = 0u;
+    uint64_t        monotonic_ns = 0u;
+};
+
+// Lock-free single-winner latch: first fault wins atomically; secondary FLUSH / poll
+// failures never overwrite the initial root cause. Readers never block on writers.
+class FirstRdmaCqFaultLatch {
+public:
+    void reset() noexcept {
+        state_.store(0u, std::memory_order_relaxed);
+        rec_ = FirstRdmaCqFault{};
+    }
+
+    // Returns true ONLY for the single caller that won the first-fault latch.
+    bool latch(const FirstRdmaCqFault& f) noexcept {
+        uint32_t expected = 0u;
+        if (!state_.compare_exchange_strong(expected, 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return false;
+        }
+        rec_ = f;
+        state_.store(2u, std::memory_order_release);
+        return true;
+    }
+
+    bool load(FirstRdmaCqFault* out) const noexcept {
+        if (state_.load(std::memory_order_acquire) != 2u) return false;
+        if (out) *out = rec_;
+        return true;
+    }
+
+    bool has_fault() const noexcept {
+        return state_.load(std::memory_order_acquire) != 0u;
+    }
+
+private:
+    std::atomic<uint32_t> state_{0u}; // 0=empty, 1=writing, 2=ready
+    FirstRdmaCqFault      rec_{};
+};
+
+// Compile-time detection helper for IBV_ACCESS_RELAXED_ORDERING:
+// On Linux rdma-core (verified on DGX Spark libibverbs-dev 50.0), IBV_ACCESS_RELAXED_ORDERING
+// is an `enum ibv_access_flags` enumerator defined as `= IBV_ACCESS_OPTIONAL_FIRST`, whereas
+// `IBV_ACCESS_OPTIONAL_FIRST` IS a `#define` macro in `<infiniband/verbs_api.h>`. Therefore a
+// bare `#ifdef IBV_ACCESS_RELAXED_ORDERING` silently evaluates to FALSE on Linux!
+#define DS41_IBV_RO_ENUM_DETECTED(has_ro_macro, has_opt_first_macro) \
+    (((has_ro_macro) != 0) || ((has_opt_first_macro) != 0))
 
 // Per-hop rank skew diagnostics (populated ONLY when profile_skew_ is enabled; zero overhead when off).
 struct HopSkewSample {
@@ -440,6 +559,8 @@ public:
     uint32_t last_wire_seq() const noexcept { return last_wire_seq_; }
     uint32_t last_wire_gen() const noexcept { return last_wire_gen_; }
     bool     is_poisoned() const noexcept { return poisoned_.load(std::memory_order_acquire); }
+    bool     first_cq_fault(FirstRdmaCqFault* out) const noexcept { return first_cq_fault_.load(out); }
+    int      resolved_gid_idx(uint32_t rail) const noexcept;
     size_t   stripe_threshold_bytes() const noexcept { return stripe_thresh_; }
     void     set_stripe_threshold_bytes(size_t bytes) noexcept { stripe_thresh_ = bytes; }
     bool     uses_dual_rail(size_t nbytes) const noexcept { return nbytes > stripe_thresh_ && nbytes >= 2; }
@@ -468,7 +589,13 @@ private:
     std::chrono::steady_clock::time_point post_tp_{};
     HopSkewSample last_skew_{};
     void (*free_fn_)(void*) = nullptr;
+    FirstRdmaCqFaultLatch first_cq_fault_{};
+    int local_rank_ = -1;
+    int peer_rank_  = -1;
     bool used_custom_alloc_ = false;
+    bool tx_mlocked_ = false;
+    bool rx_mlocked_ = false;
+    size_t rx_total_bytes_ = 0;
     bool direct_slab_ready_ = false;
     uint64_t local_slab_checksum_ = 0;
 };

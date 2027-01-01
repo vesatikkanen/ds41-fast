@@ -4,11 +4,14 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::{mpsc, Mutex};
 
-/// Counts the heap bytes that a thread has allocated and not freed.
+/// Counts the heap bytes that a thread has allocated and not freed, and the most there were.
 struct CountingAllocator;
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
-thread_local!(static HELD: Cell<isize> = const { Cell::new(0) });
+thread_local! {
+    static HELD: Cell<isize> = const { Cell::new(0) };
+    static MOST: Cell<isize> = const { Cell::new(0) };
+}
 
 pub fn held() -> isize {
     HELD.with(Cell::get)
@@ -16,7 +19,11 @@ pub fn held() -> isize {
 
 fn count(old: usize, new: usize, ok: bool) {
     if ok {
-        let _ = HELD.try_with(|h| h.set(h.get() + new as isize - old as isize));
+        let held = HELD.try_with(|h| {
+            h.set(h.get() + new as isize - old as isize);
+            h.get()
+        });
+        let _ = held.map(|held| MOST.try_with(|m| m.set(m.get().max(held))));
     }
 }
 
@@ -85,6 +92,19 @@ impl EngineBackend for Backend {
     }
     fn vision_enabled(&self) -> bool {
         true
+    }
+    fn budget_enabled(&self) -> bool {
+        true
+    }
+    /// The script says what comes, whatever would be allowed.
+    fn submit_request_with_grammar<'a>(
+        &'a self,
+        params: &ffi::Ds41ReqParams,
+        prompt: Vec<i32>,
+        _: Vec<vision::PreparedImage>,
+        _: Option<Constraint>,
+    ) -> Result<StepRecv<'a>, i32> {
+        self.submit_request(params, prompt)
     }
     fn submit_request<'a>(&'a self, _: &ffi::Ds41ReqParams, prompt: Vec<i32>) -> Result<StepRecv<'a>, i32> {
         self.held.lock().unwrap().push(held());
@@ -329,6 +349,130 @@ fn tool_round_trip_by_id_equals_sending_everything_and_the_chat_prompt() {
     assert_eq!(b.prompt(1), b.prompt(3));
 }
 
+const NAMESPACES: &str = r#""tools":[{"type":"function","name":"list","parameters":{"type":"object","properties":{}}},{"type":"namespace","name":"goals","description":"Goals of the user.","tools":[{"type":"function","name":"list","description":"List them","parameters":{"type":"object","properties":{}},"strict":false},{"type":"custom","name":"note"}]}]"#;
+
+/// Some coding agents declare most of their tools in namespaces, and find the tool of a call by `namespace` and `name`.
+#[test]
+fn tools_in_namespaces_round_trip_and_equal_the_chat_prompt() {
+    let calls = "Look.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"goals::list\">\n</｜DSML｜ invoke>\n\
+        <｜DSML｜ invoke name=\"goals::note\">\n<｜DSML｜ parameter name=\"input\" string=\"true\">hi</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n\
+        <｜DSML｜ invoke name=\"list\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    let b = Backend::new(&[(calls, 1), (calls, 1), ("ok</think>Done.", 1), ("ok</think>Done.", 1), ("x", 1), ("x", 1)]);
+    let st = new_store();
+    let first = post(&b, &st, &format!(r#"{{"input":"go",{NAMESPACES}}}"#));
+    let items: Vec<&JsonVal> = output(&first).iter().filter(|i| is_call(text(i, "type"))).collect();
+    let seen: Vec<_> = items.iter().map(|i| (text(i, "type"), str_field(i, "namespace"), text(i, "name"))).collect();
+    let expected = [("function_call", Some("goals"), "list"), ("custom_tool_call", Some("goals"), "note"), ("function_call", None, "list")];
+    assert_eq!(seen, expected);
+    // The declaration is echoed as it came.
+    assert_eq!(first.get("tools").unwrap().as_arr().unwrap()[1].get("tools").unwrap().as_arr().unwrap().len(), 2);
+
+    // A stream names the namespace from the first event of a call on.
+    let events = events(&b, &st, &format!(r#"{{"stream":true,"input":"go",{NAMESPACES}}}"#));
+    for event in ["response.output_item.added", "response.output_item.done"] {
+        let streamed: Vec<_> = events.iter().filter(|(n, _)| n == event).map(|(_, d)| d.get("item").unwrap())
+            .filter(|i| is_call(text(i, "type")))
+            .map(|i| (text(i, "type"), str_field(i, "namespace"), text(i, "name"))).collect();
+        assert_eq!(streamed, expected, "{event}");
+    }
+
+    let outputs: Vec<String> = items.iter().map(|i| format!(
+        r#"{{"type":"{}_output","call_id":"{}","output":"none"}}"#, text(i, "type"), text(i, "call_id"))).collect();
+    let outputs = outputs.join(",");
+    post(&b, &st, &format!(r#"{{"previous_response_id":"{}","input":[{outputs}],{NAMESPACES}}}"#, text(&first, "id")));
+    let sent = raw_items(output(&first));
+    post(&b, &st, &format!(r#"{{"input":[{{"role":"user","content":"go"}},{sent},{outputs}],{NAMESPACES}}}"#));
+    assert_eq!(b.prompt(2), b.prompt(3), "by ID and as a whole");
+
+    let chat = r#"{"messages":[{"role":"user","content":"go"},
+        {"role":"assistant","reasoning_content":"Look.","content":"","tool_calls":[
+          {"id":"1","type":"function","function":{"name":"list","namespace":"goals","arguments":"{}"}},
+          {"id":"2","type":"function","function":{"name":"note","namespace":"goals","arguments":{"input":"hi"}}},
+          {"id":"3","type":"function","function":{"name":"list","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"1","content":"none"},{"role":"tool","tool_call_id":"2","content":"none"},{"role":"tool","tool_call_id":"3","content":"none"}],
+        "tools":[{"type":"function","function":{"name":"list","parameters":{"type":"object","properties":{}}}},
+        {"type":"function","function":{"name":"list","description":"List them","parameters":{"type":"object","properties":{}},"namespace":{"name":"goals","description":"Goals of the user."}}},
+        {"type":"function","function":{"name":"note","parameters":{"type":"object","properties":{"input":{"type":"string","description":"Raw tool input"}},"required":["input"]},"namespace":{"name":"goals","description":"Goals of the user."}}}]}"#;
+    let reply = crate::handle_chat_completions(&b, tokenizer(), chat, &|| false);
+    assert!(reply.contains("200 OK"), "{reply}");
+    assert_eq!(b.prompt(2), b.prompt(4), "the chat API");
+
+    // A named choice goes by both fields too.
+    post(&b, &st, &format!(r#"{{"input":"go","tool_choice":{{"type":"custom","namespace":"goals","name":"note"}},{NAMESPACES}}}"#));
+}
+
+/// The description of a namespace is copied for each of its tools: many tools with a long one are refused before that.
+#[test]
+fn copies_of_a_namespace_are_bounded_and_counted() {
+    const MIB: usize = 1 << 20;
+    let tools = |kind: &str, n: usize| (0..n).map(|i| format!(r#"{{"type":"{kind}","name":"f{i}"}}"#)).collect::<Vec<_>>().join(",");
+    let namespace = |name: &str, description: &str, tools: &str| format!(r#"{{"type":"namespace","name":"{name}","description":"{description}","tools":[{tools}]}}"#);
+    let (st, long) = (new_store(), "d".repeat(MIB / 2));
+    let (two, hundreds) = (tools("custom", 2), tools("function", 400));
+    for (declared, fits) in [
+        (namespace("n", &long, &two), true),
+        (namespace("n", &long, &hundreds), false),
+        (namespace(&long, "", &hundreds), false),
+        // Each of these would fit alone.
+        ((0..5).map(|i| namespace(&format!("n{i}"), &long, &two)).collect::<Vec<_>>().join(","), false),
+    ] {
+        // With "none" the tools do not get into the prompt.
+        for choice in ["none", "auto"].into_iter().take(if fits { 1 } else { 2 }) {
+            let b = Backend::new(&[("a", 1)]);
+            let body = format!(r#"{{"input":"x","tool_choice":"{choice}","tools":[{declared}]}}"#);
+            let before = held();
+            MOST.with(|m| m.set(before));
+            let (status, v) = call(&b, &st, "POST", ROUTE, &body);
+            let most = (MOST.with(Cell::get) - before) as usize;
+            assert_eq!(status.contains("200"), fits, "{choice}: {status}");
+            if !fits {
+                assert_eq!(text(v.get("error").unwrap(), "param"), "tools");
+                assert!(most < 8 * body.len() + MIB, "{choice}: {most} bytes for a request of {}", body.len());
+            }
+        }
+    }
+
+    // What the request keeps is what it counts, with the names in the sets.
+    let name = "n".repeat(1000);
+    let body = format!(r#"{{"input":"x","tools":[{}]}}"#, namespace(&name, "", &tools("custom", 500)));
+    let before = held();
+    let r = parse_request(parse_json(&body).unwrap(), true).ok().unwrap();
+    let (kept, counted) = ((held() - before) as usize, r.own_bytes() + heap_bytes(&r.chat));
+    assert_eq!((r.custom_tools.len(), r.namespaced_tools.len()), (500, 500));
+    assert!(counted <= kept && kept < counted + counted / 10, "{kept} bytes, {counted} counted");
+    // And so does the list of waiting requests.
+    let waiting = |tools: &str| {
+        crate::waitlist::set_client(Default::default());
+        post(&Backend::new(&[("a", 1)]), &st, &format!(r#"{{"input":"x","tool_choice":"none","tools":[{tools}]}}"#));
+        crate::waitlist::client().bytes
+    };
+    let function = tools("function", 500);
+    assert!(waiting(&namespace(&name, "", &function)) > waiting(&function) + 500 * 1000);
+}
+
+/// JSON with a key twice: the last one counts, for the model and in the answer.
+#[test]
+fn the_last_tools_of_a_namespace_count() {
+    let b = Backend::new(&[("a", 1), ("a", 1)]);
+    let st = new_store();
+    let last = r#""tools":[{"type":"function","name":"second"}]"#;
+    let ask = |tools: &str| post(&b, &st, &format!(r#"{{"input":"x","tools":[{{"type":"namespace","name":"n",{tools}}}]}}"#));
+    let twice = ask(&format!(r#""tools":[{{"type":"function","name":"first"}}],{last}"#));
+    let once = ask(last);
+    assert_eq!(b.prompt(0), b.prompt(1));
+    assert!(tokenizer().decode(&b.prompt(0)).contains("n::second"));
+    assert_eq!(twice.get("tools").unwrap().to_json_string(), once.get("tools").unwrap().to_json_string());
+}
+
+/// Without a namespace a name may have a `::`. It comes back as it was declared.
+#[test]
+fn a_qualified_name_without_a_namespace_stays_whole() {
+    let call = "x</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"goals::list\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    let v = post(&Backend::new(&[(call, 1)]), &new_store(), r#"{"input":"x","tools":[{"type":"function","name":"goals::list"}]}"#);
+    let item = output(&v).iter().find(|i| is_call(text(i, "type"))).unwrap();
+    assert_eq!((text(item, "name"), item.get("namespace").is_none()), ("goals::list", true));
+}
+
 #[test]
 fn branches_from_one_parent_are_independent_and_outlive_it() {
     let b = Backend::new(&[("r</think>root", 1), ("a</think>left", 1), ("b</think>right", 1), ("c</think>more", 1), ("", 1)]);
@@ -424,6 +568,24 @@ fn unsupported_parameters_are_rejected_by_name() {
         (r#""tools":[{"type":"web_search"}]"#, "tools[0].type"),
         (r#""tools":[{"type":"function","name":"f","defer_loading":true}]"#, "tools[0].defer_loading"),
         (r#""tools":[{"type":"function","name":"f"},{"type":"custom","name":"f"}]"#, "tools[1].name"),
+        (r#""tools":[{"type":"namespace","tools":[]}]"#, "tools[0].name"),
+        (r#""tools":[{"type":"namespace","name":"n"}]"#, "tools[0].tools"),
+        (r#""tools":[{"type":"namespace","name":"n","tools":[{"type":"web_search"}]}]"#, "tools[0].tools[0].type"),
+        (r#""tools":[{"type":"namespace","name":"n","tools":[{"type":"namespace","name":"m","tools":[]}]}]"#, "tools[0].tools[0].type"),
+        (r#""tools":[{"type":"namespace","name":"n","tools":[{"type":"function","name":"f"},{"type":"custom","name":"f"}]}]"#, "tools[0].tools[1].name"),
+        (r#""tools":[{"type":"function","name":"n::f"},{"type":"namespace","name":"n","tools":[{"type":"function","name":"f"}]}]"#, "tools[1].tools[0].name"),
+        (r#""tools":[{"type":"namespace","name":"n","tools":[{"type":"function","name":"f"}]}],"tool_choice":{"type":"function","name":"f"}"#, "tool_choice"),
+        (r#""input":[{"type":"function_call","call_id":"c","namespace":7,"name":"f","arguments":"{}"}]"#, "input[0].namespace"),
+        (r#""input":[{"type":"function_call","call_id":"c","namespace":"n","name":"n::f","arguments":"{}"}]"#, "input[0].name"),
+        (r#""tools":[{"type":"namespace","name":"n","tools":[{"type":"function","name":"n::"}]}]"#, "tools[0].tools[0].name"),
+        (r#""tools":[{"type":"namespace","name":"n","tools":[{"type":"function","name":"n::f"}]}]"#, "tools[0].tools[0].name"),
+        (r#""tools":[{"type":"namespace","name":"n","tools":[{"type":"function","name":"::f"}]}]"#, "tools[0].tools[0].name"),
+        (r#""tools":[{"type":"namespace","name":"","tools":[]}]"#, "tools[0].name"),
+        (r#""tools":[{"type":"namespace","name":"n::m","tools":[]}]"#, "tools[0].name"),
+        (r#""tools":[{"type":"namespace","name":"n:","tools":[{"type":"function","name":"f"}]}]"#, "tools[0].name"),
+        (r#""tools":[{"type":"namespace","name":"n","description":{"a":1},"tools":[]}]"#, "tools[0].description"),
+        (r#""tools":[{"type":"namespace","name":"n","tools":[{"type":"function","name":"f","description":[1]}]}]"#, "tools[0].tools[0].description"),
+        (r#""tools":[{"type":"namespace","name":"n","tools":[{"type":"function","name":"f"}],"tools":null}]"#, "tools[0].tools"),
         (r#""tool_choice":"required""#, "tools"),
         (r#""tool_choice":{"type":"function","name":"f"}"#, "tool_choice"),
         (r#""tool_choice":{"type":"allowed_tools","mode":"auto","tools":[]}"#, "tool_choice"),
@@ -502,14 +664,48 @@ fn parallel_tool_calls_false_stops_after_one_call() {
 
 #[test]
 fn engine_failure_mid_stream_ends_with_response_failed() {
-    let b = Backend::new(&[("a</think>b", 1)]);
+    let b = Backend::new(&[("some words</think>and more", 1)]);
     b.runs.lock().unwrap()[0].insert(1, Err(-6));
     let st = new_store();
     let ev = events(&b, &st, r#"{"input":"hi","stream":true}"#);
     let (name, data) = ev.last().unwrap();
     assert_eq!(name, "response.failed");
+    // Every item that was opened is closed and listed.
+    let count = |name: &str| ev.iter().filter(|(n, _)| n == name).count();
+    assert!(count("response.output_item.added") > 0);
+    assert_eq!(count("response.output_item.added"), count("response.output_item.done"));
+    assert_eq!(count("response.content_part.added"), count("response.content_part.done"));
+    let items = output(data.get("response").unwrap());
+    assert_eq!(items.len(), count("response.output_item.done"));
+    assert_eq!(text(items.last().unwrap(), "status"), "incomplete");
     assert_eq!(text(data.get("response").unwrap().get("error").unwrap(), "code"), "server_error");
     assert!(st.history(text(data.get("response").unwrap(), "id")).is_none());
+}
+
+#[test]
+fn a_client_can_go_on_after_an_engine_failure_in_a_call() {
+    let cut = |end: &str| &CALLS[..CALLS.find(end).unwrap()];
+    // In a function call, and in the custom call after a complete one.
+    for (sent, done) in [(cut("</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"lines"), 2), (cut("\n\\tż"), 3)] {
+        let b = Backend::new(&[(sent, 1), ("k</think>fine", 1)]);
+        *b.runs.lock().unwrap()[0].last_mut().unwrap() = Err(-6);
+        let st = new_store();
+        let ev = events(&b, &st, &format!(r#"{{"input":"hi","stream":true,{TOOLS}}}"#));
+        let (name, data) = ev.last().unwrap();
+        assert_eq!(name, "response.failed");
+        // The open call was announced, but is neither done nor listed.
+        let items: Vec<_> = ev.iter().filter(|(n, _)| n == "response.output_item.done").map(|(_, d)| d.get("item").unwrap().clone()).collect();
+        assert_eq!(ev.iter().filter(|(n, _)| n == "response.output_item.added").count(), done + 1);
+        assert_eq!(items.len(), done);
+        assert_eq!(raw_items(&items), raw_items(output(data.get("response").unwrap())));
+        // The client keeps every item that was done and sends it again.
+        let mut again = raw_items(&items);
+        if done == 3 {
+            again += &format!(r#",{{"type":"function_call_output","call_id":"{}","output":"x"}}"#, text(&items[2], "call_id"));
+        }
+        let v = post(&b, &st, &format!(r#"{{"input":[{{"role":"user","content":"hi"}},{again},{{"role":"user","content":"go on"}}],{TOOLS}}}"#));
+        assert_eq!(text(&v, "status"), "completed");
+    }
 }
 
 #[test]
@@ -599,6 +795,22 @@ fn images_follow_their_reordered_outputs() {
     let sorted = spans(&[call("a"), call("b"), out("a", SMALL), out("b", &big)]);
     assert_ne!(sorted[0], sorted[1]);
     assert_eq!(sorted, spans(&[call("a"), call("b"), out("b", &big), out("a", SMALL)]));
+    // A new image that comes first but stands behind 27 old ones of full HD in the prompt keeps its pixels.
+    let cache = crate::vision_cache::global();
+    cache.activate(b"test-weights");
+    let grid = crate::vision_cache::Grid { n_vit_h: 69, n_vit_w: 122, n_llm_h: 23, n_llm_w: 41, span_tokens: 968 };
+    let old: Vec<_> = (0..27).map(|i| {
+        let raw = format!("an old output {i}").into_bytes();
+        cache.admit(cache.source_id(&raw), grid, None);
+        out("a", &format!("data:image/png;base64,{}", crate::tests::to_base64(&raw)))
+    }).collect();
+    let items: Vec<_> = [call("a"), call("b"), out("b", SMALL)].into_iter().chain(old).collect();
+    let preparing = vision::Preparing::new(&|| false, 0);
+    let c = build_conversation(items.iter().collect(), 0, &r, true, &preparing).unwrap();
+    assert_eq!(c.images.iter().map(|i| i.held_bytes() > 0).collect::<Vec<_>>(), [vec![false], vec![true; 27]].concat());
+    let bad = [call("a"), out("a", SMALL), call("b"), out("b", "data:image/png;base64,AAAA")];
+    let err = build_conversation(bad.iter().collect(), 0, &r, true, &preparing).err().unwrap();
+    assert!(err.starts_with("HTTP/1.1 400 ") && err.contains("input[3].output[0]"), "{err}");
     let items = [call("a"), out("a", SMALL)];
     let gone = build_conversation(items.iter().collect(), 0, &r, true, &vision::Preparing::new(&|| true, 0)).err().unwrap();
     assert!(gone.contains("client disconnected"), "{gone}");
@@ -941,4 +1153,117 @@ fn a_waiting_request_holds_its_tools_once() {
             assert!(body.len() > 8 * MIB && parse_json(body).is_ok());
         }
     }
+}
+
+#[test]
+fn a_waiting_request_counts_its_input_for_the_store() {
+    let parts = vec![r#"{"type":"input_text","text":"ab"}"#; 1000].join(",");
+    let held = |store: bool| {
+        crate::waitlist::set_client(Default::default());
+        let b = Backend::new(&[("a", 1)]);
+        post(&b, &new_store(), &format!(r#"{{"store":{store},"input":[{{"role":"user","content":[{parts}]}}]}}"#));
+        crate::waitlist::client().bytes
+    };
+    // Two fields and their names for each part.
+    assert!(held(true) > held(false) + 1000 * 2 * size_of::<(String, JsonVal)>());
+}
+
+/// Half a character, an ignored end token, `</think>`: where the budget ended the thinking, the half is not shown.
+#[test]
+fn half_a_character_before_the_end_by_a_budget() {
+    let half = &tokenizer().encode_literal_bpe("🚀")[..2];
+    // The second </think> ends nothing: the half before it is a part of the answer.
+    let ids = [half, &[crate::EOS_TOKEN_ID], &encode("</think>ok"), half, &encode("</think>")].concat();
+    for (budget, want) in [("null", "\u{FFFD}"), ("4", "\u{FFFD}"), ("3", ""), ("2", "")] {
+        let b = Backend::new(&[("", 1)]);
+        let mut runs = b.runs.lock().unwrap();
+        let steps: Vec<_> = ids.iter().map(|&token_id| ffi::Ds41StepToken { token_id, ..Default::default() }).collect();
+        runs[0].insert(0, Ok(StepBatch::from_slice(&steps)));
+        drop(runs);
+        let ev = events(&b, &new_store(), &format!(r#"{{"input":"x","stream":true,"thinking_token_budget":{budget}}}"#));
+        assert_eq!(joined(&ev, "response.reasoning_text.delta"), want, "{budget}");
+        assert!(joined(&ev, "response.output_text.delta").starts_with("ok\u{FFFD}"), "{budget}");
+    }
+}
+
+#[test]
+fn json_in_the_arguments_of_a_large_request_is_counted() {
+    let call = format!(r#"{{"type":"function_call","call_id":"c","name":"f","arguments":"{{\"a\":[{}0]}}"}},{{"type":"function_call_output","call_id":"c","output":"x"}}"#, "0,".repeat(300_000));
+    let body = format!(r#"{{"input":[{call},{}]}}"#, call.replace(r#""c""#, r#""d""#));
+    let _alone = crate::limits::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for large in [false, true] {
+        assert!(!large || crate::limits::reserve_large(33 << 20).is_ok());
+        let answer = http(&Backend::new(&[("a", 1)]), &new_store(), "POST", ROUTE, &body);
+        crate::limits::release_large();
+        assert_eq!(large, answer.contains(" 400 ") && answer.contains("more than 500000 values"), "{}", &answer[..answer.len().min(300)]);
+    }
+    // But not those of the conversation behind it: this request brings as many as it may.
+    let (b, st) = (Backend::new(&[("a", 1), ("b", 1)]), new_store());
+    let first = post(&b, &st, r#"{"input":[{"type":"function_call","call_id":"c","name":"f","arguments":"{\"a\":1}"},{"type":"function_call_output","call_id":"c","output":"x"}]}"#);
+    let zeros = "0,".repeat(crate::limits::MAX_VALUES - 5);
+    assert!(crate::limits::reserve_large(33 << 20).is_ok());
+    let answer = http(&b, &st, "POST", ROUTE, &format!(r#"{{"previous_response_id":"{}","input":"b","client_metadata":[{zeros}0]}}"#, text(&first, "id")));
+    crate::limits::release_large();
+    assert!(answer.contains(" 200 "), "{:.300}", answer);
+}
+
+#[test]
+fn submit_error_retry_after_distinguishes_oom_floor_from_busy() {
+    let oom = super::submit_error(crate::ffi::DS41_ERR_OOM_FLOOR);
+    assert!(oom.starts_with("HTTP/1.1 503 Service Unavailable"), "{oom}");
+    assert!(oom.contains("\r\nRetry-After: 60\r\n"), "{oom}");
+    assert!(oom.contains("try again in a minute"), "{oom}");
+
+    let busy = super::submit_error(crate::ffi::DS41_ERR_ADMISSION);
+    assert!(busy.starts_with("HTTP/1.1 503 Service Unavailable"), "{busy}");
+    assert!(busy.contains("\r\nRetry-After: 5\r\n"), "{busy}");
+    assert!(!busy.contains("try again in a minute"), "{busy}");
+}
+
+#[test]
+fn tool_recall_replays_original_dsml_order_on_responses_api_and_misses_on_mutation() {
+    let emitted = "plan</think>\n\n<｜DSML｜ calls>\n\
+        <｜DSML｜ invoke name=\"search\">\n\
+        <｜DSML｜ parameter name=\"z_query\" string=\"true\">rust</｜DSML｜ parameter>\n\
+        <｜DSML｜ parameter name=\"limit\" string=\"false\">10.0</｜DSML｜ parameter>\n\
+        <｜DSML｜ parameter name=\"a_scope\" string=\"true\">src</｜DSML｜ parameter>\n\
+        </｜DSML｜ invoke>\n\
+        </｜DSML｜ calls>";
+    let (b, st) = (Backend::new(&[(emitted, 1), ("done", 1), ("mutated", 1)]), new_store());
+    let tools = r#"[{"type":"function","name":"search","parameters":{"type":"object"}}]"#;
+    let first = post(&b, &st, &format!(r#"{{"input":"find","tools":{tools}}}"#));
+    let call_item = first.get("output").and_then(JsonVal::as_arr).unwrap().iter()
+        .find(|i| text(i, "type") == "function_call")
+        .expect("function_call output item");
+    let call_id = text(call_item, "call_id").to_string();
+
+    // Turn 2: client resends the function_call with alphabetized JSON keys and `10` instead of `10.0`.
+    let turn2 = format!(
+        r#"{{"tools":{tools},"input":[
+            {{"role":"user","content":"find"}},
+            {{"type":"function_call","call_id":"{call_id}","name":"search","arguments":"{{\"a_scope\":\"src\",\"limit\":10,\"z_query\":\"rust\"}}"}},
+            {{"type":"function_call_output","call_id":"{call_id}","output":"ok"}}
+        ]}}"#
+    );
+    let _ = post(&b, &st, &turn2);
+    let prompt2 = tokenizer().decode(&b.prompt(1));
+    let pos_z = prompt2.find(r#"name="z_query" string="true">rust"#).expect("z_query preserved");
+    let pos_limit = prompt2.find(r#"name="limit" string="false">10.0"#).expect("limit raw 10.0 preserved");
+    let pos_a = prompt2.find(r#"name="a_scope" string="true">src"#).expect("a_scope preserved");
+    assert!(pos_z < pos_limit && pos_limit < pos_a, "original DSML parameter order must be replayed:\n{prompt2}");
+
+    // Turn 3: client mutates an argument value -> MUST miss cleanly and send client's new value.
+    let turn3 = format!(
+        r#"{{"tools":{tools},"input":[
+            {{"role":"user","content":"find"}},
+            {{"type":"function_call","call_id":"{call_id}","name":"search","arguments":"{{\"a_scope\":\"tests\",\"limit\":10,\"z_query\":\"rust\"}}"}},
+            {{"type":"function_call_output","call_id":"{call_id}","output":"ok"}}
+        ]}}"#
+    );
+    let _ = post(&b, &st, &turn3);
+    let prompt3 = tokenizer().decode(&b.prompt(2));
+    assert!(prompt3.contains(r#"name="a_scope" string="true">tests"#), "mutated arg must never replay stale value:\n{prompt3}");
+    let p3_a = prompt3.find(r#"name="a_scope""#).unwrap();
+    let p3_z = prompt3.find(r#"name="z_query""#).unwrap();
+    assert!(p3_a < p3_z, "cache miss must keep client's argument order:\n{prompt3}");
 }

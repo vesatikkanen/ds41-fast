@@ -49,7 +49,7 @@ int main(int argc, char** argv) {
         cfg.max_slots = 16;
         cfg.max_model_len = 1048576;
         cfg.kv_pool_tokens = 2097152;
-        cfg.reuse_exact = cfg.enable_skeleton_sam = cfg.enable_conf_alloc = cfg.enable_prefill_repl = 1;
+        cfg.reuse_exact = cfg.enable_conf_alloc = cfg.enable_prefill_repl = 1;
         ds41_engine_t* eng = nullptr;
         REQUIRE(create(&cfg, &eng) == DS41_OK && eng);
         Streams out;

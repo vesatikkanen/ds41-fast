@@ -23,6 +23,7 @@
 #include "ds41_c1_opt_tree.hpp"
 #include "ds41_c1_routing_tree.hpp"
 #include "ds41_c1_tree_cost_v2.hpp"
+#include "ds41_dspark_adapt_blk.hpp"
 #include "ds41_profiled_budget.hpp"
 #include "ds41_sampler.hpp"
 #include "ds41_spec.hpp"
@@ -220,9 +221,13 @@ void test_tp2_nvme_aware_tree_cost_v2() {
     unsetenv("DS41_C1_TREE_V2_SIBLING_MS");
     unsetenv("DS41_C1_TREE_V2_CONT_MS");
 
-    // 3a. TP=4 default digest remains bit-exact (0xa7e8257f75ec951fULL)!
+    // 3a. TP=4 default digest reflects default-on W4 K8 unlock (0x8e1b992492841cc7ULL);
+    //     explicit DS41_W4_K8_UNLOCK=0 preserves legacy digest (0xa7e8257f75ec951fULL)!
     const auto tp4 = ds41::c1::TreeCostV2Config::from_env({}, 4);
-    CHECK(tp4.digest_u64() == 0xa7e8257f75ec951fULL);
+    CHECK(tp4.digest_u64() == 0x8e1b992492841cc7ULL);
+    setenv("DS41_W4_K8_UNLOCK", "0", 1);
+    CHECK(ds41::c1::TreeCostV2Config::from_env({}, 4).digest_u64() == 0xa7e8257f75ec951fULL);
+    unsetenv("DS41_W4_K8_UNLOCK");
 
     // 3b. TP=2 scale produces realistic Mode A cudaMalloc GB10 prices (floor 32..44 ms, marginal 3.2..7.6 ms)
     const auto s_warm  = ds41::tp3_cost::tp2_scale_from_env(2, true, 0.02);
@@ -291,13 +296,19 @@ void test_cold_experts_follow_distinct_draws() {
         CHECK(std::fabs(root - 6.0 * pc) < 0.02 * 6.0 * pc);
         CHECK(std::fabs((five - root) / 5.0 - kDraftRowExperts * pc) < 0.03 * kDraftRowExperts * pc);
 
-        // Both planners use the same count.
+        // Lone-request governor uses legacy distinct-draw cold count; multi-request calibrated model uses
+        // calibrated occupancy (`expected_distinct_experts`) bounded by non-resident experts.
         DynamicKConfig cfg{};
         cfg.avg_resident_cap = 280u;
         DynamicKGovernor gov(cfg);
+        double lone_cold = -1.0;
+        (void)KnapsackKAllocator::ver_ms_at(6u, 1u, pc, gov.physics(cfg.prices.lone), &lone_cold);
+        CHECK(std::fabs(lone_cold - five) < 1e-12);
         double knapsack_cold = -1.0;
         (void)KnapsackKAllocator::ver_ms_at(6u, 1u, pc, gov.knapsack_physics(), &knapsack_cold);
-        CHECK(std::fabs(knapsack_cold - five) < 1e-12);
+        const double cal_draws = 6.0 + cfg.prices.each.draft_row_experts * 5.0;
+        const double cal_want  = std::min(104.0, expected_distinct_experts(cal_draws, cfg.prices.each.hot_expert_pool) * pc);
+        CHECK(std::fabs(knapsack_cold - cal_want) < 1e-12);
         CHECK(gov.expected_nvme_bytes_per_step(1u, 5u, pc) ==
               static_cast<uint64_t>(std::llround(kNumLayers * five * static_cast<double>(cfg.expert_slot_bytes))));
     }
@@ -420,7 +431,10 @@ void test_offload_cost_scale_one_and_two_ranks() {
     // Three and four ranks hold every expert in RAM.
     for (const int w : {3, 4}) CHECK(!cost::offload_scale_from_env(w).on());
     CHECK(Tree::from_env({}, 3).digest_u64() == 0x6db4e0e01c3631aaULL); // its own step times since v0.20.0
+    CHECK(Tree::from_env({}, 4).digest_u64() == 0x8e1b992492841cc7ULL); // default-on W4 K8 unlock
+    setenv("DS41_W4_K8_UNLOCK", "0", 1);
     CHECK(Tree::from_env({}, 4).digest_u64() == 0xa7e8257f75ec951fULL);
+    unsetenv("DS41_W4_K8_UNLOCK");
 
     // One rank: priced by default, off with the same switch. A miss costs twice as much as at two ranks.
     const auto one = cost::offload_scale_from_env(1);
@@ -537,9 +551,11 @@ void test_stream_prices() {
         CHECK(cost::stream_scale(w).more_rows_per_miss == cost::offload_scale(w).more_rows_per_miss);
         CHECK(cost::stream_scale(w).ram.more_rows > cost::offload_scale(w).ram.more_rows);
     }
-    // Four ranks: the same prices (digest in test 3e) and the same plans, hashed before this change. Three have their own.
+    // Three ranks keep their own plan hash; four ranks keep legacy hash under DS41_W4_K8_UNLOCK=0.
     CHECK(plan_hash(Tree::from_env({}, 3)) == 0xf0d20c5347b0df66ULL);
+    setenv("DS41_W4_K8_UNLOCK", "0", 1);
     CHECK(plan_hash(Tree::from_env({}, 4)) == 0xd537a00bf1afe210ULL);
+    unsetenv("DS41_W4_K8_UNLOCK");
 
     // With many misses the ninth row still has a price: nothing is cut off at the limit.
     const auto many = Tree::from_env(cost::offload_scale_from_env(2), 2).with_tp2_p_cold(0.50);
@@ -681,7 +697,56 @@ void test_sampled_stream_plan() {
         CHECK(!config(w, "1").sampled_stream && config(w, "1").digest_u64() == config(w, nullptr).digest_u64());
         unsetenv("DS41_STREAM_PRICES");
     }
-    for (const int w : {3, 4}) CHECK(!config(w, "1").sampled_stream && config(w, "1").digest_u64() == config(w, nullptr).digest_u64());
+    CHECK(!config(3, "1").sampled_stream && config(3, "1").digest_u64() == config(3, nullptr).digest_u64());
+    {   // Four ranks: off unless it is set, and then the same prices with the better plan, only for one sampled request.
+        const auto off = config(4, "0"), on = config(4, "1");
+        CHECK(!config(4, nullptr).sampled_stream && !off.sampled_stream && on.sampled_stream && on.sampled_sibling && !on.stream_prices);
+        CHECK(off.digest_u64() == 0x8e1b992492841cc7ULL && config(4, nullptr).digest_u64() == off.digest_u64()); // W4 default (K8 unlocked)
+        CHECK(on.digest_u64() != off.digest_u64());
+        for (const bool greedy : {false, true}) for (const int live : {1, 2, 8}) for (const int before : {1, 2}) {
+            const auto a = on.for_step(-1.0, live, before, greedy), b = off.for_step(-1.0, live, before, greedy);
+            CHECK(same(a, b) && same(a, on) && !b.sampled_plan && a.sampled_plan == (!greedy && live == 1 && before == 1));
+            CHECK(a.digest_u64() == on.digest_u64()); // the step is no part of the agreement
+        }
+        for (const float t : {0.1f, 0.7f, 0.95f, 1.0f, 1.5f}) CHECK(on.corrects_sibling(t) && !off.corrects_sibling(t));
+        // Only at the temperatures known to gain, and not while the model thinks. One and two ranks: at all above 0.
+        for (int w = 1; w <= 4; ++w) CHECK(ds41::tp::tp_feature_policy(w).plan_in_range == (w == 4));
+        const auto step = on.for_step(-1.0, 1, 1, false);
+        for (const float t : {0.70f, 0.71f, 0.8f, 0.85f, 0.9f, 1.0f}) CHECK(step.plans_sampled(t, false) && !step.plans_sampled(t, true));
+        for (const float t : {0.0f, 0.1f, 0.6f, 0.69f, 1.01f, 1.5f, NAN}) CHECK(!step.plans_sampled(t, false) && !step.plans_sampled(t, true));
+        CHECK(!on.for_step(-1.0, 2, 2, false).plans_sampled(1.0f, false) && !off.for_step(-1.0, 1, 1, false).plans_sampled(1.0f, false));
+        for (const int w : {1, 2}) for (const bool thinking : {false, true}) {
+            const auto s = config(w, "1").for_step(0.02, 1, 1, false);
+            for (const float t : {0.01f, 0.6f, 1.0f, 1.5f}) CHECK(s.plans_sampled(t, thinking));
+            CHECK(!s.plans_sampled(0.0f, thinking) && !config(w, "1").for_step(0.02, 2, 2, false).plans_sampled(1.0f, thinking));
+        }
+
+        // Plans of an independent Python version of the same rule: random starts at temperature 1 and these prices.
+        const struct { double tokens_per_ms; float conf[5]; double p1[5], p2[5], p3[5]; int k, fork; } starts[] = {
+        {0.1163, {0.2359f, 0.2141f, 0.1937f, 0.3476f, 0.3228f}, {0.145, 0.2065, 0.2461, 0.2817, 0.086}, {0.2333, 0.3759, 0.1418, 0.1502, 0.0163}, {0.2333, 0.0099, 0.0666, 0.1502, 0.0163}, 0, -1},
+        {0.0851, {0.5903f, 0.3656f, 0.5347f, 0.6514f, 0.4264f}, {0.5651, 0.3741, 0.5142, 0.665, 0.5622}, {0.171, 0.4402, 0.0828, 0.1808, 0.417}, {0.1292, 0.1826, 0.0828, 0.1327, 0.012}, 1, 0},
+        {0.095, {0.3117f, 0.1923f, 0.066f, 0.0581f, 0.3411f}, {0.363, 0.3181, 0.3918, 0.2356, 0.4181}, {0.1625, 0.5378, 0.2632, 0.5515, 0.0178}, {0.1625, 0.0135, 0.263, 0.0487, 0.0144}, 1, -1},
+        {0.0466, {0.2809f, 0.2842f, 0.2081f, 0.2763f, 0.2057f}, {0.3792, 0.2226, 0.3288, 0.0855, 0.3015}, {0.0418, 0.7546, 0.0769, 0.5638, 0.2089}, {0.0418, 0.0033, 0.0769, 0.3198, 0.2089}, 2, 1},
+        {0.0383, {0.5774f, 0.6153f, 0.6849f, 0.4649f, 0.5148f}, {0.4512, 0.7844, 0.5421, 0.4466, 0.4838}, {0.126, 0.1721, 0.3854, 0.0081, 0.3225}, {0.0749, 0.0347, 0.0488, 0.0081, 0.0667}, 3, 0},
+        {0.1391, {0.7576f, 0.7645f, 0.6331f, 0.5827f, 0.5767f}, {0.8988, 0.5604, 0.7111, 0.8412, 0.7991}, {0.0621, 0.3045, 0.1092, 0.0735, 0.0663}, {0.0134, 0.0129, 0.0303, 0.0495, 0.0663}, 3, -1},
+        {0.0942, {0.6858f, 0.5331f, 0.581f, 0.7334f, 0.5719f}, {0.8459, 0.8132, 0.6125, 0.663, 0.5451}, {0.1344, 0.0551, 0.3484, 0.1547, 0.4189}, {0.0193, 0.0502, 0.0087, 0.0887, 0.0273}, 4, 2},
+        {0.0699, {0.8157f, 0.7678f, 0.7706f, 0.7078f, 0.7571f}, {0.788, 0.8765, 0.7888, 0.99, 0.99}, {0.0895, 0.0612, 0.0971, 0.0056, 0.0086}, {0.0036, 0.0145, 0.0331, 0.0028, 0.0002}, 5, -1},
+        {0.0827, {0.7405f, 0.7283f, 0.781f, 0.6f, 0.6918f}, {0.9018, 0.6485, 0.7293, 0.8461, 0.8084}, {0.0415, 0.2065, 0.1594, 0.0638, 0.1292}, {0.0415, 0.128, 0.0038, 0.0156, 0.0234}, 5, 1},
+        {0.0334, {0.8587f, 0.8488f, 0.6609f, 0.584f, 0.8668f}, {0.9365, 0.8838, 0.8969, 0.8088, 0.7725}, {0.0016, 0.0528, 0.0419, 0.0248, 0.1914}, {0.0016, 0.0476, 0.0419, 0.0248, 0.0084}, 5, 4},
+        };
+        for (const auto& s : starts) {
+            double p[5], q[5], r[5];
+            std::copy(s.p1, s.p1 + 5, p); std::copy(s.p2, s.p2 + 5, q); std::copy(s.p3, s.p3 + 5, r);
+            budget::blend_tree_probs(5, 1.0f, s.conf, p, q, r, step.corrects_sibling(1.0f));
+            ds41::routing::Planner planner{};
+            planner.prepare(5, p, q, r, ds41::joint_survival::Model{});
+            planner.budget  = {8, 1, 0};
+            planner.cost_v2 = step;
+            planner.hurdle  = ds41::top16_bayes::RenewalRate::from(static_cast<float>(s.tokens_per_ms * 1000.0), 1000000);
+            const auto plan = planner.plan({}, nullptr, false);
+            CHECK(plan.K == s.k && (plan.F ? plan.fork_depth[0] : -1) == s.fork);
+        }
+    }
 
     // The estimate: the first choice gets accept_probability(), the runner-ups keep their shares of the rest.
     SplitMix64 rng(20);
@@ -718,7 +783,7 @@ void test_sampled_stream_plan() {
         return ds41::sample_token_exact(z, kVocab, static_cast<uint64_t>(pos), {seed, 1.0f, 1.0f, 0});
     };
     int steps_on = 0, no_draft = 0, saved = 0, other_plan = 0, other_sibling = 0;
-    for (const int w : {1, 2}) for (uint64_t seed = 1; seed <= 40; ++seed) {
+    for (const int w : {1, 2, 4}) for (uint64_t seed = 1; seed <= 40; ++seed) {
         std::vector<int> plain;
         for (int prev = 0, pos = 0; pos < kTokens; ++pos) plain.push_back(prev = target(prev, pos, seed));
         std::vector<int> shape[3];
@@ -745,8 +810,8 @@ void test_sampled_stream_plan() {
                     q[j] = (1.0 - p[j]) * 0.5;
                     prev = draft[j];
                 }
-                const auto prices = base.for_step(0.06, 1, 1, false);
-                const bool sampled_plan = prices.stream_prices;
+                const auto prices = base.for_step(w == 4 ? -1.0 : 0.06, 1, 1, false);
+                const bool sampled_plan = prices.sampled_plan;
                 CHECK(sampled_plan == on);
                 // Corrected here at both sizes, also where the engine does not (two nodes from 0.95 on): the text may never depend on it.
                 if (sampled_plan) budget::blend_tree_probs(5, 1.0f, conf, p, q, r, arm == 2);
@@ -780,23 +845,29 @@ void test_sampled_stream_plan() {
         other_plan += shape[0] != shape[1];
         other_sibling += shape[1] != shape[2];
     }
-    CHECK(other_plan == 80 && other_sibling == 80 && no_draft > steps_on / 100 && saved > 0);
-    std::printf("  80 texts of %d tokens equal plain sampling; with the switch %d of %d steps check no draft, %d siblings used\n",
+    CHECK(other_plan == 120 && other_sibling == 120 && no_draft > steps_on / 100 && saved > 0);
+    std::printf("  120 texts of %d tokens equal plain sampling; with the switch %d of %d steps check no draft, %d siblings used\n",
                 kTokens, no_draft, steps_on, saved);
 
     // The engine: planned only for one sampled stream, no cut before the plan, and the probe of the governor keeps a draft.
     const std::string e12 = read_text_file("src/engine/12_step_tp4.cuh");
-    CHECK(e12.find("const bool sampled_plan = routing_step && step_tree_cost_v2.enabled && step_tree_cost_v2.stream_prices &&\n"
-                   "                                          r0_mut.params.temperature > 0.0f;") != std::string::npos);
+    CHECK(e12.find("const bool sampled_plan = routing_step && step_tree_cost_v2.enabled &&\n"
+                   "                                          step_tree_cost_v2.plans_sampled(r0_mut.params.temperature, r0_mut.thinks());") != std::string::npos);
     CHECK(e12.find("!sampled_plan ? engine->c1_tree_min_k : is_tp2_probe(dec_slots[0]) ? 1 : 0);") != std::string::npos);
     CHECK(e12.find("if (!sampled_plan && engine->c1_c2t_calib_cfg.temp_eligible(") != std::string::npos);
+    const std::string e01 = read_text_file("src/engine/01_request_state.cuh"); // every token of the answer passes here, also the first
+    CHECK(e01.find("if (tok == ds41::kThinkStartTokenId || tok == ds41::kThinkEndTokenId) think_mark = tok;") != std::string::npos);
+    CHECK(read_text_file("src/engine/14_c_api.cuh").find("if (eng->c1_tree_cost_v2.enabled && eng->c1_tree_cost_v2.sampled_stream &&\n"
+        "                ds41::routing::eligible(eng->c1_routing_tree, eng->batch_invariant_exact,") != std::string::npos); // the start log says so
     // Next to other requests it plans at their prices from the first step on.
     CHECK(e12.find("if (step_tree_cost_v2.sampled_stream && !step_tree_cost_v2.stream_prices && renewal.steps == 0u &&") != std::string::npos);
     // DS41_GREEDY_LONG_DRAFTS asks for four drafts of the last step that held in a row, so a sibling does not count.
     CHECK(e12.find("r.last_prefix_hits >= ds41::kDsparkBlockSize - 1) {") != std::string::npos);
     CHECK(e12.find("r.last_prefix_hits = hits;") != std::string::npos);
-    // A copy from the text (DS41_EDIT_COPY) goes before them only if it is at least as long.
-    CHECK(e12.find("if (n > 0 && n >= long_draft.add && ds41::edit_copy::take(draft, n, sds.sam_chain_tokens)) {") != std::string::npos);
+    // A copy from the text (DS41_EDIT_COPY) goes before them only if it beats long_draft.add in choose_c1_multisplit.
+    CHECK(e12.find("ds41::edit_copy_ms::choose_c1_multisplit(") != std::string::npos);
+    CHECK(e12.find("long_draft.add,") != std::string::npos);
+    CHECK(e12.find("ds41::edit_copy::take(draft, n, sds.sam_chain_tokens)) {") != std::string::npos);
 }
 
 // DS41_SAMPLED_SIBLING: the plan of one sampled stream also corrects the chance of the second candidate.
@@ -1233,10 +1304,12 @@ void test_row_plan() {
     namespace price = ds41::offload_price;
     const char* kEnv = "DS41_OFFLOAD_ROW_PLAN";
     unsetenv(kEnv);
-    CHECK(price::row_plan_from_env(1) == price::kNarrowMany && price::row_plan_from_env(2) == 0u);
+    const unsigned kDefW1 = price::kGroupPrices | price::kBudgetPrices | price::kNarrowMany;
+    const unsigned kDefW2 = price::kBudgetPrices;
+    CHECK(price::row_plan_from_env(1) == kDefW1 && price::row_plan_from_env(2) == kDefW2);
     for (const char* bad : {"", "x", "-1", "16", "3x"}) {
         setenv(kEnv, bad, 1);
-        CHECK(price::row_plan_from_env(1) == price::kNarrowMany && price::row_plan_from_env(2) == 0u);
+        CHECK(price::row_plan_from_env(1) == kDefW1 && price::row_plan_from_env(2) == kDefW2);
     }
     setenv(kEnv, "6", 1);
     CHECK(price::row_plan_from_env(1) == 6u && price::row_plan_from_env(2) == 6u);
@@ -1253,24 +1326,44 @@ void test_row_plan() {
         for (int w : {2, 3, 4}) CHECK(price::planned_row_limit(w, plan, c, split) == split);
     }
 
-    // Two ranks keep their prices with any plan. One rank keeps the former ones without bit 1, and a lone request always.
+    // Two ranks keep their calibrated prices with any plan. One rank uses kOneRankGroup with bit 1 (now default ON),
+    // and keeps its lone C=1 price unchanged for every plan.
     const auto same = [](const price::StepPrice& a, const price::StepPrice& b) {
         return a.layer_ms == b.layer_ms && a.row_ms == b.row_ms && a.draft_pass_ms == b.draft_pass_ms &&
                a.draft_depth_ms == b.draft_depth_ms && a.draft_token_ms == b.draft_token_ms &&
-               a.read_share == b.read_share && a.read_skew == b.read_skew && a.score_skew == b.score_skew;
+               a.read_share == b.read_share && a.read_skew == b.read_skew && a.score_skew == b.score_skew &&
+               a.draft_row_experts == b.draft_row_experts && a.hot_expert_pool == b.hot_expert_pool &&
+               a.cold_dram_mult == b.cold_dram_mult && a.role_pipe_factor == b.role_pipe_factor &&
+               a.poisson_nvme_wait == b.poisson_nvme_wait;
     };
     const price::PlannerPrices former{};
-    CHECK(former.lone.layer_ms == 0.72 && former.uniform.score_skew == 0.06 && former.uniform.read_skew == 0.0);
-    CHECK(former.each.layer_ms == 0.62 && former.each.read_skew == 0.08 && former.each.score_skew == 0.0);
-    CHECK(former.each.row_ms == 0.008 && std::fabs(former.each.draft_ms(8u, 5u) - 9.0) < 1e-12);
+    CHECK(former.lone.layer_ms == 0.72 && former.uniform.score_skew == 0.06 && former.uniform.read_skew == 0.0 &&
+          !former.lone.poisson_nvme_wait);
+    CHECK(former.each.layer_ms == 0.50 && former.each.read_skew == 0.08 && former.each.score_skew == 0.0 &&
+          former.each.poisson_nvme_wait);
+    CHECK(former.each.row_ms == 0.010 && std::fabs(former.each.draft_ms(8u, 5u) - 8.05) < 1e-12);
     CHECK(former.each.draft_ms(0u, 5u) == 0.0 && former.each.draft_ms(8u, 0u) == 0.0);
+    CHECK(price::kOneRankGroup.read_skew == 0.0 && price::kOneRankGroup.poisson_nvme_wait);
     for (unsigned plan = 0u; plan <= 15u; ++plan) {
         const auto two = price::for_world(2, plan), one = price::for_world(1, plan);
         CHECK(same(two.lone, former.lone) && same(two.uniform, former.uniform) && same(two.each, former.each));
-        CHECK(std::fabs(one.lone.layer_ms - 0.72 * 2.65 / 1.55) < 1e-9 && one.lone.score_skew == 0.06);
+        CHECK(std::fabs(one.lone.layer_ms - 0.72 * 2.65 / 1.55) < 1e-9 && one.lone.score_skew == 0.06 &&
+              !one.lone.poisson_nvme_wait);
         const bool group = (plan & price::kGroupPrices) != 0u;
         CHECK(same(one.each, group ? price::kOneRankGroup : former.each));
         CHECK(same(one.uniform, group ? price::kOneRankGroup : one.lone));
+    }
+
+    // RowCost preserves long-context slope when configured and matches zero-context ver_ms_at + draft_ms.
+    {
+        auto cfg2 = DynamicKConfig::for_world(2);
+        DynamicKGovernor gov2(cfg2);
+        gov2.set_observed_p_cold(0.02);
+        const auto rc0 = gov2.row_cost(4u, 5u);
+        const auto rc_ctx = gov2.row_cost(4u, 5u, 0.405f, 8192.0f);
+        CHECK(std::fabs(rc0.step_ms(8, 4, 4, 4096.0f) - rc0.step_ms(8, 4, 4, 0.0f)) < 1e-6f);
+        CHECK(std::fabs((rc_ctx.step_ms(8, 4, 4, 4096.0f) - rc_ctx.step_ms(8, 4, 4, 0.0f)) - 0.405f * 4.096f) < 1e-3f);
+        CHECK(std::fabs(rc_ctx.step_ms(8, 4, 4, 32768.0f) - rc_ctx.step_ms(8, 4, 4, 8192.0f)) < 1e-5f);
     }
 
     // The row budget on these prices: never more rows than allowed, the best drafts first, no row that does not pay.
@@ -1307,6 +1400,54 @@ void test_row_plan() {
     }
 }
 
+void test_tail_price() {
+    using ds41::offload_price::tail_depth;
+    const char* key = "DS41_OFFLOAD_TAIL_PRICE";
+    unsetenv("DS41_OFFLOAD_ROW_PLAN");
+    unsetenv(key);
+    CHECK(!DynamicKConfig::for_world(1).tail_price);
+    // Tail price is opt-in under DS41_OFFLOAD_ROW_PLAN=8 (legacy one-rank row plan).
+    setenv("DS41_OFFLOAD_ROW_PLAN", "8", 1);
+    for (const char* v : {"", "0", "1x", "2", "-1", "1"}) {
+        setenv(key, v, 1);
+        for (int w = 1; w <= 4; ++w) {
+            DynamicKGovernor gov(DynamicKConfig::for_world(w));
+            for (int n = 1; n <= 8; ++n) {
+                CHECK(gov.tail_price(n, n) == (w == 1 && n == 4 && std::string(v) == "1"));
+                CHECK(!gov.tail_price(n + 1, n));
+            }
+        }
+    }
+    unsetenv("DS41_OFFLOAD_ROW_PLAN");
+    // Under the default calibrated W=1 row plan (11 = kGroupPrices|kBudgetPrices|kNarrowMany), tail_price stays off.
+    setenv(key, "1", 1);
+    CHECK(!DynamicKConfig::for_world(1).tail_price);
+    setenv("DS41_OFFLOAD_ROW_PLAN", "7", 1);
+    CHECK(!DynamicKConfig::for_world(1).tail_price);
+    unsetenv("DS41_OFFLOAD_ROW_PLAN");
+    unsetenv(key);
+
+    // At 8% the third row costs more than .70 of a token. A flat price keeps it.
+    const auto neural = [](int) { return 0.70f; };
+    CHECK(tail_depth(3, 0.08, false, neural) == 2);
+    CHECK(tail_depth(3, 0.04, false, neural) == 3);
+    CHECK(tail_depth(3, 0.14, false, neural) == 0);
+    CHECK(tail_depth(3, 1.0, false, [](int) { return 0.75f; }) == 3);
+    CHECK(tail_depth(0, 0.14, true, neural) == 0);
+    CHECK(tail_depth(3, 0.14, true, neural) == 1);
+    CHECK(tail_depth(3, 0.14, false, [](int d) { return d == 2 ? 0.0f : 1.0f; }) == 1);
+
+    ds41::AdaptiveWideCopyPolicy history;
+    const auto copy = [&](int d) {
+        return ds41::adapt_blk::copy_survival(d, 5, history.km_survival(d), history.history_size());
+    };
+    CHECK(tail_depth(3, 0.12, true, copy) == 1);
+    for (int i = 0; i < 8; ++i) history.observe_wide(1, 1);
+    CHECK(tail_depth(3, 0.12, true, copy) == 3); // untested suffixes are censored
+    for (int i = 0; i < 8; ++i) history.observe_wide(3, 2);
+    CHECK(tail_depth(3, 0.12, true, copy) == 2);
+}
+
 void test_engine_wiring_contracts() {
     std::printf("[Test 4] Engine source wiring checks (12_step_tp4.cuh & 14_c_api.cuh)...\n");
 
@@ -1314,6 +1455,10 @@ void test_engine_wiring_contracts() {
     const std::string e14 = read_text_file("src/engine/14_c_api.cuh");
     CHECK(!e12.empty());
     CHECK(!e14.empty());
+    const size_t tail = e12.find("pruned_ks[i] = ds41::offload_price::tail_depth(");
+    CHECK(e12.find("profiled_budget_multi && tp2_gov_step && binv_exact") < tail);
+    CHECK(e12.find("pruned_ks = std::move(budget.drafts);") < tail);
+    CHECK(tail < e12.find("if (is_tp2_probe(dec_slots[i])) pruned_ks[i]"));
 
     // Knapsack not clobbered by uniform tp2_k_dec.chosen_k
     CHECK(e12.find("bool knapsack_applied = false;") != std::string::npos);
@@ -1387,7 +1532,447 @@ void test_engine_wiring_contracts() {
     CHECK(after_probe("profiled_budget_step && conf_gate_on_step && engine->adaptive_k_enabled;"));
     CHECK(e12.find("int draft_row_limit = verify_limit;") < e12.find("target_ks = slot_k_caps;"));
     CHECK(after_probe("const int draft_room = draft_row_limit - total_verify_rows - root_rows;"));
-    CHECK(after_probe("cg_surv_probs, max_spec_k_cap, std::min(max_rows_cap, pcfg.max_rows), mean_ctx,"));
+    CHECK(after_probe("cg_surv_probs, std::max(max_spec_k_cap, longest_copy), std::min(max_rows_cap, pcfg.max_rows), mean_ctx,"));
+    // Option-aware widening, C>=2 guards, and explicit table precedence in 12_step_tp4.cuh
+    CHECK(after_probe("widen_knapsack_for_budget("));
+    CHECK(e12.find("active_decode >= 2 &&") != std::string::npos);
+    CHECK(e12.find("dec_slots.size() >= 2u &&") != std::string::npos);
+    CHECK(e12.find("!pcfg.has_explicit_table &&") != std::string::npos);
+    CHECK(e12.find("if (budget_prices && !dr_cfg.from_user) continue;") != std::string::npos);
+}
+
+// Calibrated W=1 and W=2 C>=2 physics, Poisson-tail wait monotonicity, option-aware widening,
+// and closed-loop causal replay across C=1, 2, 4, 8, 16 (nominal and perturbed non-circular plants).
+void test_calibrated_multi_request_cost_and_replay() {
+    std::printf("[Test 5] Calibrated W=1 & W=2 C>=2 cost model, Poisson wait, widening & causal replay...\n");
+    using namespace ds41::tp2;
+    namespace price = ds41::offload_price;
+    namespace pb    = ds41::profiled_budget;
+
+    unsetenv("DS41_OFFLOAD_ROW_PLAN");
+    unsetenv("DS41_TP2_COST_SCALE");
+    unsetenv("DS41_PROFILED_BUDGET_TABLE");
+
+    // 1. Calibrated Poisson-tail wait: strictly positive on moderate misses where legacy mean-only predicted 0,
+    //    strictly monotone in rows and p_cold, and strictly higher past split_row_limit.
+    for (int w : {1, 2}) {
+        auto cfg = DynamicKConfig::for_world(w);
+        cfg.avg_resident_cap = (w == 1) ? 132u : 275u;
+        cfg.min_layer_cap    = (w == 1) ? 72u : 234u;
+        cfg.split_row_limit  = (w == 1) ? 12u : 39u;
+        DynamicKGovernor gov(cfg);
+        const auto phys = gov.knapsack_physics();
+        CHECK(phys.price.poisson_nvme_wait);
+        CHECK(w == 1 ? phys.price.read_skew == 0.0 : phys.price.read_skew > 0.0);
+
+        // At moderate cold rate (1.20 misses/layer against 2.01 ms hot MoE), legacy mean-only wait is 0.0
+        // because read_ms(1.20)=1.45 ms < hide=1.87 ms, whereas Poisson-tail wait is strictly positive!
+        if (w == 1) {
+            const double hot_moe = (25.4 * 18.874368) / 238.0;
+            CHECK(exposed_nvme_ms(phys, 6u, 1.20, hot_moe) == 0.0);
+            CHECK(exposed_nvme_ms_poisson(phys, 6u, 1.20, hot_moe) > 0.25);
+        }
+        // Poisson-tail wait is strictly monotone across the full cold_experts domain (including 15..20..40)
+        // at both typical and large hot_moe values (no boundary discontinuity!).
+        for (double hide_hot_moe : {1.5, 12.0}) {
+            double prev_w = -1.0;
+            for (double cl : {0.0, 0.5, 2.0, 8.0, 15.5, 16.0, 16.5, 20.0, 32.0, 64.0}) {
+                const double w_val = exposed_nvme_ms_poisson(phys, 4u, cl, hide_hot_moe);
+                CHECK(std::isfinite(w_val) && w_val >= 0.0);
+                if (prev_w >= 0.0) CHECK(w_val >= prev_w - 1e-12);
+                prev_w = w_val;
+            }
+            // Bank path strictly exceeds split path at every cold count
+            for (double cl : {0.0, 1.0, 16.0, 32.0}) {
+                CHECK(exposed_nvme_ms_poisson(phys, cfg.split_row_limit + 1u, cl, hide_hot_moe) >
+                      exposed_nvme_ms_poisson(phys, 4u, cl, hide_hot_moe));
+            }
+        }
+
+        for (uint32_t c : {2u, 4u, 8u}) {
+            if (w == 1 && c > 8u) continue;
+            for (double pc : {0.0, 0.015, 0.06, 0.14, 0.30}) {
+                double prev = 0.0;
+                for (uint32_t m = c; m <= (w == 1 ? 16u : 44u); ++m) {
+                    const double v = KnapsackKAllocator::ver_ms_at(m, c, pc, phys);
+                    CHECK(std::isfinite(v) && v > 0.0);
+                    if (m > c) CHECK(v > prev);
+                    prev = v;
+                }
+                // Monotone in p_cold as well
+                if (pc > 0.0) {
+                    CHECK(KnapsackKAllocator::ver_ms_at(c + 4u, c, pc, phys) >
+                          KnapsackKAllocator::ver_ms_at(c + 4u, c, 0.0, phys));
+                }
+            }
+        }
+        // Calibrated W=2 C=4 warm (p_cold=0.015) matches measured stage profiles (~74..78 ms prose, ~112..118 ms code)
+        if (w == 2) {
+            const double v_prose = KnapsackKAllocator::ver_ms_at(8u, 4u, 0.010, phys);
+            const double v_code  = KnapsackKAllocator::ver_ms_at(17u, 4u, 0.0155, phys);
+            CHECK(v_prose >= 68.0 && v_prose <= 85.0);
+            CHECK(v_code >= 104.0 && v_code <= 125.0);
+        } else {
+            const double v_prose = KnapsackKAllocator::ver_ms_at(6u, 4u, 0.0657, phys);
+            const double v_code  = KnapsackKAllocator::ver_ms_at(8u, 4u, 0.1072, phys);
+            CHECK(v_prose >= 150.0 && v_prose <= 185.0);
+            CHECK(v_code >= 220.0 && v_code <= 275.0);
+        }
+    }
+
+    // 2. Option-aware Stage-1 widening invariants:
+    //    - K=0 shutdown is NEVER widened
+    //    - Strict bounds: slot_k[i] <= max_k, sum(slot_k[i] + 1) <= draft_row_limit
+    //    - Bit-identical lockstep output across ranks
+    {
+        auto cfg2 = DynamicKConfig::for_world(2);
+        cfg2.avg_resident_cap = 275u;
+        cfg2.min_layer_cap    = 234u;
+        cfg2.split_row_limit  = 39u;
+        DynamicKGovernor gov_r0(cfg2), gov_r1(cfg2);
+        gov_r0.set_observed_p_cold(0.015);
+        gov_r1.set_observed_p_cold(0.015);
+
+        // K=0 stays K=0
+        std::array<KnapsackStreamInput, 4> s4{{
+            {1ULL, 0, 0.58, 5u, false, {}},
+            {2ULL, 1, 0.58, 5u, false, {}},
+            {3ULL, 2, 0.58, 2u, false, {}}, // Tight max_k=2 must be respected!
+            {4ULL, 3, 0.58, 0u, false, {}}, // max_k=0 must stay 0!
+        }};
+        std::array<int, 4> k_zero = {0, 0, 0, 0};
+        CHECK(!gov_r0.widen_knapsack_for_budget(s4.data(), k_zero.data(), 4u, 39, 64));
+        CHECK(k_zero[0] == 0 && k_zero[1] == 0 && k_zero[2] == 0 && k_zero[3] == 0);
+
+        // Active warm prose cohort widens up to +2 depths while respecting per-slot max_k & lockstep parity
+        std::array<int, 4> k_r0 = {1, 1, 1, 0};
+        std::array<int, 4> k_r1 = k_r0;
+        const bool w0 = gov_r0.widen_knapsack_for_budget(s4.data(), k_r0.data(), 4u, 39, 64);
+        const bool w1 = gov_r1.widen_knapsack_for_budget(s4.data(), k_r1.data(), 4u, 39, 64);
+        CHECK(w0 && w1);
+        CHECK(k_r0 == k_r1);
+        CHECK(k_r0[0] >= 2 && k_r0[0] <= 3);
+        CHECK(k_r0[2] <= 2 && k_r0[3] == 0);
+
+        // Heterogeneous [5,0,0,0] guard: weak streams (p=0.25) MUST NOT be woken or leveled to depth 5,
+        // and moderate streams (p=0.55) only widen to their own economic depth (p_easy^d > p_star), not 5!
+        {
+            std::array<KnapsackStreamInput, 4> het_weak{{
+                {21ULL, 0, 0.92, 5u, false, {}},
+                {22ULL, 1, 0.25, 5u, false, {}},
+                {23ULL, 2, 0.25, 5u, false, {}},
+                {24ULL, 3, 0.25, 5u, false, {}},
+            }};
+            std::array<int, 4> kw = {5, 0, 0, 0};
+            CHECK(!gov_r0.widen_knapsack_for_budget(het_weak.data(), kw.data(), 4u, 39, 64));
+            CHECK(kw[0] == 5 && kw[1] == 0 && kw[2] == 0 && kw[3] == 0);
+
+            std::array<KnapsackStreamInput, 4> het_mod{{
+                {31ULL, 0, 0.92, 5u, false, {}},
+                {32ULL, 1, 0.50, 5u, false, {}},
+                {33ULL, 2, 0.50, 5u, false, {}},
+                {34ULL, 3, 0.50, 5u, false, {}},
+            }};
+            std::array<int, 4> km = {5, 1, 1, 1};
+            (void)gov_r0.widen_knapsack_for_budget(het_mod.data(), km.data(), 4u, 39, 64);
+            // p_easy = 0.62 -> 0.62^2 = 0.384 > p_star (~0.32), 0.62^3 = 0.238 < p_star -> capped at 2 (not 5!)
+            CHECK(km[0] == 5 && km[1] <= 3 && km[2] <= 3 && km[3] <= 3);
+        }
+
+        // Tight draft_row_limit (e.g. C=16 with draft_row_limit=48 -> 32 free draft rows) never overflows
+        std::vector<KnapsackStreamInput> s16(16u);
+        std::vector<int> k16(16u, 1);
+        for (size_t i = 0u; i < 16u; ++i) s16[i] = {100ULL + i, static_cast<int32_t>(i), 0.70, 5u, false, {}};
+        (void)gov_r0.widen_knapsack_for_budget(s16.data(), k16.data(), 16u, 39, 48);
+        int sum_rows = 16;
+        for (int k : k16) {
+            CHECK(k >= 1 && k <= 5);
+            sum_rows += k;
+        }
+        CHECK(sum_rows <= 48);
+    }
+
+    // 3. C=1 bit-identical guard (W=1 and W=2 lone governor unchanged by C>=2 calibration)
+    for (int w : {1, 2}) {
+        auto cfg_def = DynamicKConfig::for_world(w);
+        setenv("DS41_OFFLOAD_ROW_PLAN", w == 1 ? "8" : "0", 1);
+        auto cfg_leg = DynamicKConfig::for_world(w);
+        unsetenv("DS41_OFFLOAD_ROW_PLAN");
+        DynamicKGovernor g_def(cfg_def), g_leg(cfg_leg);
+        for (double pc : {0.01, 0.05, 0.12, 0.20}) {
+            for (double acc : {0.50, 0.65, 0.85}) {
+                g_def.set_observed_p_cold(pc);
+                g_leg.set_observed_p_cold(pc);
+                g_def.set_observed_accept_prob(acc);
+                g_leg.set_observed_accept_prob(acc);
+                const auto d1 = g_def.choose_k(1u, 5u);
+                const auto d2 = g_leg.choose_k(1u, 5u);
+                CHECK(d1.chosen_k == d2.chosen_k);
+                CHECK(std::fabs(d1.predicted_step_ms - d2.predicted_step_ms) < 1e-12);
+            }
+        }
+    }
+
+    // 4. Deterministic closed-loop causal replay (calibrated default vs legacy frozen baseline)
+    //    across W=2 (C=2, 4, 8, 16) and W=1 (C=2, 4) on Prose, Code, Mixed, and Cold Cliff.
+    struct ReplayRng {
+        uint64_t s = 0x9e3779b97f4a7c15ULL;
+        double uniform() noexcept {
+            s += 0x9e3779b97f4a7c15ULL;
+            uint64_t z = s;
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+            z ^= (z >> 31);
+            return static_cast<double>(z >> 11) * (1.0 / 9007199254740992.0);
+        }
+        double normal() noexcept {
+            const double u1 = std::max(1e-12, uniform());
+            const double u2 = uniform();
+            return std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2);
+        }
+    };
+
+    auto eval_plant = [](int w, uint32_t c, uint32_t m, uint32_t n_draft, uint32_t max_k,
+                         double p_cold_true, bool perturbed, ReplayRng& rng, uint64_t& out_lookups, uint64_t& out_misses) {
+        const double slot_mb = (w == 1) ? 18.10 : 9.05;
+        const uint32_t split_lim = (w == 1) ? 12u : 39u;
+        const bool bank = m > split_lim;
+        // Independent non-circular perturbed plant uses different pool (170 vs 140), lower overlap (0.80 vs 0.88),
+        // +20% miss read latency, and steeper draft-token slope so gains cannot be an artifact of matching constants.
+        const double k_draw = perturbed ? 3.8 : 3.6;
+        const double n_pool = perturbed ? 170.0 : 140.0;
+        const double draws = 6.0 * static_cast<double>(c) + k_draw * static_cast<double>(m > c ? m - c : 0u);
+        const double tot_e = std::min(384.0, n_pool * (1.0 - std::exp(-draws / n_pool)));
+        const double dram_bw = (w == 1) ? 232.0 : 244.0;
+        const double nvme_bw = (w == 1) ? 11.4 : 10.8;
+        const double pipe = bank ? 1.0 : ((w == 1) ? 0.70 : 0.78);
+        const double overlap = bank ? 0.0 : (perturbed ? 0.80 : 0.88);
+        const double miss_mult = perturbed ? 1.20 : 1.0;
+        const double lam = tot_e * p_cold_true;
+        out_lookups = 0ULL;
+        out_misses  = 0ULL;
+        double wait_sum = 0.0, res_sum = 0.0, extra_sum = 0.0;
+        for (int L = 0; L < 40; ++L) {
+            uint32_t misses = 0u;
+            if (lam > 1e-6) {
+                // Deterministic overdispersed layer miss draw
+                const double jitter = std::max(0.1, 1.0 + 0.45 * rng.normal());
+                const double rate = lam * jitter;
+                if (rate > 30.0) {
+                    misses = static_cast<uint32_t>(std::max(0.0, std::round(rate + std::sqrt(rate) * rng.normal())));
+                } else {
+                    const double lim = std::exp(-rate);
+                    double prod = 1.0;
+                    uint32_t kp = 0u;
+                    do { ++kp; prod *= rng.uniform(); } while (prod > lim && kp < 64u);
+                    misses = kp - 1u;
+                }
+            }
+            const uint32_t e_l = std::max<uint32_t>(misses, static_cast<uint32_t>(std::llround(tot_e)));
+            misses = std::min(misses, e_l);
+            const uint32_t hot = e_l - misses;
+            out_lookups += e_l;
+            out_misses  += misses;
+            const double hot_ms = static_cast<double>(hot) * slot_mb / dram_bw;
+            res_sum   += hot_ms;
+            extra_sum += static_cast<double>(misses) * ((w == 1) ? 0.17 : 0.06);
+            if (misses > 0u) {
+                double read_ms = (0.10 + pipe * (static_cast<double>(misses) * slot_mb) / nvme_bw) * miss_mult;
+                if (w == 2 && misses >= 3u) read_ms *= (1.0 + 0.07 * static_cast<double>(misses - 2u));
+                wait_sum += bank ? (0.05 + read_ms) : std::max(0.0, read_ms - overlap * (0.07 + hot_ms));
+            } else if (bank) {
+                wait_sum += 0.05;
+            }
+        }
+        const double non_moe = (w == 1) ? (34.0 + 0.95 * static_cast<double>(m)) : (19.5 + 0.38 * static_cast<double>(m));
+        double dms = 0.0;
+        if (n_draft > 0u && max_k > 0u) {
+            if (perturbed) {
+                dms = (w == 1)
+                    ? (1.2 + static_cast<double>(max_k) * (1.25 + 0.16 * static_cast<double>(n_draft)))
+                    : (1.0 + static_cast<double>(max_k) * (0.55 + 0.18 * static_cast<double>(n_draft)));
+            } else {
+                dms = (w == 1)
+                    ? (0.5 + static_cast<double>(max_k) * (1.45 + 0.12 * static_cast<double>(n_draft)))
+                    : (1.5 + static_cast<double>(max_k) * (0.35 + 0.12 * static_cast<double>(n_draft)));
+            }
+        }
+        return non_moe + res_sum + extra_sum + wait_sum + dms;
+    };
+
+    enum class Workload { Prose, Code, Mixed, Cliff };
+    auto run_replay = [&](int w, uint32_t c, Workload wl, bool calibrated, bool perturbed, uint64_t seed) -> double {
+        ReplayRng rng{seed};
+        const uint32_t split_lim = (w == 1) ? 12u : 39u;
+        const uint32_t avg_cap   = (w == 1) ? 132u : 275u;
+        const uint32_t min_cap   = (w == 1) ? 72u : 234u;
+
+        setenv("DS41_OFFLOAD_ROW_PLAN", calibrated ? (w == 1 ? "11" : "2") : (w == 1 ? "8" : "0"), 1);
+        auto cfg = DynamicKConfig::for_world(w);
+        unsetenv("DS41_OFFLOAD_ROW_PLAN");
+        if (!calibrated) {
+            // Legacy baseline used the old uncalibrated kTwoRankEach in KnapsackKAllocator
+            cfg.prices.each = price::StepPrice{0.62, 0.008, 0.0, 0.52, 0.16, 1.0, 0.08, 0.0, 2.45, 96.0, 1.0, 0.67, false};
+        }
+        cfg.avg_resident_cap = avg_cap;
+        cfg.min_layer_cap    = min_cap;
+        cfg.split_row_limit  = price::planned_row_limit(w, cfg.row_plan, c, split_lim);
+        DynamicKGovernor gov(cfg);
+
+        const auto scale = ds41::tp3_cost::offload_scale_from_env(w);
+        pb::Config pcfg = pb::Config::from_env(0u, scale, w);
+
+        std::vector<double> acc_ewma(c, 0.75), rej_ewma(c, 0.25);
+        std::vector<double> p_accs(c, 0.58);
+        for (uint32_t i = 0u; i < c; ++i) {
+            if (wl == Workload::Code)  p_accs[i] = 0.83;
+            if (wl == Workload::Mixed) p_accs[i] = (i % 2u == 0u) ? 0.84 : 0.48;
+            if (wl == Workload::Cliff) p_accs[i] = (i % 2u == 0u) ? 0.68 : 0.52;
+        }
+
+        uint64_t tot_tokens = 0ULL;
+        double tot_ms = 0.0;
+        uint64_t epoch = 0ULL;
+        for (int t = 0; t < 300; ++t) {
+            double p_cold_true = (w == 1) ? 0.065 : 0.015;
+            if (wl == Workload::Code)  p_cold_true = (w == 1) ? 0.105 : 0.022;
+            if (wl == Workload::Mixed) p_cold_true = (w == 1) ? 0.110 : 0.040;
+            if (wl == Workload::Cliff) p_cold_true = (t >= 75 && t < 225) ? ((w == 1) ? 0.18 : 0.11) : ((w == 1) ? 0.065 : 0.018);
+
+            // Common random numbers: pre-draw all 5 depths for every stream and a fixed plant seed per step
+            // so baseline and calibrated planners face identical token difficulties and layer miss noise.
+            std::vector<std::array<double, 5>> step_true_p(c);
+            std::vector<std::array<double, 5>> step_pred_p(c);
+            std::vector<std::array<double, 5>> step_acc_u(c);
+            for (uint32_t i = 0u; i < c; ++i) {
+                for (int d = 0; d < 5; ++d) {
+                    const double pt = std::clamp(p_accs[i] * std::pow(0.97, static_cast<double>(d)) + 0.14 * rng.normal(), 0.05, 0.98);
+                    const double ph = std::clamp(pt + 0.04 * rng.normal(), 0.04, 0.98);
+                    step_true_p[i][static_cast<size_t>(d)] = pt;
+                    step_pred_p[i][static_cast<size_t>(d)] = ph;
+                    step_acc_u[i][static_cast<size_t>(d)]  = rng.uniform();
+                }
+            }
+            ReplayRng plant_rng{seed ^ (0x9e3779b97f4a7c15ULL * static_cast<uint64_t>(t + 1))};
+
+            std::vector<KnapsackStreamInput> in(c);
+            for (uint32_t i = 0u; i < c; ++i) {
+                in[i].request_id       = i + 1ULL;
+                in[i].slot_id          = static_cast<int32_t>(i);
+                in[i].ewma_accept_prob = std::clamp(acc_ewma[i] / std::max(1e-9, acc_ewma[i] + rej_ewma[i]), 0.05, 0.98);
+                in[i].max_k            = 5u;
+            }
+            const auto alloc = gov.choose_knapsack_k(in.data(), in.size(), split_lim);
+            std::vector<int> slot_k(c, 0);
+            for (uint32_t i = 0u; i < c; ++i) slot_k[i] = static_cast<int>(alloc.slot_k[i]);
+
+            const uint32_t step_lim = price::step_row_limit(c, cfg.split_row_limit, split_lim);
+            const int verify_limit = keep_inside_split_limit(static_cast<int>(split_lim), alloc.total_verify_rows_m, step_lim);
+            const int probe_idx = gov.reserve_probe_row(in.data(), slot_k.data(), c, verify_limit);
+            if (calibrated && probe_idx < 0) {
+                (void)gov.widen_knapsack_for_budget(in.data(), slot_k.data(), c, verify_limit, 192);
+            }
+
+            uint32_t n_draft = 0u, max_k = 0u;
+            for (int k : slot_k) {
+                if (k > 0) {
+                    ++n_draft;
+                    max_k = std::max(max_k, static_cast<uint32_t>(k));
+                }
+            }
+            std::vector<std::vector<float>> pred_surv(c);
+            for (uint32_t i = 0u; i < c; ++i) {
+                double surv = 1.0;
+                for (int d = 0; d < slot_k[i]; ++d) {
+                    surv *= step_pred_p[i][static_cast<size_t>(d)];
+                    pred_surv[i].push_back(static_cast<float>(surv));
+                }
+            }
+
+            std::vector<int> pruned_k(c, 0);
+            if (n_draft > 0u) {
+                if (calibrated) {
+                    const auto rc = gov.row_cost(n_draft, max_k, pcfg.cost.ctx_ms_per_1k, pcfg.cost.ctx_max_tokens);
+                    pruned_k = pb::plan(pred_surv, static_cast<int>(max_k), verify_limit, 0.0f, ++epoch, rc).drafts;
+                } else {
+                    const auto eff = pcfg.cost.with_sunk_draft_body_rows(static_cast<int>(n_draft * max_k));
+                    pruned_k = pb::plan(pred_surv, static_cast<int>(max_k), verify_limit, 0.0f, ++epoch, eff).drafts;
+                    const double eff_tau = std::min(0.99, 0.20 + 1.50 * gov.p_cold_ewma());
+                    for (uint32_t i = 0u; i < c; ++i) {
+                        int live = 0;
+                        for (int d = 0; d < pruned_k[i]; ++d) {
+                            if (pred_surv[i][static_cast<size_t>(d)] >= eff_tau || (static_cast<int>(i) == probe_idx && d == 0)) {
+                                live = d + 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        pruned_k[i] = live;
+                    }
+                }
+                if (probe_idx >= 0) pruned_k[static_cast<size_t>(probe_idx)] = std::max(pruned_k[static_cast<size_t>(probe_idx)], 1);
+            }
+
+            uint32_t m_ver = c;
+            for (int k : pruned_k) m_ver += static_cast<uint32_t>(k);
+            uint64_t lookups = 0ULL, misses = 0ULL;
+            const double step_ms = eval_plant(w, c, m_ver, n_draft, max_k, p_cold_true, perturbed, plant_rng, lookups, misses);
+            tot_ms += step_ms;
+
+            uint32_t step_acc = 0u, step_prop = 0u, step_rej = 0u;
+            for (uint32_t i = 0u; i < c; ++i) {
+                const int ki = pruned_k[i];
+                int acc = 0;
+                for (int d = 0; d < ki; ++d) {
+                    if (step_acc_u[i][static_cast<size_t>(d)] < step_true_p[i][static_cast<size_t>(d)]) ++acc;
+                    else break;
+                }
+                tot_tokens += static_cast<uint64_t>(1 + acc);
+                if (ki > 0) {
+                    step_prop += static_cast<uint32_t>(ki);
+                    step_acc  += static_cast<uint32_t>(acc);
+                    const double rej = (acc < ki) ? 1.0 : 0.0;
+                    if (acc < ki) ++step_rej;
+                    acc_ewma[i] = 0.15 * static_cast<double>(acc) + 0.85 * acc_ewma[i];
+                    rej_ewma[i] = 0.15 * rej + 0.85 * rej_ewma[i];
+                }
+            }
+            gov.observe_step(lookups, misses, step_acc, step_prop, c, step_rej);
+        }
+        return 1000.0 * static_cast<double>(tot_tokens) / tot_ms;
+    };
+
+    for (bool perturbed : {false, true}) {
+        double sum_gain_w2 = 0.0, sum_gain_w1 = 0.0;
+        int n_w2 = 0, n_w1 = 0;
+        for (int w : {2, 1}) {
+            const std::vector<uint32_t> cs = (w == 2)
+                ? std::vector<uint32_t>{2u, 4u, 8u, 16u}
+                : std::vector<uint32_t>{2u, 4u, 8u};
+            for (uint32_t c : cs) {
+                for (Workload wl : {Workload::Prose, Workload::Code, Workload::Mixed, Workload::Cliff}) {
+                    const uint64_t seed = 0x12345ULL + c * 31ULL + static_cast<uint64_t>(wl) * 7ULL;
+                    const double base_tps = run_replay(w, c, wl, false, perturbed, seed);
+                    const double cal_tps  = run_replay(w, c, wl, true,  perturbed, seed);
+                    const double pct = 100.0 * (cal_tps / base_tps - 1.0);
+                    if (w == 2) { sum_gain_w2 += pct; ++n_w2; }
+                    else if (c <= 4u) { sum_gain_w1 += pct; ++n_w1; }
+                    // W=1 C=8 (kNarrowMany) stays strictly neutral (0% regression)
+                    if (w == 1 && c == 8u) {
+                        CHECK(std::fabs(pct) < 1e-6);
+                    } else {
+                        CHECK(pct > -2.5);
+                    }
+                }
+            }
+        }
+        const double mean_w2 = sum_gain_w2 / static_cast<double>(n_w2);
+        const double mean_w1 = sum_gain_w1 / static_cast<double>(n_w1);
+        std::printf("  Closed-loop causal replay (%s): W=2 (C=2/4/8/16) %+.2f%%, W=1 (C=2/4) %+.2f%%\n",
+                    perturbed ? "perturbed" : "nominal", mean_w2, mean_w1);
+        CHECK(mean_w2 > (perturbed ? 0.5 : 1.5));
+        CHECK(mean_w1 > (perturbed ? 2.0 : 3.0));
+    }
 }
 
 } // namespace
@@ -1407,7 +1992,9 @@ int main() {
     test_k0_probe_survives_knapsack();
     test_lone_request_depth_cap();
     test_row_plan();
+    test_tail_price();
     test_engine_wiring_contracts();
+    test_calibrated_multi_request_cost_and_replay();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "[FAIL] test_tp2_dynamic_k_host: %d failures out of %d checks\n",

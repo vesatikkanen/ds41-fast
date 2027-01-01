@@ -89,15 +89,6 @@ inline bool env_h16_unified_w2() noexcept {
     return std::atoi(v) != 0;
 }
 
-// Mode-4 (H16=1) Hoist shared_w2(A) into the COMM6 (B moe_ag) overlap window
-// BEFORE WAIT_moe_ag_B (0-ULP bit-exact FP32 either way). Default OFF = 0 since v0.13.0: on four
-// nodes `0` was faster by 1.54% at 32K, 1.52% at 64K and 1.36% at 128K. `1` restores the hoist.
-inline bool env_h16_hoist_shared_w2_a() noexcept {
-    const char* v = std::getenv("DS41_H16_HOIST_SHARED_W2_A");
-    if (!v || v[0] == '\0') return false;
-    return std::atoi(v) != 0;
-}
-
 // Resolve preferred Direct-MR band count for Mode 4 (H16=1).
 inline constexpr int resolve_h16_preferred_bands(
     int h16_env_bands,

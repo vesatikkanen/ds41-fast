@@ -111,34 +111,6 @@ struct StreamL2PolicyGuard {
     StreamL2PolicyGuard& operator=(const StreamL2PolicyGuard&) = delete;
 };
 
-// Preserve canonical ascending ei for ticket-ordered W2. P24B also
-// clears the persistent counters here after hybrid W1W3 has retired.
-__global__ void rt_moe_build_tiles_seq_kernel(
-    const int32_t* __restrict__ expert_offs,
-    const int32_t* __restrict__ d_num_active,
-    int32_t m_tile_sz,
-    int32_t max_tiles,
-    int32_t* __restrict__ out_tile_ei,
-    int32_t* __restrict__ out_tile_moff,
-    int32_t* __restrict__ out_num_tiles,
-    uint32_t* __restrict__ w2_counters = nullptr,
-    const int32_t* __restrict__ expert_ends = nullptr
-) {
-    __shared__ int sums[12];
-    const int ei = threadIdx.x;
-    if (w2_counters && ei < 32) w2_counters[ei] = 0;
-    // A uses [offs,mid), B uses [mid,offs+1), unified uses [offs,offs+1).
-    const int32_t* ends = expert_ends ? expert_ends : expert_offs + 1;
-    const int count = ei < *d_num_active ? ends[ei] - expert_offs[ei] : 0;
-    const int n = (count + m_tile_sz - 1) / m_tile_sz;
-    const auto tiles = ds41_expert_prefix(n, sums);
-    for (int j = 0; j < n && tiles.begin + j < max_tiles; ++j) {
-        out_tile_ei[tiles.begin + j] = ei;
-        out_tile_moff[tiles.begin + j] = j * m_tile_sz;
-    }
-    if (ei == 0) *out_num_tiles = min(max_tiles, tiles.total);
-}
-
 // Coalesced 16-byte (`uint4`) Strided Causal Encoder Indexer A2A pack/unpack helpers
 // Row format Q: PackedIndexQuery (2176 B = 136 uint4) + iw[32] (128 B = 8 uint4) = 2304 B (144 uint4)
 // Row format TopK (CQSP-64 reverse A2A): topk[512] (2048 B = 128 uint4) + topk_n (4 B + 12 B pad = 1 uint4) = 2064 B (129 uint4)

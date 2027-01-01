@@ -6,8 +6,9 @@ on:
   pull_request:
 
 jobs:
-  offline-tests:
+  fast-checks:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -28,18 +29,41 @@ jobs:
             bash -n "$s"
           done
 
-      - name: Run C++ host tests
-        run: make -j"$(nproc)" test-host
+      - name: Hygiene check
+        run: |
+          if git grep -nE '10\.100\.|/Users/|/home/[A-Za-z0-9._-]+|Spark_0[1-6]' -- ':!.github/workflows/ci.yml'; then
+            echo "ERROR: private address, local path, or host alias found in tracked files"
+            exit 1
+          fi
+          # AI model and assistant names (review notes, attribution). API and client compatibility stays
+          # allowed: "Anthropic", "OpenAI", "/v1/messages", "Claude Code".
+          names='fable|astra|codex|gemini|copilot|chatgpt|(claude|gpt|opus|sonnet|haiku)[ -]?[0-9][0-9.]*|claude'
+          if git grep -nwiE "$names" -- ':!.github/workflows/ci.yml' |
+              sed -E 's/[Cc]laude[ -][Cc]ode//g' |
+              grep -iE "^[^:]*:[0-9]+:(.*[^[:alnum:]_])?($names)([^[:alnum:]_]|\$)"; then
+            echo "ERROR: AI model or assistant name found in tracked files"
+            exit 1
+          fi
+          if git grep -niE 'co-authored-by:|generated (with|by) (an? )?(ai|llm|claude|chatgpt)' -- ':!.github/workflows/ci.yml'; then
+            echo "ERROR: AI attribution found in tracked files"
+            exit 1
+          fi
+
+      - name: Run Python tool & runner tests
+        run: |
+          python3 -B -m unittest discover -s tools -p "test_*.py"
+          python3 -B tools/test_tools_offline.py
+          python3 -B scripts/test_run_tests_parallel.py
 
       - name: Run packer tests
-        run: make test-pack
+        run: make -j"$(nproc)" test-pack
 
       - name: Run simulator tests
         run: make test-sim
 
       - name: Run Rust frontend clippy (warnings denied)
         run: >
-          (cd front && cargo clippy --locked --
+          (cd front && cargo clippy --locked --all-targets --
           -D warnings
           -A unknown-lints
           -A clippy::too-many-arguments
@@ -58,28 +82,23 @@ jobs:
           RUSTFLAGS: "-D warnings"
         run: make test-front
 
-      - name: Hygiene check
+  offline-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain dependencies
         run: |
-          if git grep -nE '10\.100\.|/Users/|/home/knapcio|Spark_0[1-6]' -- ':!.github/workflows/ci.yml'; then
-            echo "ERROR: private address, local path, or host alias found in tracked files"
-            exit 1
-          fi
-          # AI model and assistant names (review notes, attribution). API and client compatibility stays
-          # allowed: "Anthropic", "OpenAI", "/v1/messages", "Claude Code".
-          names='fable|astra|codex|gemini|copilot|chatgpt|(claude|gpt|opus|sonnet|haiku)[ -]?[0-9][0-9.]*|claude'
-          if git grep -nwiE "$names" -- ':!.github/workflows/ci.yml' |
-              sed -E 's/[Cc]laude[ -][Cc]ode//g' |
-              grep -iE "^[^:]*:[0-9]+:(.*[^[:alnum:]_])?($names)([^[:alnum:]_]|\$)"; then
-            echo "ERROR: AI model or assistant name found in tracked files"
-            exit 1
-          fi
-          if git grep -niE 'co-authored-by:|generated (with|by) (an? )?(ai|llm|claude|chatgpt)' -- ':!.github/workflows/ci.yml'; then
-            echo "ERROR: AI attribution found in tracked files"
-            exit 1
-          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang python3
+
+      - name: Run C++ host tests in parallel
+        run: make -j"$(nproc)" test-host TEST_JOBS="$(nproc)"
 
   sanitizers:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -90,8 +109,8 @@ jobs:
           CLANG_MAJ="$(clang++ -dumpversion | cut -d. -f1)"
           sudo apt-get install -y --no-install-recommends "libclang-rt-${CLANG_MAJ}-dev"
 
-      - name: Run ASan+UBSan on key C++ host suites
+      - name: Run ASan+UBSan on key C++ host suites in parallel
         env:
           ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1"
           UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
-        run: make -j"$(nproc)" test-asan
+        run: make -j"$(nproc)" test-asan TEST_JOBS="$(nproc)"

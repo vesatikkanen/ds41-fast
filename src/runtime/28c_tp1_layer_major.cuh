@@ -100,18 +100,23 @@ std::array<uint32_t, kNumLayers> Ds41Tp4Runtime::tp1_lm_lendable(int first_lende
     if (!nvme_offload_active_ || tp2_pool_backing_.mode != ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma) return n;
     for (int l = first_lender; l < kNumLayers; ++l) {
         const auto i = static_cast<size_t>(l);
-        if (tp2_resident_cuda_ptrs_[i] == nullptr || tp2_resident_from_carveout_[i]) continue;
+        if (tp2_resident_cuda_ptrs_[i] == nullptr || tp2_resident_from_carveout_[i] || tp2_layer_perm_full_[i]) continue;
         const auto& dir = tp2_cache_dir_.layer(static_cast<uint32_t>(l));
         n[i] = ds41::tp1_lm::lendable_slots(dir.base_cap(), dir.pin_count());
     }
     return n;
 }
 
-int Ds41Tp4Runtime::tp1_layer_major_subchunks(int chunk_rows) const {
-    if (tp1_lm_subs_ < 2 || chunk_rows <= 0 || chunk_rows > cfg_.max_batch_tokens) return 0;
-    return ds41::tp1_lm::plan_largest_loan(tp1_lm_subs_, chunk_rows, tp2_pool_backing_.resident_slot_stride(),
-                                           tp1_lm_lendable(), weights_->world_size(),
-                                           engram_.start_prefetch_series != nullptr).frames;
+int Ds41Tp4Runtime::tp1_layer_major_subchunks(int chunk_rows, int prompt_tokens, bool solo) const {
+    const ds41::tp1_lm::SubchunkConfig cfg{tp1_lm_subs_, tp1_lm_solo_subs_};
+    const int want = ds41::tp1_lm::effective_max_subchunks(cfg, prompt_tokens, solo);
+    if (want < 2 || chunk_rows <= 0 || chunk_rows > cfg_.max_batch_tokens) return 0;
+    const uint32_t copy_headroom = (tp2_join_on_ && tp2_copy_slots_ > 0)
+        ? static_cast<uint32_t>(tp2_copy_slots_) : 0u;
+    return ds41::tp1_lm::plan_largest_loan_with_headroom(
+        want, tp1_lm_subs_, chunk_rows, tp2_pool_backing_.resident_slot_stride(),
+        tp1_lm_lendable(), weights_->world_size(),
+        engram_.start_prefetch_series != nullptr, copy_headroom).frames;
 }
 
 // Why these chunks have to run one by one, null if they can share the sweeps.
@@ -120,7 +125,7 @@ const char* Ds41Tp4Runtime::tp1_lm_reject_reason(const int32_t* slot_ids, const 
                                                  uint32_t prompt_total_len) const {
     namespace lm = ds41::tp1_lm;
     const int M = group.rows();
-    if (tp1_lm_subs_ < group.count || !nvme_offload_active_) return "switched off"; // always so with three or four ranks
+    if (tp1_lm_cap_subs() < group.count || !nvme_offload_active_) return "switched off"; // always so with three or four ranks
     if (group.last_rows <= lm::kDecoderTailRows) return "last chunk too short";
     if (!ds41::tp2_wave_lm::env_tp2_prefill_eid_wave() || tp2_prefill_bank_slots_ == 0u) return "no wave sweep";
     if (!env_flag_default_on("DS41_CED_PREFILL") || !env_flag_default_on("DS41_CED_EXACT_TRIM")) return "no exact CED";
@@ -172,6 +177,7 @@ struct Ds41Tp4Runtime::Tp1LmOps {
     uint32_t                                              prompt_total_len;
     std::string*                                          err_out;
     std::array<Tp1LmFrame, ds41::tp1_lm::kMaxSubchunks>   frames{};
+    std::array<L20Capture, ds41::tp1_lm::kMaxSubchunks>   l20_caps{};
     bool                                                  lent = false;
     bool                                                  engram = false; // this pass has to end the Engram prefetch
     bool                                                  engram_series = false; // it reads the rows of all chunks
@@ -222,10 +228,10 @@ struct Ds41Tp4Runtime::Tp1LmOps {
             const auto at = [&](auto*& ptr, ds41::tp1_lm::Buffer b) {
                 const auto& p = loan.at[static_cast<size_t>(s)][static_cast<size_t>(b)];
                 if (p.layer < 0) return; // stays the one of the runtime
-                const auto l = static_cast<size_t>(p.layer);
-                const uint64_t first = rt.tp2_cache_dir_.layer(static_cast<uint32_t>(p.layer)).base_cap(); // without the loan
+                const auto l = static_cast<uint32_t>(p.layer);
+                const uint32_t first = rt.tp2_cache_dir_.layer(l).base_cap(); // without the loan
                 ptr = reinterpret_cast<std::remove_reference_t<decltype(ptr)>>(
-                    rt.tp2_resident_cuda_ptrs_[l] + first * rt.tp2_pool_backing_.resident_slot_stride() + p.offset);
+                    rt.tp2_pool_backing_.fixed_slot_address(l, first) + p.offset);
             };
             Tp1LmFrame& f = frames[static_cast<size_t>(s)];
             f.h4_b   = rt.d_h4_b_;
@@ -296,6 +302,7 @@ struct Ds41Tp4Runtime::Tp1LmOps {
         const size_t bytes = static_cast<size_t>(M) * sizeof(int32_t);
         const Tp1LmFrame& f = frames[static_cast<size_t>(s)];
         carry = Carry::none();
+        rt.cqsp64_inv_rope_cache_.bump_epoch();
         // The host arrays outlive the forward pass, so nothing goes through the one pinned staging buffer.
         return check_cuda(cudaMemcpyAsync(f.slot_ids, slot_ids + first, bytes, cudaMemcpyHostToDevice, rt.stream_),
                              "tp1 layer-major slots", err_out) &&
@@ -368,7 +375,9 @@ struct Ds41Tp4Runtime::Tp1LmOps {
         rt.p15k_phys_resolved_src_   = -1;
         struct Scope {
             Ds41Tp4Runtime& rt;
+            L20Capture*     prev_l20_cap;
             ~Scope() {
+                rt.l20_cap_                  = prev_l20_cap;
                 rt.tp1_lm_frame_             = nullptr;
                 rt.tp1_lm_one_pass_          = false;
                 rt.inline_win_p0_            = -1;
@@ -377,7 +386,9 @@ struct Ds41Tp4Runtime::Tp1LmOps {
                 rt.p15k_phys_topk_ptr_       = nullptr;
                 rt.p15k_phys_resolved_src_   = -1;
             }
-        } scope{rt};
+        } scope{rt, rt.l20_cap_};
+        auto& cap = l20_caps[static_cast<size_t>(s)];
+        rt.l20_cap_       = (cap.piece || cap.kept != 0u) ? &cap : nullptr;
         rt.tp1_lm_one_pass_ = rt.tp1_lm_one_pass(layer, M);
         Tp1LmBind bind(rt, f);
         rt.tp1_lm_frame_  = &f;
@@ -442,6 +453,13 @@ struct Ds41Tp4Runtime::Tp1LmOps {
                 return false;
             }
         }
+        struct L20HandoffGuard {
+            Ds41Tp4Runtime& rt;
+            L20Capture*     prev;
+            ~L20HandoffGuard() noexcept { rt.l20_cap_ = prev; }
+        } cap_guard{rt, rt.l20_cap_};
+        auto& cap = l20_caps[static_cast<size_t>(s)];
+        rt.l20_cap_ = (cap.piece || cap.kept != 0u) ? &cap : nullptr;
         rt.tp2_lm_handoff_l20_active_ = true;
         return rt.forward_tokens(slot_ids + first, token_ids + first, positions + first, rows(s),
                                  last && sample_params ? sample_params + first : nullptr, last ? out : &skip,
@@ -493,14 +511,14 @@ bool Ds41Tp4Runtime::forward_tokens_tp1_layer_major(
         for (cudaStream_t s : {s_mhc_, s_early_, s_aux_, s_promo_, s_w2_, comm_stream_, stream_}) {
             if (s != nullptr && cudaStreamSynchronize(s) != cudaSuccess) mark_teardown_quarantined();
         }
-        if (h_fault_sink_ != nullptr && slot_ids[0] < kMaxSlots) {
-            ++fault_seq_;
-            __atomic_store_n(h_fault_sink_->slot_fault + slot_ids[0], fault_seq_, __ATOMIC_RELEASE);
-        }
+        record_host_slot_fault(slot_ids[0]);
+        kept_end_.drop(slot_ids[0]);
+        l20_store_.drop(slot_ids[0]);
         (void)kv_pool_.reset_slot(slot_ids[0]);
         return false;
     };
     const auto one_by_one = [&](const char* reason) {
+        if (weights_->world_size() > 1) tp2_alone_ = false; // the command of a group does not tell the other rank
         const uint64_t n = ++tp1_lm_fallbacks_;
         if (n <= 3ULL || (n & (n - 1ULL)) == 0ULL) {
             std::fprintf(stderr, "[ds41_tp1_lm] %d chunks of %d rows run one by one: %s (count=%llu)\n",
@@ -524,6 +542,9 @@ bool Ds41Tp4Runtime::forward_tokens_tp1_layer_major(
     if (c1_moe_pdl_redasync_fatal_ || mhc_recovery_fatal_ || teardown_quarantined() || nvme_offload_is_faulted()) {
         if (err_out) *err_out = "Runtime faulted before layer-major prefill (fail-closed)";
         return false;
+    }
+    if (pre_think_ckpt_enabled_) {
+        arm_pre_think_capture(slot_ids, token_ids, positions, M, prompt_total_len, out);
     }
     const char* reason = tp1_lm_reject_reason(slot_ids, positions, group, out, prompt_total_len);
     ds41::tp1_lm::Loan loan{};
@@ -559,7 +580,10 @@ bool Ds41Tp4Runtime::forward_tokens_tp1_layer_major(
     }
     log_new_faults();
     ++fault_seq_;
-    if (h_fault_sink_ != nullptr) __atomic_store_n(&h_fault_sink_->current_fault_seq, fault_seq_, __ATOMIC_RELEASE);
+    if (h_fault_sink_ != nullptr) {
+        __atomic_store_n(&h_fault_sink_->current_fault_seq, fault_seq_, __ATOMIC_RELEASE);
+        ds41::arm64_dsb_sy();
+    }
 
     // Nothing may read or fill a resident slot while the slots change hands.
     if (!drain_tp2_pf_prestream(err_out) || !tp2_quiesce_decode(err_out)) return false;
@@ -574,14 +598,29 @@ bool Ds41Tp4Runtime::forward_tokens_tp1_layer_major(
     }
 
     struct PrefillScope {
-        Tp1LmOps& ops;
-        bool      prev;
+        Tp1LmOps&   ops;
+        bool        prev;
+        L20Capture* prev_l20_cap;
         ~PrefillScope() {
+            ops.rt.l20_cap_ = prev_l20_cap;
             ops.rt.forward_is_prefill_ = prev;
             if (ops.engram && ops.rt.engram_.finish_prefetch) ops.rt.engram_.finish_prefetch();
         }
-    } scope{ops, forward_is_prefill_};
+    } scope{ops, forward_is_prefill_, l20_cap_};
     forward_is_prefill_ = true;
+    // Capture Layer-20 checkpoints and prompt-end 40-layer SWA strips across multi-chunk
+    // layer-major prefills (same ChunkShape as running each chunk sequentially in forward_tokens).
+    if ((l20_store_.ready() || kept_end_.ready()) && env_batch_invariant_exact() > 0) {
+        const bool sharded = tp1_lm_split();
+        for (int s = 0; s < group.count; ++s) {
+            const int first = group.first(s);
+            const ds41::l20_ckpt::ChunkShape shape{positions[first], group.size(s), 0, sharded};
+            auto& cap = ops.l20_caps[static_cast<size_t>(s)];
+            l20_begin_capture(cap, slot_ids[first], shape, prompt_total_len);
+            kept_begin(cap, slot_ids[first], shape, prompt_total_len);
+        }
+        l20_cap_ = nullptr;
+    }
     if (engram_.stall_pass) engram_.stall_pass(slot_ids, M, /*prefill=*/true);
     if (!ops.prefetch_engram_series()) ops.prefetch_engram(0, 0); // loads behind layer 0
     tp2_begin_seed_chunk(slot_ids, positions, M);

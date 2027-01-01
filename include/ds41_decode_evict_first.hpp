@@ -12,11 +12,13 @@
 //   2   49 to 64 rows, MoE: the BF16 router, which pins its gate with evict_last, and shared W2
 //   4   1 to 48 rows: wo_b, also in the draft model
 //
-// Up to 48 rows Z2B and the co-scheduled router serve these weights, with their own
-// hints. One and two ranks run without Z2B, so there wo_b (41 MB on one) is the one
-// large weight of a small step that pushes everything else out of L2. With experts
-// from the SSD that includes up to 24 MiB of freshly copied ones, which wo_b then
-// waits for while they are written back.
+// On 3-4 ranks with DS41_Z2B_MXFP8=1, Z2B serves wo_b and shared W2 through 64 rows
+// with its own evict_first hints; the co-scheduled router covers 1 to 48 rows, so at
+// 49 to 64 rows bit 2 still applies to the raw BF16 router (and bits 1/2 apply to
+// raw wo_b/shared W2 when Z2B is disabled or on 1-2 ranks). One and two ranks run
+// without Z2B, so there wo_b (41 MB on one) is the one large weight of a small step
+// that pushes everything else out of L2. With experts from the SSD that includes up
+// to 24 MiB of freshly copied ones, which wo_b then waits for while they are written back.
 // From 65 rows on a second row tile reads the same weights again, so there they must
 // stay in L2. Activations are not touched.
 //
@@ -35,7 +37,7 @@ enum Bits : unsigned {
     kKnown     = kAttention | kMoe | kSmallWoB,
 };
 
-inline constexpr int kMinRows = 49; // one more than Z2B and the co-scheduled router take
+inline constexpr int kMinRows = 49; // one more than the co-scheduled router takes
 inline constexpr int kMaxRows = 64; // one row tile
 
 // Unset, empty or "0": off. "1" to "7": that mask. Anything else is off, and init prints a warning.

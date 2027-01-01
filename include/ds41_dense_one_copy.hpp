@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -71,6 +72,73 @@ inline constexpr Decision decide(int world_size, bool nvme_offload, const char* 
 inline constexpr uint32_t startup_settings(int world_size, bool on) noexcept {
     return world_size == 2 && !on ? STARTUP_SETTING_DENSE_RAW : 0u;
 }
+
+// Startup consensus wait while peers finish dense-one-copy packing (DS41_STARTUP_PACK_WAIT_SEC).
+// Applies only during Ds41Tp4Runtime::init() when dense packing is active; normal inference timeouts stay unchanged.
+inline constexpr const char* kStartupPackWaitEnv        = "DS41_STARTUP_PACK_WAIT_SEC";
+inline constexpr int         kStartupPackWaitDefaultSec = 180;
+inline constexpr int         kStartupPackWaitMinSec     = 5;
+inline constexpr int         kStartupPackWaitMaxSec     = 600;
+
+inline int startup_pack_wait_sec_from_str(const char* env, bool* changed = nullptr) noexcept {
+    if (changed) *changed = false;
+    if (!env || !*env) return kStartupPackWaitDefaultSec;
+    for (const char* p = env; *p; ++p) {
+        if (*p < '0' || *p > '9') {
+            if (changed) *changed = true;
+            return kStartupPackWaitDefaultSec;
+        }
+    }
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long long parsed = std::strtoull(env, &end, 10);
+    if (end == env || !end || *end != '\0') {
+        if (changed) *changed = true;
+        return kStartupPackWaitDefaultSec;
+    }
+    if (errno == ERANGE || parsed > static_cast<unsigned long long>(kStartupPackWaitMaxSec)) {
+        if (changed) *changed = true;
+        return kStartupPackWaitMaxSec;
+    }
+    if (parsed < static_cast<unsigned long long>(kStartupPackWaitMinSec)) {
+        if (changed) *changed = true;
+        return kStartupPackWaitMinSec;
+    }
+    return static_cast<int>(parsed);
+}
+
+inline int startup_pack_wait_sec_from_env(bool* changed = nullptr) noexcept {
+    return startup_pack_wait_sec_from_str(std::getenv(kStartupPackWaitEnv), changed);
+}
+
+inline int64_t startup_pack_wait_ms_from_str(const char* env, bool* changed = nullptr) noexcept {
+    return static_cast<int64_t>(startup_pack_wait_sec_from_str(env, changed)) * 1000LL;
+}
+
+inline int64_t startup_pack_wait_ms_from_env(bool* changed = nullptr) noexcept {
+    return startup_pack_wait_ms_from_str(std::getenv(kStartupPackWaitEnv), changed);
+}
+
+// Restores the default host-exchange wait on every exit path (success, error, or exception).
+template <class Cluster>
+class ScopedHostWait {
+public:
+    ScopedHostWait(Cluster& cluster, bool active, int64_t wait_ms) noexcept
+        : cluster_(cluster), active_(active && wait_ms > 0) {
+        if (active_) cluster_.set_host_wait_ms(wait_ms);
+    }
+    ~ScopedHostWait() noexcept {
+        if (active_) cluster_.set_host_wait_ms(0);
+    }
+    ScopedHostWait(const ScopedHostWait&)            = delete;
+    ScopedHostWait& operator=(const ScopedHostWait&) = delete;
+
+    bool active() const noexcept { return active_; }
+
+private:
+    Cluster& cluster_;
+    bool     active_ = false;
+};
 
 // ---- The weight pointer --------------------------------------------------------------------------------------------
 // A test build (DS41_CHECK_DENSE_READS) stops at every read of a pointer that is not there and names the caller.

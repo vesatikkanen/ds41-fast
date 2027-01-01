@@ -244,18 +244,19 @@ static __global__ void ds41_ring4_paired_partial_kernel(
 
 // Where element `i` of the quarter goes: contiguous, or row by row into a band of a wider matrix whose
 // rows from `split` on live in `b`. T is a BF16 value or four of them, with all counts in units of T.
-template <typename T>
+template <typename T, class Rows>
 __device__ __forceinline__ T* ds41_ring4_paired_dst(
-    T* a, T* b, uint64_t i, uint64_t band_cols, uint64_t row_stride, uint64_t col_base, uint64_t split
+    T* a, T* b, uint64_t i, uint64_t band_cols, uint64_t row_stride, uint64_t col_base, uint64_t split, const Rows& to_row
 ) {
     if (band_cols == 0ull) return a + i;
     const uint64_t row = i / band_cols;
     const uint64_t col = i - row * band_cols;
     if (b != nullptr && row >= split) return b + (row - split) * row_stride + col_base + col;
-    return a + row * row_stride + col_base + col;
+    return to_row.at(a, row, row_stride) + col_base + col;
 }
 
 // The final sum of one quarter, RNE to BF16. Same output layouts as ds41_ring_reduce_rs_f32_to_bf16_direct_body.
+template <class Rows = RingRowsInOrder>
 static __global__ void ds41_ring4_paired_reduce_kernel(
     const float* __restrict__ d_own_q_f32,
     __nv_bfloat16* __restrict__ d_out_bf16,
@@ -267,7 +268,8 @@ static __global__ void ds41_ring4_paired_reduce_kernel(
     int split_ma_sp,
     uint64_t seq_lag,
     int band_slot,
-    const GpuRingDevState* __restrict__ ds
+    const GpuRingDevState* __restrict__ ds,
+    Rows to_row = Rows{}
 ) {
     if (!ds || !ds41_ring4_paired_ok(ds, band_slot)) return;
     const uint32_t sidx = ring_slot_index(ds41_ring4_paired_seq(ds, band_slot, seq_lag), ds->initial_seq);
@@ -307,13 +309,13 @@ static __global__ void ds41_ring4_paired_reduce_kernel(
             pack.y = *reinterpret_cast<const unsigned int*>(&hi);
             *ds41_ring4_paired_dst(
                 reinterpret_cast<uint2*>(d_out_bf16), reinterpret_cast<uint2*>(d_out_bf16_b),
-                i, cols >> 2, rows >> 2, base >> 2, split) = pack;
+                i, cols >> 2, rows >> 2, base >> 2, split, to_row) = pack;
         }
     } else {
         for (uint64_t i = tid; i < q_elems; i += stride) {
             const float sum = ring4_final_sum(
                 self, ring4_pair_sum(self, __ldcv(d_own_q_f32 + i), __ldcv(partner + i)), __ldcv(other_pair + i));
-            *ds41_ring4_paired_dst(d_out_bf16, d_out_bf16_b, i, cols, rows, base, split) = __float2bfloat16_rn(sum);
+            *ds41_ring4_paired_dst(d_out_bf16, d_out_bf16_b, i, cols, rows, base, split, to_row) = __float2bfloat16_rn(sum);
         }
     }
 }

@@ -48,8 +48,6 @@
 #include "ds41_router_l2_prefetch_cuda.cuh"
 #include "ds41_pdl_fused_epilogue.cuh"
 #include "ds41_dspark_fast_body.cuh"
-#include "ds41_dspark_gumbel_1ag.cuh"
-#include "ds41_c1_gpu_pipeline.cuh"
 #include "ds41_predraft_compact.hpp"
 #include "ds41_hybrid_toprace.hpp"
 #include "ds41_prefill_attn_opt.cuh"
@@ -685,7 +683,7 @@ void test_layer(const std::string& name, const o::Layer& l, Inputs& in, Buffers&
                "MoE: M=%d world_size=4, errors %.2e and %.2e", m, sh[0].rms, moe[0].rms);
         expect(o::acceptable(sh[1], sh[0]), "shared W2: M=%d, error %.2e of three ranks, %.2e of four", m, sh[1].rms, sh[0].rms);
         expect(o::acceptable(moe[1], moe[0]), "experts W2: M=%d, error %.2e of three ranks, %.2e of four", m, moe[1].rms, moe[0].rms);
-        if (synthetic && !z2b_off && m <= 48) expect(z_wo == Z2b::Same && z_sh == Z2b::Same, "Z2B: M=%d did not run", m);
+        if (synthetic && !z2b_off && m <= 64) expect(z_wo == Z2b::Same && z_sh == Z2b::Same, "Z2B: M=%d did not run", m);
         std::printf("  %4d   %.2e / %.2e / %.2e (%.2f)   %.2e / %.2e (%.2f)   %.2e / %.2e (%.2f)   wo_b %s, shared W2 %s\n", m, wo1, wo[0].rms, wo[1].rms,
                     wo[1].rms / wo[0].rms, sh[0].rms, sh[1].rms, sh[1].rms / sh[0].rms, moe[0].rms, moe[1].rms, moe[1].rms / moe[0].rms,
                     text(z_wo), text(z_sh));

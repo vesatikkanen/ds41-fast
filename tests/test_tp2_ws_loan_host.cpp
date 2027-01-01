@@ -132,6 +132,160 @@ void test_plan() {
           !ws::large_banks_agreed(2, v, both(v, big).data()) && !ws::large_banks_agreed(2, v, both(v, v).data()) && !ws::large_banks_agreed(2, big, nullptr));
     CHECK(ws::large_banks_agreed(1, big, nullptr) && !ws::large_banks_agreed(1, v, nullptr)); // one node has only its own vote
     CHECK(ws::auto_cap_agreed(big, 2, both(big, v).data()) && ws::loan_slots_agreed(true, big, 2, both(big, v).data()) == 377u && (big & 1ULL) == 1ULL);
+
+    const uint64_t yes = big | ws::kVoteEngramWait;
+    CHECK(ws::engram_wait_agreed(2, both(yes, yes).data()) && !ws::engram_wait_agreed(2, nullptr));
+    CHECK(!ws::engram_wait_agreed(2, both(big, yes).data()) && !ws::engram_wait_agreed(2, both(yes, big).data()));
+    CHECK(ws::loan_slots_agreed(true, yes, 2, both(yes, yes).data()) == 377u && ws::large_banks_agreed(2, yes, both(yes, yes).data()));
+}
+
+void test_sp_scratch() {
+    const auto outputs = [](int rows, uintptr_t offset) {
+        const auto n = ds41::tp::sp_stride(ds41::tp::sp_alloc_rows(rows, 2), 2);
+        const size_t bytes = n * ds41::kHiddenSize * 2u;
+        const uintptr_t a = (1u << 28) + offset, b = 1u << 29;
+        return ws::SpOutputs{{{a, a + bytes}, {b, b + bytes}}};
+    };
+    const auto a = outputs(18432, 0), b = outputs(18432, 256);
+    const uint64_t base = ws::slot_vote(true, 446, 420, true, true);
+    const auto both = base | ws::sp_vote("2", true, a);
+    const auto trim = base | ws::sp_vote("1", true, b);
+    CHECK(trim != base && trim == (base | ws::sp_vote("2", false, a)));
+    CHECK(ws::sp_vote(nullptr, true, a) == 0u);
+    for (const char* v : {"", "0", "3", "21", "on"}) CHECK(!ws::sp_vote(v, true, a));
+    const auto run = [&](int ranks, const uint64_t* votes, const ws::SpOutputs& out, bool compact, int expected) {
+        const auto stride = compact ? kLayoutW2.stride_bytes : kLayoutW2.raw.slot_bytes;
+        std::vector<ws::Span> tails;
+        uint32_t loan = 0u;
+        CHECK(ws::sp_agreed(ranks, votes, out, stride, tails, loan) == (expected >= 0));
+        if (expected <= 0) { CHECK(!loan && tails.empty()); return; }
+        const auto regions = ws::cut_slots(tails, stride);
+        CHECK(loan == uint32_t(expected) && regions.size() == 2 && ws::count_slots(regions) == loan);
+        for (size_t i = 0; i < regions.size(); ++i) {
+            const auto fits = [&](const ws::Region& r) {
+                return r.first >= out[i].begin && r.first % ws::kSlotAlign == 0 &&
+                       r.first + r.slots * stride <= out[i].end;
+            };
+            const auto& r = regions[i];
+            CHECK(fits(r));
+            CHECK(!fits({r.first + 1, r.slots}) && !fits({r.first, r.slots + 1}));
+            CHECK(!fits(regions[1 - i]));
+        }
+    };
+    uint64_t votes[] = {both, base | ws::sp_vote("2", true, b)};
+    for (int w : {1, 3, 4}) run(w, votes, a, true, -1);
+    run(2, nullptr, a, true, -1);
+    for (bool compact : {false, true}) {
+        CHECK(ws::loan_slots_agreed(compact, both, 2, votes) == (compact ? 446u : 420u));
+        run(2, votes, a, compact, 20);
+        run(2, votes, b, compact, 20);
+    }
+    votes[1] = base | ws::sp_vote("2", true, outputs(16384, 0));
+    run(2, votes, a, true, 18);
+    votes[1] = trim;
+    run(2, votes, a, true, 0);
+    votes[1] = base;
+    run(2, votes, a, true, -1);
+    std::swap(votes[0], votes[1]);
+    run(2, votes, b, true, -1);
+
+    ws::Owner owner;
+    CHECK(owner.next(1, false) == ws::Step::Keep && owner.next(1, false) == ws::Step::Lend);
+    auto faulty = owner;
+    CHECK(faulty.next(ws::claim_rows(640, false, false), false) == ws::Step::Keep && faulty.lent);
+    CHECK(ws::sp_conflicts_with_loan(true, faulty.lent, true));
+    CHECK(!ws::sp_conflicts_with_loan(true, faulty.lent, false));
+    CHECK(owner.next(ws::claim_rows(640, true, false), false) == ws::Step::TakeBack && !owner.lent);
+    CHECK(!ws::sp_conflicts_with_loan(true, owner.lent, true));
+
+    // Null or inverted SP output spans must never advertise loan pages or mutate tails/loan.
+    const size_t full_bytes = a[0].end - a[0].begin;
+    const ws::SpOutputs null_first{{{0u, full_bytes}, a[1]}};
+    const ws::SpOutputs null_second{{a[0], {0u, full_bytes}}};
+    const ws::SpOutputs inverted{{a[0], {a[1].end, a[1].begin}}};
+    const ws::SpOutputs short_second{{a[0], {a[1].begin, a[1].begin + kLayoutW2.stride_bytes / 2u}}};
+    for (const auto& bad : {null_first, null_second, inverted}) {
+        CHECK(ws::sp_vote("2", true, bad) == (uint64_t{1u} << 48));
+        uint64_t bad_votes[] = {base | ws::sp_vote("2", true, a), base | ws::sp_vote("2", true, bad)};
+        std::vector<ws::Span> tails;
+        uint32_t loan = 7u;
+        CHECK(ws::sp_agreed(2, bad_votes, a, kLayoutW2.stride_bytes, tails, loan) && tails.empty() && loan == 7u);
+    }
+    // Even if votes claimed a larger span, sp_agreed must fail closed without partial mutation on bad local spans.
+    {
+        uint64_t hi_votes[] = {both, both};
+        for (const auto& bad : {null_first, null_second, inverted, short_second}) {
+            std::vector<ws::Span> tails;
+            uint32_t loan = 11u;
+            CHECK(!ws::sp_agreed(2, hi_votes, bad, kLayoutW2.stride_bytes, tails, loan));
+            CHECK(tails.empty() && loan == 11u);
+        }
+    }
+
+    // Claim vs sp_active agreement across M = 1..2048 with and without kSplit256 (M = 256..639).
+    for (const bool short_split : {false, true}) {
+        const int sp_min = ws::sp_claim_min_rows(640, short_split, 256);
+        CHECK(sp_min == (short_split ? 256 : 640));
+        for (const int m : {1, 6, 24, 96, 210, 255, 256, 274, 480, 639, 640, 960, 1466, 2048}) {
+            ws::Owner o;
+            CHECK(o.next(6, false) == ws::Step::Keep && o.next(6, false) == ws::Step::Lend && o.lent);
+            const bool sp_active = (m >= sp_min);
+            const int claimed = ws::claim_rows(m, sp_active, false);
+            const ws::Step st = o.next(claimed, false);
+            CHECK(st == (sp_active ? ws::Step::TakeBack : ws::Step::Keep));
+            CHECK(!ws::sp_conflicts_with_loan(sp_active, o.lent, true));
+            // Without short_split propagated to claim_rows, M in [256, 639] would leave lent == true while SP runs!
+            if (short_split && m >= 256 && m < 640) {
+                ws::Owner stale;
+                CHECK(stale.next(6, false) == ws::Step::Keep && stale.next(6, false) == ws::Step::Lend);
+                CHECK(stale.next(ws::claim_rows(m, m >= 640, false), false) == ws::Step::Keep);
+                CHECK(ws::sp_conflicts_with_loan(sp_active, stale.lent, true));
+            }
+        }
+    }
+
+    // Two-rank (W=2) symmetric & asymmetric SP scratch lifetime across C=1, longctx, C=4, C=8, C=16 waves.
+    for (const bool asymmetric : {false, true}) {
+        const auto r0_out = outputs(18432, 0);
+        const auto r1_out = asymmetric ? outputs(16384, 256) : outputs(18432, 0);
+        const uint64_t r_votes[] = {
+            base | ws::sp_vote("2", true, r0_out),
+            base | ws::sp_vote("2", true, r1_out),
+        };
+        std::vector<ws::Span> tails0, tails1;
+        uint32_t loan0 = 0u, loan1 = 0u;
+        CHECK(ws::sp_agreed(2, r_votes, r0_out, kLayoutW2.stride_bytes, tails0, loan0));
+        CHECK(ws::sp_agreed(2, r_votes, r1_out, kLayoutW2.stride_bytes, tails1, loan1));
+        const uint32_t expected_loan = asymmetric ? 18u : 20u;
+        CHECK(loan0 == expected_loan && loan1 == expected_loan);
+        const auto reg0 = ws::cut_slots(tails0, kLayoutW2.stride_bytes);
+        const auto reg1 = ws::cut_slots(tails1, kLayoutW2.stride_bytes);
+        CHECK(ws::count_slots(reg0) == expected_loan && ws::count_slots(reg1) == expected_loan);
+        for (size_t i = 0; i < 2; ++i) {
+            CHECK(reg0[i].first >= r0_out[i].begin && reg0[i].first % ws::kSlotAlign == 0 &&
+                  reg0[i].first + reg0[i].slots * kLayoutW2.stride_bytes <= r0_out[i].end);
+            CHECK(reg1[i].first >= r1_out[i].begin && reg1[i].first % ws::kSlotAlign == 0 &&
+                  reg1[i].first + reg1[i].slots * kLayoutW2.stride_bytes <= r1_out[i].end);
+        }
+        // Lockstep Owner progression across C=1, longctx (1466/1981/2736), C=4 (210, 24..6, 274), C=8 (480, 48), C=16 (960, 96).
+        ws::Owner o0, o1;
+        const int wave_rows[] = {
+            46, 6, 6, 1466, 1, 6, 6, 1981, 1, 6, 6, 2736, 1, 6, 6,
+            210, 210, 24, 24, 20, 18, 12, 6,
+            274, 274, 24, 22, 16, 6,
+            480, 48, 48, 32,
+            960, 96, 96, 64, 640, 1, 6, 6
+        };
+        for (const int m : wave_rows) {
+            const bool sp_on = (m >= 640);
+            const int claim = ws::claim_rows(m, sp_on, false);
+            const ws::Step s0 = o0.next(claim, false);
+            const ws::Step s1 = o1.next(claim, false);
+            CHECK(s0 == s1 && o0.lent == o1.lent);
+            CHECK(!ws::sp_conflicts_with_loan(sp_on, o0.lent, true));
+            CHECK(!ws::sp_conflicts_with_loan(sp_on, o1.lent, true));
+        }
+    }
 }
 
 void test_arena() {
@@ -175,15 +329,17 @@ void test_arena() {
 
 // What every slot of a rank really holds. A move copies it.
 struct Rank {
+    uint32_t          writable; // the first slots, which the GPU must not write (DS41_TP1_ROTATE_SLOTS)
     Tp2ExpertCacheDir dir;
     std::vector<std::array<uint16_t, kNumExperts>> mem{kNumLayers};
 
-    explicit Rank(const std::array<uint32_t, kNumLayers>& caps) {
+    explicit Rank(const std::array<uint32_t, kNumLayers>& caps, uint32_t w = 0u) : writable(w) {
         Tp2ExpertCacheConfig cfg{};
         cfg.world_size = 2u;
         cfg.expert_slot_bytes = 9437184ULL;
         cfg.has_explicit_layer_caps = true;
         cfg.explicit_layer_caps = caps;
+        cfg.writable_slots = w;
         CHECK(dir.init(cfg));
         for (uint32_t l = 0u; l < kNumLayers; ++l) {
             for (uint32_t s = 0u; s < kNumExperts; ++s) mem[l][s] = dir.layer(l).eid_of_slot(s);
@@ -193,10 +349,18 @@ struct Rank {
         LayerReservation res{};
         CHECK(dir.reserve_decode_batch(l, route.data(), route.size(), res, true));
         for (const auto& adm : res.admissions) {
-            if (adm.ram_slot != kNotResident) mem[l][static_cast<uint32_t>(adm.ram_slot)] = adm.expert_id;
+            if (adm.ram_slot == kNotResident) continue;
+            uint32_t at = static_cast<uint32_t>(adm.ram_slot);
+            if (adm.mover_slot != kNotResident) mem[l][at] = std::exchange(mem[l][static_cast<uint32_t>(adm.mover_slot)], kInvalidExpert);
+            if (adm.mover_slot != kNotResident) at = static_cast<uint32_t>(adm.mover_slot);
+            mem[l][at] = adm.expert_id;
         }
         const uint32_t misses = static_cast<uint32_t>(res.admissions.size());
+        const auto     asked  = res.admissions;
         CHECK(dir.commit_reservation(res));
+        for (const auto& adm : asked) {
+            if (adm.mover_slot != kNotResident) dir.layer_mut(l).exchange_slots(static_cast<uint32_t>(adm.ram_slot), static_cast<uint32_t>(adm.mover_slot));
+        }
         return misses;
     }
     uint32_t residents(uint32_t l) const {
@@ -222,11 +386,11 @@ struct Rank {
         const uint64_t loaned = dir.total_loaned_slots();
         CHECK(dir.reclaim_loans_keep_hot(moves, gone));
         CHECK(moves.size() <= loaned && gone.size() <= loaned); // what it reserves before it changes anything
-        for (const auto& ev : gone) CHECK(!dir.is_expert_resident(ev.layer, static_cast<uint16_t>(ev.expert_id)));
+        for (const auto& ev : gone) CHECK(!dir.is_expert_resident(ev.layer, static_cast<uint16_t>(ev.expert_id)) && ev.ram_slot >= static_cast<int32_t>(writable));
         for (const auto& mv : moves) {
             CHECK(mem[mv.layer][static_cast<uint32_t>(mv.from)] == mv.expert_id);
             const auto cap = static_cast<int32_t>(dir.layer(mv.layer).effective_cap());
-            CHECK(mv.from >= cap && mv.to < cap);
+            CHECK(mv.from >= cap && mv.to < cap && mv.to >= static_cast<int32_t>(writable));
             mem[mv.layer][static_cast<uint32_t>(mv.to)] = mv.expert_id;
         }
         for (uint32_t l = 0u; l < kNumLayers; ++l) { // what is behind the caps now belongs to somebody else
@@ -237,13 +401,13 @@ struct Rank {
     }
 };
 
-void test_directory() {
+void test_directory(uint32_t writable) {
     std::array<uint32_t, kNumLayers> caps{}, loan{};
     for (uint32_t l = 0u; l < kNumLayers; ++l) {
         caps[l] = 40u + l;
         loan[l] = l % 7u; // some layers get nothing
     }
-    Rank a(caps), b(caps);
+    Rank a(caps, writable), b(caps, writable);
     std::mt19937 rng(7u);
     size_t moved = 0u, evicted = 0u;
     uint64_t misses_with = 0ULL, misses_without = 0ULL;
@@ -323,11 +487,25 @@ void test_proxy(bool compact, bool compact_file) {
     db.reset();
     Tp2NvmeProxyConfig cfg{};
     cfg.pin_cpu = -1;
+    cfg.engram_wait_two = true;
     Tp2NvmeProxy proxy;
     CHECK(proxy.init(cfg, &cache, &pool.engine, &pool.arbiter, &db, nullptr, pool.backing, table.get()));
     CHECK(proxy.start());
 
     uint64_t seq = 0ULL;
+    // Both ranks see the same lookups. One polls only after L13. An old hint, a missed notification or an
+    // all-hot lookup mistaken for a wait would give different starts.
+    for (uint32_t pass = 0; pass < 2; ++pass) {
+        const uint64_t before = seq;
+        const uint32_t start = pass == 0 ? 3u : 11u;
+        for (uint32_t l = 1; l <= 13; ++l) {
+            const uint16_t e = l == 3 ? 100 : 0;
+            CHECK(proxy.submit_and_wait_layer(l, &e, 1, ++seq, DOORBELL_FLAG_ROLE_MAJOR_SPLIT));
+            const auto o = proxy.opened_layer();
+            if (l < start) CHECK(o.seq <= before);
+            else CHECK(o.seq == before + start && o.layer == start && o.missing == 1u - pass);
+        }
+    }
     const auto read = [&](std::vector<uint16_t> eids) {
         ++seq;
         CHECK(proxy.submit_and_wait_layer(L, eids.data(), static_cast<uint32_t>(eids.size()), seq, DOORBELL_FLAG_ROLE_MAJOR_SPLIT));
@@ -395,8 +573,10 @@ void test_proxy(bool compact, bool compact_file) {
 
 int main() {
     test_plan();
+    test_sp_scratch();
     test_arena();
-    test_directory();
+    test_directory(0u);
+    test_directory(8u);
     test_proxy(false, false);
     test_proxy(true, false);
     test_proxy(true, true);

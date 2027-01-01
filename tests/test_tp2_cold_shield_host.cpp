@@ -85,6 +85,7 @@ void test_config() {
     // The two nodes agree on what they cut.
     const uint64_t tag = cs::resolve_config(2, "1", nullptr).startup_tag();
     CHECK(tag != 0ULL && tag != cs::resolve_config(2, "1", "0.3").startup_tag());
+    CHECK((tag >> 32) == 0x434F4C32ULL); // "COL2" tag distinguishes renewal-exact v2 from legacy v1
     CHECK(cs::resolve_config(2, nullptr, "0.3").startup_tag() == 0ULL);
 
     const cs::Config c = cs::resolve_config(1, nullptr, nullptr);
@@ -126,7 +127,70 @@ void test_arm() {
 // ---------------------------------------------------------------------------
 // 2. The live prefix
 // ---------------------------------------------------------------------------
+// Independent reference for renewal-exact live_prefix.
+int reference_live_prefix(int live, const float* surv, const uint32_t* new_cold, float tau) {
+    if (live <= 1 || !(tau > 0.0f)) return live;
+    int best_live = live;
+    float best_gain = 0.0f;
+    for (int r = live - 1; r >= 1; --r) {
+        uint32_t c_before = 0u, c_cut = 0u;
+        for (int j = 0; j < r; ++j) c_before += new_cold[j];
+        float tail_e = 0.0f;
+        for (int j = r; j < live; ++j) {
+            tail_e += surv[j];
+            c_cut += new_cold[j];
+        }
+        if (c_cut == 0u) continue;
+        const float eff_cold = (c_before == 0u)
+                                   ? (cs::kFirstMissWeight + static_cast<float>(c_cut - 1u))
+                                   : static_cast<float>(c_cut);
+        const float gain = tau * eff_cold - tail_e;
+        if (gain > best_gain) {
+            best_gain = gain;
+            best_live = r;
+        }
+    }
+    return best_live;
+}
+
 void test_live_prefix() {
+    // Targeted renewal-exact cases (fixing legacy single-row & first-miss overlap bugs).
+    {
+        // 1. Negative-EV tail trap: row 3 has 2 misses, rows 4..5 are free; tail_e = 0.37+0.27+0.19 = 0.83 > 0.32*2 = 0.64.
+        const float surv[6] = {1.0f, 0.72f, 0.52f, 0.37f, 0.27f, 0.19f};
+        const uint32_t nc[6] = {1u, 0u, 0u, 2u, 0u, 0u};
+        CHECK(cs::live_prefix(6, surv, nc, 0.32f) == 6);
+    }
+    {
+        // 2. Free-row preservation: row 2 is free (surv=0.80, nc=0), row 3 has 4 misses -> must cut at r=3, NOT r=2!
+        const float surv[5] = {1.0f, 0.90f, 0.80f, 0.20f, 0.15f};
+        const uint32_t nc[5] = {1u, 0u, 0u, 4u, 0u};
+        CHECK(cs::live_prefix(5, surv, nc, 0.32f) == 3);
+    }
+    {
+        // 3. Cumulative tail cut: cutting at r=2 saves 4 misses (gain 0.73) > cutting at r=3 (gain 0.71).
+        const float surv[4] = {1.0f, 0.80f, 0.30f, 0.25f};
+        const uint32_t nc[4] = {1u, 0u, 1u, 3u};
+        CHECK(cs::live_prefix(4, surv, nc, 0.32f) == 2);
+    }
+    {
+        // 4. First-miss Hot-MoE overlap discount: c_before == 0 weights the 1st miss at 0.25; c_before >= 1 at 1.0.
+        const float surv[2] = {1.0f, 0.20f};
+        const uint32_t nc_overlap[2] = {0u, 1u};
+        const uint32_t nc_exposed[2] = {1u, 1u};
+        CHECK(cs::live_prefix(2, surv, nc_overlap, 0.32f) == 2); // 0.32*0.25 - 0.20 = -0.12 <= 0 -> keep
+        CHECK(cs::live_prefix(2, surv, nc_exposed, 0.32f) == 1); // 0.32*1.00 - 0.20 = +0.12 > 0  -> cut
+        const uint32_t nc_two_overlap[2] = {0u, 2u};
+        CHECK(cs::live_prefix(2, surv, nc_two_overlap, 0.32f) == 1); // 0.32*1.25 - 0.20 = +0.20 > 0 -> cut
+        CHECK(cs::live_prefix(2, surv, nc_exposed, std::nanf("")) == 2);
+    }
+    {
+        // 5. Row 0 cold misses alone can NEVER cut the pass.
+        const float surv[3] = {1.0f, 0.01f, 0.01f};
+        const uint32_t nc_row0_only[3] = {6u, 0u, 0u};
+        CHECK(cs::live_prefix(3, surv, nc_row0_only, 1.0f) == 3);
+    }
+
     std::mt19937 rng(1);
     std::uniform_real_distribution<float> u01(0.0f, 1.0f);
     int cuts = 0;
@@ -140,15 +204,13 @@ void test_live_prefix() {
         for (int l = 0; l < kL; ++l) {
             uint32_t c_new[cs::kMaxRows];
             for (uint32_t& c : c_new) c = rng() % 8u == 0u ? rng() % 7u : 0u;
-            c_new[0] = 1000u; // nothing that row 0 needs can end the pass
             const int before = s.live;
-            int want = before;
-            for (int r = before - 1; r >= 1; --r) {
-                if (c_new[r] > 0u && s.surv[r] < cfg.tau_at(l) * static_cast<float>(c_new[r])) want = r;
-            }
+            const int want = reference_live_prefix(before, s.surv, c_new, cfg.tau_at(l));
             s.live = cs::live_prefix(s.live, s.surv, c_new, cfg.tau_at(l));
             CHECK(s.live == want);
             CHECK(s.live >= 1 && s.live <= before);
+            // A cut row never starts on a free row (new_cold[s.live] == 0) when surv[s.live] > 0.
+            if (s.live < before && s.surv[s.live] > 0.0f) CHECK(c_new[s.live] > 0u);
             cuts += s.live < before;
         }
         CHECK(!cs::is_cut(0, s.rows, s.live));
@@ -239,21 +301,19 @@ void test_schedule() {
             for (bool& h : hot) h = rng() % 100u < 85u;
             const Csr c = make_csr(picks);
 
-            // By definition: what row r adds to rows 0..r-1. Fork siblings belong to row 0.
+            // By definition: what row r adds to rows 0..r-1, including row 0 and fork siblings in c_new[0].
             std::set<int> seen;
+            uint32_t c_new[cs::kMaxRows]{};
             for (int r = 0; r < m; ++r) {
-                if (r == 0 || r >= rows) seen.insert(picks[static_cast<size_t>(r)].begin(), picks[static_cast<size_t>(r)].end());
-            }
-            const int before = s.live;
-            int want = before;
-            for (int r = 1; r < before; ++r) {
-                uint32_t c_new = 0u;
-                for (int e : picks[static_cast<size_t>(r)]) c_new += seen.insert(e).second && !hot[e];
-                if (c_new > 0u && s.surv[r] < cfg.tau_at(l) * static_cast<float>(c_new)) {
-                    want = r;
-                    break;
+                if (r == 0 || r >= rows) {
+                    for (int e : picks[static_cast<size_t>(r)]) c_new[0] += seen.insert(e).second && !hot[e];
                 }
             }
+            const int before = s.live;
+            for (int r = 1; r < before; ++r) {
+                for (int e : picks[static_cast<size_t>(r)]) c_new[r] += seen.insert(e).second && !hot[e];
+            }
+            const int want = reference_live_prefix(before, s.surv, c_new, cfg.tau_at(l));
             const auto full = schedule(c, m, hot, nullptr, 0.0f);
             const auto got  = schedule(c, m, hot, &s, cfg.tau_at(l));
             CHECK(s.live == want && s.live >= 1 && s.live <= before);
@@ -575,7 +635,7 @@ void test_exact_verify_needs_no_shield() {
     const size_t gate = step.rfind("if (engine->tp4_runtime.cold_shield_enabled()", arm);
     CHECK(gate != std::string::npos);
     const std::string cond = step.substr(gate, arm - gate);
-    for (const char* need : {"dec_slots.size() == 1u", "!keep_logits_eff", "pipe_cmd == 0u", "!dec_slots[0].use_block_verify",
+    for (const char* need : {"dec_slots.size() == 1u", "!keep_logits_eff", "!dec_slots[0].use_block_verify",
                              "!dec_slots[0].used_copy_draft"}) {
         CHECK(cond.find(need) != std::string::npos);
     }

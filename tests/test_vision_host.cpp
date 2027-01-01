@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -417,13 +418,62 @@ static void test_narrow_grids_caps_checkpoint_and_agreement() {
         assert(validate_vl_image_spans(prompt.data(), prompt.size(), &span, 1u, &err));
     }
 
-    // 2. Limits of a request: 128 images, and 26,214 image tokens, whose rows fill the slab cap (28 x 968 is above)
+    // 2. Limits of a request: 1,024 images. Their tokens do not count here, because most of them may lie in the reused prefix.
+    //    What a request brings itself: 128 images with 26,214 tokens, whose rows fill the slab cap (28 x 968 is above), and
+    //    256 MiB of pixels.
     {
         ImageGridPlan plan{};
         assert(plan_image_grid_1214(3840u, 2160u, plan));
         const uint32_t s = plan.span_tokens; // ~1000 tokens
         const size_t n_imgs = (kVisionMaxTokensPerReq / s) + 1u;
         assert(kVisionMaxTokensPerReq == 26214u && n_imgs == 28u && n_imgs <= kVisionMaxImagesPerReq);
+        const uint64_t patches = uint64_t(plan.n_vit_h) * plan.n_vit_w;
+        const auto fit = [](uint64_t images, uint64_t rows, uint64_t pixels, uint32_t mib = 0u) { return NewImages{images, rows, pixels, 1u}.fit_at_once(mib); };
+        assert(fit(27u, 27u * s, 0u) && !fit(28u, 28u * s, 0u));
+        assert(fit(26u, 26214u, 0u) && !fit(26u, 26215u, 0u) && fit(128u, 128u * 184u, 0u) && !fit(129u, 129u * 184u, 0u));
+        assert(fit(27u, 27u * s, 13u * patches) && !fit(27u, 27u * s, 14u * patches));
+        assert((NewImages{27u, 27u * s, 14u * patches}.allowed()));
+        // More RAM free after the start: 60 full HD images with 58,080 tokens, up to 216 of them, and never less than before.
+        assert(vision_row_limit(0u) == kVisionMinRowLimitBytes && vision_row_limit(2559u) == kVisionMinRowLimitBytes);
+        assert(vision_row_limit(2560u) == 5u * kVisionRowLimitUnitBytes && vision_row_limit(23000u) == kVisionMaxRowLimitBytes);
+        for (uint64_t mib = 2048u; mib <= 40000u; mib += 61u) assert(5u * vision_row_limit(mib) <= (mib << 20)); // four times for the submit, once for the server
+        assert(vision_tokens_in(vision_row_limit(23000u)) == 209715u && vision_tokens_in(vision_row_limit(4736u)) >= 60u * 968u);
+        assert(NewImages({60u, 60u * 968u, 0u, 60u}).fit_at_once(256u, 209715u) && !NewImages({60u, 60u * 968u, 0u, 60u}).fit_at_once(256u));
+        assert(!NewImages({129u, 129u * 184u, 0u, 0u}).allowed(209715u));
+        // A server that was told to take more: 27 full HD images at once with 512 MiB. The other limits stay.
+        ImageGridPlan full{};
+        assert(plan_image_grid_1214(1920u, 1080u, full) && full.span_tokens == 968u);
+        const uint64_t hd = uint64_t(full.n_vit_h) * full.n_vit_w;
+        assert(fit(13u, 13u * 968u, 13u * hd, 256u) && !fit(14u, 14u * 968u, 14u * hd, 256u) && !fit(14u, 14u * 968u, 14u * hd));
+        assert(fit(27u, 27u * 968u, 27u * hd, 512u) && !fit(27u, 27u * 968u, 27u * hd, 500u));
+        assert(!fit(28u, 28u * 968u, 0u, 1024u));
+        assert((NewImages{26u, 26u * 968u, 26u * hd, 0u}.fit_at_once(256u))); // it has them all already
+        // Pre-admission gate rejects pixel-cap violations before live-RAM eviction (400 instead of evicting parked chats),
+        // including deferred cache verification in async mode while keeping ordinary async encoder jobs exempt.
+        assert(precheck_new_images(NewImages{14u, 14u * 968u, 14u * hd, 14u}, 256u) == AdmitPrecheck::kPixelsExceedCap);
+        assert(precheck_new_images(NewImages{13u, 13u * 968u, 13u * hd, 13u}, 256u) == AdmitPrecheck::kOk);
+        assert(precheck_new_images(NewImages{14u, 14u * 968u, 14u * hd, 0u}, 256u) == AdmitPrecheck::kOk);
+        assert(precheck_new_images(NewImages{129u, 129u * 184u, 0u, 129u}, 256u) == AdmitPrecheck::kTooManyOrRows);
+        assert(!image_counts_toward_host_pixels(/*has_patches=*/false, /*has_features=*/false, /*async=*/true, /*verify=*/false));
+        assert(image_counts_toward_host_pixels(/*has_patches=*/false, /*has_features=*/false, /*async=*/true, /*verify=*/true));
+        assert(image_counts_toward_host_pixels(/*has_patches=*/false, /*has_features=*/false, /*async=*/false, /*verify=*/false));
+        assert(!image_counts_toward_host_pixels(/*has_patches=*/false, /*has_features=*/true, /*async=*/true, /*verify=*/true));
+        assert(image_counts_toward_host_pixels(/*has_patches=*/true, /*has_features=*/true, /*async=*/true, /*verify=*/true));
+        // Simulate 76 cached 544x544 images with verify=true in async mode (260 MiB > 256 MiB cap):
+        // precheck MUST reject before any RAM eviction!
+        {
+            const uint64_t p544 = 39u * 39u;
+            NewImages async_verify{};
+            NewImages async_plain{};
+            for (int i = 0; i < 76; ++i) {
+                ++async_verify.images; async_verify.rows += 184u; ++async_verify.missing;
+                if (image_counts_toward_host_pixels(false, false, true, true)) async_verify.patches += p544;
+                ++async_plain.images; async_plain.rows += 184u; ++async_plain.missing;
+                if (image_counts_toward_host_pixels(false, false, true, false)) async_plain.patches += p544;
+            }
+            assert(precheck_new_images(async_verify, 256u) == AdmitPrecheck::kPixelsExceedCap);
+            assert(precheck_new_images(async_plain, 256u) == AdmitPrecheck::kOk);
+        }
         std::vector<int32_t> prompt(n_imgs * s + 16u, ds41::kImageTokenId);
         std::vector<ImageSpanMeta> spans;
         for (size_t i = 0u; i < n_imgs; ++i) {
@@ -431,9 +481,7 @@ static void test_narrow_grids_caps_checkpoint_and_agreement() {
                              static_cast<uint32_t>(i * s), s});
         }
         std::string err;
-        assert(!validate_vl_image_spans(prompt.data(), prompt.size(), spans.data(), spans.size(), &err));
-        assert(err.find("26214") != std::string::npos);
-        assert(validate_vl_image_spans(prompt.data(), prompt.size(), spans.data(), spans.size() - 1u, &err));
+        assert(validate_vl_image_spans(prompt.data(), prompt.size(), spans.data(), spans.size(), &err));
 
         const VisionGrid1214 small{39u, 39u}; // 184 tokens
         const uint32_t len = num_image_tokens(13u, 13u);
@@ -471,6 +519,131 @@ static void test_narrow_grids_caps_checkpoint_and_agreement() {
     std::printf("[PASS] test_narrow_grids_caps_checkpoint_and_agreement\n");
 }
 
+static void test_cublas_library_choice() {
+    const std::vector<std::string> usual = {
+        "libcublas.so.13",
+        "libcublas.so.12",
+        "libcublas.so",
+        "/usr/local/cuda/lib64/libcublas.so.13",
+        "/usr/local/cuda/lib64/libcublas.so.12",
+        "/usr/local/cuda/lib64/libcublas.so",
+    };
+    assert(cublas_library_candidates(nullptr) == usual);
+    assert(cublas_library_candidates("") == usual);
+    // The folder of DS41_CUDA_LIB_DIR comes first, the usual places stay behind it.
+    auto with_dir = usual;
+    with_dir.insert(with_dir.begin(), "/opt/cuda-13.5/lib64/libcublas.so.13");
+    assert(cublas_library_candidates("/opt/cuda-13.5/lib64") == with_dir);
+
+    // Same version, in one folder or two: nothing to say.
+    assert(cublas_pair_warning("/a/libcublas.so.13.1.1.3", "/a/libcublasLt.so.13.1.1.3", 130101u).empty());
+    assert(cublas_pair_warning("/a/libcublas.so.13.1.1.3", "/b/libcublasLt.so.13", 130101u).empty());
+    assert(cublas_pair_warning("/a/libcublas.so.13.11.0.59", "/a/libcublasLt.so.13.11.0.59", 131100u).empty());
+    // Copies without the numbers in one folder, or nothing known: no guess.
+    assert(cublas_pair_warning("/a/libcublas.so.13", "/a/libcublasLt.so.13", 131100u).empty());
+    assert(cublas_pair_warning("", "/a/libcublasLt.so.13", 130101u).empty());
+    assert(cublas_pair_warning("/a/libcublas.so.13.0.2.14", "", 130101u).empty());
+    assert(cublas_pair_warning("/a/libcublas.so.13.0.2.14", "/a/libcublasLt.so.13", 0u).empty());
+    // Different versions, also in one folder: both files and the way out are named.
+    for (const char* lt : {"/a/libcublasLt.so.13.1.1.3", "/b/libcublasLt.so.13"}) {
+        const std::string w = cublas_pair_warning("/a/libcublas.so.13.0.2.14", lt, 130101u);
+        for (const std::string part : {"/a/libcublas.so.13.0.2.14", lt, "130101", " have different versions", "DS41_CUDA_LIB_DIR"})
+            assert(w.find(part) != std::string::npos);
+    }
+    assert(!cublas_pair_warning("/a/libcublas.so.13.1.1.3", "/b/libcublasLt.so.13.11.0.59", 131100u).empty());
+    assert(cublas_pair_warning("/a/libcublas.so.13", "/b/libcublasLt.so.13", 130101u).find(" may have different versions") != std::string::npos);
+
+    // Which one is taken. Fake libraries by path; as with dlopen, a bare name returns a library of that name that is open already.
+    struct Fake { std::string file; bool complete; };
+    const auto pick = [](const char* dir, const std::map<std::string, Fake>& disk, std::string* warning) {
+        std::vector<std::string> open_now, tried;
+        void* const lib = choose_cublas(dir, [&](const std::string& path, std::string* w) -> void* {
+            tried.push_back(path);
+            const auto it = disk.find(path);
+            std::string file = it == disk.end() ? "" : it->second.file;
+            if (path == "libcublas.so.13" && !open_now.empty()) file = open_now.back();
+            if (file.empty() || (it != disk.end() && !it->second.complete)) return nullptr;
+            *w = cublas_pair_warning(file, "/lt/libcublasLt.so.13.1.1.3", file.find(".so.12") == std::string::npos ? 130101u : 120900u);
+            open_now.push_back(file);
+            return &open_now;
+        }, [&](void*) { open_now.pop_back(); }, warning);
+        assert(open_now.size() == (lib ? 1u : 0u)); // nothing stays open behind the chosen one
+        assert(!lib || warning->empty() == (open_now[0].find("13.0.2") == std::string::npos && open_now[0].find("13.11") == std::string::npos));
+        return lib ? open_now[0] : std::string();
+    };
+    const char* const dir = "/f";
+    const std::string in_dir = "/f/libcublas.so.13", bare = "libcublas.so.13", far = "/usr/local/cuda/lib64/libcublas.so.13";
+    const Fake good_dir{"/f/libcublas.so.13.1.1.3", true}, old_dir{"/f/libcublas.so.13.0.2.14", true}, broken{"/f/libcublasLt.so.13", false};
+    const Fake good_sys{"/s/libcublas.so.13.1.1.3", true}, old_sys{"/s/libcublas.so.13.0.2.14", true}, new_far{"/u/libcublas.so.13.11.0.59", true}, good_far{"/u/libcublas.so.13.1.1.3", true};
+    const Fake twelve{"/s/libcublas.so.12.9.0.13", true};
+    std::string w;
+    assert(pick(dir, {{in_dir, good_dir}, {bare, good_sys}}, &w) == good_dir.file);
+    assert(pick(dir, {{in_dir, good_dir}, {bare, old_sys}}, &w) == good_dir.file);
+    assert(pick(dir, {{in_dir, old_dir}, {bare, good_sys}}, &w) == good_sys.file);
+    assert(pick(dir, {{in_dir, old_dir}, {far, good_far}}, &w) == good_far.file);
+    assert(pick(dir, {{in_dir, broken}, {bare, good_sys}}, &w) == good_sys.file);
+    assert(pick(dir, {{bare, good_sys}}, &w) == good_sys.file);
+    // Only wrong ones: what the usual places give, the folder's without any other.
+    assert(pick(dir, {{in_dir, old_dir}, {bare, old_sys}, {far, new_far}}, &w) == old_sys.file && !w.empty());
+    assert(pick(dir, {{in_dir, old_dir}, {far, new_far}}, &w) == new_far.file && !w.empty());
+    assert(pick(dir, {{in_dir, old_dir}}, &w) == old_dir.file && !w.empty());
+    // Version 12 never replaces a 13 that is there.
+    assert(pick(dir, {{in_dir, old_dir}, {bare, old_sys}, {"libcublas.so.12", twelve}}, &w) == old_sys.file);
+    assert(pick(dir, {{in_dir, old_dir}, {"libcublas.so.12", twelve}}, &w) == twelve.file);
+    // Without the folder: the usual order.
+    assert(pick(nullptr, {{in_dir, good_dir}, {bare, good_sys}, {far, good_far}}, &w) == good_sys.file);
+    assert(pick("", {{far, good_far}, {"libcublas.so.12", twelve}}, &w) == twelve.file);
+    assert(pick(nullptr, {{bare, old_sys}}, &w) == old_sys.file && !w.empty());
+    assert(pick(nullptr, {}, &w).empty() && w.empty());
+    assert(pick(dir, {{in_dir, broken}}, &w).empty() && w.empty());
+
+    // Side by side with the order before DS41_CUDA_LIB_DIR counted here (the first usual one that opens, or nothing if that
+    // one lacks a function), for every mix of missing, fitting, wrong and broken files.
+    const auto before = [&](const std::map<std::string, Fake>& disk) {
+        for (const auto& path : usual)
+            if (const auto it = disk.find(path); it != disk.end()) return it->second.complete ? it->second.file : std::string();
+        return std::string();
+    };
+    const auto fits = [](const std::string& file) { return file.find("13.0.2") == std::string::npos; };
+    const auto is12 = [](const std::string& file) { return file.find(".so.12") != std::string::npos; };
+    std::vector<std::string> paths = usual;
+    paths.push_back(in_dir);
+    std::vector<int> state(paths.size(), 0); // 0 missing, 1 broken, 2 fits, 3 version 13 that does not fit; plain .so also 4 = version 12
+    size_t mixes = 0u, better = 0u;
+    for (bool more = true; more;) {
+        std::map<std::string, Fake> disk;
+        for (size_t i = 0u; i < paths.size(); ++i) {
+            const std::string at = "/" + std::to_string(i);
+            const bool twelve_only = paths[i].find(".so.12") != std::string::npos;
+            if (state[i] == 1) disk[paths[i]] = {at + "/broken", false};
+            if (state[i] == 2) disk[paths[i]] = {at + (twelve_only ? "/libcublas.so.12.9.0.13" : "/libcublas.so.13.1.1.3"), true};
+            if (state[i] == 3) disk[paths[i]] = {at + "/libcublas.so.13.0.2.14", true};
+            if (state[i] == 4) disk[paths[i]] = {at + "/libcublas.so.12.9.0.13", true};
+        }
+        const std::string was = before(disk), unset = pick(nullptr, disk, &w), set = pick(dir, disk, &w);
+        const std::string folder = state.back() == 2 ? disk[in_dir].file : std::string();
+        for (const std::string& now : {unset, set}) {
+            if (was.empty()) continue;                           // nothing worked before
+            assert(!now.empty());
+            if (now == was) continue;
+            assert(fits(now) && (!is12(now) || is12(was)));      // another one only if it fits, version 12 never instead of a 13
+        }
+        if (!was.empty() && fits(was)) assert(unset == was && set == (folder.empty() ? was : folder));
+        if (!was.empty() && !fits(was) && fits(set)) ++better;
+        ++mixes;
+        more = false;
+        for (size_t i = 0u; i < state.size() && !more; ++i) {
+            const size_t n = paths[i].size();
+            const int kinds = paths[i].compare(n - 3u, 3u, ".12") == 0 ? 3 : paths[i].compare(n - 3u, 3u, ".so") == 0 ? 5 : 4;
+            state[i] = (state[i] + 1) % kinds;
+            more = state[i] != 0;
+        }
+    }
+    assert(mixes == 14400u && better > 0u);
+
+    std::printf("[PASS] test_cublas_library_choice\n");
+}
+
 int main() {
     test_grid_planner_1214();
     test_span_validator_and_chunk_injection();
@@ -478,6 +651,7 @@ int main() {
     test_engram_image_boundary_masking();
     test_bias_vl_row_mapping_4000_ced_and_cyclic4();
     test_narrow_grids_caps_checkpoint_and_agreement();
+    test_cublas_library_choice();
     std::printf("ALL v0.7 Native Vision host tests PASSED!\n");
     return 0;
 }

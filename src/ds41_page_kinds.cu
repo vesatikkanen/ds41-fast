@@ -21,7 +21,7 @@
 namespace ds41::page_kinds {
 namespace {
 
-constexpr double kSortMs     = 6000.0; // 90 GiB take 2.5 s
+constexpr double kSortMs     = 8000.0; // 90 GiB take 2.5 s, 5.5 s where a page read lately is faster
 
 std::atomic<int>  g_steps_left{-1};
 std::atomic<bool> g_fail_unmap{false}; // for tests: the next one fails
@@ -161,25 +161,64 @@ size_t room(size_t later, uint64_t keep_free_mib) {
     return free_mib <= taken ? 0u : static_cast<size_t>(((free_mib - taken) << 20) / (kPageBytes + kHandleBytes));
 }
 
-constexpr const char* kUnclear = "more than 2 % of the pages are unclear";
-bool too_many_unclear(const page_sort::Report& r, size_t n) noexcept { return static_cast<size_t>(r.pages[0]) * 50u > n; }
-
-// Takes n pages with a handle each and finds their kinds. `later`: pages that the caller takes afterwards.
-std::vector<uint8_t> sorted_pages(Pages& mem, size_t n, size_t later, uint64_t keep_free_mib, page_sort::Report& r) {
-    need(n >= static_cast<size_t>(page_sort::kMinPages), "too few pages to sort", true);
+// Takes up to n pages with a handle each and finds their kinds. `min_pages`: fewest pages needed for hot weights and the stock
+// for take(). `later`: pages that the caller takes afterwards.
+std::vector<uint8_t> sorted_pages(Pages& mem, size_t n, size_t min_pages, size_t later, uint64_t keep_free_mib, page_sort::Report& r) {
+    const size_t floor_pages = std::max(min_pages, static_cast<size_t>(page_sort::kMinPages));
+    need(n >= floor_pages, "too few pages to sort", true);
+    const bool exact = g_steps_left.load() >= 0; // fault-injection tests count exact take steps
+    const auto start = std::chrono::steady_clock::now();
+    const auto late  = [&]() {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() > sort_memory::kTakeMs;
+    };
+    sort_memory::TakeCliffWatch cliff;
+    size_t taken = 0u;
     for (size_t i = 0; i < n; ++i) {
-        if (i % 256u == 0u) room_for(n - i + later, n - i, keep_free_mib);
+        if (i % sort_memory::kLookEvery == 0u) {
+            cliff.reset_window();
+            if (!exact && late()) {
+                if (i >= floor_pages && i * 10u >= n * 9u) {
+                    std::fprintf(stderr, "[ds41_pages] weights: %zu of %zu pages, time limit\n", i, n);
+                    break;
+                }
+                need(false, "taking the pages took too long", true);
+            }
+            if (!exact && i >= floor_pages && i * 10u >= n * 9u) {
+                const size_t step_n = std::min(sort_memory::kLookEvery, n - i);
+                const uint64_t need_mib = keep_free_mib + (((step_n + later) * kPageBytes + step_n * kHandleBytes) >> 20);
+                if (free_now() < need_mib) {
+                    std::fprintf(stderr, "[ds41_pages] weights: %zu of %zu pages, free memory limit\n", i, n);
+                    break;
+                }
+            } else {
+                room_for(n - i + later, n - i, keep_free_mib);
+            }
+        }
+        const auto t_create = std::chrono::steady_clock::now();
         need(mem.take(kPageBytes), "no memory");
+        const double create_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_create).count();
+        taken = i + 1u;
+        if (!exact && taken < n && cliff.observe(create_ms, taken, n, floor_pages)) {
+            std::fprintf(stderr, "[ds41_pages] weights: %zu of %zu pages, compaction cliff (%d slow creates, %.1f ms)\n",
+                         taken, n, cliff.slow_calls, cliff.slow_ms);
+            break;
+        }
+        if (!exact && taken < n && create_ms >= sort_memory::TakeCliffWatch::kSlowCreateMs && late()) {
+            if (taken >= floor_pages && taken * 10u >= n * 9u) {
+                std::fprintf(stderr, "[ds41_pages] weights: %zu of %zu pages, time limit\n", taken, n);
+                break;
+            }
+            need(false, "taking the pages took too long", true);
+        }
     }
-    std::vector<size_t> at(n);
+    std::vector<size_t> at(taken);
     std::iota(at.begin(), at.end(), size_t{0});
     need(mem.map(at), "no mapping");
-    std::vector<uint8_t> kind(n);
-    const bool ok = page_sort::sort_pages(mem.base(), n, kSortMs, kind.data(), &r);
+    std::vector<uint8_t> kind(taken);
+    const bool ok = page_sort::sort_pages(mem.base(), taken, kSortMs, kind.data(), &r);
     if (r.broken) mem.abandon(); // the GPU may still read
     need(mem.unmap(), "no way back");
     need(ok, r.why && *r.why ? r.why : "two kinds could not be shown", !r.call_failed);
-    need(!too_many_unclear(r, n), kUnclear, true);
     return kind;
 }
 
@@ -234,8 +273,9 @@ void build(Pages& slab, const std::vector<int>& layer, const LayerBytes& later, 
     s.stock.reset();
     auto pool = std::make_unique<Pages>(on_this_gpu());
     page_sort::Report          r;
-    const std::vector<uint8_t> kind = sorted_pages(*pool, n, rest, keep_free_mib, r);
+    const std::vector<uint8_t> kind = sorted_pages(*pool, n, least, rest, keep_free_mib, r);
     Piles                      piles(kind, wanted);
+    need(piles.enough(wanted), "too few pages of a known kind", true);
 
     std::vector<size_t>               at;
     std::array<unsigned, kLayers + 1> seen{};
@@ -251,10 +291,17 @@ void build(Pages& slab, const std::vector<int>& layer, const LayerBytes& later, 
     const size_t          other = take_blocks(slab, layer, *pool, piles, keep_free_mib, at);
     std::array<size_t, 3> keep{};
     for (int l = 0; l < kLayers; ++l) keep[piles.kind_for(l)] += later[static_cast<size_t>(l)];
-    size_t stock = 0u;
-    for (size_t k = 0; k < 3u; ++k) {
-        const size_t stay = keep[k] == 0u ? 0u : pages_for(keep[k]) + 8u; // a page on the border of two blobs may be of either
-        for (; piles.page[k].size() > stay; piles.page[k].pop_back()) need(pool->give_back(piles.page[k].back()), "no way back");
+    size_t stock = 0u, stay[3] = {};
+    for (size_t k = 1; k < 3u; ++k) {
+        stay[k] = keep[k] == 0u ? 0u : pages_for(keep[k]) + 8u; // a page on the border of two blobs may be of either
+        stay[0] += stay[k] - std::min(stay[k], piles.page[k].size()); // rather an unclear page than one of the other kind
+    }
+    const int mode = blocks && !raw ? postload_mode(std::getenv("DS41_PAGE_KINDS_POSTLOAD")) : 0;
+    const auto order = return_order(piles, mode);
+    if (mode) std::fprintf(stderr, "[ds41_memory] rank=%d postload=%d draft=%zu spare pages=%zu/%zu unclear=%zu return order=0,%zu,%zu\n",
+                           rank, mode, piles.draft, piles.page[1].size(), piles.page[2].size(), piles.page[0].size(), order[1], order[2]);
+    for (const size_t k : order) {
+        for (; piles.page[k].size() > stay[k]; piles.page[k].pop_back()) need(pool->give_back(piles.page[k].back()), "no way back");
         stock += piles.page[k].size();
     }
     if (blocks == 0u) take_cold(slab, layer, keep_free_mib, at);
@@ -364,12 +411,11 @@ bool hold_free(uint64_t keep_free_mib, int rank) noexcept {
     if (!s.held) return true;
     using sort_memory::State;
     const sort_memory::Result r = s.held->take(static_cast<size_t>(keep_free_mib) << 20, kSortMs);
-    const char* why = r.state == State::kSorted && too_many_unclear(r.sort, r.pages) ? kUnclear : r.why;
-    if (r.state == State::kSorted && *why) (void)s.held->end();
+    const char* why = r.why; // the sorting knows at least half of the pages or says no. The slots take the unclear ones last
     s.one_kind = r.state == State::kNotNeeded;
     s.declined = *why && r.state != State::kBroken && !r.call_failed;
     std::fprintf(stderr, "[ds41_memory] rank=%d expert slots: %zu MiB of pages %s%s\n", rank, r.pages * kPageBytes >> 20,
-                 r.state == State::kNotNeeded ? "are of one kind" : r.state == State::kSorted && !*why ? "sorted by kind" : "not sorted by kind: ", why);
+                 r.state == State::kNotNeeded ? "are of one kind" : r.state == State::kSorted ? "sorted by kind" : "not sorted by kind: ", why);
     return held_well(s);
 }
 

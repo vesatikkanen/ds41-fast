@@ -3,7 +3,7 @@
 //   ds41_sort_memory [--leave GiB] [--order ab|ba|turns]
 //
 // Takes the free memory but --leave GiB (6, at least 4), finds the two kinds of its pages, gives them back kind after kind and ends.
-// Start it when nothing else runs, before the server and not beside it. It takes 5 to 10 s and ends itself after 12 s. No root rights, no files, nothing is written, nothing stays behind if it is interrupted.
+// Start it when nothing else runs, before the server and not beside it. It takes 5 to 10 s, now and then up to 20 s, and ends itself after 35 s. No root rights, no files, nothing is written, nothing stays behind if it is interrupted.
 // It changes nothing if another process uses the GPU before it starts or when it has taken the memory. In the 3 s of sorting after
 // that it does not look again, so start nothing meanwhile. Linux gives its file cache away for this, as it does for a server.
 //
@@ -56,7 +56,7 @@ int main(int argc, char** argv) {
         else { std::fprintf(stderr, "ds41_sort_memory [--leave GiB, at least 4] [--order ab|ba|turns]\n"); return 2; }
     }
     if (!(leave >= 4.0 && leave < 1024.0)) { std::fprintf(stderr, "--leave: at least 4 GiB\n"); return 2; }
-    alarm(12); // the signal ends the process, and the driver takes all memory back
+    alarm(35); // the signal ends the process, and the driver takes all memory back
     if (!only_copy()) { std::fprintf(stderr, "another ds41_sort_memory is running, nothing done\n"); return 1; }
     if (!alone()) return 1;
     if (cudaSetDevice(0) != cudaSuccess) { std::fprintf(stderr, "no CUDA device\n"); return 1; }

@@ -125,7 +125,7 @@ __global__ void rt_lm_head_local_argmax_kernel(
 
 // Target 2: Pack local argmax (score, id) into 16B DistributedArgmaxCandidate
 // and reduce 4-rank Direct-MR Ring AllGather right inside Segment-C CUDA Graph (0-ULP exact!).
-template <bool USE_PDL = false>
+template <bool USE_PDL = false, int kFaultCap = kMaxActiveRequests>
 __global__ void rt_lm_head_pack_arg_cands_kernel(
     const double* __restrict__ scores,
     const int32_t* __restrict__ ids,
@@ -133,9 +133,9 @@ __global__ void rt_lm_head_pack_arg_cands_kernel(
     int M,
     const uint32_t* __restrict__ slot_fault = nullptr,         // prompt path: state-fault word of the slot
     uint32_t slot_cleared = 0u,                                // which counts if it is newer than this
-    const uint32_t* __restrict__ slot_fault_arr = nullptr,     // prestaged/graph path: [kMaxSlots] fault seqs
-    const uint32_t* __restrict__ slot_fault_pos_arr = nullptr, // prestaged/graph path: [kMaxSlots] min fault pos
-    const uint32_t* __restrict__ slot_cleared_arr = nullptr,   // prestaged/graph path: [kMaxSlots] cleared seqs
+    const uint32_t* __restrict__ slot_fault_arr = nullptr,     // prestaged/graph path: [kFaultCap] fault seqs
+    const uint32_t* __restrict__ slot_fault_pos_arr = nullptr, // prestaged/graph path: [kFaultCap] min fault pos
+    const uint32_t* __restrict__ slot_cleared_arr = nullptr,   // prestaged/graph path: [kFaultCap] cleared seqs
     const int32_t*  __restrict__ batch_slots = nullptr,        // prestaged/graph path: [M] slot IDs
     const int32_t*  __restrict__ batch_positions = nullptr     // prestaged/graph path: [M] positions
 ) {
@@ -145,7 +145,7 @@ __global__ void rt_lm_head_pack_arg_cands_kernel(
         bool bad = (slot_fault != nullptr && *slot_fault > slot_cleared);
         if (!bad && slot_fault_arr != nullptr && slot_cleared_arr != nullptr && batch_slots != nullptr) {
             const int s = batch_slots[m];
-            if (s >= 0 && s < kMaxSlots && slot_fault_arr[s] > slot_cleared_arr[s]) {
+            if (s >= 0 && s < kFaultCap && slot_fault_arr[s] > slot_cleared_arr[s]) {
                 const int32_t p = (batch_positions != nullptr) ? batch_positions[m] : -1;
                 bad = (slot_fault_pos_arr == nullptr) || (p < 0) ||
                       (slot_fault_pos_arr[s] <= static_cast<uint32_t>(p));
@@ -1251,11 +1251,6 @@ inline cudaError_t launch_rt_cert_int8_lmhead_pass1(
     }
     const bool use_p17c = (!force_legacy) && env_cert_p17c_enabled();
     if (M <= 16) {
-        ds41::cert_p17c::cuda::DecoupledHi4Plane hi4_dec{};
-        const bool use_decoupled_hi4 =
-            (!ch.split_nibble) && use_p17c && ((K & 63) == 0) &&
-            env_cert_hi4_low_m() && (M >= 1 && M <= env_cert_hi4_low_m_max_m()) &&
-            ds41::cert_p17c::cuda::lookup_decoupled_hi4_plane(ch.w_int8, V_local, K, hi4_dec);
         if (ch.split_nibble && ((K & 63) == 0)) {
             if (out_pass1_variant) *out_pass1_variant = 6;
             const int gx64 = (V_local + 63) / 64;
@@ -1274,15 +1269,6 @@ inline cudaError_t launch_rt_cert_int8_lmhead_pass1(
                     d_sample_seeds, d_sample_pos, d_sample_temps,
                     nullptr, d_ub_f32, d_cert_best_lb, d_cert_seed_v, M, V_local, K, vocab_off);
             }
-        } else if (use_decoupled_hi4) {
-            if (out_pass1_variant) *out_pass1_variant = 6;
-            // Decoupled low-M hi4 plane (`82.7 MB`) — keeps flat INT8 intact for M32!
-            const int gx64 = (V_local + 63) / 64;
-            float* d_ub_f32 = reinterpret_cast<float*>(d_cert_coarse);
-            ds41::cert_p17c::cuda::p17c_cert_split_hi4_m16_pass1_kernel<false><<<gx64, 256, 0, stream>>>(
-                d_x_norm, hi4_dec.hi4_plane, ch.row_scale, hi4_dec.row_bound_hi4, d_cert_x_norms,
-                d_sample_seeds, d_sample_pos, d_sample_temps,
-                nullptr, d_ub_f32, d_cert_best_lb, d_cert_seed_v, M, V_local, K, vocab_off);
         } else if (use_p17c && ((K & 63) == 0)) {
             if (M <= 8) {
                 if (out_pass1_variant) *out_pass1_variant = 0;
@@ -1423,16 +1409,10 @@ inline cudaError_t launch_rt_cert_int8_lmhead_pass1(
 
 // The weight plane pass 1 (default arguments) streams for M <= 16 rows, and its bytes per vocabulary
 // row. Same choice as in `launch_rt_cert_int8_lmhead_pass1`; for L2 hints.
-inline const void* rt_cert_int8_pass1_plane(const CertInt8HeadView& ch, int M, int V_local, int K, size_t& row_bytes) {
+inline const void* rt_cert_int8_pass1_plane(const CertInt8HeadView& ch, int, int, int K, size_t& row_bytes) {
     const bool k64 = (K & 63) == 0;
-    ds41::cert_p17c::cuda::DecoupledHi4Plane hi4{};
     row_bytes = static_cast<size_t>(K) / 2u;
     if (ch.split_nibble && k64) return ch.hi4_plane();
-    if (!ch.split_nibble && env_cert_p17c_enabled() && k64 && env_cert_hi4_low_m() &&
-        M >= 1 && M <= env_cert_hi4_low_m_max_m() &&
-        ds41::cert_p17c::cuda::lookup_decoupled_hi4_plane(ch.w_int8, V_local, K, hi4)) {
-        return hi4.hi4_plane;
-    }
     row_bytes = static_cast<size_t>(K);
     return ch.w_int8;
 }
@@ -1466,16 +1446,11 @@ inline cudaError_t launch_rt_cert_int8_lmhead_rescore(
     }
     const int surv_cap = (surv_cap_override > 0 && surv_cap_override < V_local) ? surv_cap_override : V_local;
     const bool use_p17c = (!force_legacy) && env_cert_p17c_enabled();
-    ds41::cert_p17c::cuda::DecoupledHi4Plane hi4_dec{};
-    const bool use_decoupled_hi4 =
-        (!ch.split_nibble) && use_p17c && ((K & 63) == 0) &&
-        env_cert_hi4_low_m() && (M >= 1 && M <= env_cert_hi4_low_m_max_m()) &&
-        ds41::cert_p17c::cuda::lookup_decoupled_hi4_plane(ch.w_int8, V_local, K, hi4_dec);
     // Pass 17C: For Stage 17C-1 M<=16, Pass 1's proven `best_lb` already leaves <100 survivors
     // (fits in a single 384-warp wave of MLP=4 rescore_part = 0.065 ms!), so skipping the separate
     // serial `seed_rescore` kernel saves an entire -0.063 ms DRAM round-trip with 0-ULP exactness!
-    // Keep `seed_rescore` for Split-Nibble / Decoupled hi4 (wider bound), M > 16, and Legacy mode.
-    const bool need_seed_rescore = ch.split_nibble || use_decoupled_hi4 || (M > 16) || (!use_p17c) || ((K & 63) != 0);
+    // Keep `seed_rescore` for Split-Nibble (wider bound), M > 16, and Legacy mode.
+    const bool need_seed_rescore = ch.split_nibble || (M > 16) || (!use_p17c) || ((K & 63) != 0);
     if (need_seed_rescore) {
         rt_cert_int8_seed_rescore_kernel<<<M, 32, 0, stream>>>(
             d_x_norm, d_head_bf16,
@@ -1501,33 +1476,6 @@ inline cudaError_t launch_rt_cert_int8_lmhead_rescore(
                 ds41::cert_p17c::cuda::p17c_cert_split_lo4_refine_m16_kernel<<<n_part_ctas, 256, 0, stream>>>(
                     d_x_norm, ch.lo4_plane(), d_dot_hi4,
                     ch.row_scale, ch.row_bound, ch.row_bound_hi4(),
-                    d_cert_x_norms, d_sample_seeds, d_sample_pos, d_sample_temps, d_cert_best_lb,
-                    d_surv1_ids, d_surv1_masks, d_cert_n_surv,
-                    d_surv2_ids, d_surv2_masks, d_cert_n_surv + 1,
-                    M, V_local, K, vocab_off, surv_cap, n_part_ctas);
-                rt_cert_int8_rescore_part_kernel<<<n_part_ctas, 256, 0, stream>>>(
-                    d_x_norm, d_head_bf16,
-                    d_surv2_ids, d_surv2_masks, d_cert_n_surv + 1,
-                    d_sample_seeds, d_sample_pos, d_sample_temps,
-                    d_part_s, d_part_id, M, V_local, K, vocab_off, n_part_ctas, surv_cap);
-            } else {
-                rt_cert_int8_rescore_part_kernel<<<n_part_ctas, 256, 0, stream>>>(
-                    d_x_norm, d_head_bf16,
-                    d_surv1_ids, d_surv1_masks, d_cert_n_surv,
-                    d_sample_seeds, d_sample_pos, d_sample_temps,
-                    d_part_s, d_part_id, M, V_local, K, vocab_off, n_part_ctas, surv_cap);
-            }
-        } else if (use_decoupled_hi4) {
-            const float* d_ub_f32 = reinterpret_cast<const float*>(d_cert_coarse);
-            int32_t* d_surv1_ids   = d_cert_surv_ids;
-            int32_t* d_surv1_masks = d_cert_surv_ids + V_local;
-            ds41::cert_p17c::cuda::p17c_cert_filter_f32_m16_kernel<<<(V_local + 255) / 256, 256, 0, stream>>>(
-                d_ub_f32, d_cert_best_lb, d_surv1_ids, d_surv1_masks, d_cert_n_surv, M, V_local, surv_cap);
-            if (env_cert_hi4_low_m_i8_refine()) {
-                int32_t* d_surv2_ids   = d_cert_surv_ids + 2 * V_local;
-                int32_t* d_surv2_masks = d_cert_surv_ids + 3 * V_local;
-                ds41::cert_p17c::cuda::p17c_cert_flat_i8_refine_m16_kernel<<<n_part_ctas, 256, 0, stream>>>(
-                    d_x_norm, ch.w_int8, ch.row_scale, ch.row_bound,
                     d_cert_x_norms, d_sample_seeds, d_sample_pos, d_sample_temps, d_cert_best_lb,
                     d_surv1_ids, d_surv1_masks, d_cert_n_surv,
                     d_surv2_ids, d_surv2_masks, d_cert_n_surv + 1,

@@ -377,13 +377,11 @@ __device__ __noinline__ void p20d_run_cert_filter_packed_last_cta(
     int32_t*  __restrict__ d_cand_eids,                // [384]
     int32_t*  __restrict__ d_cand_cnt,                 // [1]
     uint32_t* sm_union_mask,                           // [12] in SMEM
-    uint32_t* sm_row_words,                            // [4 * 12] in SMEM
     int M, int tid, int warp_id, int lane
 ) {
     if (tid < kCertRouterMaskWords) sm_union_mask[tid] = 0u;
     __syncthreads();
 
-    uint32_t* my_rw = sm_row_words + warp_id * kCertRouterMaskWords;
     for (int m = warp_id; m < M; m += 4) {
         const uint32_t* row = router_packed_bounds + static_cast<size_t>(m) * kCertRouterExperts;
         float lb_reg[12];
@@ -429,26 +427,23 @@ __device__ __noinline__ void p20d_run_cert_filter_packed_last_cta(
             if (!isfinite(L6)) fail_closed = true;
         }
 
+        // Lanes 0..11 keep one word of the row each, in a register: the votes reach every lane.
+        uint32_t my_word = 0xFFFFFFFFu;
         int row_pop = 0;
         if (fail_closed) {
-            if (lane < kCertRouterMaskWords) my_rw[lane] = 0xFFFFFFFFu;
             row_pop = kCertRouterExperts;
         } else {
             #pragma unroll
             for (int tt = 0; tt < 12; ++tt) {
                 const uint32_t w = __ballot_sync(0xFFFFFFFFu, ub_reg[tt] >= L6);
-                if (lane == 0) my_rw[tt] = w;
+                if (lane == tt) my_word = w;
                 row_pop += __popc(w);
             }
-            if (row_pop < kCertRouterTopK && lane < kCertRouterMaskWords) {
-                my_rw[lane] = 0xFFFFFFFFu;
-            }
+            if (row_pop < kCertRouterTopK) my_word = 0xFFFFFFFFu;
         }
-        __syncwarp();
         if (lane < kCertRouterMaskWords) {
-            const uint32_t w = my_rw[lane];
-            d_surv_mask[static_cast<size_t>(m) * kCertRouterMaskWords + lane] = w;
-            atomicOr(&sm_union_mask[lane], w);
+            d_surv_mask[static_cast<size_t>(m) * kCertRouterMaskWords + lane] = my_word;
+            atomicOr(&sm_union_mask[lane], my_word);
         }
     }
     __syncthreads();
@@ -662,6 +657,7 @@ __device__ __forceinline__ void p20d_run_topk6_csr_from_surv(
         }
         if (M == 1) {
             // Ultra-fast M == 1 direct CSR: 6 distinct experts already sorted ascending by rank!
+            __syncwarp(); // each lane reads the entry another lane of this warp has just written
             if (warp_id == 0 && lane < kCertRouterTopK) {
                 const int p = lane;
                 const int32_t eid = static_cast<int32_t>(sm_eids[p]);
@@ -836,7 +832,6 @@ void p20d_binv_cosched_shared_w1w3_plus_cert_int8_router_kernel(
     };
     struct FilterSmem {
         uint32_t sm_union_mask[kCertRouterMaskWords];
-        uint32_t sm_row_words[4 * kCertRouterMaskWords];
         float    sm_xnorm[16];
     };
     union SharedBuf {
@@ -1024,7 +1019,7 @@ void p20d_binv_cosched_shared_w1w3_plus_cert_int8_router_kernel(
 
         detail::p20d_run_cert_filter_packed_last_cta(
             packed_out, d_surv_mask, d_cand_eids, d_cand_cnt,
-            sm.filt.sm_union_mask, sm.filt.sm_row_words,
+            sm.filt.sm_union_mask,
             M, tid, warp_id, lane);
         ds41::decode_fused::detail::pdl_launch_dependents<USE_PDL>();
         return;
@@ -1212,7 +1207,6 @@ void p20d_cert_router_screen_gemv_96cta_kernel(
 ) {
     constexpr int kScreenCtas = 96;
     __shared__ uint32_t sm_union_mask[kCertRouterMaskWords];
-    __shared__ uint32_t sm_row_words[4 * kCertRouterMaskWords];
     __shared__ float    sm_xnorm[8];
     __shared__ int      sm_is_last;
 
@@ -1287,7 +1281,7 @@ void p20d_cert_router_screen_gemv_96cta_kernel(
 
     detail::p20d_run_cert_filter_packed_last_cta(
         packed_out, d_surv_mask, d_cand_eids, d_cand_cnt,
-        sm_union_mask, sm_row_words, M, tid, warp_id, lane);
+        sm_union_mask, M, tid, warp_id, lane);
     ds41::decode_fused::detail::pdl_launch_dependents<USE_PDL>();
 }
 
@@ -1327,7 +1321,6 @@ void p20d_cert_router_screen_standalone_kernel(
     };
     struct FilterSmem {
         uint32_t sm_union_mask[kCertRouterMaskWords];
-        uint32_t sm_row_words[4 * kCertRouterMaskWords];
         float    sm_xnorm[kCertRouterHardMaxM];
     };
     union SharedBuf {
@@ -1493,7 +1486,7 @@ void p20d_cert_router_screen_standalone_kernel(
 
     detail::p20d_run_cert_filter_packed_last_cta(
         packed_out, d_surv_mask, d_cand_eids, d_cand_cnt,
-        sm.filt.sm_union_mask, sm.filt.sm_row_words,
+        sm.filt.sm_union_mask,
         M, tid, warp_id, lane);
     ds41::decode_fused::detail::pdl_launch_dependents<USE_PDL>();
 }

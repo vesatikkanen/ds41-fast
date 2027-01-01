@@ -47,6 +47,13 @@ void __syncthreads() { CHECK(false, "a barrier needs all threads at once"); }
 void __threadfence_system() { std::atomic_thread_fence(std::memory_order_seq_cst); }
 
 int wait_timeout_ms = 1500; // ring_host_spin_until counts spins in 32 bits, which a fast host uses up in 4 s
+std::function<bool()> struck; // Has the planted fault struck? Then a wait has 100 ms left. Not before: on a busy machine
+                              // the ranks would give up at a place that must work.
+template <class F> bool wait_until(GpuDirectRingControl* ctrl, F&& done) {
+    bool there = false;
+    if (!ring_host_spin_until(ctrl, uint32_t(wait_timeout_ms), [&] { return (there = done()) || (struck && struck()); })) return false;
+    return there || ring_host_spin_until(ctrl, 100u, done);
+}
 std::atomic<int> root_releases{0};
 std::atomic<int> unpack_delay_us{0}; // a worker that is slow to read the slot, so that rank 0 runs ahead
 
@@ -101,7 +108,7 @@ inline void ds41_ring_wait_send_credit_1thread_kernel(GpuDirectRingControl* ctrl
     const uint64_t next = ds->gpu_seq_counter + 1u;
     const GpuDirectRingSlot& slot = ctrl->slots[ring_slot_index(next, ds->initial_seq)];
     const bool need = next - ds->initial_seq > kGpuDirectRingSlots;
-    const bool ok = ring_host_spin_until(ctrl, uint32_t(wait_timeout_ms), [&] {
+    const bool ok = wait_until(ctrl, [&] {
         return !need || ring_seq_reached(ring_host_load_acquire(&slot.send_done_seq), next - kGpuDirectRingSlots);
     });
     if (!ok) ds->fault_cached = 1u;
@@ -118,7 +125,7 @@ void ds41_ring_wait_one_peer_kernel(GpuDirectRingControl* ctrl, uint64_t bytes, 
     const bool dual = ring_use_dual_rail(size_t(bytes), ds->slot_flags[s], ds->rsbal_enabled != 0u, size_t(ds->rsbal_min_bytes));
     const bool quad = W == 2 && k == 0 && ring_use_quad_rail(size_t(bytes), ds->slot_flags[s], ds->rsbal_enabled, size_t(ds->rsbal_min_bytes));
     const auto there = [&](int peer, int rail) { return ring_seq_reached(ring_host_load_acquire(&slot.peer_rx_flag[peer][rail].seq), seq); };
-    const bool ok = ring_host_spin_until(ctrl, uint32_t(wait_timeout_ms), [&] {
+    const bool ok = wait_until(ctrl, [&] {
         return there(k, 0) && (!(dual || quad) || there(k, 1)) && (!quad || (there(1, 0) && there(1, 1)));
     });
     if (!ok) ds->fault_cached = 1u;
@@ -527,19 +534,25 @@ void test_late_worker() {
 void test_faults() {
     const auto img = image(1234, 16 * kRow), before = image(4321, 16 * kRow);
     const size_t cap = 4 * kRow; // four chunks, two rails each
-    wait_timeout_ms = 100;
     int cases = 0;
     const uint32_t rails = two_cables ? 4 : 2;
     for (int worker = 1; worker < world; ++worker) {
         for (uint32_t rail = 0; rail < rails; ++rail) {
             for (uint64_t chunk = 1; chunk <= 4; ++chunk, ++cases) {
+                std::atomic<bool> lost{false};
                 Rig g(1u << 16);
-                g.c.direct_fabric.lose = [=](const DirectFabric::Write& w) {
-                    return w.n > 0 && w.dst == worker && w.rail == rail && w.seq == 4 + chunk;
+                g.c.direct_fabric.lose = [=, &lost](const DirectFabric::Write& w) {
+                    const bool hit = w.n > 0 && w.dst == worker && w.rail == rail && w.seq == 4 + chunk;
+                    if (hit) lost = true;
+                    return hit;
                 };
+                struck = [&] { return lost.load(); };
                 const Result good = broadcast(g, before, cap, 49); // its rows and its record are still there
                 check_exact(good, before, 49);
+                CHECK(!lost, "the fault struck too early");
                 const Result res = broadcast(g, img, cap, 50, 0, good);
+                struck = nullptr;
+                CHECK(lost, "the fault did not strike");
                 CHECK(!completed(res, worker, 50), "worker %d missed rail %u of chunk %d", worker, rail, int(chunk));
                 CHECK(res.comp[size_t(worker)].status == ds41::vision::kVisionRxFault, "status");
                 check_injection(res, worker, img, 50, false);
@@ -553,7 +566,9 @@ void test_faults() {
         Rig g(1u << 16);
         g.c.direct_fabric.fail_at = nth;
         g.c.direct_fabric.fail_rank = 0;
+        struck = [&] { return ring_host_load_acquire_u32(&g.c.ctrl(0)->fault) != 0u; };
         const Result res = broadcast(g, img, cap, 60);
+        struck = nullptr;
         CHECK(g.c.ctrl(0)->fault != 0u, "rank 0 must notice post %d", nth);
         CHECK(!completed(res, 1, 60) || (world == 3 && !completed(res, 2, 60)), "somebody misses post %d", nth);
         for (int r = 1; r < world; ++r) check_injection(res, r, img, 60, completed(res, r, 60));
@@ -562,7 +577,9 @@ void test_faults() {
     for (int bad = 0; bad < world; ++bad, ++cases) {
         Rig g(1u << 16);
         g.c.direct_fabric.cq_error_rank = bad;
+        struck = [&] { return ring_host_load_acquire_u32(&g.c.ctrl(bad)->fault) != 0u; };
         const Result res = broadcast(g, img, cap, 70);
+        struck = nullptr;
         CHECK(g.c.ctrl(bad)->fault != 0u, "rank %d must notice", bad);
         for (int r = 1; r < world; ++r) check_injection(res, r, img, 70, completed(res, r, 70));
     }
@@ -578,7 +595,6 @@ void test_faults() {
         }
         ++cases;
     }
-    wait_timeout_ms = 1500;
     std::printf("[PASS] test_faults (%s, %d cases)\n", cluster(), cases);
 }
 

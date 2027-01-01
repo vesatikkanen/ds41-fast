@@ -4,30 +4,54 @@
 // K=5) through the real runtime and its captured graphs. The collectives are mocks: they wait as long
 // as the network would and give each "peer" slot the local bytes with its low bits changed, the same way
 // on the GPU ring and on the host links, so a wrong slot, layout or carrier shows up in the bits.
+// One exchange gets the true parts of the peers: main_proj of the drafter. A park computes the pending window
+// entries with the whole matrix on one rank, so there the shards must give the bits of the whole (checked first).
 // The numbers are not model output.
 //
 //   test_early_work_gpu PACK            every mask against mask 0 (exit 1 on any difference)
 //   test_early_work_gpu PACK poison     only the checks that a rolled-back window entry is never read
+//   test_early_work_gpu PACK masks 2,31 only these masks, layer 1 rows late (the whole test takes minutes)
+//   test_early_work_gpu PACK main_proj  only main_proj, whole against shards
+//   test_early_work_gpu l14_wait        both TP2 shards, synthetic weights, no pack
 //   EARLY_WORK_BREAK=1 ...              positive control: masks 1 and 15 must fail, the others pass
+//   EARLY_WORK_BREAK=2 ...              positive control: wrong peer parts of main_proj too, every mask with bit 2 must fail
 //   test_early_work_gpu PACK bench M LATE_US [REPS]   ms/step per mask only, interleaved A..F F..A
 //
 // With DS41_DSPARK_PREP_FAST=1 the comparison also covers passes of 17 to 63 rows in up to seven slots,
 // and `bench` times the wide staged seed (masks +16) as well.
 //
 // PACK: a rank 0 pack with DSpark (`MINI` packs whose layers alias a few experts are enough).
-#include "ds41_tp4_runtime.hpp"
-#include "ds41_early_work.hpp"
-
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <functional>
+#include <list>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
 #include <string>
+#include <thread>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
+#define private public // project_dspark_seed_main and its buffers
+#include "ds41_tp4_runtime.hpp"
+#undef private
+#include "ds41_early_work.hpp"
+#include "ds41_tp_layout.hpp"
+
 using namespace ds41::runtime;
+using ds41::kHiddenSize;
 using Clock = std::chrono::steady_clock;
 
 #define DIE(...) do { std::printf(__VA_ARGS__); std::printf("\n"); std::fflush(stdout); std::_Exit(2); } while (0)
@@ -83,7 +107,10 @@ struct Rig {
     cudaEvent_t ev[2]{};
     cudaStream_t l14_stream = nullptr;
     int host_gathers = 0, ring_gathers = 0, full_rollbacks = 0;
-    const bool broken = std::getenv("EARLY_WORK_BREAK") != nullptr; // positive control: one wrong peer slot
+    const int breaks = std::getenv("EARLY_WORK_BREAK") ? std::atoi(std::getenv("EARLY_WORK_BREAK")) : 0;
+    const bool broken = breaks == 1; // positive control: one wrong peer slot
+    int fwd_rows = 0;                // rows of the running forward, 0 outside
+    int true_parts = 0;              // exchanges of main_proj that got the true parts
     int poison = 0; // before the draft after a rollback, overwrite: 1 the rolled-back row's ring entry, 2 a live one
                     // (12 positions back: the rows of this step are still pending in the off arm and would be written again)
     double l1_ready_us = 0, seam_accept_us = 0, seam_plan_us = 0;
@@ -122,6 +149,14 @@ struct Rig {
         h.allgather_bf16 = [this](const __nv_bfloat16* in, __nv_bfloat16* out, size_t n, cudaStream_t s, uint32_t) {
             ++ring_gathers;
             net_wait_k<<<1, 1, 0, s>>>(4000 + unsigned(n / 4));
+            // main_proj: 1280 columns a row. A forward also gathers 448 (Q, KV) and 6400 (Engram) for each of its rows,
+            // the drafter 448 for each of at most nine, which is no multiple of 1280.
+            constexpr size_t kPart = kHiddenSize / 4;
+            if (breaks != 2 && (fwd_rows ? n == kPart * size_t(fwd_rows) : n % kPart == 0)) {
+                ++true_parts;
+                CU(cudaMemcpyAsync(out, in, n * 2, cudaMemcpyDeviceToDevice, s));
+                return peer_parts(out, int(n / kPart), s);
+            }
             ag16_k<<<32, 256, 0, s>>>(reinterpret_cast<const uint16_t*>(in), reinterpret_cast<uint16_t*>(out), n, 1u);
             return cudaGetLastError() == cudaSuccess;
         };
@@ -149,6 +184,77 @@ struct Rig {
         if (!rt.has_dspark()) DIE("the pack has no DSpark weights");
     }
 
+    // What ranks 1 to 3 would send of main_proj: the same kernel on their rows, from the inputs this rank has just quantised.
+    bool peer_parts(__nv_bfloat16* out, int rows, cudaStream_t s) {
+        const auto& mp = w.dspark().main_proj;
+        for (int r = 1; r < 4; ++r)
+            if (debug_linear_fp8_prequant(rt.d_dspark_seed_act_fp8_, rt.d_dspark_seed_act_sc_, mp, out + size_t(r) * rows * (kHiddenSize / 4), true,
+                                          rows, kHiddenSize / 4, mp.cols, r * (kHiddenSize / 4), 0, s) != cudaSuccess) return false;
+        return true;
+    }
+
+    // main_proj whole on one rank against its shards put together: 1 to 64 rows (a verify pass) and 96, 128 (the largest
+    // commit), for the shards of 2, 3 and 4 ranks, then the engine's own two paths with everything up to the quantised
+    // input of the three KV projections. The weights are plain MXFP8 in every pack: the compressed copies hold other matrices.
+    int check_main_proj() {
+        const auto& mp = w.dspark().main_proj;
+        const int H = kHiddenSize, tap = mp.cols;
+        if (mp.packed_only || !mp.weight || mp.rows != H) DIE("main_proj is not a plain matrix");
+        __nv_bfloat16 *x, *part; uint8_t *fp8, *sc;
+        CU(cudaMalloc(&x, size_t(128) * tap * 2)); CU(cudaMalloc(&part, size_t(128) * H * 2));
+        CU(cudaMalloc(&fp8, size_t(128) * tap)); CU(cudaMalloc(&sc, size_t(128) * tap / 32));
+        std::vector<uint16_t> hx(size_t(128) * tap), whole, got, piece;
+        uint64_t z = 88172645463325252ull;
+        for (size_t i = 0; i < hx.size(); ++i) { // all sizes from 2^-8 to 2^7, so that the order of a sum shows
+            z ^= z << 13; z ^= z >> 7; z ^= z << 17;
+            hx[i] = uint16_t((z & 0x807Fu) | ((119u + unsigned((z >> 20) % 16)) << 7));
+        }
+        CU(cudaMemcpy(x, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice));
+        const auto read = [&](const void* d, size_t bytes, std::vector<uint16_t>& to) {
+            to.resize(bytes / 2); CU(cudaStreamSynchronize(rt.stream())); CU(cudaMemcpy(to.data(), d, bytes, cudaMemcpyDeviceToHost));
+        };
+        size_t bad[4] = {}, zero = 0, values = 0; int sizes = 0, engine_sizes = 0;
+        for (int M = 1; M <= 128; M = M < 64 ? M + 1 : M + 32) {
+            ++sizes;
+            debug_act_quant_mxfp8(x, fp8, sc, M, tap, rt.stream());
+            CU(debug_linear_fp8_prequant(fp8, sc, mp, part, true, M, H, tap, 0, 0, rt.stream()));
+            read(part, size_t(M) * H * 2, whole);
+            for (uint16_t v : whole) zero += (v & 0x7FFFu) == 0;
+            values += whole.size();
+            for (int W = 2; W <= 4; ++W)
+                for (int r = 0; r < W; ++r) {
+                    const auto c = ds41::tp::split_blocks(H, ds41::tp::kScaleBlock, r, W);
+                    const int n = int(c.size()), first = int(c.begin());
+                    CU(debug_linear_fp8_prequant(fp8, sc, mp, part, true, M, n, tap, first, 0, rt.stream()));
+                    read(part, size_t(M) * n * 2, piece);
+                    for (int m = 0; m < M; ++m)
+                        for (int i = 0; i < n; ++i) bad[W - 2] += piece[size_t(m) * n + i] != whole[size_t(m) * H + first + i];
+                }
+            const bool sharded = rt.should_shard_dspark_main_proj(M); // above its limit both paths are the same
+            if (M <= 64 && !sharded) DIE("main_proj is not split at %d rows", M);
+            engine_sizes += sharded;
+            // The engine: alone (a park) and over the all-gather (everything else).
+            std::string err;
+            std::vector<uint16_t> a[3], b[3];
+            for (int alone = 1; alone >= 0; --alone) {
+                auto& to = alone ? a : b;
+                const int before = true_parts;
+                if (!rt.project_dspark_seed_main(x, M, &err, alone != 0)) DIE("main_proj: %s", err.c_str());
+                read(rt.d_dspark_seed_x_, size_t(M) * H * 2, to[0]);
+                read(rt.d_dspark_seed_act_fp8_, size_t(M) * H, to[1]);
+                read(rt.d_dspark_seed_act_sc_, size_t(M) * H / 32, to[2]);
+                if (breaks != 2 && true_parts - before != int(!alone && sharded)) DIE("main_proj, %d rows: the path is not the expected one", M);
+            }
+            for (int k = 0; k < 3; ++k) for (size_t i = 0; i < a[k].size(); ++i) bad[3] += a[k][i] != b[k][i];
+        }
+        CU(cudaFree(x)); CU(cudaFree(part)); CU(cudaFree(fp8)); CU(cudaFree(sc));
+        const bool ok = !bad[0] && !bad[1] && !bad[2] && (bad[3] == 0) == (breaks != 2) && zero < values / 100;
+        std::printf("main_proj whole against shards, %d row counts, %zu values (%zu zero): 2 ranks %zu differ, 3 ranks %zu, 4 ranks %zu; the engine's two paths, %d row counts, %zu%s %s\n",
+                    sizes, values, zero, bad[0], bad[1], bad[2], engine_sizes, bad[3], breaks == 2 ? " (must differ)" : "", ok ? "ok" : "FAIL");
+        std::fflush(stdout);
+        return !ok;
+    }
+
     // Decode steps after a 40-token prompt. rows[i] verify rows: up to 9 (K = 8) in slot 0, of which
     // acc[i] are kept, the rest in the side slots, up to 9 each, of which about half are kept. Only
     // slot 0 is drafted. Slot 2 is left to the fork siblings.
@@ -165,7 +271,9 @@ struct Rig {
             rt.reset_dspark_window_slot(slot);
             ForwardOutput fo{};
             fo.lm_head_last_row_only = true;
+            fwd_rows = n;
             if (!rt.forward_tokens(s.data(), t.data(), p.data(), n, nullptr, &fo, nullptr, nullptr, &err, uint32_t(n))) DIE("prefill: %s", err.c_str());
+            fwd_rows = 0;
         };
         // A slot reset leaves old entries in the window rings. The drafter never reads them, but the hash does.
         for (int l = 0; l < ds41::kDsparkLayers; ++l)
@@ -237,8 +345,9 @@ struct Rig {
             for (int j = 0; j < n_used; ++j)
                 if (!rt.kv_pool().snapshot_slot_for_spec(kSideSlots[j], side_rows(j) - 1, rt.stream())) DIE("snapshot");
             ForwardOutput f{};
-            fwd_t0 = Clock::now();
+            fwd_t0 = Clock::now(); fwd_rows = M;
             if (!rt.forward_tokens(vs.data(), vt.data(), vp.data(), M, vsp.data(), &f, nullptr, nullptr, &err)) DIE("verify M=%d: %s", M, err.c_str());
+            fwd_rows = 0;
             if (ev == kInvalidate) rt.debug_invalidate_dspark_graphs();
             spin_us(seam_accept_us);
             if (fork) { // as exec_finish_fork_locked: primary row 0, then the sibling row
@@ -301,14 +410,107 @@ struct Rig {
     }
 };
 
+// Real projection and join with a mock peer. A graph stands in for B and publishes a proxy hint.
+__global__ void fill_wkv(uint8_t* w, int n) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+        w[i] = 0x20 + ((i ^ (i >> 12) ^ (i >> 21)) & 31);
+}
+
+static void check_l14(int rank) {
+    constexpr int N = kEngramKvOutDim, K = kEngramFlatDim;
+    uint8_t *w, *sc;
+    CU(cudaMalloc(&w, N * K)); CU(cudaMalloc(&sc, N * K / 1024));
+    fill_wkv<<<512, 256>>>(w, N * K);
+    CU(cudaMemset(sc, 121, N * K / 1024));
+    CU(cudaDeviceSynchronize());
+    Ds41ModelWeights weights;
+    weights.set_manual_global(rank, 2, {}, {}, {}, 0);
+    LayerWeights lw{};
+    lw.engram.wkv = {w, sc, N, K};
+    weights.set_manual_layer(14, lw);
+    Ds41Tp4Runtime rt;
+    rt.weights_ = &weights;
+    rt.tp_policy_ = ds41::tp::tp_feature_policy(weights.world_size());
+    CU(cudaStreamCreateWithFlags(&rt.stream_, cudaStreamNonBlocking));
+    std::string err;
+    if (!rt.init_early_work(&err)) DIE("init: %s", err.c_str());
+    rt.sharded_max_m_ = 16;
+    CU(cudaMalloc(&rt.d_engram_rows_l14_, 16 * K * 2));
+    CU(cudaMalloc(&rt.d_sharded_ag_tx_, 16 * N));
+    CU(cudaMalloc(&rt.d_sharded_ag_buf_, 16 * N * 2));
+    rt.comm_.decode_direct_mr_enabled = true;
+    rt.comm_.allgather_bf16 = [](const __nv_bfloat16*, __nv_bfloat16*, size_t, cudaStream_t, uint32_t) { return false; };
+    bool corrupt = false;
+    uint32_t next = rt.comm_seq_;
+    rt.comm_.allgather_host_small = [&](const void* src, void* dst, size_t bytes, uint32_t seq) {
+        if (seq != next++) return false;
+        auto* p = static_cast<uint16_t*>(dst);
+        std::memcpy(p + rank * (bytes / 2), src, bytes);
+        for (size_t i = 0; i < bytes / 2; ++i)
+            p[(1 - rank) * (bytes / 2) + i] = static_cast<const uint16_t*>(src)[i] ^ 1u;
+        if (corrupt) p[(1 - rank) * (bytes / 2)] ^= 1u;
+        return true;
+    };
+    struct Hint { std::atomic<uint64_t>* word; uint64_t value; } hint{&rt.tp2_proxy_.opened_, 0};
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    CU(cudaStreamBeginCapture(rt.stream_, cudaStreamCaptureModeThreadLocal));
+    net_wait_k<<<1, 1, 0, rt.stream_>>>(200000);
+    CU(cudaLaunchHostFunc(rt.stream_, [](void* arg) {
+        const auto& h = *static_cast<Hint*>(arg);
+        h.word->store(h.value, std::memory_order_release);
+    }, &hint));
+    net_wait_k<<<1, 1, 0, rt.stream_>>>(300000);
+    CU(cudaStreamEndCapture(rt.stream_, &graph));
+    CU(cudaGraphInstantiate(&exec, graph, 0));
+    for (int M : {1, 3, 5, 9, 16}) {
+        if (!rt.early_l14_active(M, true)) DIE("L14 inactive");
+        const auto run = [&](uint32_t layer, bool flip) {
+            corrupt = flip;
+            const uint32_t seq = next;
+            hint.value = (uint64_t{seq} << 32) | (layer << 16) | (layer < 11);
+            CU(cudaMemsetAsync(rt.d_engram_kv_l14_, 0xa5, M * N * 2, rt.stream_));
+            CU(cudaEventRecord(rt.ev_early_fork_, rt.stream_));
+            CU(cudaStreamWaitEvent(rt.s_early_, rt.ev_early_fork_, 0));
+            CU(cudaGraphLaunch(exec, rt.stream_));
+            for (int m = 0; m < M; ++m)
+                CU(cudaMemsetAsync(rt.d_engram_rows_l14_ + m * K, 0x30 + m, K * 2, rt.s_early_));
+            if (!rt.run_engram_l14_early(M, layer != 0, seq - 1, &err) || next != seq + 1) DIE("L14: %s", err.c_str());
+            CU(cudaMemcpyAsync(rt.d_sharded_ag_buf_, rt.d_engram_kv_l14_, M * N * 2, cudaMemcpyDeviceToDevice, rt.stream_));
+            CU(cudaStreamSynchronize(rt.stream_));
+            std::vector<uint16_t> out(M * N);
+            CU(cudaMemcpy(out.data(), rt.d_sharded_ag_buf_, M * N * 2, cudaMemcpyDeviceToHost));
+            return out;
+        };
+        const auto ref = run(0, false);
+        const uint16_t local = ref[rank * (N / 2)];
+        if (!local || local == 0xa5a5 || (local & 0x7f80u) == 0x7f80u) DIE("invalid reference");
+        if (run(3, false) != ref || run(11, false) != ref || run(8, true) == ref) DIE("L14 rank=%d M=%d", rank, M);
+    }
+    const auto& s = rt.early_work_stats();
+    if (s.l14 != 20 || s.l14_miss != 10 || s.l14_deadline != 5 || s.l14_aborted) DIE("L14 counters");
+    CU(cudaGraphExecDestroy(exec)); CU(cudaGraphDestroy(graph));
+    CU(cudaFree(sc)); CU(cudaFree(w));
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && !std::strcmp(argv[1], "l14_wait")) {
+        check_l14(0); check_l14(1);
+        std::puts("L14 wait PASS");
+        return 0;
+    }
     if (argc < 2) { std::printf("usage: %s PACK [bench M LATE_US [REPS]]\n", argv[0]); return 2; }
     Rig rig(argv[1]);
     int bad = 0;
     const bool wide = (ds41::early_work::mask() & ds41::early_work::kSeedWide) != 0u; // DS41_DSPARK_PREP_FAST=1
     const bool bench = argc > 4 && !std::strcmp(argv[2], "bench");
     if (!bench) {
-    const bool poison_only = argc > 2 && !std::strcmp(argv[2], "poison");
+    bad += rig.check_main_proj();
+    const auto arg = [&](const char* name) { return argc > 2 && !std::strcmp(argv[2], name); };
+    if (arg("main_proj")) { std::printf("%s\n", bad ? "FAILED" : "PASSED"); std::fflush(stdout); std::_Exit(bad ? 1 : 0); }
+    const bool some_masks = arg("masks") && argc > 3;
+    const int parts0 = rig.true_parts;
+    const bool poison_only = arg("poison");
     // Every M = 1..16 with one row kept, about half, and all; then 17 and 18 (above the limit). The
     // other passes repeat it with one of the six events on every third step.
     std::vector<int> rows, acc, events;
@@ -335,6 +537,7 @@ int main(int argc, char** argv) {
     std::printf("%d rollbacks with a full window\n", rig.full_rollbacks);
     if (rig.full_rollbacks < 5) { std::printf("too few rollbacks with a full window\n"); ++bad; }
     for (int what : {1, 2}) {
+        if (some_masks) break;
         rig.poison = what;
         const auto got = rig.run(0u, rows, acc, events, true, nullptr);
         int n = 0; // scores, drafts and confidences only: the hash would see the overwritten live entry itself
@@ -353,9 +556,14 @@ int main(int argc, char** argv) {
     // Mask 0 comes first: it is the control. If it differs, the loop itself does not repeat.
     std::vector<unsigned> masks = {0u, 1u, 2u, 4u, 8u, 15u};
     if (wide) masks.insert(masks.end(), {18u, 31u});
+    if (some_masks) {
+        masks.clear();
+        for (const char* q = argv[3]; *q; q += *q == ',') { char* e; masks.push_back(unsigned(std::strtoul(q, &e, 10))); if (e == q) DIE("masks: %s", argv[3]); q = e; }
+    }
     for (unsigned mask : masks) {
         if (poison_only) break;
         for (double late : {0.0, 900.0}) {
+            if (some_masks && late == 0.0) continue;
             rig.host_gathers = 0; rig.l1_ready_us = late;
             const auto s0 = rig.rt.early_work_stats();
             const auto got = rig.run(mask, rows, acc, events, true, nullptr);
@@ -381,6 +589,9 @@ int main(int argc, char** argv) {
             bad += diff != 0 || !path;
         }
     }
+    // A graph calls the exchange once, when it is captured: at least one per row count of the staged seed.
+    std::printf("%d exchanges of main_proj got the true parts\n", rig.true_parts - parts0);
+    if (rig.breaks != 2 && rig.true_parts - parts0 < 16) { std::printf("too few FAIL\n"); ++bad; }
     }
     if (bench) {
         std::vector<unsigned> masks = {0, 1, 2, 4, 8, 15};

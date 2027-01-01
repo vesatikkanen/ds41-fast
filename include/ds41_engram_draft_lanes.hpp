@@ -271,7 +271,7 @@ private:
 // The layer 1 worker's loop over one draft of `depths` tokens per stream, at most `per_lane` depths in one
 // read. Hooks:
 //   bool stopped()             the draft ended or was cancelled
-//   int  published()           depths the GPU has drafted so far (also pumps the queued draft)
+//   int  published()           depths the GPU has drafted so far
 //   void poll()                collect finished lanes
 //   bool has_free()            a lane can take the next read
 //   void read(int from, int to)   start the reads of depths [from, to); from == kRoot: the root tokens;

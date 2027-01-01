@@ -28,17 +28,20 @@ __host__ __device__ inline constexpr size_t mhc_shard_payload_byte_off(int rows,
     return static_cast<size_t>(rows) * static_cast<size_t>(qkv_elems_per_row) * sizeof(uint16_t);
 }
 
-// Exact 1-split on-the-fly FP32->3xBF16 MMA computation for M <= 8 (`M_WARPS = 1`).
+// Exact 1-split on-the-fly FP32->3xBF16 MMA computation for M <= 8 (or M = 9..16 when M9_TILE=true; `M_WARPS = 1`).
 // Bit-identical to `rt_mhc_project_hilo_tc_split40_kernel<1, true, true>` for
 // `(n8_id, sk)` because every address, load, split, MMA, and `d + (dm + dl)`
-// reduction matches 1:1.
+// reduction matches 1:1. When M9_TILE == false, `out_s2` and `out_s3` are untouched
+// so the M <= 8 path compiles with zero extra registers or instructions.
+template <bool M9_TILE = false>
 __device__ __forceinline__ void dev_mhc_split40_single_f32_m8(
     const __nv_bfloat16* __restrict__ h4,       // [M, 4, H]
     const float* __restrict__ hc_fn_f32,        // [24, 4*H]
     int M, int H, int n8_id, int sk,
     uint4 (&smA)[2][16][8],
     uint4 (&smB)[2][3][8][8],
-    float& out_s0, float& out_s1
+    float& out_s0, float& out_s1,
+    float& out_s2, float& out_s3
 ) {
     constexpr int THREADS = 128;
     constexpr int M_TILE  = 16;
@@ -184,6 +187,10 @@ __device__ __forceinline__ void dev_mhc_split40_single_f32_m8(
 
     out_s0 = d0 + (dm0 + dl0);
     out_s1 = d1 + (dm1 + dl1);
+    if constexpr (M9_TILE) {
+        out_s2 = d2 + (dm2 + dl2);
+        out_s3 = d3 + (dm3 + dl3);
+    }
 }
 
 // Acq-rel group arrival counter helper (self-resetting).
@@ -198,32 +205,38 @@ __device__ __forceinline__ bool dev_mhc_group_last_arrival(uint32_t* ctr, uint32
 
 // Reduce a rank's 2-split or 4-split group from L2-cached `stage_splits` and
 // write `M x 8` floats to the Direct-MR TX slot via `__stcg`.
-template <class Shape>
+template <class Shape, bool M9_TILE = false>
 __device__ __forceinline__ void dev_mhc_reduce_and_store_group_warp0(
     const float* __restrict__ stage_splits,
     float* __restrict__ dst_payload,
     int M, int n8_id, int grp, int local_beg, int grp_cnt, int lane
 ) {
     namespace sh = ds41::mhc_sharded;
-    const int row = lane >> 2;
-    const int c0  = n8_id * 8 + (lane & 3) * 2;
-    if (row >= M) return;
-    auto reduce_col = [&](int col) -> float {
-        const float* p = stage_splits + sh::local_stage_index<Shape::kSplitsLocal>(row, col, local_beg);
-        const float s0 = __ldcg(p + 0);
-        const float s1 = __ldcg(p + 1);
-        const float lo = __fadd_rn(s0, s1);
-        if (grp_cnt == 2) return lo;
-        const float s2 = __ldcg(p + 2);
-        const float s3 = __ldcg(p + 3);
-        const float hi = __fadd_rn(s2, s3);
-        return __fadd_rn(lo, hi);
+    const int row0 = lane >> 2;
+    const int c0   = n8_id * 8 + (lane & 3) * 2;
+    auto emit_row = [&](int row) {
+        auto reduce_col = [&](int col) -> float {
+            const float* p = stage_splits + sh::local_stage_index<Shape::kSplitsLocal>(row, col, local_beg);
+            const float s0 = __ldcg(p + 0);
+            const float s1 = __ldcg(p + 1);
+            const float lo = __fadd_rn(s0, s1);
+            if (grp_cnt == 2) return lo;
+            const float s2 = __ldcg(p + 2);
+            const float s3 = __ldcg(p + 3);
+            const float hi = __fadd_rn(s2, s3);
+            return __fadd_rn(lo, hi);
+        };
+        const float v0 = reduce_col(c0 + 0);
+        const float v1 = reduce_col(c0 + 1);
+        float* out = dst_payload + sh::payload_index<Shape::kGroups>(row, grp, c0);
+        __stcg(out + 0, v0);
+        __stcg(out + 1, v1);
     };
-    const float v0 = reduce_col(c0 + 0);
-    const float v1 = reduce_col(c0 + 1);
-    float* out = dst_payload + sh::payload_index<Shape::kGroups>(row, grp, c0);
-    __stcg(out + 0, v0);
-    __stcg(out + 1, v1);
+    if (row0 < M) emit_row(row0);
+    if constexpr (M9_TILE) {
+        const int row1 = row0 + 8;
+        if (row1 < M) emit_row(row1);
+    }
 }
 
 // ============================================================================
@@ -232,6 +245,7 @@ __device__ __forceinline__ void dev_mhc_reduce_and_store_group_warp0(
 // Direct-MR TX slot and shares `wave_sync->qkv_direct_mr_cta_done` (86 CTAs
 // total) so whichever CTA finishes 86th signals the ring once.
 // ============================================================================
+template <bool M9_TILE = false>
 __global__ __launch_bounds__(128, 4) void rt_mhc_shard_split30_dmr_kernel(
     const __nv_bfloat16* __restrict__ h4,
     const float* __restrict__ hc_fn_f32,
@@ -248,11 +262,12 @@ __global__ __launch_bounds__(128, 4) void rt_mhc_shard_split30_dmr_kernel(
     uint64_t* __restrict__ seq_out
 ) {
     using Shape = ds41::mhc_sharded::FourRankShape;
+    constexpr bool kM9Tile = M9_TILE;
 #include "ds41_mhc_shard_tx_body.cuh"
 }
 
 // Three ranks: `dim3(3, 1, 4 * SUMS)`, 36 CTAs on ranks 0 and 1, 48 on rank 2. Everything else is as above.
-template <int SUMS>
+template <int SUMS, bool M9_TILE = false>
 __global__ __launch_bounds__(128, 4) void rt_mhc_shard3_tx_dmr_kernel(
     const __nv_bfloat16* __restrict__ h4,
     const float* __restrict__ hc_fn_f32,
@@ -269,6 +284,7 @@ __global__ __launch_bounds__(128, 4) void rt_mhc_shard3_tx_dmr_kernel(
     uint64_t* __restrict__ seq_out
 ) {
     using Shape = ds41::mhc_sharded::WholeSumShape<SUMS>;
+    constexpr bool kM9Tile = M9_TILE;
 #include "ds41_mhc_shard_tx_body.cuh"
 }
 
@@ -421,8 +437,12 @@ inline void launch_mhc_shard_tx(
     uint64_t total_elems_u16, uint32_t ring_flags, uint64_t* seq_out, cudaStream_t stream
 ) {
     namespace sh = ds41::mhc_sharded;
-    if (world == 2) {
-        rt_mhc_shard3_tx_dmr_kernel<sh::kTp2Sums><<<dim3(sh::kShardGridX, 1, 4 * sh::kTp2Sums), 128, 0, stream>>>(
+    if (world == 2 && M > sh::kMaxRows) {
+        rt_mhc_shard3_tx_dmr_kernel<sh::kTp2Sums, true><<<dim3(sh::kShardGridX, 1, 4 * sh::kTp2Sums), 128, 0, stream>>>(
+            h4, hc_fn_f32, stage_splits, grp_ctr, M, H, rank, ctrl, ds, wave_sync, byte_off,
+            total_wave_ctas, total_elems_u16, ring_flags, seq_out);
+    } else if (world == 2) {
+        rt_mhc_shard3_tx_dmr_kernel<sh::kTp2Sums, false><<<dim3(sh::kShardGridX, 1, 4 * sh::kTp2Sums), 128, 0, stream>>>(
             h4, hc_fn_f32, stage_splits, grp_ctr, M, H, rank, ctrl, ds, wave_sync, byte_off,
             total_wave_ctas, total_elems_u16, ring_flags, seq_out);
     } else if (world == 3 && sh::tp3_sums(rank) == 4) {
@@ -433,8 +453,12 @@ inline void launch_mhc_shard_tx(
         rt_mhc_shard3_tx_dmr_kernel<3><<<dim3(sh::kShardGridX, 1, 12), 128, 0, stream>>>(
             h4, hc_fn_f32, stage_splits, grp_ctr, M, H, rank, ctrl, ds, wave_sync, byte_off,
             total_wave_ctas, total_elems_u16, ring_flags, seq_out);
+    } else if (M > sh::kMaxRows) {
+        rt_mhc_shard_split30_dmr_kernel<true><<<dim3(sh::kShardGridX, 1, sh::kShardGridZ), 128, 0, stream>>>(
+            h4, hc_fn_f32, stage_splits, grp_ctr, M, H, rank, ctrl, ds, wave_sync, byte_off,
+            total_wave_ctas, total_elems_u16, ring_flags, seq_out);
     } else {
-        rt_mhc_shard_split30_dmr_kernel<<<dim3(sh::kShardGridX, 1, sh::kShardGridZ), 128, 0, stream>>>(
+        rt_mhc_shard_split30_dmr_kernel<false><<<dim3(sh::kShardGridX, 1, sh::kShardGridZ), 128, 0, stream>>>(
             h4, hc_fn_f32, stage_splits, grp_ctr, M, H, rank, ctrl, ds, wave_sync, byte_off,
             total_wave_ctas, total_elems_u16, ring_flags, seq_out);
     }

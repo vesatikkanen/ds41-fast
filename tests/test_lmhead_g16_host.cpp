@@ -559,8 +559,11 @@ void test_head_choice() {
         CHECK(g16::wants_int8_fallback(rows, false, c) == (rows > cap && rows <= 96));
         CHECK(g16::select_head_path(rows, true, c) == HeadPath::kDense);
     }
-    CHECK(g16::parse_scan_warps(nullptr) == 16 && g16::parse_scan_warps("") == 16 && g16::parse_scan_warps("16") == 16);
-    CHECK(g16::parse_scan_warps("24") == 24 && g16::parse_scan_warps("8") == 8 && g16::parse_scan_warps("12") == 16);
+    CHECK(g16::parse_scan_warps(nullptr) == 0 && g16::parse_scan_warps("") == 0 && g16::parse_scan_warps("auto") == 0);
+    CHECK(g16::parse_scan_warps("16") == 16 && g16::parse_scan_warps("24") == 24 && g16::parse_scan_warps("8") == 8 && g16::parse_scan_warps("12") == 0);
+    for (int m = 1; m <= 9; ++m) CHECK(g16::lmhead_g16_scan_warps(m) == 8);
+    for (int m = 10; m <= 64; ++m) CHECK(g16::lmhead_g16_scan_warps(m) == 16);
+    CHECK(g16::lmhead_g16_scan_warps(4, 24) == 24 && g16::lmhead_g16_scan_warps(16, 8) == 8 && g16::lmhead_g16_scan_warps(17, 24) == 16);
     for (int warps : {8, 16, 24}) CHECK(warps <= g16::kMaxScanWarps);
     // On by default, but only for the head of a cluster of three or four ranks. An explicit "1" is not dropped silently.
     for (const char* v : {static_cast<const char*>(nullptr), ""}) {

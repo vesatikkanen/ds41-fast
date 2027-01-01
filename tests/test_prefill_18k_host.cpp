@@ -183,15 +183,17 @@ static void split_prefixes() {
 }
 
 static void ced() {
-    int queries = 0, windows = 0, eligible = 0;
+    int queries = 0, windows = 0, eligible = 0, eligible_2560 = 0;
     for (int l = kNumEncoderLayers; l < kNumLayers; ++l) {
         const int m = 1 + (kNumLayers - 1 - l) * (kSwaWindow - 1);
         queries += m;
         windows += m + kSwaWindow - 1;
         eligible += ced_w2_p24b::should_use_ced_w2_direct_mr_p24b(m, kHiddenSize, 576, 1024, 16384);
+        eligible_2560 += ced_w2_p24b::should_use_ced_w2_direct_mr_p24b(
+            m, kHiddenSize, 576, 1024, 16384, true, ced_w2_p24b::kLegacyMinM, 2560);
         assert(!p41h::encoder_sized(m, false, -1, 4608));
     }
-    assert(queries == 24150 && windows == 26690 && eligible == 15);
+    assert(queries == 24150 && windows == 26690 && eligible == 6 && eligible_2560 == 15);
 }
 
 int main() {

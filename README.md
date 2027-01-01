@@ -4,66 +4,71 @@
 
 There is no framework underneath. A custom C++/CUDA engine runs the model, the Sparks talk to each other over 200G RoCE, and a small Rust server speaks the OpenAI and Anthropic APIs. One or two Sparks keep the most used experts in RAM and read the others from the SSD.
 
-Version **v0.20.2** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start) · [Docs](#-docs)
+There is no Docker image and no Python or PyTorch stack: just two self-contained binaries, `ds41-serve` and `libds41_fast.so`, in `~/ds41-run/`, with no system-wide installs.
+
+Version **v0.22.1** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start) · [Docs](#-docs)
 
 ## 🧭 Pick your topology
 
-| Topology | You need | SparkIndex 2.3\* | One stream, average | One stream, prose | Prefill, 128K |
-| :--- | :--- | ---: | ---: | ---: | ---: |
-| **[TP=4 Switched](docs/tp4.md)** (default) | 4 Sparks, 200G RoCE switch | **95.3** | 103.1&nbsp;tok/s | 89.7&nbsp;tok/s | 18,143&nbsp;tok/s |
-| **[TP=4 Switchless Ring](docs/switchless-ring.md)** | 4 Sparks, 4 cables, own build | **95.5** | 107.5&nbsp;tok/s | 93.9&nbsp;tok/s | 17,782&nbsp;tok/s |
-| **[TP=3 Switchless Ring](docs/tp3.md)** | 3 Sparks, 3 cables | **85.2** | 86.8&nbsp;tok/s | 73.8&nbsp;tok/s | 14,797&nbsp;tok/s |
-| **[TP=2](docs/tp2.md)** | 2 Sparks, 1 cable | **74.6** | 57.0&nbsp;tok/s | 50.4&nbsp;tok/s | 9,160&nbsp;tok/s |
-| **[TP=1](docs/tp1.md)** | 1 Spark | **62.3** | 21.4&nbsp;tok/s | 21.2&nbsp;tok/s | 5,312&nbsp;tok/s |
+| Topology | You need | One chat, average | One chat, code | First token, cached 32K prompt |
+| :--- | :--- | ---: | ---: | ---: |
+| **[TP=4 Switched](docs/tp4.md)** (default) | 4 Sparks, 200G RoCE switch | [older results](docs/tp4.md#results) | — | — |
+| **[TP=4 Switchless Ring](docs/switchless-ring.md)** | 4 Sparks, 4 cables, own build | 117.0&nbsp;tok/s | 130.5&nbsp;tok/s | 0.07&nbsp;s |
+| **[TP=3 Switchless Ring](docs/tp3.md)** | 3 Sparks, 3 cables | 93.0&nbsp;tok/s | 100.3&nbsp;tok/s | 0.09&nbsp;s |
+| **[TP=2](docs/tp2.md)** | 2 Sparks, 1 cable | 59.4&nbsp;tok/s | 64.9&nbsp;tok/s | 0.18&nbsp;s |
+| **[TP=1](docs/tp1.md)** | 1 Spark | 21.8&nbsp;tok/s | 22.9&nbsp;tok/s | 0.97&nbsp;s |
 
 TP is the number of Sparks that share the model. A pack of the weights only works for the number of Sparks it was made for.
 
-\*Score of [SparkModelBench](https://github.com/enntity/sparkmodelbench). It moves when faster entries join the board. [Versions and dates](docs/benchmarks.md#sparkindex)
+TP=4 Switched was not measured again for v0.22.0. How the others were measured is [below](#-performance).
 
 ## ✨ What you get
 
 - **Lossless:** original weights, and the same output alone or under load ([what that covers](docs/quality.md))
-- **Fast:** 108&nbsp;tok/s for one stream and up to 553&nbsp;tok/s for 64 streams on four Sparks
+- **Fast:** 117&nbsp;tok/s for one chat, and up to 128 concurrent chats by default (up from 64) reaching ~656&nbsp;tok/s aggregate (~6.0&nbsp;tok/s per chat vs ~439&nbsp;tok/s / ~7.6&nbsp;tok/s at 64 chats in v0.21.0), on four Sparks in a cable ring
+- **Fast edits:** rewriting a whole file runs at ~610&nbsp;tok/s (`T=0`) or ~206&nbsp;tok/s (`T=1`) for one chat on four Sparks in a ring
 - **Long context:** up to 1M tokens per request and 128K tokens per answer
-- **Prefix caching:** a short new turn on a 64K chat gets its first token after 0.6 instead of 4.2&nbsp;s (four Sparks)
-- **Vision:** PNG and JPEG, up to 128 images per request, nothing extra to download
+- **Prefix caching:** a new turn on a cached prompt of 32K tokens gets its first token after 0.07&nbsp;s with four Sparks and about 1&nbsp;s with one
+- **Vision:** PNG, JPEG and WebP, up to 1,024 images in a conversation, nothing extra to download
 - **Three APIs:** OpenAI Chat Completions and [Responses](docs/running.md#responses-api), Anthropic Messages (works with Claude Code), with streaming and tool calls
 
 All of this is on by default. You can also [turn vision off](docs/vision.md#enable-or-disable-vision), [steer the model with a GLP vector](docs/glp.md) or [change any setting](docs/tuning.md).
 
 ## 📊 Performance
 
-Default settings, vision on, CUDA 13.5.79 build, GPU clock capped at 2,200&nbsp;MHz except where noted. Speeds are in tok/s.
+Default settings, vision on, CUDA 13.5.79 build, GPU clock capped at 2,200&nbsp;MHz. Speeds are in tok/s: four Sparks are the average of two starts on the final release build, one Spark is from the final-build verification run, and two and three Sparks are two-start averages from an earlier v0.22.0 build (with final-build checks on [benchmarks](docs/benchmarks.md#against-v0210)).
 
-| Test | TP=4 Switched (v0.15.0) | TP=4 Switchless Ring (v0.17.0) | TP=3 Switchless Ring (v0.20.0) | TP=2 (v0.20.0) | TP=1 (v0.20.0) |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| One stream, average | 103.1† | **107.5** | 86.8 | 57.0 | 21.4 |
-| One stream, prose | 89.7† | **93.9** | 73.8 | 50.4 | 21.2 |
-| One stream, code | 113.1† | **121.1** | 98.0 | 61.3 | 22.0 |
-| One stream, structured | 118.1† | **123.1** | 96.6 | 63.4 | 23.5 |
-| 8 streams, total | 213.7 | **215.3** | 178.0 | 119.8 | 32.1 |
-| 32 streams, total | **409.2** | 403.9 | 324.9 (v0.19.0) | – | – |
-| 64 streams, total | 547.5 | **553.2** | 450.6 (v0.19.0) | – | – |
-| Cold prefill, 32K | 16,961 | **17,086** | 13,838 | 8,602 | 4,821 |
-| Cold prefill, 128K | **18,143** | 17,782 | 14,797 | 9,160 | 5,312 |
-| Cold prefill, 256K | 17,728 | **17,730** | 14,715 | 9,102 | 5,194 |
+| Test | TP=4 Switchless Ring | TP=3 Switchless Ring | TP=2 | TP=1 |
+| :--- | ---: | ---: | ---: | ---: |
+| One chat, average | 117.0 | 93.0 | 59.4 | 21.8 |
+| One chat, prose | 99.6 | 78.4 | 52.6 | 20.4 |
+| One chat, code | 130.5 | 100.3 | 64.9 | 22.9 |
+| 4 chats, all together | 197.6 | 153.9 | 101.5 | 26.1 |
+| 16 chats, all together | 319.7 | 248.8 | 146.7 | — |
+| First token, cached 2K prompt | 0.07&nbsp;s | 0.09&nbsp;s | 0.17&nbsp;s | 1.11&nbsp;s |
+| First token, cached 32K prompt | 0.07&nbsp;s | 0.09&nbsp;s | 0.18&nbsp;s | 0.97&nbsp;s |
 
-One stream is [`speedbench`](https://github.com/knapcio/speedbench) quick, 30 prompts of six kinds. The other rows are [`sparkDash`](https://github.com/MiaAI-Lab/sparkDash), and prefill is the length of the prompt divided by the time to the first token. The columns come from different releases, so compare them with care ([conditions](docs/benchmarks.md#where-the-numbers-are)). †v0.14.0.
+One chat, 4 chats and 16 chats are [`speedbench`](https://github.com/knapcio/speedbench) `balanced` with default reasoning effort (`low`): 18 prompts in 6 categories (4- and 16-chat rows show aggregate decode tok/s; one Spark was tested up to 8 chats at 27.3&nbsp;tok/s). Earlier versions of this page used `--effort high` and other tests, so do not compare their numbers directly with these. For "cached", the same long prompt comes again with a new ending.
 
-More: [benchmarks and methods](docs/benchmarks.md), and all results of each topology on its page.
+With four Sparks in a ring, default slot capacity rises from 64 to 128 (~656&nbsp;tok/s aggregate / ~6.0&nbsp;tok/s per chat at 128 chats vs ~439&nbsp;tok/s / ~7.6&nbsp;tok/s at 64 chats in v0.21.0), and a new prompt of 128K tokens is read at ~16,570&nbsp;tok/s.
+
+[Old against new, and how it was measured](docs/benchmarks.md#against-v0210). More: [benchmarks and methods](docs/benchmarks.md), and the results of each topology on its page.
 
 ## 🚀 Quick start
 
 Run everything from **rank 0**, the first Spark. It needs SSH without a password to every Spark, including itself, and about 1.1&nbsp;TB of free disk space. One Spark needs no SSH.
 
 1. **Pick a topology** in the table above and cable the Sparks as its page shows.
-2. **[Build](docs/running.md#1-build-on-gb10)** the engine and the server. For the numbers above, use the [CUDA 13.5.79 build](docs/running.md#optional-side-by-side-cuda-13579-build-ptx-9192).
+2. **[Set up and build](docs/running.md#from-hugging-face-to-the-first-request)** the engine and the server (initializes `hosts` and `WORLD` for the later steps). For the numbers above, use the [CUDA 13.5.79 build](docs/running.md#optional-side-by-side-cuda-13579-build-ptx-9192).
 3. **[Download and pack](docs/running.md#2-pin-the-checkpoint-and-pack-all-ranks)** the model for your number of Sparks.
 4. **[Copy](docs/running.md#3-distribute-and-verify-each-rank)** each Spark its share. For steps 3 and 4 with one or two Sparks, see [TP=1](docs/tp1.md#pack-the-model) or [TP=2](docs/tp2.md#pack-the-model).
-5. **Configure and launch:**
+5. **Configure and launch** (pick the template matching your node count and verify the TP size in `--dry-run` matches your pack):
 
 ```bash
-cp -n scripts/cluster.conf.example cluster.conf    # or cluster1, cluster2, cluster3.conf.example
+WORLD=4   # set to 1, 2, 3, or 4 to match your cluster
+example=scripts/cluster.conf.example
+if (( WORLD < 4 )); then example="scripts/cluster${WORLD}.conf.example"; fi
+cp -n "$example" cluster.conf
 "${EDITOR:-vi}" cluster.conf                       # hosts, addresses, RDMA devices
 scripts/cluster_start.sh --config cluster.conf --dry-run
 scripts/cluster_start.sh --config cluster.conf
@@ -89,6 +94,6 @@ The server listens on `127.0.0.1:8199` on rank 0 only and has no authentication.
 
 ## 🙏 Credits and license
 
-ds41-fast builds on the work of many others, among them DeepSeek AI, NVIDIA, Andy Shu, Patrick Moorhead, MiaAI-Lab, Christopher Owen, Jason McCartney and Matt Suiche. [Credits](CREDITS.md) names everyone, with links.
+ds41-fast builds on the work of many others, among them DeepSeek AI, NVIDIA, Andy Shu, Patrick Moorhead, MiaAI-Lab, Christopher Owen, Jason (@jasonchen18616) and Matt Suiche. [Credits](CREDITS.md) names everyone, with links.
 
 The code uses the [MIT License](LICENSE). Model weights are a separate download under their upstream terms.

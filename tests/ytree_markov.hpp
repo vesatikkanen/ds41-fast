@@ -1,9 +1,18 @@
 #pragma once
 
 #include "ds41_gumbel_top8_switch.hpp"
-#include "ds41_dspark_diet.hpp"
 
 namespace ds41::ytree_p28a {
+
+inline constexpr int kMarkovRowDim = 256;
+
+struct alignas(16) MarkovCandI8 {
+    int32_t tok_id;
+    float   base_logit;
+    float   mk_scale;
+    float   _pad;
+    int8_t  mk_w[kMarkovRowDim];
+};
 
 // Host preflight for the fixed-price shared-Gumbel planner. Run after the
 // cheap marginal trigger, before requesting a lockstep Markov rollout.
@@ -101,7 +110,7 @@ struct MarkovTree {
 // Input rows are disjoint. tail_lse covers tokens outside the gathered
 // rows. Accumulate evictions as well so their probability stays in OTHER.
 inline gumbel_top8::Top16PickResult pick_markov8(
-    const dspark_diet_p20a::ShortlistCandI8* rows, int count,
+    const MarkovCandI8* rows, int count,
     const float* embedding, float base_scale, float markov_scale, double tail_lse,
     uint64_t position, const SampleParams& sp, const gumbel_top8::Top8SwitchConfig& cfg,
     int depth = 0, float confidence = -1.f
@@ -118,7 +127,7 @@ inline gumbel_top8::Top16PickResult pick_markov8(
         const auto& row = rows[i];
         if (row.tok_id < 0 || row.tok_id >= kVocabSize) continue;
         float dot = 0.f;
-        for (int j = 0; j < dspark_diet_p20a::kShortlistMaxDim; ++j)
+        for (int j = 0; j < kMarkovRowDim; ++j)
             dot += embedding[j] * row.mk_w[j];
         const float z = base_scale * row.base_logit + markov_scale * (dot * row.mk_scale);
         topk_lse_push_unique<width>(z, row.tok_id, inv_t, values, ids, tmax, tsum);

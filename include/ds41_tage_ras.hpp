@@ -54,6 +54,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -1606,21 +1608,33 @@ public:
     VocabSyntaxTable& vocab() noexcept { return vocab_; }
     const VocabSyntaxTable& vocab() const noexcept { return vocab_; }
 
+    // The engine leaves the vocabulary out on purpose. With it, open brackets and tags count as certain ends, and these
+    // drafts take the place of the drafter: about 1 of 100 was right, answers of agents came out 25% slower (offline replay).
     void init_vocab(const char* const* token_strs, int32_t vocab_size) {
         vocab_.init_from_vocab(token_strs, vocab_size);
         // Recompute slot path hashes if any slot already has tokens.
-        for (int32_t s = 0; s < kMaxSlots; ++s) {
+        for (int32_t s = 0; s < kMaxActiveRequests; ++s) {
             if (slots_[static_cast<size_t>(s)].valid_len > 0u) {
                 recompute_slot_hashes(slots_[static_cast<size_t>(s)]);
+            }
+        }
+        if (overflow_slots_) {
+            for (auto& st : *overflow_slots_) {
+                if (st.valid_len > 0u) recompute_slot_hashes(st);
             }
         }
     }
 
     void init_vocab(const std::vector<std::string>& vocab_strs) {
         vocab_.init_from_vocab(vocab_strs);
-        for (int32_t s = 0; s < kMaxSlots; ++s) {
+        for (int32_t s = 0; s < kMaxActiveRequests; ++s) {
             if (slots_[static_cast<size_t>(s)].valid_len > 0u) {
                 recompute_slot_hashes(slots_[static_cast<size_t>(s)]);
+            }
+        }
+        if (overflow_slots_) {
+            for (auto& st : *overflow_slots_) {
+                if (st.valid_len > 0u) recompute_slot_hashes(st);
             }
         }
     }
@@ -1629,8 +1643,11 @@ public:
         for (int32_t t = 0; t < kNumTables; ++t) {
             tables_[static_cast<size_t>(t)].fill(TageEntry{});
         }
-        for (int32_t s = 0; s < kMaxSlots; ++s) {
+        for (int32_t s = 0; s < kMaxActiveRequests; ++s) {
             slots_[static_cast<size_t>(s)].reset();
+        }
+        if (overflow_slots_) {
+            for (auto& st : *overflow_slots_) st.reset();
         }
         use_alt_on_na_ = 0;
         age_cursor_ = 0u;
@@ -1639,18 +1656,19 @@ public:
     }
 
     void reset_slot(int32_t slot_id) noexcept {
-        if (slot_id < 0 || slot_id >= kMaxSlots) return;
-        slots_[static_cast<size_t>(slot_id)].reset();
+        SlotState* const st = slot_ptr_mut(slot_id, /*create=*/false);
+        if (!st) return;
+        st->reset();
     }
 
     const StructuralRas* slot_ras(int32_t slot_id) const noexcept {
-        if (slot_id < 0 || slot_id >= kMaxSlots) return nullptr;
-        return &slots_[static_cast<size_t>(slot_id)].ras;
+        const SlotState* const st = slot_ptr(slot_id);
+        return st ? &st->ras : nullptr;
     }
 
     uint32_t slot_length(int32_t slot_id) const noexcept {
-        if (slot_id < 0 || slot_id >= kMaxSlots) return 0u;
-        return slots_[static_cast<size_t>(slot_id)].total_len;
+        const SlotState* const st = slot_ptr(slot_id);
+        return st ? st->total_len : 0u;
     }
 
     // ------------------------------------------------------------------------
@@ -1658,7 +1676,9 @@ public:
     // ------------------------------------------------------------------------
     void on_tokens_committed(int32_t slot_id, const int32_t* tokens, size_t n) noexcept {
         if (!cfg_.enabled || !tokens || n == 0u || slot_id < 0 || slot_id >= kMaxSlots) return;
-        SlotState& st = slots_[static_cast<size_t>(slot_id)];
+        SlotState* const stp = slot_ptr_mut(slot_id, /*create=*/true);
+        if (!stp) return;
+        SlotState& st = *stp;
 
         for (size_t i = 0; i < n; ++i) {
             const int32_t actual = tokens[i];
@@ -1691,7 +1711,9 @@ public:
     // Restores rolling history hashes AND StructuralRas push/pop/capture state with exact parity!
     void rollback_slot(int32_t slot_id, uint32_t n_rewind) noexcept {
         if (slot_id < 0 || slot_id >= kMaxSlots || n_rewind == 0u) return;
-        SlotState& st = slots_[static_cast<size_t>(slot_id)];
+        SlotState* const stp = slot_ptr_mut(slot_id, /*create=*/false);
+        if (!stp) return;
+        SlotState& st = *stp;
         if (n_rewind >= st.total_len) {
             st.reset();
             return;
@@ -1725,10 +1747,9 @@ public:
     }
 
     TageSingleLookup lookup_slot(int32_t slot_id) const noexcept {
-        if (slot_id < 0 || slot_id >= kMaxSlots) return TageSingleLookup{};
-        const SlotState& st = slots_[static_cast<size_t>(slot_id)];
-        if (st.valid_len == 0u) return TageSingleLookup{};
-        return lookup_tage_tables(st.hashes.data(), st.valid_len);
+        const SlotState* const st = slot_ptr(slot_id);
+        if (!st || st->valid_len == 0u) return TageSingleLookup{};
+        return lookup_tage_tables(st->hashes.data(), st->valid_len);
     }
 
     // ------------------------------------------------------------------------
@@ -1757,9 +1778,10 @@ public:
     PredictChainResult predict_chain_slot(int32_t slot_id,
                                           int32_t max_len = kMaxDraftSteps) const noexcept {
         PredictChainResult out{};
-        if (!cfg_.enabled || slot_id < 0 || slot_id >= kMaxSlots || max_len <= 0) return out;
-        const SlotState& st = slots_[static_cast<size_t>(slot_id)];
-        if (st.valid_len == 0u) return out;
+        if (!cfg_.enabled || max_len <= 0) return out;
+        const SlotState* const stp = slot_ptr(slot_id);
+        if (!stp || stp->valid_len == 0u) return out;
+        const SlotState& st = *stp;
 
         const int32_t steps = std::min(max_len, kMaxDraftSteps);
         int32_t win[kMaxHistoryLen + kMaxDraftSteps]{};
@@ -1801,7 +1823,9 @@ public:
                                                  float temperature) const noexcept {
         TageRasDraftProposal prop{};
         if (!cfg_.enabled || slot_id < 0 || slot_id >= kMaxSlots || max_extra <= 0) return prop;
-        const SlotState& st = slots_[static_cast<size_t>(slot_id)];
+        const SlotState* const stp = slot_ptr(slot_id);
+        static const SlotState kEmptySlot{};
+        const SlotState& st = stp ? *stp : kEmptySlot;
         if (st.valid_len == 0u && (!dspark_tokens || dspark_len <= 0)) return prop;
 
         // Build read-only window + ephemeral RAS advanced over `dspark_tokens[0..dspark_len-1]`.
@@ -1873,7 +1897,9 @@ public:
                                                   float temperature) const noexcept {
         TageRasDraftProposal prop{};
         if (!cfg_.enabled || slot_id < 0 || slot_id >= kMaxSlots || dspark_len <= 0) return prop;
-        const SlotState& st = slots_[static_cast<size_t>(slot_id)];
+        const SlotState* const stp = slot_ptr(slot_id);
+        static const SlotState kEmptySlot{};
+        const SlotState& st = stp ? *stp : kEmptySlot;
         const int32_t K = std::min(dspark_len, kMaxDraftSteps);
 
         int32_t win[kMaxHistoryLen + kMaxDraftSteps]{};
@@ -2548,12 +2574,33 @@ private:
         return prop;
     }
 
+    static constexpr int32_t kOverflowSlots = kMaxSlots - kMaxActiveRequests;
+    using OverflowSlotsArray = std::array<SlotState, static_cast<size_t>(kOverflowSlots)>;
+
+    const SlotState* slot_ptr(int32_t slot_id) const noexcept {
+        if (slot_id < 0 || slot_id >= kMaxSlots) return nullptr;
+        if (slot_id < kMaxActiveRequests) return &slots_[static_cast<size_t>(slot_id)];
+        return overflow_slots_ ? &(*overflow_slots_)[static_cast<size_t>(slot_id - kMaxActiveRequests)] : nullptr;
+    }
+
+    SlotState* slot_ptr_mut(int32_t slot_id, bool create) noexcept {
+        if (slot_id < 0 || slot_id >= kMaxSlots) return nullptr;
+        if (slot_id < kMaxActiveRequests) return &slots_[static_cast<size_t>(slot_id)];
+        if (!overflow_slots_) {
+            if (!create) return nullptr;
+            overflow_slots_.reset(new (std::nothrow) OverflowSlotsArray{});
+            if (!overflow_slots_) return nullptr;
+        }
+        return &(*overflow_slots_)[static_cast<size_t>(slot_id - kMaxActiveRequests)];
+    }
+
     // ------------------------------------------------------------------------
     // Fixed-Size L3-Resident Data Members (Total <= 3.5 MiB Verified Below!)
     // ------------------------------------------------------------------------
     std::array<std::array<TageEntry, kTableEntries>, static_cast<size_t>(kNumTables)> tables_{}; // 3.000 MiB
     VocabSyntaxTable vocab_{};                                                                    // ~133 KiB
-    std::array<SlotState, static_cast<size_t>(kMaxSlots)> slots_{};                               // ~245 KiB
+    std::array<SlotState, static_cast<size_t>(kMaxActiveRequests)> slots_{};                      // ~245 KiB
+    std::unique_ptr<OverflowSlotsArray> overflow_slots_;                                          // lazy for slots 64..127
     std::array<uint64_t, static_cast<size_t>(kNumTables)> pow_b_len_m1_{};
     TageRasConfig cfg_{};
     TageRasStats  stats_{};

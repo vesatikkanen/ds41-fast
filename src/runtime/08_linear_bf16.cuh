@@ -621,6 +621,15 @@ cudaError_t launch_linear_dense(
                         return ds41::prefill_attn_opt::launch_router_bf16_once(
                             d_x, w_bf16, d_y, M, N, K, scale_out, d_row_scale, stream);
                     }
+                    // Standalone decode / CUDA Graph BF16 router (M=49..128, plus fallback 33..48 when
+                    // P17E co-scheduled router+shared is ineligible): 16x16 1-warp/CTA is 1.73x-2.99x
+                    // faster than 64x128 (0-ULP bit-exact, zero host allocs, graph-capture safe).
+                    if (scale_out == 1.0f && d_row_scale == nullptr &&
+                        ds41::prefill_router_schedule::select_router_bf16_schedule(M, N, K) ==
+                        ds41::prefill_router_schedule::RouterBf16Schedule::kShort16x16) {
+                        return ds41::prefill_attn_opt::launch_prefill_router_bf16_16x16(
+                            d_x, w_bf16, static_cast<float*>(d_y), M, N, K, stream);
+                    }
                 }
                 ds41::prefill_attn_opt::launch_prefill_bf16_opt<OUT_BF16, EPILOGUE>(
                     d_x, w_bf16, d_y, M, N, K, scale_out, d_row_scale, stream);

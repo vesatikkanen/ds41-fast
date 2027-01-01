@@ -1,4 +1,5 @@
 // Standalone sm_121a graph replay checks. No model pack or NIC required.
+#include <limits>
 #include <type_traits>
 #include "mhc_gpu_fixture.cuh"
 #include "ds41_dspark_int8_head.cuh"
@@ -65,28 +66,62 @@ float median_ms(cudaStream_t stream, Launch launch) {
 }
 
 void test_seed(cudaStream_t stream, std::mt19937& rng) {
-    constexpr int D = 3 * kHiddenSize;
-    for (int m : {8, 16, 32, 64, 96, 128}) {
-        const int n = m * D;
-        Buffer<__nv_bfloat16> taps(n), tmp(n);
-        Buffer<int32_t> ids(m);
-        Buffer<uint8_t> ref(n + n / 32), got(n + n / 32);
-        std::vector<__nv_bfloat16> x(n);
-        std::vector<int32_t> index(m);
-        for (auto& v : x) v = __float2bfloat16(static_cast<float>(int(rng() % 8192) - 4096) / 512);
-        for (int i = 0; i < m; ++i) index[i] = i < m - 3 ? m - 1 - i : 0;
-        taps.upload(x);
-        ids.upload(index);
-        const float base = median_ms(stream, [&] {
-            rt_gather_slot_taps_kernel<<<dim3((D / 8 + 255) / 256, m), 256, 0, stream>>>(
-                taps.ptr, ids.ptr, tmp.ptr, m, D);
-            launch_act_quant_mxfp8(tmp.ptr, ref.ptr, ref.ptr + n, m, D, stream);
-        });
-        const float fused = median_ms(stream, [&] {
-            launch_gather_quant_taps(taps.ptr, ids.ptr, got.ptr, got.ptr + n, m, D, stream);
-        });
-        exact("seed FP8 + scales", ref.read(n + n / 32), got.read(n + n / 32));
-        std::printf("seed M=%d base_ms=%.6f fused_ms=%.6f diffs=0\n", m, base, fused);
+    // Cover 1..3 taps, odd/boundary row counts up to kSwaWindow=128, duplicate/scattered
+    // indices, edge values (zeros, -0.0, ties, clamp +/-448), and poisoned unreferenced rows.
+    for (int num_taps : {1, 2, 3}) {
+        const int D = num_taps * kHiddenSize;
+        const std::vector<int> ms = (num_taps == 3)
+            ? std::vector<int>{1, 3, 7, 8, 16, 17, 32, 63, 64, 96, 127, 128}
+            : std::vector<int>{1, 7, 17, 64, 128};
+        for (int m : ms) {
+            const int pool_rows = std::max(m + 17, 144);
+            const size_t pool_n = static_cast<size_t>(pool_rows) * D;
+            const size_t n = static_cast<size_t>(m) * D;
+            Buffer<__nv_bfloat16> taps(pool_n), tmp(n);
+            Buffer<int32_t> ids(m);
+            Buffer<uint8_t> ref(n + n / 32), got(n + n / 32);
+            std::vector<__nv_bfloat16> x(pool_n);
+            std::vector<int32_t> index(m);
+            // Poison entire pool first so any unreferenced-row read fails bit-exact check.
+            const __nv_bfloat16 poison_nan = __float2bfloat16(std::numeric_limits<float>::quiet_NaN());
+            std::fill(x.begin(), x.end(), poison_nan);
+            // Pick scattered, non-monotonic indices with intentional duplicates and gaps.
+            for (int i = 0; i < m; ++i) {
+                if (i == m - 1 && m > 2) index[i] = index[0]; // duplicate index
+                else if ((i & 3) == 0) index[i] = pool_rows - 1 - ((i * 7) % pool_rows);
+                else index[i] = (i * 13 + 5) % pool_rows;
+            }
+            for (int r : index) {
+                __nv_bfloat16* row = x.data() + static_cast<size_t>(r) * D;
+                for (int d = 0; d < D; ++d) {
+                    if (d < 32) {
+                        row[d] = __float2bfloat16(0.0f);
+                    } else if (d < 64) {
+                        row[d] = __float2bfloat16((d & 1) ? -0.0f : 0.0f);
+                    } else if (d < 96) {
+                        row[d] = __float2bfloat16((d & 1) ? -448.0f : 448.0f);
+                    } else if (d < 128) {
+                        row[d] = __float2bfloat16((d & 1) ? -1024.0f : 1024.0f); // extrema / ties
+                    } else {
+                        row[d] = __float2bfloat16(static_cast<float>(int(rng() % 8192) - 4096) / 512.0f);
+                    }
+                }
+            }
+            taps.upload(x);
+            ids.upload(index);
+            CHECK_CUDA(cudaMemset(ref.ptr, 0x5a, n + n / 32));
+            CHECK_CUDA(cudaMemset(got.ptr, 0xa5, n + n / 32));
+            const float base = median_ms(stream, [&] {
+                rt_gather_slot_taps_kernel<<<dim3((D / 8 + 255) / 256, m), 256, 0, stream>>>(
+                    taps.ptr, ids.ptr, tmp.ptr, m, D);
+                launch_act_quant_mxfp8(tmp.ptr, ref.ptr, ref.ptr + n, m, D, stream);
+            });
+            const float fused = median_ms(stream, [&] {
+                launch_gather_quant_taps(taps.ptr, ids.ptr, got.ptr, got.ptr + n, m, D, stream);
+            });
+            exact("seed FP8 + scales", ref.read(n + n / 32), got.read(n + n / 32));
+            std::printf("seed taps=%d M=%d base_ms=%.6f fused_ms=%.6f diffs=0\n", num_taps, m, base, fused);
+        }
     }
 }
 

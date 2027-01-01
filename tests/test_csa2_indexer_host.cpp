@@ -699,6 +699,42 @@ void test_incremental_certs_match_full_rebuild() {
                 built, full);
 }
 
+// Issue #144 diagnostic hardening: scale/merge launches around `prefill indexer (tp4)` in
+// 25_attention.cuh must immediately check cudaPeekAtLastError() so root launch errors surface
+// before any subsequent ring collective can mask them.
+void test_indexer_scale_and_merge_error_checks() {
+    namespace fs = std::filesystem;
+    const fs::path attn_path = fs::path(__FILE__).parent_path() / ".." / "src" / "runtime" / "25_attention.cuh";
+    std::ifstream in(attn_path);
+    CHECK(in.good(), "cannot read src/runtime/25_attention.cuh");
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+
+    auto verify_immediate_check = [&](const std::string& token, int min_expected) {
+        int found = 0;
+        for (size_t pos = text.find(token); pos != std::string::npos; pos = text.find(token, pos + token.size())) {
+            const size_t stmt_end = text.find(';', pos);
+            CHECK(stmt_end != std::string::npos, "unterminated statement for %s", token.c_str());
+            const std::string tail = text.substr(stmt_end + 1, 160);
+            CHECK(tail.find("check_cuda(cudaPeekAtLastError()") != std::string::npos,
+                  "%s at offset %zu must be followed immediately by check_cuda(cudaPeekAtLastError(), ...)",
+                  token.c_str(), pos);
+            ++found;
+        }
+        CHECK(found >= min_expected, "expected >= %d occurrences of %s, got %d",
+              min_expected, token.c_str(), found);
+        return found;
+    };
+
+    const int n_scale = verify_immediate_check("launch_scale_index_weights(", 3);
+    const int n_merge = verify_immediate_check("lctx_csa2_tp4_merge_top512_kernel<", 2);
+    CHECK(text.find("\"run_attention_sublayer idx_q_rope\"") != std::string::npos,
+          "idx_q_rope check_cuda guard present");
+    CHECK(text.find("\"lctx_pack_iq_bf16_to_mxf4_kernel (idx_q)\"") != std::string::npos,
+          "idx_q pack check_cuda guard present");
+    std::printf("  [PASS] 25_attention.cuh guards all %d scale and %d TP4 merge launches with immediate check_cuda\n",
+                n_scale, n_merge);
+}
+
 } // namespace
 
 int main() {
@@ -712,6 +748,7 @@ int main() {
     test_q4_fallback_drops_kept_certs();
     test_runtime_uses_the_tracked_launcher();
     test_incremental_certs_match_full_rebuild();
+    test_indexer_scale_and_merge_error_checks();
     std::printf("ALL PASS 16E HOST TESTS PASSED!\n");
     return 0;
 }

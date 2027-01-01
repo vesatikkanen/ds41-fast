@@ -20,6 +20,8 @@
 //     PS0 and eliminate 25 ms (~1.3 ms) and 120 ms (~10.4 ms) APST cliffs.
 // ============================================================================
 
+#include "ds41_sched_fifo_guard.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -275,10 +277,10 @@ inline void host_to_gpu_dma_fence() noexcept {
 }
 
 // Pin calling thread to a Cortex-X925 core (CPUs 5-9, 15-19 on GB10) and
-// optionally elevate to SCHED_FIFO prio 45 (gracefully ignores EPERM).
+// optionally elevate to SCHED_FIFO prio 45 when sched_rt_runtime_us == -1.
 inline bool pin_thread_x925(int target_cpu, int sched_fifo_prio = kDefaultX925SchedPrio) noexcept {
 #if defined(__linux__)
-    if (target_cpu < 0) return false;
+    if (target_cpu < 0 || target_cpu >= CPU_SETSIZE) return false;
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
     CPU_SET(target_cpu, &cpuset);
@@ -286,9 +288,8 @@ inline bool pin_thread_x925(int target_cpu, int sched_fifo_prio = kDefaultX925Sc
         return false;
     }
     if (sched_fifo_prio > 0) {
-        struct sched_param sp{};
-        sp.sched_priority = sched_fifo_prio;
-        (void)::pthread_setschedparam(::pthread_self(), SCHED_FIFO, &sp);
+        (void)ds41::sched_guard::elevate_current_thread_sched_fifo_guarded(
+            "ds41_engram", target_cpu, sched_fifo_prio);
     }
     return true;
 #else
@@ -393,6 +394,7 @@ struct ReaderOptions {
     uint32_t     cqe_wait_timeout_ms        = kDefaultCqeWaitTimeoutMs; // Audit P1-9: 0 = unlimited, >0 bounded wait (default 15s)
     uint32_t     pad_probe_timeout_ms       = 200u; // Limit per probe batch at open(); on timeout the reader runs without padding
     UringPadMode pad_mod8_mode              = UringPadMode::Auto;       // Overridden by DS41_ENGRAM_URING_PAD if set
+    bool         never_pad                  = false;                    // No padding reads, whatever DS41_ENGRAM_URING_PAD says
     uint32_t     submit_retry_ms            = kFlushSqTimeoutMs; // How long submit_async() tries while the kernel is busy
 };
 
@@ -703,8 +705,7 @@ public:
             std::memset(mem, 0, aligned_slab_sz);
             try {
                 slab_owner_ = std::shared_ptr<void>(mem, [](void* p) noexcept { std::free(p); });
-            } catch (...) {
-                std::free(mem);
+            } catch (...) { // shared_ptr has already called the deleter
                 close_locked();
                 return false;
             }
@@ -723,8 +724,7 @@ public:
             std::memset(pad_mem, 0, kPageBytes);
             try {
                 pad_scratch_owner_ = std::shared_ptr<void>(pad_mem, [](void* p) noexcept { std::free(p); });
-            } catch (...) {
-                std::free(pad_mem);
+            } catch (...) { // shared_ptr has already called the deleter
                 close_locked();
                 return false;
             }
@@ -774,7 +774,7 @@ public:
             };
             setup_ring();
 
-            const UringPadMode pad_mode = resolve_engram_uring_pad_mode(opts.pad_mod8_mode);
+            const UringPadMode pad_mode = opts.never_pad ? UringPadMode::Off : resolve_engram_uring_pad_mode(opts.pad_mod8_mode);
             if (uring_ready_ && pad_scratch_ && sq_entries_ >= kUringPadModulus &&
                 file_size_ >= kPageBytes) {
                 if (pad_mode == UringPadMode::On) {
@@ -1014,6 +1014,15 @@ public:
 #else
         return false;
 #endif
+    }
+
+    // After open(): room for the lists of every batch that submit_async() takes, so that it and poll_async() need no heap.
+    // read_batch() still may.
+    void reserve_async() {
+        std::lock_guard<std::mutex> lk(io_mu_);
+        const uint32_t n = std::max(sq_entries_, kDefaultRingDepth);
+        segments_scratch_.reserve(n);
+        for (AsyncBatch& b : async_) if (b.state == AsyncState::Idle) b.tracker.reset(0u, n);
     }
 
     // False: nothing was submitted and the destinations are untouched.

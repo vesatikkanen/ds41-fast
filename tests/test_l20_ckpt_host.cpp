@@ -68,22 +68,46 @@ static int32_t lo_of(const l20::Meta& m, int32_t c) {
 
 static void test_env() {
     unsetenv("DS41_L20_CKPT"); unsetenv("DS41_L20_CKPT_STEP"); unsetenv("DS41_L20_CKPT_MIB");
-    REQUIRE(!l20::enabled_from_env());
-    for (const char* v : {"", "0", "2", "true", "01"}) { setenv("DS41_L20_CKPT", v, 1); REQUIRE(!l20::enabled_from_env()); }
+    REQUIRE(l20::enabled_from_env(4) && l20::enabled_from_env(3) && l20::enabled_from_env(2) &&
+            l20::enabled_from_env(1) && l20::enabled_from_env());
+    REQUIRE(!l20::explicit_enabled_in_env());
+    setenv("DS41_L20_CKPT", "", 1);
+    REQUIRE(l20::enabled_from_env(4) && l20::enabled_from_env(3) && l20::enabled_from_env(2) &&
+            l20::enabled_from_env(1) && !l20::explicit_enabled_in_env());
+    for (const char* v : {"0", "2", "true", "01"}) {
+        setenv("DS41_L20_CKPT", v, 1);
+        REQUIRE(!l20::enabled_from_env(4) && !l20::enabled_from_env(3) && !l20::enabled_from_env(2) &&
+                !l20::enabled_from_env(1) && !l20::explicit_enabled_in_env());
+    }
     setenv("DS41_L20_CKPT", "1", 1);
-    REQUIRE(l20::enabled_from_env());
-    REQUIRE(l20::step_from_env() == 2048 && l20::budget_from_env() == (512ull << 20));
+    REQUIRE(l20::enabled_from_env(4) && l20::enabled_from_env(3) && l20::enabled_from_env(2) &&
+            l20::enabled_from_env(1) && l20::explicit_enabled_in_env());
+    REQUIRE(l20::kDefaultStep == l20::kGeometricStep && l20::kGeometricStep == 0);
+    REQUIRE(l20::kFormatVersion == 4u);
+    REQUIRE(l20::step_from_env() == 0 && l20::budget_from_env(4) == (512ull << 20) &&
+            l20::budget_from_env(2) == (256ull << 20) && l20::budget_from_env(1) == (256ull << 20));
+    setenv("DS41_L20_CKPT_STEP", "0", 1);    REQUIRE(l20::step_from_env() == 0);
+    setenv("DS41_L20_CKPT_STEP", "auto", 1); REQUIRE(l20::step_from_env() == 0);
     setenv("DS41_L20_CKPT_STEP", "1000", 1); REQUIRE(l20::step_from_env() == 896);
     setenv("DS41_L20_CKPT_STEP", "1", 1);    REQUIRE(l20::step_from_env() == 128);
+    setenv("DS41_L20_CKPT_STEP", "2048", 1); REQUIRE(l20::step_from_env() == 2048);
     setenv("DS41_L20_CKPT_STEP", "99999", 1); REQUIRE(l20::step_from_env() == 8192);
-    setenv("DS41_L20_CKPT_STEP", "x", 1);    REQUIRE(l20::step_from_env() == 2048);
-    setenv("DS41_L20_CKPT_MIB", "1", 1);     REQUIRE(l20::budget_from_env() == (128ull << 20));
+    setenv("DS41_L20_CKPT_STEP", "x", 1);    REQUIRE(l20::step_from_env() == 0);
+    setenv("DS41_L20_CKPT_MIB", "1", 1);     REQUIRE(l20::budget_from_env() == (128ull << 20) && l20::budget_from_env(1) == (128ull << 20));
     unsetenv("DS41_L20_CKPT"); unsetenv("DS41_L20_CKPT_STEP"); unsetenv("DS41_L20_CKPT_MIB");
 
+    REQUIRE(l20::startup_tag(false, 0, 512ull << 20) == 0);
     REQUIRE(l20::startup_tag(false, 2048, 512ull << 20) == 0);
-    const std::set<uint64_t> tags{l20::startup_tag(true, 2048, 512ull << 20), l20::startup_tag(true, 4096, 512ull << 20),
-                                  l20::startup_tag(true, 2048, 256ull << 20), 0ull};
-    REQUIRE(tags.size() == 4);
+    const std::set<uint64_t> tags{
+        l20::startup_tag(true, 0, 512ull << 20),
+        l20::startup_tag(true, 128, 512ull << 20),
+        l20::startup_tag(true, 2048, 512ull << 20),
+        l20::startup_tag(true, 4096, 512ull << 20),
+        l20::startup_tag(true, 0, 256ull << 20),
+        l20::startup_tag(true, 2048, 256ull << 20),
+        0ull,
+    };
+    REQUIRE(tags.size() == 7);
 }
 
 static void test_requirements() {
@@ -100,6 +124,33 @@ static void test_requirements() {
 
 static void test_boundaries() {
     using V = std::vector<int32_t>;
+    // Geometric tail-dense default schedule (step == 0): 2K, 8K, 32K, 128K + edge cases.
+    REQUIRE(l20::prompt_boundaries(128, 0).empty());
+    REQUIRE((l20::prompt_boundaries(129, 0) == V{128}));
+    REQUIRE((l20::prompt_boundaries(2056, 0) == V{2048, 1920, 1792, 1536, 1024}));
+    REQUIRE((l20::prompt_boundaries(2176, 0) == V{2048, 1920, 1792, 1536, 1024}));
+    REQUIRE((l20::prompt_boundaries(2177, 0) == V{2176, 2048, 1920, 1664, 1152, 128}));
+    REQUIRE((l20::prompt_boundaries(8206, 0) == V{8192, 8064, 7936, 7680, 7168, 6144}));
+    REQUIRE((l20::prompt_boundaries(32700, 0) == V{32640, 32512, 32384, 32128, 31616, 30592}));
+    REQUIRE((l20::prompt_boundaries(32768, 0) == V{32640, 32512, 32384, 32128, 31616, 30592}));
+    REQUIRE((l20::prompt_boundaries(131128, 0) == V{131072, 130944, 130816, 130560, 130048, 129024}));
+    REQUIRE(l20::prompt_boundaries(8206, 0, 0).empty());
+    REQUIRE((l20::prompt_boundaries(8206, 0, 3) == V{8192, 8064, 7936}));
+    // Geometric mode achieves the full kMaxReach (2,176) using at most 6 windows (15 MiB total).
+    {
+        int32_t geom_reach = 0;
+        size_t geom_max_n = 0;
+        for (int32_t P = 20000; P < 24096; ++P) {
+            const auto b = l20::prompt_boundaries(P, 0);
+            geom_reach = std::max(geom_reach, P - b.back());
+            geom_max_n = std::max(geom_max_n, b.size());
+            REQUIRE(b.size() == 6u && P - b.back() >= 2049 && P - b.back() <= l20::kMaxReach);
+        }
+        REQUIRE(geom_reach == l20::kMaxReach && geom_max_n == 6u);
+        REQUIRE(geom_max_n * l20::kWindowBytes == 15ull * (1ull << 20));
+    }
+
+    // Explicit fixed-step schedules remain bit-identical when DS41_L20_CKPT_STEP is set.
     REQUIRE((l20::prompt_boundaries(20000, 2048) == V{19968, 18432}));
     REQUIRE((l20::capture_boundaries(16384, 3616, 20000, 2048) == V{19968, 18432}));
     REQUIRE(l20::capture_boundaries(0, 16384, 20000, 2048).empty());
@@ -108,7 +159,7 @@ static void test_boundaries() {
     REQUIRE((l20::prompt_boundaries(129, 2048) == V{128}));
     REQUIRE((l20::prompt_boundaries(16384, 2048) == V{16256, 14336}));
     REQUIRE(l20::prompt_boundaries(16384, 128).size() == 8);               // capped
-    // The cap shortens the reach of steps 128 and 256 only (docs/tuning.md).
+    // The cap shortens the reach of fixed steps 128 and 256 only (docs/tuning.md).
     for (int32_t step = 128; step <= 8192; step += 128) {
         int32_t reach = 0;
         bool capped = false;
@@ -119,10 +170,12 @@ static void test_boundaries() {
         }
         REQUIRE(capped == (step <= 256) && reach == (step == 128 ? 1024 : step == 256 ? 1920 : l20::kMaxReach));
     }
-    REQUIRE(l20::prompt_boundaries(1000, 100).empty() && l20::capture_boundaries(0, 16384, 1000, 128).empty());
+    REQUIRE(l20::prompt_boundaries(1000, 100).empty() && l20::prompt_boundaries(1000, -128).empty() &&
+            l20::capture_boundaries(0, 16384, 1000, 128).empty());
     std::mt19937 rng(1);
     for (int i = 0; i < 20000; ++i) {
-        const int32_t P = 1 + int32_t(rng() % 100000), step = 128 * (1 + int32_t(rng() % 64));
+        const int32_t P = 1 + int32_t(rng() % 100000);
+        const int32_t step = (i % 4 == 0) ? 0 : 128 * (1 + int32_t(rng() % 64));
         const auto all = l20::prompt_boundaries(P, step);
         REQUIRE(int32_t(all.size()) <= l20::kMaxBoundaries && (P <= 128) == all.empty());
         for (size_t k = 0; k < all.size(); ++k) {
@@ -253,6 +306,51 @@ static void test_chain() {
         }
     }
     REQUIRE(l20::covered_from({{{}, 0, 100}, {{}, 200, 300}}, 300) == 200); // a gap ends the coverage
+
+    // Chained-turn reach: 20 appended turns of +300/+500/+800/+1000 tokens must retain reach across turns
+    // (Store::trim keeps up to kMaxStoredWindows = 17 distinct 128-token boundaries within kMaxReach) and
+    // beat the old fixed 2048 step on every turn size.
+    for (int32_t add : {300, 500, 800, 1000}) {
+        auto run_chain = [&](int32_t step) {
+            int32_t P = 20000;
+            l20::Store st;
+            st.init(2, 1ull << 30, step, W);
+            capture(st, 0, 0, P);
+            auto pv = cold_prov(P);
+            int64_t total_probes = 0, uncovered = 0;
+            for (int turn = 0; turn < 20; ++turn) {
+                const int32_t cur = turn % 2;
+                const int32_t nxt = 1 - cur;
+                const int32_t P_next = P + add;
+                st.inherit(nxt, 1, cur, 1, P);
+                capture(st, nxt, P, P_next);
+                pv.adopt_checkpoint(P);
+                pv.observe_prefill_chunk(P, add, P_next, C, kTh, true);
+                P = P_next;
+                const auto m = st.meta(nxt, 1);
+                REQUIRE(!m.empty() && int32_t(m.size()) <= l20::kMaxStoredWindows);
+                REQUIRE(P - m.back().c <= l20::kMaxReach);
+                for (int32_t d = 1; d <= l20::kMaxReach; d += 16) {
+                    ++total_probes;
+                    const auto p = l20::plan(m, P - d, P + 128, C, pv, kTh);
+                    if (!p.found) {
+                        ++uncovered;
+                    } else {
+                        check_coverage(m, p);
+                    }
+                }
+            }
+            return std::pair<int64_t, int64_t>{uncovered, total_probes};
+        };
+        const auto [unc_geom, tot_geom] = run_chain(l20::kDefaultStep);
+        const auto [unc_2048, tot_2048] = run_chain(2048);
+        std::printf("chain +%d (W=%d): geom uncovered %lld/%lld (%.1f%%) vs step2048 %lld/%lld (%.1f%%)\n",
+                    add, W, static_cast<long long>(unc_geom), static_cast<long long>(tot_geom),
+                    100.0 * double(unc_geom) / double(tot_geom),
+                    static_cast<long long>(unc_2048), static_cast<long long>(tot_2048),
+                    100.0 * double(unc_2048) / double(tot_2048));
+        REQUIRE(tot_geom == tot_2048 && unc_geom * 100 < tot_geom * 10 && unc_geom < unc_2048);
+    }
 }
 
 // Every row that the resumed run reads is restored, shared or computed by it.
@@ -291,15 +389,52 @@ static void test_plan() {
             REQUIRE(!l20::beats(p, add));
         }
     }
-    const auto m = captured(20000);
+    const auto m = captured(20000); // geometric default: {19968, 19840, 19712, 19456, 18944, 17920}
     const auto pv = cold_prov(20000);
-    REQUIRE(!l20::plan(m, 18431, 21000, C, pv, kTh).found);               // diverges below every boundary
-    REQUIRE(l20::plan(m, 18432, 21000, C, pv, kTh).boundary == 18432);
-    // A prompt that ends on a boundary needs at least one row to prefill: it takes the boundary below.
+    REQUIRE(!l20::plan(m, 17919, 21000, C, pv, kTh).found);               // diverges below every boundary
+    REQUIRE(l20::plan(m, 17920, 21000, C, pv, kTh).boundary == 17920);
+    // A prompt that ends on a boundary needs at least one row to prefill: geometric steps back 128 rows.
     const auto cut = l20::plan(m, 19968, 19968, C, pv, kTh);
-    REQUIRE(cut.boundary == 18432);
+    REQUIRE(cut.boundary == 19840);
     check_coverage(m, cut);
     REQUIRE(l20::plan(m, 19969, 19969, C, pv, kTh).boundary == 19968);    // a truncated prompt
+    // Explicit fixed step 2048 still offers {19968, 18432}.
+    const auto m2048 = captured(20000, 2048);
+    REQUIRE(!l20::plan(m2048, 18431, 21000, C, pv, kTh).found);
+    REQUIRE(l20::plan(m2048, 18432, 21000, C, pv, kTh).boundary == 18432);
+    const auto cut2048 = l20::plan(m2048, 19968, 19968, C, pv, kTh);
+
+    // Short prompts (<= kMinFrontierBeatsRows = 512) with a non-empty frontier replay (Step 3)
+    // must NOT beat a single 40-layer cold pass, while longer prompts (e.g. 2048) still do.
+    {
+        const auto m_short = captured(134);
+        const auto pv_short = cold_prov(134);
+        const auto p_short = l20::plan(m_short, 128, 134, C, pv_short, kTh);
+        REQUIRE(p_short.found && p_short.boundary == 128 && p_short.frontier_rows() == 128);
+        REQUIRE(!l20::beats(p_short, 134));
+        REQUIRE(!l20::beats(p_short, l20::kMinFrontierBeatsRows));
+
+        const auto m_2k = captured(2048);
+        const auto pv_2k = cold_prov(2048);
+        const auto p_2k = l20::plan(m_2k, 1920, 2048, C, pv_2k, kTh);
+        REQUIRE(p_2k.found && p_2k.boundary == 1920 && p_2k.frontier_rows() > 0);
+        REQUIRE(l20::beats(p_2k, 2048));
+    }
+    REQUIRE(cut2048.boundary == 18432);
+    check_coverage(m2048, cut2048);
+    // Short 2K and 8K prompts with small tail edits (20..127 tokens below newest) hit 1920 and 8064 under geometric default.
+    {
+        const auto m2k = captured(2056);
+        const auto pv2k = cold_prov(2056);
+        const auto p2k = l20::plan(m2k, 2000, 2080, C, pv2k, kTh);
+        REQUIRE(p2k.found && p2k.boundary == 1920);
+        check_coverage(m2k, p2k);
+        const auto m8k = captured(8206);
+        const auto pv8k = cold_prov(8206);
+        const auto p8k = l20::plan(m8k, 8150, 8250, C, pv8k, kTh);
+        REQUIRE(p8k.found && p8k.boundary == 8064);
+        check_coverage(m8k, p8k);
+    }
     REQUIRE(!l20::plan(m, 20000, 21000, C, pr::Provenance{}, kTh).found); // rows of unknown class
     REQUIRE(!l20::plan(l20::Meta{}, 20000, 21000, C, pv, kTh).found);
     auto gap = m;
@@ -313,7 +448,8 @@ static void test_fuzz() {
     int found = 0, with_frontier = 0;
     for (int i = 0; i < 200000; ++i) {
         const int32_t P0 = 300 + int32_t(rng() % 70000);
-        const auto m = captured(P0, 128 * (1 + int32_t(rng() % 32)));
+        const int32_t step = (i % 4 == 0) ? 0 : 128 * (1 + int32_t(rng() % 32));
+        const auto m = captured(P0, step);
         const int32_t P = 1 + int32_t(rng() % (P0 + 6000));
         const int32_t lcp = std::max(1, std::min({P, P0, P0 - int32_t(rng() % 3000)}));
         const auto p = l20::plan(m, lcp, P, C, cold_prov(P0), kTh);
@@ -688,7 +824,7 @@ static void test_piece_without_room_evicts_nothing() {
 static void test_plan_fits_the_chunk() {
     int found = 0, over = 0, moved = 0;
     for (const int32_t chunk : {1024, 2048, 2560, C}) {
-        for (const int32_t step : {128, 1024, 2048}) {
+        for (const int32_t step : {0, 128, 1024, 2048}) {
             for (int32_t P0 = 20000; P0 < 24096; P0 += 61) {
                 const auto m = captured(P0, step);
                 const auto pv = cold_prov(P0, chunk);
@@ -735,6 +871,285 @@ static void test_cost_and_memory() {
     }
 }
 
+// DS41_L20_CKPT + DS41_FOLLOWUP_SHARED coexistence:
+// Turn 1 (solo cold prefill) captures geometric boundaries; Turn 2 (packed multi-slot follow-up) inherits
+// Turn 1's checkpoints and skips capture; Turn 3 (solo follow-up) inherits Turn 2 and captures its own
+// range, leaving an uncaptured gap [P0, P1). Continuity (covered_from / lookup / plan) must refuse to
+// bridge the gap while still allowing valid inherited boundaries and frontier-free resumes above the gap.
+static void test_packed_followup_coexistence() {
+    const int32_t P0 = 20000, P1 = 20300, P2 = 20600;
+    l20::Store st;
+    st.init(4, 1ull << 30, l20::kDefaultStep, W);
+    // Turn 1: solo cold prefill [0, P0) on slot 0.
+    capture(st, 0, 0, P0, /*epoch=*/1);
+    auto pv = cold_prov(P0);
+
+    // Turn 2: packed multi-slot follow-up [P0, P1) on slot 1 adopts slot 0 up to P0, does NOT capture.
+    st.inherit(1, /*child_epoch=*/1, 0, /*donor_epoch=*/1, P0);
+    pv.adopt_checkpoint(P0);
+    pv.observe_prefill_chunk(P0, P1 - P0, P1, C, kTh, true);
+
+    // A divergent follow-up after the packed turn still uses inherited boundaries <= P0 cleanly.
+    const auto m1 = st.meta(1, 1);
+    REQUIRE(!m1.empty() && m1.front().c == 19968);
+    const auto p_after_packed = l20::plan(m1, 20250, 20500, C, pv, kTh);
+    REQUIRE(p_after_packed.found && p_after_packed.boundary == 19968);
+    check_coverage(m1, p_after_packed);
+    l20::PieceRef w1;
+    std::vector<l20::Store::Part> rows1;
+    REQUIRE(st.lookup(1, 1, p_after_packed.boundary, p_after_packed.frontier_from, &w1, &rows1));
+
+    // Turn 3: solo follow-up [P1, P2) on slot 2 inherits slot 1 (cut to P1; pieces end at P0) and captures [P1, P2).
+    st.inherit(2, /*child_epoch=*/1, 1, /*donor_epoch=*/1, P1);
+    capture(st, 2, P1, P2, /*epoch=*/1);
+    pv.adopt_checkpoint(P1);
+    pv.observe_prefill_chunk(P1, P2 - P1, P2, C, kTh, true);
+
+    // Slot 2 has new boundary 20480 (whose window [20352, 20480) lies inside [P1, P2)), plus inherited <= 19968.
+    // Because [P0, P1) was not captured, frontier_lo for 20480 MUST stop at P1 = 20300 (cannot cross the gap).
+    const auto m2 = st.meta(2, 1);
+    REQUIRE(lo_of(m2, 20480) == P1);
+    REQUIRE(lo_of(m2, 19968) >= 0 && lo_of(m2, 19968) <= 17920);
+
+    // Lookup for 20480 asking for frontier rows below the gap MUST fail closed.
+    l20::PieceRef w_gap;
+    std::vector<l20::Store::Part> rows_gap;
+    REQUIRE(!st.lookup(2, 1, 20480, 18159, &w_gap, &rows_gap));
+
+    // Turn 4a: diverges at 20550 with P = 20700 (needs frontier from 18159 < P1).
+    // Must reject 20480 and fall back to inherited 19968 (continuous coverage without gap!).
+    const auto p4a = l20::plan(m2, 20550, 20700, C, pv, kTh);
+    REQUIRE(p4a.found && p4a.boundary == 19968);
+    check_coverage(m2, p4a);
+    REQUIRE(st.lookup(2, 1, p4a.boundary, p4a.frontier_from, &w_gap, &rows_gap));
+
+    // Turn 4b: diverges at 20550 with P = 23100 (P - 20480 = 2620 >= kTrapRows -> needs 0 frontier rows).
+    // Boundary 20480 IS valid and exact because no frontier rows below P1 are needed!
+    const auto p4b = l20::plan(m2, 20550, 23100, C, pv, kTh);
+    REQUIRE(p4b.found && p4b.boundary == 20480 && p4b.frontier_rows() == 0);
+    check_coverage(m2, p4b);
+    REQUIRE(st.lookup(2, 1, p4b.boundary, p4b.frontier_from, &w_gap, &rows_gap) && rows_gap.empty());
+}
+
+// Compact L20 owner-run gather: bit-exact reconstruction parity against the legacy padded gather
+// across asymmetric W=3/W=4 SP splits, multi-piece frontiers, 2K/8K/32K/128K shapes, and chunked
+// scratch limits, plus byte-volume reduction and fail-closed validation.
+static void test_compact_gather_plan_and_parity() {
+    auto tag_u64 = [](uint64_t a, uint64_t b, uint64_t c) noexcept -> uint64_t {
+        uint64_t x = a * 0x9E3779B97F4A7C15ULL ^ (b * 0xBF58476D1CE4E5B9ULL) ^ (c * 0x94D049BB133111EBULL);
+        x ^= x >> 30;
+        x *= 0xBF58476D1CE4E5B9ULL;
+        return x ^ (x >> 27);
+    };
+
+    // Simulate both legacy padded gather and compact owner-run gather (broadcast + packed allgather fallback)
+    // using deterministic row fingerprints representing H4 (40,960 B/row), pre_mix (16 B/row), and window (2.5 MiB).
+    auto verify_resume_parity = [&](l20::Store& st, int32_t slot, uint64_t epoch, int32_t boundary, int32_t from,
+                                    int32_t expected_min_savings_pct) {
+        l20::PieceRef win;
+        std::vector<l20::Store::Part> parts;
+        REQUIRE(st.lookup(slot, epoch, boundary, from, &win, &parts));
+
+        const int32_t M = boundary - from;
+        const l20::GatherPlan plan = l20::build_gather_plan(win, parts, boundary, from, W);
+        REQUIRE(plan.valid());
+        REQUIRE(plan.frontier_rows == M);
+        REQUIRE(plan.compact_frontier_bytes() == static_cast<size_t>(M) * l20::kFrontierRowBytes);
+        REQUIRE(plan.compact_bytes() == l20::kWindowBytes + static_cast<size_t>(M) * l20::kFrontierRowBytes);
+
+        const size_t legacy_bytes = plan.padded_legacy_bytes(parts);
+        const size_t compact_bytes = plan.compact_bytes();
+        REQUIRE(compact_bytes <= legacy_bytes);
+        if (expected_min_savings_pct > 0) {
+            REQUIRE(legacy_bytes > 0u);
+            const double pct_saved = 100.0 * static_cast<double>(legacy_bytes - compact_bytes) / static_cast<double>(legacy_bytes);
+            REQUIRE(pct_saved >= static_cast<double>(expected_min_savings_pct));
+        }
+
+        // Populate per-rank synthetic checkpoint storage (unique fingerprint per piece + storage_row + kind).
+        std::vector<std::vector<std::vector<uint64_t>>> h4_store(static_cast<size_t>(W));
+        std::vector<std::vector<std::vector<uint64_t>>> pm_store(static_cast<size_t>(W));
+        std::vector<uint64_t> win_store(static_cast<size_t>(W), 0ULL);
+        const int32_t wi = win->index_of(boundary);
+        REQUIRE(wi >= 0 && win->owners[static_cast<size_t>(wi)] == plan.window_owner);
+        win_store[static_cast<size_t>(plan.window_owner)] = tag_u64(0x57494EULL, static_cast<uint64_t>(boundary),
+                                                                    static_cast<uint64_t>(plan.window_owner));
+
+        for (int r = 0; r < W; ++r) {
+            h4_store[static_cast<size_t>(r)].resize(parts.size());
+            pm_store[static_cast<size_t>(r)].resize(parts.size());
+            for (size_t pi = 0; pi < parts.size(); ++pi) {
+                const auto& piece = *parts[pi].piece;
+                h4_store[static_cast<size_t>(r)][pi].assign(static_cast<size_t>(piece.max_rows), 0ULL);
+                pm_store[static_cast<size_t>(r)][pi].assign(static_cast<size_t>(piece.max_rows), 0ULL);
+                for (int half = 0; half < 2; ++half) {
+                    const auto q = piece.held(half, r);
+                    for (int32_t row = q.lo; row < q.hi; ++row) {
+                        const int32_t sr = piece.storage_row(half, r, row);
+                        REQUIRE(sr >= 0 && sr < piece.max_rows);
+                        h4_store[static_cast<size_t>(r)][pi][static_cast<size_t>(sr)] =
+                            tag_u64(0x4834ULL, static_cast<uint64_t>(row), static_cast<uint64_t>(r));
+                        pm_store[static_cast<size_t>(r)][pi][static_cast<size_t>(sr)] =
+                            tag_u64(0x504DULL, static_cast<uint64_t>(row), static_cast<uint64_t>(r));
+                    }
+                }
+            }
+        }
+
+        // Legacy padded reference gather.
+        const uint64_t ref_win = win_store[static_cast<size_t>(plan.window_owner)];
+        std::vector<uint64_t> ref_h4(static_cast<size_t>(M), 0ULL), ref_pm(static_cast<size_t>(M), 0ULL);
+        for (size_t pi = 0; pi < parts.size(); ++pi) {
+            for (int half = 0; half < 2; ++half) {
+                for (int r = 0; r < W; ++r) {
+                    const auto q = parts[pi].piece->held(half, r, parts[pi].lo, parts[pi].hi);
+                    for (int32_t i = 0; i < q.rows(); ++i) {
+                        const int32_t sr = parts[pi].piece->storage_row(half, r, q.lo + i);
+                        const size_t dst = static_cast<size_t>(q.lo + i - from);
+                        ref_h4[dst] = h4_store[static_cast<size_t>(r)][pi][static_cast<size_t>(sr)];
+                        ref_pm[dst] = pm_store[static_cast<size_t>(r)][pi][static_cast<size_t>(sr)];
+                    }
+                }
+            }
+        }
+
+        // Compact owner-run gather across multiple scratch chunk caps (including tiny caps forcing multi-batch splits).
+        for (const int32_t max_batch_rows : {1, 7, 137, 16384}) {
+            uint64_t got_win = 0ULL;
+            std::vector<uint64_t> got_h4(static_cast<size_t>(M), 0ULL), got_pm(static_cast<size_t>(M), 0ULL);
+            size_t bcast_bytes = 0u;
+            int bcast_calls = 0;
+            for (int r = 0; r < W; ++r) {
+                const auto& op = plan.owners[static_cast<size_t>(r)];
+                if (op.has_window) {
+                    got_win = win_store[static_cast<size_t>(r)];
+                    bcast_bytes += l20::kWindowBytes;
+                    if (op.total_rows == 0) ++bcast_calls;
+                }
+                const auto batches = l20::slice_owner_runs(op.runs, max_batch_rows);
+                int32_t batched_rows = 0;
+                for (const l20::GatherBatch& batch : batches) {
+                    REQUIRE(batch.total_rows > 0 && batch.total_rows <= max_batch_rows);
+                    ++bcast_calls;
+                    bcast_bytes += batch.total_bytes();
+                    batched_rows += batch.total_rows;
+                    // Simulate pack on owner r -> broadcast -> unpack on receiver.
+                    std::vector<uint64_t> wire_h4, wire_pm;
+                    for (const l20::GatherRun& run : batch.runs) {
+                        for (int32_t i = 0; i < run.rows; ++i) {
+                            wire_h4.push_back(h4_store[static_cast<size_t>(r)][run.part_idx][static_cast<size_t>(run.src_storage_row + i)]);
+                            wire_pm.push_back(pm_store[static_cast<size_t>(r)][run.part_idx][static_cast<size_t>(run.src_storage_row + i)]);
+                        }
+                    }
+                    size_t off = 0u;
+                    for (const l20::GatherRun& run : batch.runs) {
+                        for (int32_t i = 0; i < run.rows; ++i) {
+                            got_h4[static_cast<size_t>(run.dst_row + i)] = wire_h4[off];
+                            got_pm[static_cast<size_t>(run.dst_row + i)] = wire_pm[off];
+                            ++off;
+                        }
+                    }
+                }
+                REQUIRE(batched_rows == op.total_rows);
+            }
+            REQUIRE(got_win == ref_win);
+            REQUIRE(got_h4 == ref_h4);
+            REQUIRE(got_pm == ref_pm);
+            REQUIRE(bcast_bytes == compact_bytes);
+            if (max_batch_rows == 16384) REQUIRE(bcast_calls <= W);
+        }
+    };
+
+    // 1. Standard 2K, 8K, 32K, 128K single-donor edits (e=60) using production ping-pong chunk shapes.
+    // On W=4, 32,700 and 131,128 cut gather output by ~64.9% (283.1 -> 99.5 MiB and 270.1 -> 94.6 MiB).
+    auto capture_prod_pp = [](l20::Store& st, int32_t slot, int32_t P) {
+        for (int32_t at = 0; at < P; at += std::min(C, P - at)) {
+            const int32_t rows = std::min(C, P - at);
+            const bool sharded = rows >= sp_min();
+            l20::ChunkShape sh{at, rows, 0, sharded};
+            if (sharded) {
+                ds41::pingpong::PingPongConfig pcfg{};
+                pcfg.total_tokens = rows;
+                pcfg.sp_active = true;
+                pcfg.world_size = W;
+                pcfg.worst_rank_free_mib = 65536u;
+                const auto pp = ds41::pingpong::select_pingpong_mode(pcfg);
+                if (pp.selected_mode != ds41::pingpong::PingPongMode::kSingleBatch && pp.split.valid && pp.split.b_tokens > 0) {
+                    sh = {at, pp.split.a_tokens, pp.split.b_tokens, true};
+                }
+            }
+            st.publish(slot, 1, st.begin(slot, sh, P, 0, epoch0));
+        }
+    };
+    struct Case { int32_t P; int32_t min_pct_w4; };
+    // At P=8210, Mode-1 asymmetric 5632+2578 sends the same compact bytes while shrinking legacy B-half padding (~13.3% saved).
+    for (const Case tc : {Case{2060, 12}, Case{8210, 12}, Case{32700, 60}, Case{131128, 60}}) {
+        l20::Store st;
+        st.init(2, 1ull << 30, l20::kDefaultStep, W);
+        capture_prod_pp(st, 0, tc.P);
+        const auto m = st.meta(0, 1);
+        const auto p = l20::plan(m, tc.P - 60, tc.P, C, cold_prov(tc.P), kTh);
+        REQUIRE(p.found);
+        verify_resume_parity(st, 0, 1, p.boundary, p.frontier_from, W == 4 ? tc.min_pct_w4 : 0);
+    }
+
+    // 2. Multi-piece chained frontier across 3 turns (unsharded + sharded pieces mixed) AND M==0 resume.
+    {
+        l20::Store st;
+        st.init(4, 1ull << 30, l20::kDefaultStep, W);
+        capture(st, 0, 0, 20000);
+        auto pv = cold_prov(20000);
+        st.inherit(1, 1, 0, 1, 20000);
+        capture(st, 1, 20000, 20384);
+        pv.adopt_checkpoint(20000);
+        pv.observe_prefill_chunk(20000, 384, 20384, C, kTh, true);
+        st.inherit(2, 1, 1, 1, 20384);
+        capture(st, 2, 20384, 20700);
+        pv.adopt_checkpoint(20384);
+        pv.observe_prefill_chunk(20384, 316, 20700, C, kTh, true);
+
+        const auto m = st.meta(2, 1);
+        const auto p = l20::plan(m, 20650, 20700, C, pv, kTh);
+        REQUIRE(p.found && p.frontier_rows() > 0);
+        verify_resume_parity(st, 2, 1, p.boundary, p.frontier_from, 0);
+
+        // Frontier-free resume (M == 0): only window_owner transfers 2.5 MiB (75% less on W=4, 66% on W=3).
+        const auto p0 = l20::plan(m, 20650, 23500, C, pv, kTh);
+        REQUIRE(p0.found && p0.frontier_rows() == 0);
+        verify_resume_parity(st, 2, 1, p0.boundary, p0.frontier_from, W == 4 ? 70 : 60);
+    }
+
+    // 3. Fail-closed GatherPlan::valid() negative tests (gap, overlap, missing/duplicate window owner).
+    {
+        l20::GatherPlan bad{};
+        bad.world = W;
+        bad.frontier_rows = 10;
+        bad.window_owner = 0;
+        bad.window_index = 0;
+        bad.owners.resize(static_cast<size_t>(W));
+        for (int r = 0; r < W; ++r) bad.owners[static_cast<size_t>(r)].rank = r;
+        bad.owners[0].has_window = true;
+        bad.owners[0].runs = {{0u, 0, 0, 0, 4}};
+        bad.owners[0].total_rows = 4;
+        bad.owners[1].runs = {{0u, 0, 0, 5, 5}}; // gap at row 4!
+        bad.owners[1].total_rows = 5;
+        REQUIRE(!bad.valid());
+
+        // Overlapping row 4..5 with sum == 10.
+        bad.owners[0].runs = {{0u, 0, 0, 0, 5}};
+        bad.owners[0].total_rows = 5;
+        bad.owners[1].runs = {{0u, 0, 0, 4, 5}}; // overlap at row 4, missing row 9!
+        bad.owners[1].total_rows = 5;
+        REQUIRE(!bad.valid());
+
+        // Exact coverage passes, then duplicate window owner fails.
+        bad.owners[1].runs = {{0u, 0, 0, 5, 5}};
+        REQUIRE(bad.valid());
+        bad.owners[1].has_window = true;
+        REQUIRE(!bad.valid());
+    }
+}
+
 int main() {
     test_env();
     test_requirements();
@@ -750,6 +1165,7 @@ int main() {
         test_shapes();
         test_plan();
         test_chain();
+        test_packed_followup_coexistence();
         test_fuzz();
         test_store_contents();
         test_valid_from();
@@ -759,6 +1175,7 @@ int main() {
         test_piece_without_room_evicts_nothing();
         test_plan_fits_the_chunk();
         test_cost_and_memory();
+        test_compact_gather_plan_and_parity();
     }
     std::printf("PASS l20 ckpt host\n");
     return 0;

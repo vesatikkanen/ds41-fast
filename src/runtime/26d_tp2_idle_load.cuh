@@ -10,7 +10,7 @@
 // Nobody asked for these experts. If a read or a copy fails, the slots of the piece are empty, the idle load is off until
 // the next start and requests run as before. False only if the last pass does not end, the GPU does not answer or a read
 // does not come back: then nobody knows what a slot holds.
-bool Ds41Tp4Runtime::tp2_idle_load(uint32_t* next_ms, std::string* err_out) {
+bool Ds41Tp4Runtime::tp2_idle_load(std::optional<uint64_t> idle_ns, uint32_t* next_ms, std::string* err_out) {
     *next_ms = 0u;
     if (!tp2_idle_.on() || !nvme_offload_active_) return true;
     const auto off = [&](const char* why) {
@@ -20,7 +20,7 @@ bool Ds41Tp4Runtime::tp2_idle_load(uint32_t* next_ms, std::string* err_out) {
         return true;
     };
     if (nvme_offload_is_faulted()) return off("the offload has a fault"); // the next request reports it
-    *next_ms = tp2_idle_.wait_ms(fault_seq_, ds41::tp2::steady_now_ns());
+    *next_ms = tp2_idle_.wait_ms(fault_seq_, ds41::tp2::steady_now_ns(), idle_ns);
     if (*next_ms > 0u || prefill_parked_) {
         *next_ms = std::max(*next_ms, 1u);
         return true;

@@ -38,7 +38,8 @@ can fast-forward.
 | `qspark-ring-v0.10.1` | Upstream **v0.10.1** merged into the fork (ABI **4**). Previous integration branch; kept for rollback. |
 | `qspark-ring-v0.11.1` | Upstream **v0.11.1** merged into the fork (ABI **4**). Previous integration branch; kept for rollback. |
 | `qspark-ring-v0.19.0` | Upstream **v0.19.0** merged into the fork (ABI **4**). Previous integration branch; kept for rollback. |
-| `qspark-ring-v0.20.2` | Upstream **v0.20.2** merged into the fork (ABI **5**). Integration branch; validate on the ring before fast-forwarding `qspark-ring`. |
+| `qspark-ring-v0.20.2` | Upstream **v0.20.2** merged into the fork (ABI **5**). Previous integration branch; kept for rollback. |
+| `qspark-ring-v0.22.1` | Upstream **v0.22.1** merged into the fork (ABI **7**). Integration branch; validate on the ring before fast-forwarding `qspark-ring`. |
 | `qspark-ring` | Ring branch the nodes track. |
 
 On the ring (clone of the fork, `origin` only) the simplest update is:
@@ -269,3 +270,39 @@ the launcher fills in the rest. No repacking is needed (3/4-Spark packs stay val
   `ds41_slots_total`, `ds41_kv_pool_tokens` and `"owned_by":"ds41"`, and adds upstream's v0.20
   series (`ds41_prefix_*`, `ds41_prompt_tokens_total`, `ds41_requests_completed_total`, TTFT and
   request-duration histograms).
+
+## Upstream v0.22.1 notes for the ring
+
+v0.22.1 is a drop-in merge on top of v0.20.2 for the ring: `deploy/qspark/` is unchanged apart
+from this section, the rendered `cluster.conf` still wins for everything it sets explicitly, and
+the launcher fills in the rest. No repacking is needed (3/4-Spark packs stay valid).
+
+- **Startup protocol revision is now 32** (upstream v0.22.1: 31; was 26), the prefix-resume wire
+  protocol is **10** (upstream: 9; was 8) and the C interface is **ABI 7** in this fork (upstream
+  v0.22.1 calls its own layout 6: v0.20.4 added `vision_host_mib`, v0.21.0 added
+  `ds41_engine_set_request_grammar_v2`). The fork raises both protocol numbers by one so that a fork
+  rank never starts or resumes with an upstream v0.22.1 rank that reports the same numbers. All four
+  ranks must be rebuilt and redeployed together; mixed v0.20.2 and v0.22.1 ranks refuse to start.
+- **`DS41_MAX_SLOTS` stays 64** in the rendered config. Upstream's new default is 128 (up to 128
+  resident chats, at most 64 running at once); the old example's `64` line still counts. Set
+  `DS41_MAX_SLOTS=128` in `cluster.conf` to opt in.
+- **Four Sparks are faster by default** (v0.22.0/v0.22.1): copied text (`DS41_EDIT_COPY`) checks far
+  more of a verbatim span per step, cached chats continue where the cached prompt ends, and starts
+  are ready in 31-34 s instead of 50-83 s. The v0.22.1 long-prompt `K<=7` cap and recalibrated tree
+  cost curve are active on TP=4 but were not measured on four Sparks upstream.
+- **Network hardening** (v0.22.0): transfer bounds, CQ fault latch, per-rail RoCEv2 GID selection,
+  30 s timeouts and `DS41_LINK_GUARD` on by default. `DS41_VERBS` entries are now `<dev>:<gid>` per
+  device; the rendered `rocep1s0f0:3,roceP2p1s0f0:3` is unchanged.
+- **Engram Tier-2 LRU fix** (v0.22.1): hash bits are shifted (`hash >> 3`) so all shards are used.
+  Relevant to the ring's `DS41_ENGRAM_CACHE_MIB=8192`.
+- **Vision on the ring:** `DS41_VISION_DP=auto` is fail-closed and stays **off** for us because
+  `DS41_PEERS` are management-LAN addresses, not on the ConnectX-7 ports (the start log says
+  `DS41_VISION_DP=auto stays off`). `DS41_VISION_ASYNC` is now on by default on four nodes, and
+  `DS41_VISION_HOST_MIB` (256..1024 MiB) and `DS41_HTTP_BODY_MIB` (default 128 MiB on four nodes)
+  size new-image pixels and request bodies. WebP pictures are accepted. Smoke-test vision on the
+  ring after the upgrade.
+- **Engine memory floor:** the engine now keeps 512 MiB above the watchdog floor on four nodes too
+  (was 0). `DS41_MIN_FREE_MIB=3072` and `DS41_HEALTH_TIMEOUT=600` in the rendered config still win.
+- **`/metrics`** keeps the fork's `ds41_prefill_tokens_total`, `ds41_cached_tokens_total`,
+  `ds41_slots_total`, `ds41_kv_pool_tokens` and `"owned_by":"ds41"`, and adds upstream's v0.21/v0.22
+  series (prompt scoring gauges, rank-0 memory pressure and OOM-floor refusals).

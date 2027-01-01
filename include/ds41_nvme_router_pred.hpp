@@ -29,7 +29,9 @@
 //   DS41_OFFLOAD_ROUTER_PRED_GATE4 1 = guess with a 4-bit copy of the routers (ds41_guess_gate.hpp), about 39 MB for all of them,
 //                                  one kernel that picks itself. Default: 0, but 1 at W=2 with DS41_OFFLOAD_ROUTER_PRED=2
 //   DS41_OFFLOAD_ROUTER_PRED_LEARN 1 = add to a guess how far the last guesses for this layer were off, see Correction.
-//                                  Default: 0. Only at W=1 with all scores
+//                                  Default: 1 at W=1. Only there, and only with all scores
+//   DS41_OFFLOAD_ROUTER_PRED_TILE  1 = correct each full-gate tile before the last block picks. Default: 0
+//   DS41_OFFLOAD_ROUTER_PRED_MIX   1 = guess L+1 from the four residual streams (ds41_guess_mix.hpp). Default: 0
 //   DS41_OFFLOAD_DOORBELL_FIRST    see doorbell_first_from() below
 //
 // Reads go in the order W13 of the next layer, its W2, W13 of the layer after. The drive has room for them: in half of
@@ -77,6 +79,8 @@ struct Config {
     bool     gate4          = false; // DS41_OFFLOAD_ROUTER_PRED_GATE4
     bool     learn          = false; // DS41_OFFLOAD_ROUTER_PRED_LEARN
     bool     by_misses      = false; // DS41_OFFLOAD_ROUTER_PRED=2 on two nodes: see GuessSwitch
+    bool     tile           = false;
+    bool     mix            = false; // DS41_OFFLOAD_ROUTER_PRED_MIX
 
     constexpr bool one_kernel() const noexcept { return gate4 || start == Start::Fused; }
 
@@ -135,7 +139,7 @@ inline constexpr uint64_t kDefaultSkip = (1ULL << 0) | (1ULL << 1) | (1ULL << 15
 inline Config resolve_config(int world_size, const char* on, const char* k, const char* skip,
                              const char* reach = nullptr, const char* w2 = nullptr,
                              const char* first = nullptr, const char* gate4 = nullptr,
-                             const char* learn = nullptr) noexcept {
+                              const char* learn = nullptr, const char* tile = nullptr, const char* mix = nullptr) noexcept {
     const auto is_one = [](const char* v) noexcept { return v != nullptr && v[0] == '1' && v[1] == '\0'; };
     Config c{};
     if (!ds41::tp::uses_nvme_offload(world_size)) return c;
@@ -147,7 +151,7 @@ inline Config resolve_config(int world_size, const char* on, const char* k, cons
         c.max_candidates = static_cast<uint32_t>(k[0] - '0');
     }
     // One node only: there all 384 real scores are in one buffer.
-    c.learn = c.enabled && world_size == 1 && is_one(learn);
+    c.learn = c.enabled && world_size == 1 && (learn == nullptr || learn[0] == '\0' || is_one(learn));
     uint64_t skipped = c.learn ? 0ULL : kDefaultSkip;
     if (skip != nullptr) (void)parse_layer_list(skip, skipped); // "" = skip none
     c.layers     = ((1ULL << (kLastLayer + 1)) - 1ULL) & ~skipped;
@@ -159,8 +163,10 @@ inline Config resolve_config(int world_size, const char* on, const char* k, cons
     if (c.enabled && first != nullptr && first[0] >= '0' && first[0] <= '2' && first[1] == '\0') {
         c.start = static_cast<Start>(first[0] - '0');
     }
+    c.mix = c.enabled && c.layers != 0ULL && is_one(mix);
     // No layer guesses: no small gates to allocate. GuessSwitch was measured with them.
     c.gate4 = c.enabled && c.layers != 0ULL && ((gate4 != nullptr && gate4[0] != '\0') ? is_one(gate4) : c.by_misses);
+    c.tile = c.learn && c.start == Start::Fused && !c.gate4 && is_one(tile);
     return c;
 }
 
@@ -182,7 +188,8 @@ inline Config config_from_env(int world_size, bool all_scores = true) noexcept {
                           std::getenv("DS41_OFFLOAD_ROUTER_PRED_K"), std::getenv("DS41_OFFLOAD_ROUTER_PRED_SKIP"),
                           std::getenv("DS41_OFFLOAD_ROUTER_PRED_REACH"), std::getenv("DS41_OFFLOAD_ROUTER_PRED_W2"),
                           std::getenv("DS41_OFFLOAD_ROUTER_PRED_FIRST"), std::getenv("DS41_OFFLOAD_ROUTER_PRED_GATE4"),
-                          all_scores ? std::getenv("DS41_OFFLOAD_ROUTER_PRED_LEARN") : "0");
+                          all_scores ? std::getenv("DS41_OFFLOAD_ROUTER_PRED_LEARN") : "0",
+                          std::getenv("DS41_OFFLOAD_ROUTER_PRED_TILE"), std::getenv("DS41_OFFLOAD_ROUTER_PRED_MIX"));
 }
 
 // ---------------------------------------------------------------------------

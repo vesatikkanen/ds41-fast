@@ -49,7 +49,7 @@ The pack then has [ten files](one-and-two-sparks-details.md#files-of-a-pack). If
 Optional check of the memory, a kernel setting and the pack:
 
 ```bash
-python3 scripts/fleet-doctor.py --world-size 1 --pack-dir "$PACK" --expected-mtu 1500
+python3 scripts/fleet-doctor.py --world-size 1 --pack-dir "$PACK"
 ```
 
 <a id="configure-and-start"></a>
@@ -82,11 +82,15 @@ The server listens on `127.0.0.1:8199` only and has no authentication. To use it
 | `WARNING:` with `watermark boost` or `vm.watermark_boost_factor` | The start goes on, but with fewer experts in RAM. `sudo sysctl -w vm.watermark_boost_factor=0` prevents it ([why](one-and-two-sparks-details.md#a-warning-about-the-watermark-boost)) |
 | `io_uring` is not allowed in a container | Start the container with `--security-opt seccomp=scripts/seccomp-io-uring.json` |
 
-**Locked memory:** The engine locks more than 2&nbsp;GiB of RAM so that the SSD can write into it. Where the server starts, `ulimit -l` should say `unlimited`. The launcher warns at 2&nbsp;GiB or less. DGX OS 7.5.0 sets this for logins, but Docker containers and systemd services have 8&nbsp;MiB by default. In Docker add `--ulimit memlock=-1`, in a systemd service `LimitMEMLOCK=infinity`.
+**Locked memory:** The engine locks about 13&nbsp;GiB of RAM (calculated) so that the SSD can write into it: 2&nbsp;GiB for reading, and 11&nbsp;GiB for the places of [experts that stay where they were read](one-and-two-sparks-details.md#experts-that-stay-where-they-were-read). They are 5.4&nbsp;GiB, but Linux counts them once for each of two read queues. Where the server starts, `ulimit -l` should say `unlimited`. The launcher warns at 2&nbsp;GiB or less. DGX OS 7.5.0 sets this for logins, but Docker containers and systemd services have 8&nbsp;MiB by default. In Docker add `--ulimit memlock=-1`, in a systemd service `LimitMEMLOCK=infinity`. With any limit experts are copied to their places as in older versions, and the log says so.
 
 ## Results
 
+**Newest numbers:** [v0.22.0 against v0.21.0](benchmarks.md#against-v0210). The tables below are older.
+
 Measured on 2026-12-27 with v0.20.0: default settings, CUDA 13.5.79 build, vision on, GLP off, GPU clock capped at 2,200&nbsp;MHz. After the start, 6.3&nbsp;GiB of memory were free, and RAM held 132 of the 384 experts per layer on average.
+
+All published `speedbench` tables ran with reasoning effort 75: from v0.20.3 on, use `--effort high` to repeat them ([why](benchmarks.md#speedbench-effort)).
 
 | [`speedbench`](https://github.com/knapcio/speedbench) quick, one stream | Decode |
 | :--- | ---: |
@@ -125,6 +129,17 @@ Prose, temperature 1.0, 400 tokens per answer.
 
 Low reasoning effort, suite `19827fe1b246`. The SparkIndex was calculated with the script of the board on 2026-12-25. Its scale moves with new entries.
 
+### Long prompts against v0.20.2
+
+v0.20.3 writes faster on one Spark, but reads long prompts about 1% slower. The first token of cold `sparkDash` prompts came after:
+
+| Prompt | 4K | 8K | 16K | 32K | 64K | 128K | 256K |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| v0.20.2, seconds | 2.06 | 2.48 | 3.88 | 6.78 | 12.66 | 24.63 | 50.73 |
+| v0.20.3, seconds | 2.06 | 2.52 | 3.93 | 6.86 | 12.77 | 24.87 | 51.04 |
+
+Means of two starts each at 2,200&nbsp;MHz. From 8K on, both starts of v0.20.3 were slower than both of v0.20.2.
+
 ## Limits
 
 - **Speed depends on the text.** A new topic needs other experts, so answers get slower for a while. Many requests on different topics compete for the same places in RAM.
@@ -132,7 +147,8 @@ Low reasoning effort, suite `19827fe1b246`. The SparkIndex was calculated with t
 - **Long follow-up messages start slowly.** Behind a message of more than 1,024 new tokens, or in a conversation with images, about 5,000 tokens may be computed again.
 - **Several prompts of 11K to 16K tokens at once** are slow if each continues from a cached beginning, because they run one after the other.
 - **Memory is tight.** Below 3,072&nbsp;MiB of free memory the engine is stopped, so that the machine does not hang (`WATCHDOG_KILL` in the log). A long prompt or an image that does not fit gets HTTP 503; send it again when others are done.
-- **Not available:** `DS41_VISION_TP` and `--shard-vision` (four Sparks), and `DS41_C1_GPU_PIPELINE` together with `DS41_OFFLOAD_EMBED=1`. `DS41_L20_CKPT=1` can be switched on, but it has not been tested on one Spark.
+- **Not available:** `DS41_VISION_TP` and `--shard-vision` (four Sparks).
+- **Cached-prefix tail return:** Prompt-end 40-layer SWA tail checkpoints (`kept_end`, depth 1,024, 6 strips, 240 MiB) and Layer-20 checkpoints (`DS41_L20_CKPT=1`, 256 MiB) are enabled by default on one Spark when headroom allows, eliminating 5,100-row cone replays on returning long conversations.
 
 More: [known limits](one-and-two-sparks-details.md#known-limits).
 
@@ -162,6 +178,7 @@ The defaults are good values for one Spark. `DS41_PORT`, `DS41_MAX_SLOTS`, `DS41
 | `DS41_TP2_IDLE_LOAD` | `1` | In a pause the server reads up to 16 experts per layer that the next prompt will probably need; `2` to `64` sets the number |
 | `DS41_VISION` | `1` | `0` turns images off. This saves no memory while nobody sends one: the encoder is loaded for the first image |
 | `DS41_TP2_VISION_OFFLOAD` | `1` | Loads the vision weights when an image arrives and drops them after `DS41_VISION_IDLE_UNLOAD_SEC` (`60`) seconds without one |
+| `DS41_VISION_ASYNC` | `0` | `1` encodes images in slices of about 40 ms between decode steps, so other chats do not wait for the whole image. Many new images in one request then [need more free memory](vision.md#images-without-a-decode-pause-ds41_vision_async) |
 | `DS41_MIN_FREE_MIB` | `3072` | The engine is stopped below this much free memory |
 | `DS41_ENGRAM_CACHE_MIB` | `384` | RAM cache for the Engram tables; `auto` uses 384&nbsp;MiB at most |
 | `DS41_PREFILL_CHUNK` | `16384` | Tokens per prompt chunk; `8192` needs less memory and is slower with long prompts |
@@ -177,6 +194,7 @@ The next ones make the engine faster. None of them changes the output. `0` turns
 | `DS41_TP2_EVICTION` | `corouted-next` | Keeps the experts that usually come next; `corouted` and `lfu` are the older rules |
 | `DS41_TP2_WS_LOAN` | `1` | Experts use the prompt buffers while no prompt is read, about 215 more places |
 | `DS41_OFFLOAD_ROUTER_PRED` | `1` | Reads experts ahead, as the router of the next layer picks them (`DS41_OFFLOAD_ROUTER_PRED_K=5` per layer) |
+| `DS41_OFFLOAD_READ_AHEAD_TAIL` | `1` | These early reads begin a little before the needed ones have ended, so the drive has no pause |
 | `DS41_TP2_PROMO_STREAM` | `1` | Missing experts are copied to RAM while the model already runs on |
 | `DS41_TP2_COLD_BESIDE` | `1` | Experts from the SSD are computed beside the ones in RAM |
 | `DS41_TP2_DECODE_STREAM` | `1` | Faster kernels for the experts of a decode step |

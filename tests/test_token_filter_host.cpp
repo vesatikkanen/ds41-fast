@@ -1,8 +1,9 @@
 // tests/test_token_filter_host.cpp - top_p, top_k and min_p at temperature > 0 (TokenFilter in ds41_sampler.hpp).
 //
 // Plays a row for one to four Sparks: each races its cut of the vocabulary without filters and names its eight largest logits.
-// Rank 0 settles the row from the merged list or, if that is not enough, from all logits. The engine does not have the list yet
-// (settle_from_top): it always takes all logits (draw_filtered). tests/test_checked_tokens_host.cpp runs the engine's own code.
+// Rank 0 settles the row from the merged list or, if that is not enough, from all logits. The engine gathers all logits and takes
+// draw_filtered_short(), which looks for the eight best itself, or with DS41_FILTER_SHORTLIST=0 draw_filtered().
+// tests/test_checked_tokens_host.cpp runs the engine's own code.
 //   1. pointwise: token, score bits and the set of kept tokens equal a brute-force version that follows the rule token by token
 //      with its own exact comparison at the border, for one to four Sparks, with and without a grammar, with equal logits also
 //      across Sparks and at every border;
@@ -10,7 +11,8 @@
 //      closer than the rounding of the masses;
 //   3. the distribution: a fixed number of draws against the target (chi-square), no token outside the set;
 //   4. negative controls: eight wrong rules fail the pointwise check, and the three that bend the distribution fail that check.
-//   5. after reserve() a step takes no memory.
+//   5. after reserve() a step takes no memory;
+//   6. draw_filtered_short() gives the bits of draw_filtered() in all of this, and on rows made to be hard for its list.
 // Prints how often the list was enough and the time of the exact way on a full vocabulary (made-up logits).
 #include "ds41_grammar_mask.hpp"
 #include "ds41_predraft_compact.hpp"
@@ -174,6 +176,21 @@ FilteredDraw brute_force(const Row& r, Wrong wrong = Wrong::None, int sparks = 2
 
 struct Stats { long rows = 0, by_list = 0, unfiltered_kept = 0; };
 
+bool same(const FilteredDraw& a, const FilteredDraw& b) {
+    return a.token == b.token && a.bad == b.bad && std::memcmp(&a.score, &b.score, sizeof(double)) == 0;
+}
+
+// draw_filtered(), and draw_filtered_short() must give the same bits.
+FilteredDraw both_ways(const float* logits, int V, const uint32_t* mask, const TokenRace& race, const TokenFilter& f, const FilteredDraw& unfiltered,
+                       std::vector<RankedToken>& kept, int* settled = nullptr) {
+    int by_list = 0;
+    const FilteredDraw quick = draw_filtered_short(logits, V, mask, race, f, unfiltered, kept, by_list);
+    const FilteredDraw full  = draw_filtered(logits, V, mask, race, f, unfiltered, kept);
+    REQUIRE(same(quick, full));
+    if (settled) *settled += by_list;
+    return full;
+}
+
 // The row as the engine will play it on `sparks` Sparks. Leaves the kept tokens in `kept`. `fault`: of the pass, not seen in the logits.
 FilteredDraw play(const Row& r, int sparks, std::vector<RankedToken>& kept, Stats* stats = nullptr, bool fault = false) {
     const auto pass = grammar::sample_masked_token_exact(r.logits.data(), r.V(), r.pos, r.sp, nullptr, 0u, sparks);
@@ -193,14 +210,14 @@ FilteredDraw play(const Row& r, int sparks, std::vector<RankedToken>& kept, Stat
     top.resize(std::min<size_t>(top.size(), 8u));
     top.erase(std::remove_if(top.begin(), top.end(), [&](const RankedToken& t) { return !r.ok(t.id); }), top.end());
 
-    FilteredDraw out = settle_from_top(top.data(), static_cast<int>(top.size()), /*all=*/r.V() <= 8, r.race(), r.f, unfiltered);
+    FilteredDraw out = settle_from_top(top.data(), static_cast<int>(top.size()), /*all=*/r.V() <= 8, r.race(), r.f, unfiltered, kept);
     if (stats) { ++stats->rows; stats->by_list += out.token >= 0; }
-    const FilteredDraw exact = draw_filtered(r.logits.data(), r.V(), r.mask.empty() ? nullptr : r.mask.data(), r.race(), r.f, unfiltered, kept);
+    const FilteredDraw exact = both_ways(r.logits.data(), r.V(), r.mask.empty() ? nullptr : r.mask.data(), r.race(), r.f, unfiltered, kept);
     REQUIRE(out.bad == unfiltered.bad && (exact.bad || !unfiltered.bad));
     if (unfiltered.bad) return exact;
     if (stats) stats->unfiltered_kept += exact.token >= 0 && exact.token == unfiltered.token;
     REQUIRE(out.token < 0 || (out.token == exact.token && std::memcmp(&out.score, &exact.score, sizeof(double)) == 0));
-    const FilteredDraw fresh = draw_filtered(r.logits.data(), r.V(), r.mask.empty() ? nullptr : r.mask.data(), r.race(), r.f, {}, kept);
+    const FilteredDraw fresh = both_ways(r.logits.data(), r.V(), r.mask.empty() ? nullptr : r.mask.data(), r.race(), r.f, {}, kept);
     REQUIRE(fresh.token == exact.token && std::memcmp(&fresh.score, &exact.score, sizeof(double)) == 0);
     return exact;
 }
@@ -375,8 +392,8 @@ void full_vocabulary() {
     std::normal_distribution<float> gauss;
     const TokenFilter filters[] = {{0.95f, 0, 0.0f}, {1.0f, 40, 0.0f}, {0.95f, 40, 0.0f}, {1.0f, 0, 0.05f}, {0.999999f, 0, 0.0f}, {1.0f, 50000, 0.0f}};
     for (const TokenFilter& f : filters) {
-        double ms = 0.0, worst = 0.0;
-        int n = 0;
+        double ms = 0.0, worst = 0.0, ms_short = 0.0;
+        int n = 0, settled = 0;
         for (int i = 0; i < 6; ++i) {
             Row r;
             r.logits.resize(kVocabSize);
@@ -399,12 +416,16 @@ void full_vocabulary() {
             const FilteredDraw timed = draw_filtered(r.logits.data(), kVocabSize, nullptr, r.race(), f, drawn, scratch);
             const double t = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             REQUIRE(timed.token == first.token);
+            const auto t1 = std::chrono::steady_clock::now();
+            const FilteredDraw quick = draw_filtered_short(r.logits.data(), kVocabSize, nullptr, r.race(), f, drawn, scratch, settled);
+            ms_short += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+            REQUIRE(same(quick, timed));
             ms += t;
             worst = std::max(worst, t);
             ++n;
         }
-        std::printf("full vocabulary, top_p %g top_k %d min_p %g: %.2f ms a row, worst %.2f\n", static_cast<double>(f.top_p), f.top_k,
-                    static_cast<double>(f.min_p), ms / n, worst);
+        std::printf("full vocabulary, top_p %g top_k %d min_p %g: %.2f ms a row, worst %.2f; short list first %.3f ms, it settled %d of %d\n", static_cast<double>(f.top_p), f.top_k,
+                    static_cast<double>(f.min_p), ms / n, worst, ms_short / n, settled, n);
     }
 }
 
@@ -460,7 +481,7 @@ void edges() {
                 REQUIRE(seed != 3 || winner == 1);
                 REQUIRE(sample_token_exact(row, 3, 1, sp) == winner);
                 REQUIRE(grammar::sample_masked_token_exact(row, 3, 1, sp, &mask, 1).token_id == winner);
-                REQUIRE(draw_filtered(row, 3, nullptr, {seed, 1, 1.0 / sp.temperature}, filter, {}, scratch).token == winner);
+                REQUIRE(both_ways(row, 3, nullptr, {seed, 1, 1.0 / sp.temperature}, filter, {}, scratch).token == winner);
             }
         }
     }
@@ -469,11 +490,11 @@ void edges() {
     // No token allowed is no fault. A logit that is not finite is one, also if the grammar refuses its token, and so is a fault
     // of the pass.
     r.mask.assign(4, 0u);
-    FilteredDraw none = draw_filtered(r.logits.data(), 128, r.mask.data(), r.race(), r.f, {}, scratch);
+    FilteredDraw none = both_ways(r.logits.data(), 128, r.mask.data(), r.race(), r.f, {}, scratch);
     REQUIRE(none.token == -1 && !none.bad);
     r.mask[0] = 1u;
     r.logits[40] = std::nanf("");
-    none = draw_filtered(r.logits.data(), 128, r.mask.data(), r.race(), r.f, {}, scratch);
+    none = both_ways(r.logits.data(), 128, r.mask.data(), r.race(), r.f, {}, scratch);
     REQUIRE(none.token == -1 && none.bad);
 
     // A fault of the pass ends the row on both ways, also with sound logits, a grammar that refuses the token, or a list that
@@ -528,14 +549,82 @@ void edges() {
     // A list says nothing about a token it does not have, nor when the mass it knows is too small.
     const RankedToken top[2] = {{0.0f, 10, 0u}, {-0.1f, 11, 0u}};
     const TokenRace race{1u, 1u, 1.0};
-    REQUIRE(settle_from_top(top, 2, false, race, {0.95f, 0, 0.0f}, {99, 1.0, false}).token == -1);
-    REQUIRE(settle_from_top(top, 2, false, race, {0.5f, 0, 0.0f}, {11, 1.0, false}).token == -1); // 1 / 1.905 of the known mass
-    REQUIRE(settle_from_top(top, 2, false, race, {0.6f, 0, 0.0f}, {11, 1.0, false}).token == 11);
-    REQUIRE(settle_from_top(top, 0, false, race, {0.95f, 0, 0.0f}, {10, 1.0, false}).token == -1);
+    REQUIRE(settle_from_top(top, 2, false, race, {0.95f, 0, 0.0f}, {99, 1.0, false}, scratch).token == -1);
+    REQUIRE(settle_from_top(top, 2, false, race, {0.5f, 0, 0.0f}, {11, 1.0, false}, scratch).token == -1); // 1 / 1.905 of the known mass
+    REQUIRE(settle_from_top(top, 2, false, race, {0.6f, 0, 0.0f}, {11, 1.0, false}, scratch).token == 11);
+    REQUIRE(settle_from_top(top, 0, false, race, {0.95f, 0, 0.0f}, {10, 1.0, false}, scratch).token == -1);
     // The k best tokens are all there is with top_k = k, wherever the unfiltered winner stands. A fault stays a fault.
-    REQUIRE(settle_from_top(top, 2, false, race, {1.0f, 2, 0.0f}, {99, 1.0, false}).token >= 10);
-    REQUIRE(settle_from_top(top, 2, false, race, {1.0f, 2, 0.0f}, {10, 1.0, true}).bad);
+    REQUIRE(settle_from_top(top, 2, false, race, {1.0f, 2, 0.0f}, {99, 1.0, false}, scratch).token >= 10);
+    REQUIRE(settle_from_top(top, 2, false, race, {1.0f, 2, 0.0f}, {10, 1.0, true}, scratch).bad);
     std::puts("edges: ok");
+}
+
+// The list against a sort, and both ways of the filter, on rows that are hard for a run in blocks: every size, everything equal, zeros of both
+// signs, neighbouring floats, rows that rise or fall, the best tokens at the ends of blocks, the largest and smallest floats, few or no allowed tokens, and
+// a logit that is not finite at any place, also one that is refused.
+void short_list(int rows) {
+    std::mt19937_64 rng(1228u);
+    std::vector<RankedToken> kept, want;
+    long settled = 0, drawn = 0, faults = 0, empty = 0, single = 0, partial = 0;
+    for (int i = 0; i < rows; ++i) {
+        const int V = i % 50 == 0 ? kVocabSize : 1 + static_cast<int>(rng() % 400u), kind = static_cast<int>(rng() % 10u);
+        std::vector<float> l(static_cast<size_t>(V));
+        std::normal_distribution<float> gauss;
+        for (int v = 0; v < V; ++v) {
+            float& z = l[static_cast<size_t>(v)];
+            const float x = static_cast<float>(v);
+            z = kind == 0 ? 1.5f : kind == 1 ? (rng() % 2u ? 0.0f : -0.0f) : kind == 2 ? x * 0.01f : kind == 3 ? -x * 0.01f
+              : kind == 4 ? (v % 64 == 0 || v % 64 == 63 ? 8.0f + 0.5f * static_cast<float>(rng() % 3u) : gauss(rng))
+              : kind == 5 ? pick(rng, {std::numeric_limits<float>::max(), std::numeric_limits<float>::lowest(), 0.0f, -0.0f,
+                                       std::numeric_limits<float>::denorm_min(), -std::numeric_limits<float>::denorm_min(), 1.0f, -1.0f})
+              : kind == 9 ? 9.0f + 0x1p-20f * static_cast<float>(rng() % 40u) // neighbouring floats
+              : kind == 6 ? std::round(gauss(rng) * 3.0f) : kind == 7 ? -20.0f - gauss(rng) : gauss(rng) * 2.5f;
+            if (kind == 7 && rng() % 997u == 0u) z = 15.0f;
+        }
+        std::vector<uint32_t> mask;
+        const int grammar = static_cast<int>(rng() % 6u); // none, none, half, few, one, nothing allowed
+        if (grammar > 1) {
+            mask.assign(static_cast<size_t>((V + 31) / 32), 0u);
+            const auto allow = [&](size_t v) { mask[v >> 5] |= 1u << (v & 31u); };
+            if (grammar == 2) for (size_t v = 0; v < l.size(); ++v) if (rng() % 2u) allow(v);
+            if (grammar == 3) for (size_t n = 1u + rng() % 12u; n > 0u; --n) allow(rng() % l.size());
+            if (grammar == 4) allow(rng() % l.size());
+        }
+        const uint32_t* allowed = mask.empty() ? nullptr : mask.data();
+        want.clear();
+        for (int v = 0; v < V; ++v) if (!allowed || ((mask[static_cast<size_t>(v >> 5)] >> (v & 31)) & 1u)) want.push_back({l[static_cast<size_t>(v)], v, 0u});
+        const size_t n = std::min<size_t>(want.size(), 8u);
+        std::partial_sort(want.begin(), want.begin() + static_cast<ptrdiff_t>(n), want.end(), ranks_ahead);
+        const ShortList list = ShortList::of(l.data(), V, allowed);
+        REQUIRE(!list.bad && list.n == static_cast<int>(n));
+        for (size_t k = 0; k < n; ++k) REQUIRE(list.top[k].id == want[k].id && std::memcmp(&list.top[k].logit, &want[k].logit, sizeof(float)) == 0);
+        empty += want.empty();
+        single += want.size() == 1u;
+        partial += want.size() == 8u;
+
+        SampleParams sp{rng(), pick(rng, {0x1p-20f, 0.1f, 0.7f, 1.0f, 1.6f, 1e7f}), 1.0f, 0, 0.0f};
+        const uint64_t pos = rng() % 100000u;
+        const TokenRace race{sp.seed, pos, 1.0 / static_cast<double>(sp.temperature)};
+        const auto pass = grammar::sample_masked_token_exact(l.data(), V, pos, sp, nullptr, 0u);
+        const TokenFilter filters[] = {{0.95f, 0, 0.0f}, {1.0f, 1, 0.0f}, {1.0f, 8, 0.0f}, {1.0f, 9, 0.0f}, {1.0f, 0, 1.0f}, {0.9f, 0, 0.05f}, {0.7f, 40, 0.0f},
+                                       {1e-30f, 0, 0.0f}, {0.99999994f, 7, 1e-30f}};
+        for (const TokenFilter& f : filters) for (const FilteredDraw& u : {FilteredDraw{pass.token_id, pass.score, false}, FilteredDraw{}}) {
+            int by_list = 0;
+            const FilteredDraw d = both_ways(l.data(), V, allowed, race, f, u, kept, &by_list);
+            const bool refused = allowed && !grammar::bit_allowed(allowed, static_cast<uint32_t>(mask.size()), u.token);
+            REQUIRE(!d.bad && (d.token < 0) == want.empty() && !(refused && by_list)); // a refused token goes the full way at once
+            settled += by_list;
+            drawn += !refused;
+        }
+        // Not finite, anywhere.
+        l[rng() % l.size()] = pick(rng, {std::nanf(""), -std::nanf(""), std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()});
+        REQUIRE(ShortList::of(l.data(), V, allowed).bad);
+        REQUIRE(both_ways(l.data(), V, allowed, race, filters[rng() % std::size(filters)], {pass.token_id, pass.score, false}, kept).bad);
+        ++faults;
+    }
+    REQUIRE(empty > 10 && single > 10 && partial > 10 && settled > drawn / 4 && settled < drawn);
+    std::printf("short list: %d rows equal to a sort, the same bits as the full filter, %ld draws of an allowed token (%ld settled by the list), %ld rows with a fault seen, "
+                "%ld with one allowed token, %ld with none\n", rows, drawn, settled, faults, single, empty);
 }
 
 // Every draft is right, so all rows go to rank 0. Count from filling the pass to the last draw.
@@ -558,12 +647,14 @@ void memory(int kPaths, int kEach) {
     const TokenFilter f{0.9f, 0, 0.0f};
     std::vector<Sample> rows(kRows);
     for (auto& r : rows) r.token_id = 777;
-    for (const int reserved : {kRows, 0}) {
+    for (const bool quick : {false, true}) for (const int reserved : {kRows, 0}) {
         ds41_engine_t engine;
         engine.cfg.world_size = 4;
         engine.cfg.max_slots = kPaths;
         auto& d = engine.decode_scratch;
         if (reserved) d.reserve_for(engine);
+        d.filter_redraw.short_list = quick;
+        for (auto& r : rows) r.token_id = 777;
         g_allocations = 0;
         for (int i = 0; i < kRows; ++i) {
             d.v_tokens.push_back(i % kEach == 0 ? 123 : 777);
@@ -579,7 +670,9 @@ void memory(int kPaths, int kEach) {
                                      d.v_tokens.data() + off + 1, kEach, {5u, off, p, 100, 1.0f}, 0, false});
         }
         int gathered = 0;
-        REQUIRE(d.filter_redraw.run(d.filter_paths, V, [&](const grammar::MaskedRow*, int) { return logits.data(); }, &gathered));
+        REQUIRE(d.filter_redraw.run(d.filter_paths, V, [&](const grammar::MaskedRow*, int) { return logits.data(); },
+                                    [](const grammar::MaskedRow&) { return token_list::View{}; }, &gathered));
+        REQUIRE(d.filter_redraw.settled == (quick ? kRows : 0));
         REQUIRE(gathered == kRows && std::all_of(rows.begin(), rows.end(), [](const Sample& r) { return r.token_id == 777; }));
         // A second pass with schemas alone. Each refuses the first token.
         for (auto path : d.filter_paths) {
@@ -606,6 +699,7 @@ int main() {
     pointwise(4000);
     distribution(200000);
     full_vocabulary();
+    short_list(6000);
     memory(6, 16);
     memory(16, 9);
     std::puts("test_token_filter_host: PASS");

@@ -8,7 +8,7 @@
 //      (`DS41_ATTN_WINDOW_L2PF`, default ON since v0.7.9: 2 MiB, 1 CTA, 128 ns pace;
 //       `DS41_Z2B_BULK_L2_PREFETCH=1` adds the Z2B bulk form, default OFF)
 //   2. Certified 0-ULP INT8 Router Screen + Exact BF16 Rescore
-//      (`DS41_CERT_INT8_ROUTER=1`, default ON for M <= 32, BINV=1 exact)
+//      (`DS41_CERT_INT8_ROUTER=1`, opt-in, M <= 32, BINV=1 exact)
 //   3. Split-Nibble (`DS41_CERT_SPLIT_NIBBLE`) Decoupling from
 //      `dspark_svd_head` and `dspark_int4_head` (0-ULP exact byte-pair decode)
 // ============================================================================
@@ -34,14 +34,15 @@ namespace ds41::p20bd {
 // ============================================================================
 // Constants
 // ============================================================================
-inline constexpr int      kAttnL2pfDefaultMaxM      = 12;
+inline constexpr int      kAttnL2pfDefaultMaxM      = 16;
+inline constexpr int      kAttnL2pfDefaultMaxMNonW4 = 12;
 inline constexpr int      kAttnL2pfHardMaxM         = 32;
 inline constexpr double   kAttnL2pfDefaultMb        = 2.0;  // v0.7.9 (was 9.0)
 inline constexpr double   kAttnL2pfHardMaxMb        = 20.0; // Below GB10's 24 MiB L2
 inline constexpr int      kAttnL2pfDefaultCtas      = 1;    // v0.7.9 (was 2)
 inline constexpr uint32_t kAttnL2pfDefaultPaceNs    = 128u; // v0.7.9 (was 0)
-// Two nodes (TpFeaturePolicy::long_core_l2pf): wo_a is 16.8 MB per node, and the attention core leaves DRAM idle long enough
-// for most of it. One CTA would take longer than the core for that, four do not.
+// Multi-rank rings (W in {2, 3, 4}, TpFeaturePolicy::long_core_l2pf): the attention core leaves DRAM idle long enough for
+// most of wo_a (16.8 MB with two, 12.6 MB on ranks 0/1 with three), or all of it and the start of wo_b (four). One CTA would take longer than the core, four do not.
 inline constexpr double   kAttnL2pfLongMb           = 12.0;
 inline constexpr int      kAttnL2pfLongCtas         = 4;
 
@@ -90,7 +91,7 @@ static_assert(kRouterBlocks == 48 && kFusedBlocks == 4 * 48);
 
 inline constexpr bool router_ldg256_shape(int m, int intermediate, int k,
                                          uintptr_t addresses) noexcept {
-    return m >= 1 && m <= 8 && intermediate == kMoeInterPerRank &&
+    return m >= 1 && m <= 16 && intermediate == kMoeInterPerRank &&
            k == kHiddenSize && (addresses & 31u) == 0;
 }
 
@@ -112,15 +113,16 @@ inline bool env_z2b_bulk_l2_prefetch() noexcept {
     return v && std::strcmp(v, "1") == 0;
 }
 
-inline int env_attn_l2pf_max_m() noexcept {
+// `max_m16` = TpFeaturePolicy::attn_l2pf_max_m16 (16 on four nodes, 12 on one to three nodes).
+inline int env_attn_l2pf_max_m(bool max_m16 = true) noexcept {
     const char* v = std::getenv("DS41_ATTN_L2PF_MAX_M");
-    if (!v || v[0] == '\0') return kAttnL2pfDefaultMaxM;
+    if (!v || v[0] == '\0') return max_m16 ? kAttnL2pfDefaultMaxM : kAttnL2pfDefaultMaxMNonW4;
     const int m = std::atoi(v);
     if (m <= 0) return 0;
     return std::min(m, kAttnL2pfHardMaxM);
 }
 
-// `long_core` = TpFeaturePolicy::long_core_l2pf: two nodes have their own defaults.
+// `long_core` = TpFeaturePolicy::long_core_l2pf: two, three and four nodes have their own defaults.
 inline size_t env_attn_l2pf_cap_bytes(bool long_core = false) noexcept {
     const char* v = std::getenv("DS41_ATTN_L2PF_MB");
     double mb = long_core ? kAttnL2pfLongMb : kAttnL2pfDefaultMb;
@@ -164,7 +166,7 @@ inline uint32_t env_attn_l2pf_pace_ns() noexcept {
 // AllReduce, >= ~80 us at C1), so the prefetch must finish well before. Nominal duration:
 //   paced:   ceil(lines / (CTAS * 128)) * PACE_NS      (lines = bytes / 128)
 //   unpaced: bytes / 200 GB/s                          (DRAM-bound issue)
-// The default 2 MiB / 1 CTA / 128 ns is 16.4 us; the cap trims only larger configurations.
+// The defaults, 2 MiB / 1 CTA / 128 ns (16.4 us) and 12 MiB / 4 CTAs / 128 ns (24.6 us), are below the cap.
 inline constexpr uint64_t kAttnL2pfMaxNs       = 48000u;
 inline constexpr double   kAttnL2pfUnpacedGbps = 200.0;
 

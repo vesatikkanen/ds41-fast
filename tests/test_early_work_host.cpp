@@ -49,6 +49,15 @@ int main() {
               ew::engram_in_wait_level(4, 15, v) == 0 && ew::engram_in_wait_level(1, 14, v) == 0);
     CHECK(ew::engram_in_wait_level(1, 15, "0") == 0 && ew::engram_in_wait_level(1, 15, "1") == 1 && ew::engram_in_wait_level(1, 1, "2") == 2);
     CHECK(ew::engram_in_wait_level(2, 15, "2") == 0 && ew::engram_in_wait_level(4, 15, "1") == 0 && ew::engram_in_wait_level(1, 14, "2") == 0);
+    CHECK(ew::engram_in_wait_level(2, 1, "1") == 1 && ew::engram_in_wait_level(2, 14, "1") == 0);
+    CHECK(ew::engram_in_wait_level(2, 15, "0") == 0 && ew::engram_in_wait_level(3, 15, "1") == 0);
+    CHECK(ew::wait_for_l14(1, false, 0) && !ew::wait_for_l14(2, false, 12));
+    CHECK(!ew::wait_for_l14(2, true, 1.49f) && ew::wait_for_l14(2, true, 1.5f));
+    for (int hot : {0, 12, 13, 14, 20, 96}) for (uint32_t miss = 0; miss < 4; ++miss) {
+        uint32_t first = 0;
+        while (first < 14 && !ew::l14_starts_in(first, miss, hot)) ++first;
+        CHECK(first == (miss == 0 ? 11u : miss == 1 && hot > 13 ? 8u : 2u));
+    }
     // Never beside layer 1's, and at the latest with two layers to go.
     for (uint32_t miss = 0; miss < 5; ++miss) for (uint32_t l = 0; l < 40; ++l)
         CHECK(ew::l14_starts_in(l, miss) == (l >= 12 || (l >= 2 && miss >= 2) || (l >= 8 && miss == 1)));

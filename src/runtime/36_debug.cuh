@@ -361,7 +361,7 @@ bool debug_verify_p17c_cert_head_gpu(
     P17cCertBenchStats* out_stats,
     std::string* err_out
 ) {
-    if (M <= 0 || M > ds41::conc_unify::kCertInt8ExtMaxM || V_local <= 0 || mode < 0 || mode > 6) {
+    if (M <= 0 || M > ds41::conc_unify::kCertInt8ExtMaxM || V_local <= 0 || mode < 0 || mode > 6 || mode == 4 || mode == 5) {
         if (err_out) *err_out = "invalid args to debug_verify_p17c_cert_head_gpu";
         return false;
     }
@@ -510,8 +510,6 @@ bool debug_verify_p17c_cert_head_gpu(
     __nv_bfloat16* d_X = nullptr;
     __nv_bfloat16* d_W = nullptr;
     int8_t* d_Wi8 = nullptr;
-    uint8_t* d_hi4_dec = nullptr;
-    float* d_bd_hi4_dec = nullptr;
     float* d_sc = nullptr;
     float* d_wn = nullptr;
     float* d_bd = nullptr;
@@ -533,14 +531,11 @@ bool debug_verify_p17c_cert_head_gpu(
     cudaStream_t stream = nullptr;
 
     auto cleanup = [&]() {
-        if (d_Wi8) ds41::cert_p17c::cuda::unregister_decoupled_hi4_plane(d_Wi8);
         if (stream) cudaStreamDestroy(stream);
         if (d_flush) cudaFree(d_flush);
         if (d_X) cudaFree(d_X);
         if (d_W) cudaFree(d_W);
         if (d_Wi8) cudaFree(d_Wi8);
-        if (d_hi4_dec) cudaFree(d_hi4_dec);
-        if (d_bd_hi4_dec) cudaFree(d_bd_hi4_dec);
         if (d_sc) cudaFree(d_sc);
         if (d_wn) cudaFree(d_wn);
         if (d_bd) cudaFree(d_bd);
@@ -601,7 +596,6 @@ bool debug_verify_p17c_cert_head_gpu(
     }
 
     const bool is_split       = (mode == 2 || mode == 3);
-    const bool is_dec_hi4     = (mode == 4 || mode == 5);
     const bool use_wide_fused = (mode == 6);
     const bool force_legacy   = (mode == 0);
     const bool split_lo4      = (mode == 3);
@@ -611,19 +605,8 @@ bool debug_verify_p17c_cert_head_gpu(
             d_W, reinterpret_cast<uint8_t*>(d_Wi8), d_sc, d_wn, d_bd, V_local, K);
     } else {
         rt_cert_int8_build_kernel<<<V_local, 256, 0, stream>>>(d_W, d_Wi8, d_sc, d_wn, d_bd, V_local, K);
-        if (is_dec_hi4) {
-            if (!check_cuda(cudaMalloc(&d_hi4_dec, static_cast<size_t>(V_local) * static_cast<size_t>(K >> 1)), "malloc d_hi4_dec", err_out) ||
-                !check_cuda(cudaMalloc(&d_bd_hi4_dec, static_cast<size_t>(V_local) * sizeof(float)), "malloc d_bd_hi4_dec", err_out)) {
-                cleanup();
-                return false;
-            }
-            ds41::cert_p17c::cuda::p17c_cert_build_decoupled_hi4_from_bf16_kernel<<<V_local, 256, 0, stream>>>(
-                d_W, d_sc, d_hi4_dec, d_bd_hi4_dec, V_local, K);
-            ds41::cert_p17c::cuda::register_decoupled_hi4_plane(d_Wi8, {d_hi4_dec, d_bd_hi4_dec, V_local, K});
-        }
     }
 
-    // Scoped env override for decoupled hi4 test modes 4 and 5 (restored on return!)
     struct EnvRestoreGuard {
         const char* name;
         bool had = false;
@@ -639,9 +622,6 @@ bool debug_verify_p17c_cert_head_gpu(
         }
     };
     EnvRestoreGuard eg_p17c("DS41_CERT_P17C", (mode == 0) ? "0" : "1");
-    EnvRestoreGuard eg_hi4("DS41_CERT_HI4_LOW_M", is_dec_hi4 ? "1" : "0");
-    EnvRestoreGuard eg_max("DS41_CERT_HI4_LOW_M_MAX_M", is_dec_hi4 ? "16" : nullptr);
-    EnvRestoreGuard eg_ref("DS41_CERT_HI4_LOW_M_I8_REFINE", (mode == 5) ? "1" : "0");
 
     CertInt8HeadView ch{};
     ch.w_int8       = d_Wi8;
@@ -737,7 +717,7 @@ bool debug_verify_p17c_cert_head_gpu(
 
     P17cCertBenchStats stats{};
     stats.n_surv_stage1 = h_nsurv[0];
-    stats.n_surv_stage2 = (mode == 3 || mode == 5) ? h_nsurv[1] : h_nsurv[0];
+    stats.n_surv_stage2 = (mode == 3) ? h_nsurv[1] : h_nsurv[0];
     stats.pass1_variant = recorded_pass1_variant;
 
     // CUDA Graph capture + replay parity test

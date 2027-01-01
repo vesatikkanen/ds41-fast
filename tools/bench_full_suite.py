@@ -9,7 +9,7 @@ Usage examples:
   python3 tools/bench_full_suite.py --url http://127.0.0.1:8199 --mode full --output-json build/ds41_full.json
   python3 tools/bench_full_suite.py --url http://127.0.0.1:8199 --mode longctx --output-json build/ds41_longctx.json
   python3 tools/bench_full_suite.py --url http://127.0.0.1:8199 --mode qualify \\
-      --check-rdma-hosts spark-01,spark-02,spark-03,spark-04 --output-json build/ds41_qualify.json
+      --check-rdma-hosts node-0,node-1,node-2,node-3 --output-json build/ds41_qualify.json
 """
 
 from __future__ import annotations
@@ -1366,7 +1366,7 @@ def _wait_stable_idle_metrics(
     consecutive_required: int = 2,
     poll_interval_s: float = 0.1,
 ) -> Tuple[bool, int, int, float]:
-    """Poll /metrics until active_slots==0 and queue_depth==0 (when exposed) hold stably."""
+    """Wait for stable idle, including optional waitlist and scoring activity."""
     t0 = time.perf_counter()
     deadline = t0 + max(0.2, timeout_s)
     stable_hits = 0
@@ -1381,7 +1381,10 @@ def _wait_stable_idle_metrics(
             last_slots = int(round(m["ds41_active_slots"]))
             has_q = "ds41_queue_depth" in m
             last_queue = int(round(m["ds41_queue_depth"])) if has_q else 0
-            if last_slots == 0 and (not has_q or last_queue == 0):
+            other_busy = any(m.get(name, 0) for name in (
+                "ds41_waitlist_requests", "ds41_scoring_active", "ds41_scoring_queued",
+            ))
+            if last_slots == 0 and last_queue == 0 and not other_busy:
                 stable_hits += 1
                 if stable_hits >= consecutive_required:
                     return True, last_slots, last_queue, time.perf_counter() - t0
@@ -1779,7 +1782,7 @@ def run_qualification_suite(
             "skipped": True,
             "counters_requested": list(rdma_counter_names),
             "total_delta": 0,
-            "detail": "Skipped (pass --check-rdma-hosts spark-01,spark-02,spark-03,spark-04 to enable)",
+            "detail": "Skipped (pass --check-rdma-hosts node-0,node-1,node-2,node-3 to enable)",
         }
 
     overall_pass = all(bool(g.get("pass")) for g in gates.values())
@@ -1930,7 +1933,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument(
         "--check-rdma-hosts",
         default="",
-        help="Comma-separated SSH host list for RDMA hw_counters delta check (e.g. spark-01,spark-02,spark-03,spark-04)",
+        help="Comma-separated SSH host list for RDMA hw_counters delta check (e.g. node-0,node-1,node-2,node-3)",
     )
     p.add_argument(
         "--rdma-counters",

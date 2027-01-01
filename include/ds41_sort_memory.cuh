@@ -16,6 +16,7 @@
 // ============================================================================
 
 #include "ds41_page_sort.cuh"
+#include "ds41_sort_take_policy.hpp"
 
 #include <cuda.h>
 
@@ -58,7 +59,8 @@ inline size_t available_bytes() {
 inline constexpr size_t kSpareBytes = size_t{1} << 30; // not taken either: the sorting itself, what others need meanwhile
 inline constexpr size_t kTableBytes = 60000;             // what the driver needs for every page of its own, measured with 595 on DGX OS 7
 inline constexpr size_t kLookEvery  = 64;                // pages between two looks at the free memory
-inline constexpr double kTakeMs     = 8000.0;            // longest time to take the pages, 100 GiB need 2,000, more right after others were freed
+inline constexpr double kTakeMs     = 15000.0;           // longest time to take the pages. 90 GiB need 2,000, but 11 of 120 starts on one and two nodes were stopped after 8,100 to
+                                                         // 10,200 (the limit was 8,000) with nearly all pages taken, and gave them back unsorted
 
 // Pages of 2 MiB, mapped one after the other in one address range. What could not be given back stays noted.
 class Pages {
@@ -83,23 +85,32 @@ public:
         handles_.reserve(most);
         if (cuMemAddressReserve(&base_, most * page_sort::kPageBytes, page_sort::kPageBytes, 0, 0) != CUDA_SUCCESS) return no();
         reserved_ = most * page_sort::kPageBytes;
+        TakeCliffWatch cliff;
         while (handles_.size() < most) {
             if (handles_.size() % kLookEvery == 0) { // with access given first: page and access tables cost 3 % on top
                 if (!open_to_gpu(dev)) return no();
+                cliff.reset_window();
                 if (available_bytes() < floor + std::min(kLookEvery, most - handles_.size()) * (page_sort::kPageBytes + kTableBytes)) break;
-                if (late()) return kLate;
+                if (late()) { std::fprintf(stderr, "[ds41_pages] %zu of %zu pages, time limit\n", handles_.size(), most); break; } // the last pages of memory in small pieces take longest
             }
+            const auto t_create = std::chrono::steady_clock::now();
             CUmemGenericAllocationHandle h = 0;
             const CUresult e = cuMemCreate(&h, page_sort::kPageBytes, &prop, 0);
-            if (e == CUDA_ERROR_OUT_OF_MEMORY) { failed_ = true; break; } // nine tenths are enough
+            const double create_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_create).count();
+            if (e == CUDA_ERROR_OUT_OF_MEMORY) { failed_ = true; break; } // nine tenths are enough, also at the limit
             if (e != CUDA_SUCCESS) return no();
             handles_.push_back(h);
             if (cuMemMap(base_ + mapped_, page_sort::kPageBytes, 0, h, 0) != CUDA_SUCCESS) return no();
             mapped_ += page_sort::kPageBytes;
+            if (cliff.observe(create_ms, handles_.size(), most, static_cast<size_t>(page_sort::kMinPages))) {
+                std::fprintf(stderr, "[ds41_pages] %zu of %zu pages, compaction cliff (%d slow creates, %.1f ms)\n",
+                             handles_.size(), most, cliff.slow_calls, cliff.slow_ms);
+                break;
+            }
         }
         if (!open_to_gpu(dev)) return no();
-        if (late()) return kLate;
-        return handles_.size() * 10 >= most * 9 ? "" : "only a part of the free memory could be taken"; // sorting a part leaves the rest as it was
+        if (handles_.size() * 10 >= most * 9) return "";
+        return late() ? kLate : "only a part of the free memory could be taken"; // sorting a part leaves the rest as it was
     }
 
     // No mapping any more, the pages are still held. false: something is still there, and stays until the process ends.

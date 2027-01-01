@@ -778,7 +778,7 @@ static void test_startup_agreement_and_ring4_parity() {
     // on workers MUST pass StartupAgreement, while any execution-capability mismatch on any rank
     // (mhc_skip_h4b, mhc_p13e, mhc64, profile_step, profile_ops) MUST fail closed.
     CHECK(ps::kProtocolTag == 0x534C4331u);
-    CHECK(ds41::kStartupProtocolRev == 27ULL);
+    CHECK(ds41::kStartupProtocolRev == 32ULL);
     static_assert(sizeof(ds41::StartupAgreement) == 64);
 
     auto make_agree = [](const ps::ExecCapabilities& caps) {
@@ -884,11 +884,9 @@ static void test_startup_agreement_and_ring4_parity() {
     mutate_and_reject([](ps::ExecCapabilities& c) { c.graph_ring_argmax = false; });
     mutate_and_reject([](ps::ExecCapabilities& c) { c.defer_dspark_seed = false; });
     mutate_and_reject([](ps::ExecCapabilities& c) { c.dspark_mtp2_demand_prune = false; });
-    mutate_and_reject([](ps::ExecCapabilities& c) { c.dspark_mk_shortlist_1ag = true; });
     mutate_and_reject([](ps::ExecCapabilities& c) { c.cqsp64_all_chunks = true; });
     mutate_and_reject([](ps::ExecCapabilities& c) { c.dspark_direct_mr = false; });
     mutate_and_reject([](ps::ExecCapabilities& c) { c.graph_engram_split = false; });
-    mutate_and_reject([](ps::ExecCapabilities& c) { c.dspark_dense_fp4 = true; });
     mutate_and_reject([](ps::ExecCapabilities& c) { c.dspark_fast_p17f = false; });
     mutate_and_reject([](ps::ExecCapabilities& c) { c.cuda_graph = false; });
     mutate_and_reject([](ps::ExecCapabilities& c) { c.dspark_graph = false; });
@@ -930,8 +928,6 @@ static void test_startup_agreement_and_ring4_parity() {
         ::unsetenv("DS41_W2_DIRECT_MR_CDFP16");
         ::unsetenv("DS41_W2_P24A");
         ::unsetenv("DS41_DSPARK_DIRECT_MR");
-        ::unsetenv("DS41_DSPARK_DENSE_FP4");
-        ::unsetenv("DS41_DSPARK_MK_SHORTLIST_1AG");
         const auto pp_def = ds41::pingpong::PingPongConfig::from_env();
         CHECK(base_caps.pp_requested_mode == static_cast<int32_t>(pp_def.requested_mode));
         CHECK(base_caps.pp_hybrid_16k_w1w3 == pp_def.hybrid_16k_w1w3);
@@ -949,8 +945,6 @@ static void test_startup_agreement_and_ring4_parity() {
         CHECK(base_caps.w2_direct_mr_cdfp16 == ds41::prefill_p16l::env_w2_direct_mr_cdfp16());
         CHECK(base_caps.w2_p24a == ds41::prefill_p24a::env_w2_p24a_enabled());
         CHECK(base_caps.dspark_direct_mr == ds41::dspark_diet_p20a::env_dspark_direct_mr());
-        CHECK(base_caps.dspark_dense_fp4 == ds41::dspark_diet_p20a::env_dspark_dense_fp4());
-        CHECK(base_caps.dspark_mk_shortlist_1ag == ds41::dspark_diet_p20a::env_dspark_mk_shortlist_1ag());
     }
 
     // Env-derived regression tests against the real host W2 planners (Direct-MR band override,
@@ -1244,11 +1238,11 @@ static ds41::PrefillQueueItem prefill_queue_item(uint64_t id, const Req& r) {
 static bool prefill_waiting(const Req&) { return true; }
 
 static psl::Chunk run(const Engine* engine, int32_t pf_short_thresh, int32_t eff_pf_short_thresh, int32_t pf_max_short,
-                      const ds41::PrefillOrder& pf_order) {
+                      const ds41::PrefillOrder& pf_order, bool ul_hold_for_decode = false) {
     NoSlice slice;
     const bool slice_ced_active = true, slice_ced_exact_trim = true;
     const auto ensure_slice_ced = [] {};
-    (void)pf_short_thresh, (void)eff_pf_short_thresh;
+    (void)pf_short_thresh, (void)eff_pf_short_thresh, (void)ul_hold_for_decode;
 #include "next_chunk_host.inc"
     return next_chunk();
 }
@@ -1268,6 +1262,17 @@ static void test() {
     const auto k = run(&e, few, offload, 16, order);
     CHECK(k.rows == 16384 && k.first && !k.last && k.next_rows == 40000 - 16384);
     CHECK(psl::hold_for_decode(psl::Config::from_env(2), psl::CostModel{}, 0, k, /*slack_ms=*/0.0, /*held=*/0, /*has_reserve=*/true));
+
+    // When >256K is held for decode cadence (`ul_hold_for_decode = true`), lookahead excludes >256K
+    // so global holds are computed strictly against runnable prompts.
+    {
+        Engine eu;
+        eu.reqs[1].prompt.resize(300000);
+        CHECK(run(&eu, few, few, 16, order, /*ul_hold_for_decode=*/false).rows == 16384);
+        CHECK(run(&eu, few, few, 16, order, /*ul_hold_for_decode=*/true).rows == 0);
+        eu.reqs[2].prompt.resize(8192);
+        CHECK(run(&eu, few, few, 16, order, /*ul_hold_for_decode=*/true).rows == 8192);
+    }
 
     uint32_t x = 1;
     const auto rnd = [&](uint32_t n) { return static_cast<int32_t>((x = x * 1664525u + 1013904223u) >> 8) % static_cast<int32_t>(n); };

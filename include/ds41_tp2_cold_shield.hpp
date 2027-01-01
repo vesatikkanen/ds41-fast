@@ -5,13 +5,16 @@
 //
 // NVMe expert offload (W <= 2), one stream, a verify pass of M > 1 rows. Row r of the pass only counts if the drafts of
 // the rows before it are all accepted. Its survival S_r is the product of their draft confidences. In every layer the
-// split kernel counts the cold experts that row r adds to those of rows 0..r-1, and at the first row with
+// split kernel counts the cold experts `c_new[r]` whose first deciding row is `r` (including row 0 and fork siblings),
+// and chooses the live prefix `L` in [1 .. live] maximizing the renewal-theory net gain
 //
-//     c_new[r] > 0   and   S_r < tau(layer) * c_new[r]
+//     gain(L) = tau(layer) * eff_cold(L) - sum_{j=L}^{live-1} S_j
 //
-// it ends the live prefix of the pass, before it rings the doorbell. Experts that only cut rows use are then neither read
-// nor computed, in this layer and in all later ones. The engine accepts drafts inside the live prefix only and rolls the
-// cut rows back like rejected drafts.
+// (strictly > 0, ties keeping the larger prefix), where `eff_cold(L)` counts the saved tail cold experts
+// `c_cut = sum_{j=L}^{live-1} c_new[j]` and discounts the very first cold miss (`kFirstMissWeight = 0.25`) when rows
+// 0..L-1 have zero cold misses (`c_before == 0`) because that first miss mostly hides behind Hot MoE latency.
+// Experts that only cut rows use are then neither read nor computed, in this layer and in all later ones. The engine
+// accepts drafts inside the live prefix only and rolls the cut rows back like rejected drafts.
 //
 // Why the output stays the same. Attention is causal, so a live row never reads a cut one. Every expert of a live row is
 // kept, so its MoE sum has the same bits. With greedy and shared-Gumbel verification the target token of a live row
@@ -42,8 +45,9 @@
 
 namespace ds41::cold_shield {
 
-inline constexpr int   kMaxRows    = 14; // rows of the stream itself; `Rows` is one cache line then
-inline constexpr float kDefaultTau = 0.32f;
+inline constexpr int   kMaxRows         = 14; // rows of the stream itself; `Rows` is one cache line then
+inline constexpr float kDefaultTau      = 0.32f;
+inline constexpr float kFirstMissWeight = 0.25f; // 1st cold miss (c_before == 0) mostly hides behind Hot MoE
 
 // The kernel looks at the experts of one block of 256 threads.
 inline constexpr int kMaxPassRows = 256 / kTopK;
@@ -62,7 +66,7 @@ struct Config {
         if (!enabled) return 0ULL;
         uint32_t bits = 0u;
         std::memcpy(&bits, &tau, sizeof(bits));
-        return (0x434F4C44ULL << 32) | bits; // "COLD"
+        return (0x434F4C32ULL << 32) | bits; // "COL2" (renewal-exact tail + first-miss overlap discount)
     }
 };
 
@@ -102,14 +106,37 @@ DS41_COLD_SHIELD_HD constexpr int deciding_row(int row, int rows) noexcept { ret
 
 DS41_COLD_SHIELD_HD constexpr bool is_cut(int row, int rows, int live) noexcept { return row >= live && row < rows; }
 
-// The new live prefix. `new_cold[r]`: cold experts whose first deciding row is r.
+// The new live prefix. `new_cold[r]`: cold experts whose first deciding row is `r` (including r == 0).
+// Maximizes net renewal gain `tau * eff_cold(r) - sum_{j=r}^{live-1} surv[j]` (> 0, ties keep the larger prefix),
+// so a cut never starts at a free row (`new_cold[r] == 0`) with `surv[r] > 0` and never drops a negative-EV tail;
+// the 1st cold miss (`c_before == 0`) is weighted by `kFirstMissWeight` since it hides behind Hot MoE.
 DS41_COLD_SHIELD_HD constexpr int live_prefix(
     int live, const float* surv, const uint32_t* new_cold, float tau
 ) noexcept {
-    for (int r = 1; r < live; ++r) {
-        if (new_cold[r] > 0u && surv[r] < tau * static_cast<float>(new_cold[r])) return r;
+    if (live <= 1 || !(tau > 0.0f)) return live;
+    uint32_t total_cold = 0u;
+    for (int r = 0; r < live; ++r) total_cold += new_cold[r];
+    if (total_cold == 0u) return live;
+
+    int      best_live = live;
+    float    best_gain = 0.0f;
+    float    tail_e    = 0.0f;
+    uint32_t c_cut     = 0u;
+    for (int r = live - 1; r >= 1; --r) {
+        tail_e += surv[r];
+        c_cut  += new_cold[r];
+        if (c_cut == 0u) continue;
+        const uint32_t c_before = total_cold - c_cut;
+        const float eff_cold = (c_before == 0u)
+                                   ? (kFirstMissWeight + static_cast<float>(c_cut - 1u))
+                                   : static_cast<float>(c_cut);
+        const float gain = tau * eff_cold - tail_e;
+        if (gain > best_gain) {
+            best_gain = gain;
+            best_live = r;
+        }
     }
-    return live;
+    return best_live;
 }
 
 // `conf[j]` = chance that draft j is accepted if the ones before it are. `rows` = drafts + 1. Drafts without a confidence

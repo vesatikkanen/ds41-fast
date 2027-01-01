@@ -18,6 +18,7 @@
 // ============================================================================
 
 #include "ds41_cuda_primitives.cuh"
+#include "ds41_host_pretouch.hpp"
 #include "ds41_z2b_mxfp8.hpp"
 #include "ds41_wormhole_roce.hpp"
 
@@ -157,13 +158,16 @@ __device__ __forceinline__ void pdl_launch_dependents() {
 #endif
 }
 
+template <uint16_t BID_A = 0, uint16_t BID_B = 0>
 __device__ __forceinline__ void mma_m16n8k32_e4m3_e4m3(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1,
     uint32_t sfa, uint32_t sfb
 ) {
+    static_assert(BID_A < 4 && BID_B < 4, "UE8M0 byte_id selector must be in [0, 3]");
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    constexpr uint16_t bid_a = BID_A, bid_b = BID_B, zero = 0;
     asm volatile(
         "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, "
@@ -171,8 +175,8 @@ __device__ __forceinline__ void mma_m16n8k32_e4m3_e4m3(
         : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
           "r"(b0), "r"(b1),
-          "r"(sfa), "h"(uint16_t(0)), "h"(uint16_t(0)),
-          "r"(sfb), "h"(uint16_t(0)), "h"(uint16_t(0))
+          "r"(sfa), "h"(bid_a), "h"(zero),
+          "r"(sfb), "h"(bid_b), "h"(zero)
     );
 #else
     (void)d0; (void)d1; (void)d2; (void)d3;
@@ -527,21 +531,21 @@ struct MmaCtxSmall {
         if constexpr (M_LE_8) {
             const uint32_t a0_0 = live0 ? __ldg(reinterpret_cast<const uint32_t*>(p0 +  0u)) : 0u;
             const uint32_t a2_0 = live0 ? __ldg(reinterpret_cast<const uint32_t*>(p0 + 16u)) : 0u;
-            ptx::mma_m16n8k32_e4m3_e4m3(c[0], c[1], c[2], c[3], a0_0, 0u, a2_0, 0u, w0.x, w0.y,
-                                         (sfa4 >> 0u) & 255u, (sfb4 >> 0u) & 255u);
+            ptx::mma_m16n8k32_e4m3_e4m3<0, 0>(c[0], c[1], c[2], c[3], a0_0, 0u, a2_0, 0u, w0.x, w0.y,
+                                              sfa4, sfb4);
             const uint32_t a0_1 = live0 ? __ldg(reinterpret_cast<const uint32_t*>(p0 + 32u)) : 0u;
             const uint32_t a2_1 = live0 ? __ldg(reinterpret_cast<const uint32_t*>(p0 + 48u)) : 0u;
-            ptx::mma_m16n8k32_e4m3_e4m3(c[0], c[1], c[2], c[3], a0_1, 0u, a2_1, 0u, w0.z, w0.w,
-                                         (sfa4 >> 8u) & 255u, (sfb4 >> 8u) & 255u);
+            ptx::mma_m16n8k32_e4m3_e4m3<1, 1>(c[0], c[1], c[2], c[3], a0_1, 0u, a2_1, 0u, w0.z, w0.w,
+                                              sfa4, sfb4);
             if (v1) {
                 const uint32_t a0_2 = live0 ? __ldg(reinterpret_cast<const uint32_t*>(p0 + 64u)) : 0u;
                 const uint32_t a2_2 = live0 ? __ldg(reinterpret_cast<const uint32_t*>(p0 + 80u)) : 0u;
-                ptx::mma_m16n8k32_e4m3_e4m3(c[0], c[1], c[2], c[3], a0_2, 0u, a2_2, 0u, w1.x, w1.y,
-                                             (sfa4 >> 16u) & 255u, (sfb4 >> 16u) & 255u);
+                ptx::mma_m16n8k32_e4m3_e4m3<2, 2>(c[0], c[1], c[2], c[3], a0_2, 0u, a2_2, 0u, w1.x, w1.y,
+                                                  sfa4, sfb4);
                 const uint32_t a0_3 = live0 ? __ldg(reinterpret_cast<const uint32_t*>(p0 + 96u)) : 0u;
                 const uint32_t a2_3 = live0 ? __ldg(reinterpret_cast<const uint32_t*>(p0 + 112u)) : 0u;
-                ptx::mma_m16n8k32_e4m3_e4m3(c[0], c[1], c[2], c[3], a0_3, 0u, a2_3, 0u, w1.z, w1.w,
-                                             (sfa4 >> 24u) & 255u, (sfb4 >> 24u) & 255u);
+                ptx::mma_m16n8k32_e4m3_e4m3<3, 3>(c[0], c[1], c[2], c[3], a0_3, 0u, a2_3, 0u, w1.z, w1.w,
+                                                  sfa4, sfb4);
             }
         } else {
             const uint8_t* p1 = arow1 + p * 64u;
@@ -549,27 +553,27 @@ struct MmaCtxSmall {
             const uint32_t a1_0 = live1 ? __ldg(reinterpret_cast<const uint32_t*>(p1 +  0u)) : 0u;
             const uint32_t a2_0 = live0 ? __ldg(reinterpret_cast<const uint32_t*>(p0 + 16u)) : 0u;
             const uint32_t a3_0 = live1 ? __ldg(reinterpret_cast<const uint32_t*>(p1 + 16u)) : 0u;
-            ptx::mma_m16n8k32_e4m3_e4m3(c[0], c[1], c[2], c[3], a0_0, a1_0, a2_0, a3_0, w0.x, w0.y,
-                                         (sfa4 >> 0u) & 255u, (sfb4 >> 0u) & 255u);
+            ptx::mma_m16n8k32_e4m3_e4m3<0, 0>(c[0], c[1], c[2], c[3], a0_0, a1_0, a2_0, a3_0, w0.x, w0.y,
+                                              sfa4, sfb4);
             const uint32_t a0_1 = live0 ? __ldg(reinterpret_cast<const uint32_t*>(p0 + 32u)) : 0u;
             const uint32_t a1_1 = live1 ? __ldg(reinterpret_cast<const uint32_t*>(p1 + 32u)) : 0u;
             const uint32_t a2_1 = live0 ? __ldg(reinterpret_cast<const uint32_t*>(p0 + 48u)) : 0u;
             const uint32_t a3_1 = live1 ? __ldg(reinterpret_cast<const uint32_t*>(p1 + 48u)) : 0u;
-            ptx::mma_m16n8k32_e4m3_e4m3(c[0], c[1], c[2], c[3], a0_1, a1_1, a2_1, a3_1, w0.z, w0.w,
-                                         (sfa4 >> 8u) & 255u, (sfb4 >> 8u) & 255u);
+            ptx::mma_m16n8k32_e4m3_e4m3<1, 1>(c[0], c[1], c[2], c[3], a0_1, a1_1, a2_1, a3_1, w0.z, w0.w,
+                                              sfa4, sfb4);
             if (v1) {
                 const uint32_t a0_2 = live0 ? __ldg(reinterpret_cast<const uint32_t*>(p0 +  64u)) : 0u;
                 const uint32_t a1_2 = live1 ? __ldg(reinterpret_cast<const uint32_t*>(p1 +  64u)) : 0u;
                 const uint32_t a2_2 = live0 ? __ldg(reinterpret_cast<const uint32_t*>(p0 +  80u)) : 0u;
                 const uint32_t a3_2 = live1 ? __ldg(reinterpret_cast<const uint32_t*>(p1 +  80u)) : 0u;
-                ptx::mma_m16n8k32_e4m3_e4m3(c[0], c[1], c[2], c[3], a0_2, a1_2, a2_2, a3_2, w1.x, w1.y,
-                                             (sfa4 >> 16u) & 255u, (sfb4 >> 16u) & 255u);
+                ptx::mma_m16n8k32_e4m3_e4m3<2, 2>(c[0], c[1], c[2], c[3], a0_2, a1_2, a2_2, a3_2, w1.x, w1.y,
+                                                  sfa4, sfb4);
                 const uint32_t a0_3 = live0 ? __ldg(reinterpret_cast<const uint32_t*>(p0 +  96u)) : 0u;
                 const uint32_t a1_3 = live1 ? __ldg(reinterpret_cast<const uint32_t*>(p1 +  96u)) : 0u;
                 const uint32_t a2_3 = live0 ? __ldg(reinterpret_cast<const uint32_t*>(p0 + 112u)) : 0u;
                 const uint32_t a3_3 = live1 ? __ldg(reinterpret_cast<const uint32_t*>(p1 + 112u)) : 0u;
-                ptx::mma_m16n8k32_e4m3_e4m3(c[0], c[1], c[2], c[3], a0_3, a1_3, a2_3, a3_3, w1.z, w1.w,
-                                             (sfa4 >> 24u) & 255u, (sfb4 >> 24u) & 255u);
+                ptx::mma_m16n8k32_e4m3_e4m3<3, 3>(c[0], c[1], c[2], c[3], a0_3, a1_3, a2_3, a3_3, w1.z, w1.w,
+                                                  sfa4, sfb4);
             }
         }
     }
@@ -1382,18 +1386,18 @@ void z2b_mxfp8_decode_wide_allwarp_kernel(
             const uint32_t sfa4  = *reinterpret_cast<const uint32_t*>(&smSFA[st][sfa_r][0]);
             uint32_t a0, a1, a2, a3;
             ptx::ldmatrix_x4(a0, a1, a2, a3, &smA[st][ar][(0u + a_lc) ^ (ar & 7u)]);
-            ptx::mma_m16n8k32_e4m3_e4m3(c[ti][0], c[ti][1], c[ti][2], c[ti][3], a0, a1, a2, a3,
-                                         w0.x, w0.y, (sfa4 >> 0u) & 255u, (sfb4 >> 0u) & 255u);
+            ptx::mma_m16n8k32_e4m3_e4m3<0, 0>(c[ti][0], c[ti][1], c[ti][2], c[ti][3], a0, a1, a2, a3,
+                                              w0.x, w0.y, sfa4, sfb4);
             ptx::ldmatrix_x4(a0, a1, a2, a3, &smA[st][ar][(2u + a_lc) ^ (ar & 7u)]);
-            ptx::mma_m16n8k32_e4m3_e4m3(c[ti][0], c[ti][1], c[ti][2], c[ti][3], a0, a1, a2, a3,
-                                         w0.z, w0.w, (sfa4 >> 8u) & 255u, (sfb4 >> 8u) & 255u);
+            ptx::mma_m16n8k32_e4m3_e4m3<1, 1>(c[ti][0], c[ti][1], c[ti][2], c[ti][3], a0, a1, a2, a3,
+                                              w0.z, w0.w, sfa4, sfb4);
             if (v1) {
                 ptx::ldmatrix_x4(a0, a1, a2, a3, &smA[st][ar][(4u + a_lc) ^ (ar & 7u)]);
-                ptx::mma_m16n8k32_e4m3_e4m3(c[ti][0], c[ti][1], c[ti][2], c[ti][3], a0, a1, a2, a3,
-                                             w1.x, w1.y, (sfa4 >> 16u) & 255u, (sfb4 >> 16u) & 255u);
+                ptx::mma_m16n8k32_e4m3_e4m3<2, 2>(c[ti][0], c[ti][1], c[ti][2], c[ti][3], a0, a1, a2, a3,
+                                                  w1.x, w1.y, sfa4, sfb4);
                 ptx::ldmatrix_x4(a0, a1, a2, a3, &smA[st][ar][(6u + a_lc) ^ (ar & 7u)]);
-                ptx::mma_m16n8k32_e4m3_e4m3(c[ti][0], c[ti][1], c[ti][2], c[ti][3], a0, a1, a2, a3,
-                                             w1.z, w1.w, (sfa4 >> 24u) & 255u, (sfb4 >> 24u) & 255u);
+                ptx::mma_m16n8k32_e4m3_e4m3<3, 3>(c[ti][0], c[ti][1], c[ti][2], c[ti][3], a0, a1, a2, a3,
+                                                  w1.z, w1.w, sfa4, sfb4);
             }
         }
     };
@@ -1658,16 +1662,16 @@ void z2b_mxfp8_decode_tide_sma_kernel(
         uint32_t a0, a1, a2, a3;
         ptx::ldmatrix_x4(a0, a1, a2, a3, &smA[st][ar][(0u + a_lc) ^ (ar & 7u)]);
         if constexpr (M_TILE == 8) { a1 = 0u; a3 = 0u; }
-        ptx::mma_m16n8k32_e4m3_e4m3(c[0], c[1], c[2], c[3], a0, a1, a2, a3, w0.x, w0.y, (sfa4 >> 0u) & 255u, (sfb4 >> 0u) & 255u);
+        ptx::mma_m16n8k32_e4m3_e4m3<0, 0>(c[0], c[1], c[2], c[3], a0, a1, a2, a3, w0.x, w0.y, sfa4, sfb4);
         ptx::ldmatrix_x4(a0, a1, a2, a3, &smA[st][ar][(2u + a_lc) ^ (ar & 7u)]);
         if constexpr (M_TILE == 8) { a1 = 0u; a3 = 0u; }
-        ptx::mma_m16n8k32_e4m3_e4m3(c[0], c[1], c[2], c[3], a0, a1, a2, a3, w0.z, w0.w, (sfa4 >> 8u) & 255u, (sfb4 >> 8u) & 255u);
+        ptx::mma_m16n8k32_e4m3_e4m3<1, 1>(c[0], c[1], c[2], c[3], a0, a1, a2, a3, w0.z, w0.w, sfa4, sfb4);
         ptx::ldmatrix_x4(a0, a1, a2, a3, &smA[st][ar][(4u + a_lc) ^ (ar & 7u)]);
         if constexpr (M_TILE == 8) { a1 = 0u; a3 = 0u; }
-        ptx::mma_m16n8k32_e4m3_e4m3(c[0], c[1], c[2], c[3], a0, a1, a2, a3, w1.x, w1.y, (sfa4 >> 16u) & 255u, (sfb4 >> 16u) & 255u);
+        ptx::mma_m16n8k32_e4m3_e4m3<2, 2>(c[0], c[1], c[2], c[3], a0, a1, a2, a3, w1.x, w1.y, sfa4, sfb4);
         ptx::ldmatrix_x4(a0, a1, a2, a3, &smA[st][ar][(6u + a_lc) ^ (ar & 7u)]);
         if constexpr (M_TILE == 8) { a1 = 0u; a3 = 0u; }
-        ptx::mma_m16n8k32_e4m3_e4m3(c[0], c[1], c[2], c[3], a0, a1, a2, a3, w1.z, w1.w, (sfa4 >> 24u) & 255u, (sfb4 >> 24u) & 255u);
+        ptx::mma_m16n8k32_e4m3_e4m3<3, 3>(c[0], c[1], c[2], c[3], a0, a1, a2, a3, w1.z, w1.w, sfa4, sfb4);
     };
 
     for (uint32_t p = 0u; p < P_even; p += 4u) {
@@ -1714,10 +1718,10 @@ void z2b_mxfp8_decode_tide_sma_kernel(
                 uint32_t a0, a1, a2, a3;
                 ptx::ldmatrix_x4(a0, a1, a2, a3, &smA[st_tail][ar][(0u + a_lc) ^ (ar & 7u)]);
                 if constexpr (M_TILE == 8) { a1 = 0u; a3 = 0u; }
-                ptx::mma_m16n8k32_e4m3_e4m3(c[0], c[1], c[2], c[3], a0, a1, a2, a3, w0.x, w0.y, sfa2 & 255u, sfb2 & 255u);
+                ptx::mma_m16n8k32_e4m3_e4m3<0, 0>(c[0], c[1], c[2], c[3], a0, a1, a2, a3, w0.x, w0.y, sfa2, sfb2);
                 ptx::ldmatrix_x4(a0, a1, a2, a3, &smA[st_tail][ar][(2u + a_lc) ^ (ar & 7u)]);
                 if constexpr (M_TILE == 8) { a1 = 0u; a3 = 0u; }
-                ptx::mma_m16n8k32_e4m3_e4m3(c[0], c[1], c[2], c[3], a0, a1, a2, a3, w0.z, w0.w, sfa2 >> 8u, sfb2 >> 8u);
+                ptx::mma_m16n8k32_e4m3_e4m3<1, 1>(c[0], c[1], c[2], c[3], a0, a1, a2, a3, w0.z, w0.w, sfa2, sfb2);
             }
         }
     }
@@ -2055,13 +2059,13 @@ void z2b_rides_idx_wqb_plus_iw_kernel(
         const uint32_t sfa4 = *reinterpret_cast<const uint32_t*>(&smSFA[st][sfa_r][0]);
         uint32_t a0, a1, a2, a3;
         ptx::ldmatrix_x4(a0, a1, a2, a3, &smA[st][ar][(0u + a_lc) ^ (ar & 7u)]); if constexpr (M_TILE == 8) { a1 = 0u; a3 = 0u; }
-        ptx::mma_m16n8k32_e4m3_e4m3(c[0], c[1], c[2], c[3], a0, a1, a2, a3, w0.x, w0.y, (sfa4 >> 0u) & 255u, (sfb4 >> 0u) & 255u);
+        ptx::mma_m16n8k32_e4m3_e4m3<0, 0>(c[0], c[1], c[2], c[3], a0, a1, a2, a3, w0.x, w0.y, sfa4, sfb4);
         ptx::ldmatrix_x4(a0, a1, a2, a3, &smA[st][ar][(2u + a_lc) ^ (ar & 7u)]); if constexpr (M_TILE == 8) { a1 = 0u; a3 = 0u; }
-        ptx::mma_m16n8k32_e4m3_e4m3(c[0], c[1], c[2], c[3], a0, a1, a2, a3, w0.z, w0.w, (sfa4 >> 8u) & 255u, (sfb4 >> 8u) & 255u);
+        ptx::mma_m16n8k32_e4m3_e4m3<1, 1>(c[0], c[1], c[2], c[3], a0, a1, a2, a3, w0.z, w0.w, sfa4, sfb4);
         ptx::ldmatrix_x4(a0, a1, a2, a3, &smA[st][ar][(4u + a_lc) ^ (ar & 7u)]); if constexpr (M_TILE == 8) { a1 = 0u; a3 = 0u; }
-        ptx::mma_m16n8k32_e4m3_e4m3(c[0], c[1], c[2], c[3], a0, a1, a2, a3, w1.x, w1.y, (sfa4 >> 16u) & 255u, (sfb4 >> 16u) & 255u);
+        ptx::mma_m16n8k32_e4m3_e4m3<2, 2>(c[0], c[1], c[2], c[3], a0, a1, a2, a3, w1.x, w1.y, sfa4, sfb4);
         ptx::ldmatrix_x4(a0, a1, a2, a3, &smA[st][ar][(6u + a_lc) ^ (ar & 7u)]); if constexpr (M_TILE == 8) { a1 = 0u; a3 = 0u; }
-        ptx::mma_m16n8k32_e4m3_e4m3(c[0], c[1], c[2], c[3], a0, a1, a2, a3, w1.z, w1.w, (sfa4 >> 24u) & 255u, (sfb4 >> 24u) & 255u);
+        ptx::mma_m16n8k32_e4m3_e4m3<3, 3>(c[0], c[1], c[2], c[3], a0, a1, a2, a3, w1.z, w1.w, sfa4, sfb4);
     };
     for (uint32_t p = 0u; p < P; p += 4u) {
         if (p + 2u < P) { issue_smA(p + 2u, 1); ptx::cp_async_wait<1>(); } else ptx::cp_async_wait<0>();
@@ -2198,6 +2202,7 @@ inline cudaError_t upload_z2b_tensor(const Z2bBlob& blob, Z2bDeviceTensor& out, 
     out.lent   = at != nullptr;
     cudaError_t st = at ? cudaSuccess : cudaMalloc(&out.d_blob, blob.bytes.size());
     if (st != cudaSuccess) return st;
+    ds41::pretouch_host_pages(blob.bytes.data(), blob.bytes.size());
     st = cudaMemcpy(out.d_blob, blob.bytes.data(), blob.bytes.size(), cudaMemcpyHostToDevice);
     if (st != cudaSuccess) {
         free_z2b_tensor(out);
@@ -2670,7 +2675,7 @@ inline cudaError_t launch_z2b_rope_bf16_decode(
     bool tide_m8,
     cudaStream_t stream = nullptr
 ) {
-    if (!A_fp8 || !A_scale || !C_out || !positions || !freqs32 || M == 0u || M > 48u) return cudaErrorInvalidValue;
+    if (!A_fp8 || !A_scale || !C_out || !positions || !freqs32 || M == 0u || M > 64u) return cudaErrorInvalidValue;
     if (!W.panels || !W.esc || !W.boff || !W.scale) return cudaErrorInvalidValue;
     if (W.panel_layout != static_cast<uint32_t>(PanelLayout::WeftPairInterleaved) ||
         W.scale_mode != static_cast<uint32_t>(ScaleMode::Block32x32Raw8)) return cudaErrorInvalidValue;
@@ -2730,7 +2735,7 @@ inline cudaError_t launch_z2b_rope_bf16_decode(
                        : dispatch_cap(std::integral_constant<int, 16>{}, std::false_type{});
     }
 
-    // M = 17..48: wide_allwarp (T_M = 2 or 3, PDL compiled OUT) with fused Tail-64 RoPE!
+    // M = 17..64: wide_allwarp (T_M = 2, 3, or 4; PDL compiled OUT) with fused Tail-64 RoPE!
     const int esc_m = (W.max_rowtile_words <= kBulkRowTileSmallWords)
                           ? 0
                           : ((W.max_rowtile_words <= kBulkRowTileLargeWords) ? 1 : 2);
@@ -2750,16 +2755,44 @@ inline cudaError_t launch_z2b_rope_bf16_decode(
         }
         return cudaPeekAtLastError();
     }
+    if (M <= 48u) {
+        if (esc_m == 0) {
+            z2b_mxfp8_decode_wide_allwarp_kernel<true, 4, 3, 0, 2, false><<<grid, 128u, 0u, stream>>>(
+                A_fp8, A_scale, W, static_cast<void*>(C_out), M, W.N, W.K, 0u, W.N, 0u,
+                ds41::wormhole::WormholeEpilogueSink{}, positions, freqs32, static_cast<uint32_t>(HEAD_DIM));
+        } else if (esc_m == 1) {
+            z2b_mxfp8_decode_wide_allwarp_kernel<true, 4, 3, 1, 2, false><<<grid, 128u, 0u, stream>>>(
+                A_fp8, A_scale, W, static_cast<void*>(C_out), M, W.N, W.K, 0u, W.N, 0u,
+                ds41::wormhole::WormholeEpilogueSink{}, positions, freqs32, static_cast<uint32_t>(HEAD_DIM));
+        } else {
+            z2b_mxfp8_decode_wide_allwarp_kernel<true, 4, 3, 2, 2, false><<<grid, 128u, 0u, stream>>>(
+                A_fp8, A_scale, W, static_cast<void*>(C_out), M, W.N, W.K, 0u, W.N, 0u,
+                ds41::wormhole::WormholeEpilogueSink{}, positions, freqs32, static_cast<uint32_t>(HEAD_DIM));
+        }
+        return cudaPeekAtLastError();
+    }
+    // M = 49..64: T_M = 4, WN = 2 (matching dispatch_z2b_wide_t; reuses existing compiled symbols)
+    const dim3 grid_wn2(W.N >> 4u, 1u, 1u);
     if (esc_m == 0) {
-        z2b_mxfp8_decode_wide_allwarp_kernel<true, 4, 3, 0, 2, false><<<grid, 128u, 0u, stream>>>(
+        static const bool c = []() {
+            ptx::prefer_max_shared(z2b_mxfp8_decode_wide_allwarp_kernel<true, 2, 4, 0, 2, false>);
+            return true;
+        }();
+        (void)c;
+        z2b_mxfp8_decode_wide_allwarp_kernel<true, 2, 4, 0, 2, false><<<grid_wn2, 64u, 0u, stream>>>(
             A_fp8, A_scale, W, static_cast<void*>(C_out), M, W.N, W.K, 0u, W.N, 0u,
             ds41::wormhole::WormholeEpilogueSink{}, positions, freqs32, static_cast<uint32_t>(HEAD_DIM));
     } else if (esc_m == 1) {
-        z2b_mxfp8_decode_wide_allwarp_kernel<true, 4, 3, 1, 2, false><<<grid, 128u, 0u, stream>>>(
+        static const bool c = []() {
+            ptx::prefer_max_shared(z2b_mxfp8_decode_wide_allwarp_kernel<true, 2, 4, 1, 2, false>);
+            return true;
+        }();
+        (void)c;
+        z2b_mxfp8_decode_wide_allwarp_kernel<true, 2, 4, 1, 2, false><<<grid_wn2, 64u, 0u, stream>>>(
             A_fp8, A_scale, W, static_cast<void*>(C_out), M, W.N, W.K, 0u, W.N, 0u,
             ds41::wormhole::WormholeEpilogueSink{}, positions, freqs32, static_cast<uint32_t>(HEAD_DIM));
     } else {
-        z2b_mxfp8_decode_wide_allwarp_kernel<true, 4, 3, 2, 2, false><<<grid, 128u, 0u, stream>>>(
+        z2b_mxfp8_decode_wide_allwarp_kernel<true, 2, 4, 2, 2, false><<<grid_wn2, 64u, 0u, stream>>>(
             A_fp8, A_scale, W, static_cast<void*>(C_out), M, W.N, W.K, 0u, W.N, 0u,
             ds41::wormhole::WormholeEpilogueSink{}, positions, freqs32, static_cast<uint32_t>(HEAD_DIM));
     }
@@ -2865,7 +2898,7 @@ inline cudaError_t launch_z2b_shared_w2_decode(
     ds41::wormhole::WormholeEpilogueSink wh_sink = {},
     cudaStream_t stream = nullptr
 ) {
-    if (!A_fp8 || !A_scale || !C_out || M == 0u || M > 48u) return cudaErrorInvalidValue;
+    if (!A_fp8 || !A_scale || !C_out || M == 0u || M > 64u) return cudaErrorInvalidValue;
     if (!W.panels || !W.esc || !W.boff || !W.scale) return cudaErrorInvalidValue;
     if (W.panel_layout != static_cast<uint32_t>(PanelLayout::WeftPairInterleaved) ||
         W.scale_mode != static_cast<uint32_t>(ScaleMode::Block32x32Raw8)) return cudaErrorInvalidValue;
@@ -2914,7 +2947,7 @@ inline cudaError_t launch_z2b_shared_w2_decode(
                           : dispatch(std::integral_constant<int, 16>{}, std::false_type{}, std::false_type{});
     }
 
-    // M = 17..48 wide_allwarp path now supports full dev-flag signaling!
+    // M = 17..64 wide_allwarp path now supports full dev-flag signaling!
     if ((done_flag != nullptr) != (done_arrive_ctr != nullptr)) return cudaErrorInvalidValue;
     Z2bDecodeLaunchConfig cfg{};
     cfg.out_bf16        = false;

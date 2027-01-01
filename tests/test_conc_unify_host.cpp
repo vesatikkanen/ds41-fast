@@ -6,6 +6,7 @@
 
 #include "ds41_conc_unify.hpp"
 #include "ds41_decode_graph.hpp"
+#include "ds41_dspark_adapt_blk.hpp"
 #include "ds41_dspark_moe_m3_pdl.hpp"
 #include "ds41_predraft_compact.hpp"
 #include "ds41_profiled_budget.hpp"
@@ -423,6 +424,109 @@ void test_startup_agreement_fail_closed() {
     std::puts("[PASS] test_startup_agreement_fail_closed");
 }
 
+void test_mid_conc_draft() {
+    using Budget = ds41::GlobalScoredPrefixBudget;
+    namespace pd = ds41::predraft_p27d;
+    const char* key = "DS41_MID_CONC_DRAFT";
+    unsetenv("DS41_B18_BUDGET_C8");
+    unsetenv("DS41_B18_BUDGET_C16");
+    unsetenv("DS41_B18_MAX_K_C16");
+    unsetenv(key);
+    const DraftPolicy stock{};
+    REQUIRE(stock.predraft_b18_rows(24, true, 104, 4, true, 3, 192) == 64);
+    for (const char* bad : {"", "0", "01", "1x", "2"}) {
+        setenv(key, bad, 1);
+        REQUIRE(!DraftPolicy{}.mid_conc);
+    }
+    setenv(key, "1", 1);
+    const DraftPolicy trial{};
+    unsetenv(key);
+    for (int c = 9; c <= 64; ++c) {
+        const int raw = Budget::row_budget(c);
+        const bool mid = c > 16 && c < 32;
+        const int old = mid ? 64 : raw;
+        REQUIRE(resolve_conc_b18_row_cap(c, true, raw) == old);
+        for (int w = 1; w <= 4; ++w) for (int blk : {0, 2, 3}) for (bool wide : {false, true}) {
+            for (int limit : {64, 95, 96, 128, 160, 192}) {
+                const int got = trial.predraft_b18_rows(c, true, raw, w, wide, blk, limit);
+                REQUIRE(got == ((w == 4 && wide && blk == 3 && limit >= 96) ? raw : old));
+            }
+        }
+        REQUIRE(trial.predraft_b18_rows(c, false, raw, 4, true, 3, 192) == raw);
+        if (!mid) continue;
+        REQUIRE(raw == 64 + 5 * (c - 16));
+        for (int epoch = 0; epoch < c; ++epoch) for (int limit : {96, 192}) {
+            const int rows = std::min(limit, trial.predraft_b18_rows(c, true, raw, 4, true, 3, limit));
+            std::vector<pd::PreDraftSlotInput> in(c);
+            int old_three = 0, old_one = 0;
+            for (int i = 0; i < c; ++i) {
+                const int k = Budget::max_proposals_per_slot(c);
+                const int before = Budget::predraft_slot_cap(c, i, k, old, epoch);
+                old_three += before == 3;
+                old_one += before == 1;
+                in[i] = {262140, 262144, 32, 32, Budget::predraft_slot_cap(c, i, k, rows, epoch)};
+            }
+            REQUIRE(old_three == std::max(0, 64 - 3 * c));
+            REQUIRE(old_one == std::max(0, 3 * c - 64));
+            pd::PreDraftCompactionPlan p;
+            pd::compute_predraft_compaction_plan(in.data(), c, Budget::max_proposals_per_slot(c),
+                                                 true, false, false, 3, {}, p);
+            std::vector<std::vector<float>> surv(c);
+            for (int i = 0; i < c; ++i) {
+                const int want = 2 + ((i + epoch) % c < rows - 3 * c);
+                REQUIRE(p.effective_k_cap[i] == want);
+                surv[i].assign(want, 1.f);
+            }
+            const auto plan = pb::plan(surv, 3, limit, 0.f, epoch, pb::CostTable{});
+            REQUIRE(plan.rows == (c < 20 ? 64 : c < 24 ? 80 : 96));
+            auto valid = [&](int m, const std::vector<int>& drafts) {
+                if (!pb::feasible_rows_ext(m, limit) || !ds41::runtime::is_canonical_decode_bucket(m) ||
+                    m != std::accumulate(drafts.begin(), drafts.end(), c)) return false;
+                for (int i = 0; i < c; ++i)
+                    if (drafts[i] < 0 || drafts[i] > p.effective_k_cap[i]) return false;
+                return true;
+            };
+            REQUIRE(valid(plan.rows, plan.drafts));
+            auto fault = plan.drafts;
+            ++fault[0];
+            REQUIRE(!valid(plan.rows, fault));
+            REQUIRE(!valid(plan.rows + 1, fault));
+            if (c == 24) {
+                --fault[1];
+                REQUIRE(!valid(plan.rows, fault)); // same sum, one depth too large
+            }
+            for (int b = 1; b <= c; ++b) {
+                const int blk = pd::resolve_dspark_body_blk(b, p.max_k_eligible, false, 3, limit);
+                REQUIRE(blk == (b < 8 ? 5 : 3));
+                REQUIRE(b * blk <= 93 && b * p.max_k_eligible <= 93);
+                REQUIRE(ds41::dspark_router_rows_ok(b * blk));
+            }
+        }
+    }
+    // Copies can use more than three rows. Keep room for every later neural prefix.
+    std::vector<std::vector<float>> mixed(31);
+    int used = 0;
+    for (int i = 0; i < 31; ++i) {
+        const int k = i < 14 ? ds41::adapt_blk::copy_cap(3, 192, used, 4 * (30 - i)) : 3;
+        mixed[i].assign(k, 1.f);
+        used += k + 1;
+    }
+    REQUIRE(used == 192);
+    for (int limit : {96, 128, 160, 192}) {
+        const auto plan = pb::plan(mixed, 8, limit, 0.f, 0, pb::CostTable{});
+        REQUIRE(plan.rows == limit && ds41::runtime::is_canonical_decode_bucket(plan.rows));
+        REQUIRE(std::accumulate(plan.drafts.begin(), plan.drafts.end(), 31) == limit);
+        for (int i = 0; i < 31; ++i) REQUIRE(size_t(plan.drafts[i]) <= mixed[i].size());
+    }
+    setenv("DS41_B18_BUDGET_C16", "24", 1);
+    setenv("DS41_B18_MAX_K_C16", "1", 1);
+    REQUIRE(trial.predraft_b18_rows(24, true, Budget::row_budget(24), 4, true, 3, 192) == 32);
+    REQUIRE(Budget::max_proposals_per_slot(24) == 1);
+    unsetenv("DS41_B18_BUDGET_C16");
+    unsetenv("DS41_B18_MAX_K_C16");
+    std::puts("[PASS] test_mid_conc_draft");
+}
+
 void test_profiled_budget_c2_to_c64_and_m96() {
     const pb::CostTable cost{};
 
@@ -528,7 +632,6 @@ void test_dspark_m3_allow_m16_guards_and_ctrl_flags() {
     p.sm_count                   = 48;
     p.run_shared                 = true;
     p.shared_replicated          = false;
-    p.use_dense_fp4              = false;
     p.hybrid_scales_valid        = true;
     p.gate_weight_bf16_valid     = true;
     p.gate_bias_valid            = true;
@@ -547,8 +650,8 @@ void test_dspark_m3_allow_m16_guards_and_ctrl_flags() {
     for (int m : {0, -1, 17, 24, 32}) { p.M = m; REQUIRE(!can_use_dspark_moe_m3_pdl(p)); }
 
     // Control flag kCtrlAllowM16 changes StartupAgreement tag when enabled, 0 when off
-    const uint32_t f_off = pack_dspark_m3_control_flags(true, true, true, false, false, true, true, true, 0, true, true, true, true, false);
-    const uint32_t f_on  = pack_dspark_m3_control_flags(true, true, true, false, false, true, true, true, 0, true, true, true, true, true);
+    const uint32_t f_off = pack_dspark_m3_control_flags(true, true, true, true, true, true, 0, true, true, true, true, false);
+    const uint32_t f_on  = pack_dspark_m3_control_flags(true, true, true, true, true, true, 0, true, true, true, true, true);
     REQUIRE((f_off & kCtrlAllowM16) == 0u);
     REQUIRE((f_on & kCtrlAllowM16) == kCtrlAllowM16);
     REQUIRE(ds41::dspark_moe_m3_pdl_startup_tag(true, f_off, 0x7u, 0x1234ULL) !=
@@ -603,20 +706,20 @@ void test_copy_only_plan() {
     // DS41_C64_K0_MIN_SLOTS decides whether copy-only steps exist at all. Unset (0): never, neural and
     // copy drafts run at every concurrency. Explicit 48: from 48 streams, whatever DS41_CONC_UNIFY says.
     for (const bool unify : {true, false}) {
-        for (int slots = 1; slots <= ds41::kMaxSlots; ++slots) {
+        for (int slots = 1; slots <= ds41::kMaxActiveRequests; ++slots) {
             REQUIRE(!RowBudget::target_only(slots, resolve_c64_k0_min_slots(unify, nullptr)));
             REQUIRE(!RowBudget::target_only(slots, resolve_c64_k0_min_slots(unify, "0")));
             REQUIRE(RowBudget::target_only(slots, resolve_c64_k0_min_slots(unify, "48")) == (slots >= 48));
         }
     }
 
-    int k[ds41::kMaxSlots];
+    int k[ds41::kMaxActiveRequests];
     std::mt19937 rng(64u);
     int full = 0;
     for (int it = 0; it < 20000; ++it) {
         const int slots = 48 + static_cast<int>(rng() % 17u);
         REQUIRE(RowBudget::target_only(slots, 48));
-        CopyOnlySlot in[ds41::kMaxSlots]{};
+        CopyOnlySlot in[ds41::kMaxActiveRequests]{};
         const uint32_t density = rng() % 100u;
         int want = 0;
         for (int i = 0; i < slots; ++i) {
@@ -645,7 +748,7 @@ void test_copy_only_plan() {
     }
     REQUIRE(full > 1000);
 
-    CopyOnlySlot one[ds41::kMaxSlots]{};
+    CopyOnlySlot one[ds41::kMaxActiveRequests]{};
     one[5] = {15, 8};
     REQUIRE(plan_copy_only_drafts(one, 48, 96, k) == 0); // one token short of a match
     one[5] = {16, 8};
@@ -689,9 +792,9 @@ void test_copy_only_same_tokens() {
                 if (live.empty()) break;
                 ++steps[copy_only];
                 const int n = static_cast<int>(live.size());
-                int k[ds41::kMaxSlots]{};
+                int k[ds41::kMaxActiveRequests]{};
                 if (copy_only && ds41::GlobalScoredPrefixBudget::target_only(n, 48)) {
-                    CopyOnlySlot cand[ds41::kMaxSlots]{};
+                    CopyOnlySlot cand[ds41::kMaxActiveRequests]{};
                     for (int a = 0; a < n; ++a) {
                         const int room = std::min(8, kGen - static_cast<int>(out[size_t(live[size_t(a)])].size()) - 1);
                         const auto hit = pld[size_t(live[size_t(a)])]->propose(room);
@@ -731,6 +834,7 @@ int main() {
     test_strict_opt_in_and_v090_defaults();
     test_conc_unify_enabled_and_overrides();
     test_startup_agreement_fail_closed();
+    test_mid_conc_draft();
     test_profiled_budget_c2_to_c64_and_m96();
     test_dspark_m3_allow_m16_guards_and_ctrl_flags();
     test_cert_int8_m96_mask_and_buffer_invariants();

@@ -345,8 +345,8 @@ void test_w1w3_pipe_gate() {
     std::printf("[PASS] test_w1w3_pipe_gate\n");
 }
 
-// Eligible single-chunk sizes (M >= kPipeSingleMinRows = 14,336) and odd tails.
-constexpr int kSingleRows[] = {14336, 14337, 15463, 16383, 16384};
+// Eligible single-chunk sizes (M >= kPipeSingleMinRows = 10,240) and odd tails.
+constexpr int kSingleRows[] = {10240, 10241, 12288, 14336, 14337, 15463, 16383, 16384};
 
 void test_w1w3_pipe_single_gate() {
     using namespace ds41::prefill_w1w3_p24d;
@@ -378,12 +378,12 @@ void test_w1w3_pipe_single_gate() {
         assert(!use_w1w3_pipe_single(true, m, true, true, false, true, true, 1 << 20, 48, 2304)); // no such kernel
     }
     assert(compute_max_work_items(16384, 576) == 4224);
-    for (int m : {128, 4096, 7168, 8192, 12288, 14335}) assert(!use_w1w3_pipe_single(true, m, true, true, false, true, true, kCap, 48));
+    for (int m : {128, 4096, 7168, 8192, 8208, 10239}) assert(!use_w1w3_pipe_single(true, m, true, true, false, true, true, kCap, 48));
 
     // Every eligible single-chunk size runs under Mode 4 (Hybrid16kW1W3).
     ds41::pingpong::PingPongConfig cfg;
     cfg.worst_rank_free_mib = 65536;
-    for (int m : {14336, 15463, 16384}) {
+    for (int m : {10240, 12288, 14336, 15463, 16384}) {
         cfg.total_tokens = m;
         const auto mode = ds41::pingpong::select_pingpong_mode(cfg).selected_mode;
         assert(mode == ds41::pingpong::PingPongMode::kHybrid16kW1W3);
@@ -624,7 +624,7 @@ void verify_csr4_and_w1w3_worklist(int32_t m1, int32_t m2, bool skewed_hotspot) 
     namespace p24d = ds41::prefill_w1w3_p24d;
     constexpr int32_t kWorkCap = 4096 * (I_rank / 96);
     constexpr int32_t kPanels = p24d::compute_n_tiles_192(I_rank);
-    assert(p24d::kP43aMaxM == 32768);
+    assert(p24d::kP43aMaxM == ds41::paired_32k::kMaxPairedTokensWithTail);
     assert(p24d::use_p43a(m_total, ds41::kHiddenSize, I_rank, false, 1, -1));
     assert(p24d::can_use_w1w3_p24d(
         m_total, ds41::kHiddenSize, I_rank, true, false, -1, 0x1000u, 0x2000u, true, kWorkCap));

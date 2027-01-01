@@ -14,6 +14,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <new>
 #include <random>
@@ -93,6 +95,20 @@ void test_state() {
     for (uint32_t l = 0u; l < kNumLayers; ++l) on.loaded(0u);
     CHECK(on.done() && on.wait_ms(4u, 20000u * ms) > 0u && on.wait_ms(4u, 90000u * ms) > 0u && on.done());
     CHECK(on.wait_ms(5u, 90001u * ms) > 0u && !on.done());
+
+    // The first call of a pause comes late: the second counts from the end of the work, not from that call.
+    CHECK(on.wait_ms(6u, 101000u * ms, 100000u * ms) == 0u && on.layer() == 0u && !on.done());
+    CHECK(on.wait_ms(7u, 200500u * ms, 200000u * ms) == 500u && on.wait_ms(7u, 201000u * ms, 200000u * ms) == 0u);
+    // An answer without a pass (its text was all known): the load waits a full pause again and goes on where it was.
+    on.loaded(0u);
+    CHECK(on.wait_ms(7u, 201300u * ms, 201200u * ms) == 900u && on.layer() == 1u);
+    CHECK(on.wait_ms(7u, 202199u * ms, 201200u * ms) == 1u && on.wait_ms(7u, 202200u * ms, 201200u * ms) == 0u && on.layer() == 1u);
+    CHECK(on.wait_ms(7u, 202300u * ms, 202400u * ms) == idle::kPauseMs); // later than now
+    for (uint32_t l = 1u; l < kNumLayers; ++l) on.loaded(0u);
+    CHECK(on.done() && on.wait_ms(7u, 300000u * ms, 250000u * ms) == idle::kPauseMs && on.done()); // no second load
+    // No work yet, or later than now: from that call. A clock that begins with zero is a time like any other.
+    CHECK(on.wait_ms(8u, 300000u * ms) == idle::kPauseMs && on.wait_ms(9u, 300000u * ms, 300001u * ms) == idle::kPauseMs);
+    CHECK(on.wait_ms(10u, 1000u * ms, 0u) == 0u);
 
     // The value follows the share of the prompts, stays within its range, and old prompts fade.
     idle::IdleLoad v;
@@ -327,10 +343,22 @@ void test_proxy(bool compact, bool compact_file) {
     proxy.stop();
 }
 
+// A caller that polls with step() while nothing runs must not move the end of the last work, or a load that was interrupted would
+// never go on. Only tokens that were still waiting, or a picture, count then.
+void test_empty_step() {
+    std::ifstream f("src/engine/14_c_api.cuh");
+    const std::string api((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    const size_t drain = api.find("drain_pending_locked(engine, out_tokens, max_out_tokens, out_count);");
+    const std::string idle = "if (engine->reqs.empty()) {\n            work_ended.work = *out_count > 0u || engine->vision_jobs.waits();\n";
+    CHECK(drain != std::string::npos && api.find(idle, drain) != std::string::npos);
+    CHECK(api.find("~WorkEnded() { if (work) engine->work_ended_ns = ") != std::string::npos);
+}
+
 } // namespace
 
 int main() {
     test_state();
+    test_empty_step();
     test_directory();
     test_proxy(false, false);
     test_proxy(true, false);

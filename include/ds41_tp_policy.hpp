@@ -59,11 +59,9 @@ struct TpCapabilities {
     /* even world sizes (four and two): equal head and group shares */                                               \
     X(even_sp_a2a,        even,                                         "prefill all-to-all with equal shares")      \
     X(c1_t1,              eq_shares,                                    "tree policies of one stream at T=1")        \
-    X(gumbel_1ag,         even,                                         "one-round draft exchange at T=1")           \
     /* four ranks only: the boot log of three/two ranks lists these */                                               \
     X(wormhole,           four,                                         "wormhole waves")                            \
-    X(shortlist_1ag,      four,                                         "one-round draft head exchange")             \
-    X(compact_engram,     four,                                         "compact Engram gather in decode")           \
+    X(compact_engram,     even,                                         "compact Engram gather in decode")           \
     X(cyclic4_tail,       four,                                         "Cyclic-4 prefill tail")                     \
     X(prefill_indexer,    four,                                         "sharded CSA2 indexer in prefill")           \
     X(cqsp64_gather,      four,                                         "CQSP-64 from packs with sharded attention") \
@@ -79,12 +77,41 @@ struct TpFeaturePolicy {
     bool uses_rdma        = false; // W in {2, 3, 4}
     bool nvme_offload     = false; // W in {1, 2}
     bool lazy_vision      = false; // W in {1, 2}
+    bool vision_rank1_owner = false; // W = 2: L5-Rebal Rank-1 primary lazy Vision owner (+1,024 MiB/rank headroom)
     bool one_w2           = false; // W = 2: one W2 pass per prefill layer over all experts (DS41_TP2_PREFILL_ONE_W2)
+    bool short_last_chunk = false; // W = 2: DS41_PREFILL_EARLY_W13, DS41_PREFILL_FEW_GUESSES and DS41_PREFILL_SEED_BESIDE
+    bool w2_row_table     = false; // W = 2: a reduce of the ring that stores its rows by a table (DS41_PREFILL_W2_GROUP)
+    bool w2_groups        = false; // W in {2, 4}: DS41_PREFILL_W2_GROUP default on (two groups on W=2, four parts on paired 32K W=4)
+    bool w2_row_parts     = false; // W = 4: the same for the four parts of a pair of chunks, each with an output of its own
     bool default_z2b_mxfp8 = false; // W in {3, 4}
-    bool long_core_l2pf   = false; // W = 2: 12 MB beside the attention core instead of 2 MB (DS41_ATTN_L2PF_MB)
+    bool long_core_l2pf   = false; // W in {2, 3, 4}: 12 MB beside the attention core instead of 2 MB (DS41_ATTN_L2PF_MB)
     bool gap_l2pf_no_miss = false; // W = 1: DS41_GAP_L2PF behind the experts skips the layers with a missing expert
     bool roce_td_verbs    = false; // W = 2: thread-domain verbs without DS41_ROCE_TD_VERBS (ds41_roce_td_verbs.hpp)
+    bool plan_in_range    = false; // W = 4: DS41_SAMPLED_STREAM_PLAN only at some temperatures, without thinking (TreeCostV2Config)
     bool whole_mhc        = false; // W = 1: a prefill chunk has all rows on this rank for its mHC steps (DS41_PREFILL_MHC_W1)
+    bool rotate_idle      = false; // W = 1: a rotated expert is copied while the GPU waits for a later layer (DS41_TP1_ROTATE_IDLE)
+    bool read_ahead_tail  = false; // W = 1: the read ahead begins behind the last bytes of a demand read (DS41_OFFLOAD_READ_AHEAD_TAIL)
+    bool shared_copy      = false; // W = 1: a shared prefill pass copies cold experts to scratch memory (DS41_PREFILL_SHARED_COPY)
+    bool renamed_copies   = false; // off for W in 1..4: SkeletonSamIndex costs more CPU than it brings
+    bool prefix_branches  = false; // W in {1, 2, 4}: DS41_PREFIX_BRANCHES, another choice of the cached states that go first
+    bool cancel_ends_now  = false; // W in {1, 2, 4}: a cancelled prompt ends in the step that saw it, not in the next one
+    bool picture_defaults = false; // W in {2, 4}: images in slices by default, and more rows of new images if the RAM allows it
+    bool sharded_mhc_m9   = false; // W in {2, 4}: DS41_MHC_SHARDED_M9 default-on M=9..16 sharded attention mHC
+    bool paired_32k_tail_absorb = false; // W = 4: absorb short final prompt tail into chunk 1 of paired 32K
+    bool wide_mhc_epilogue = false;      // W = 4: wide ordinary-decode mHC-behind-AR & 1-CTA fused Ring-mHC (M=193..512)
+    bool dspark_wide_phys_blk   = false; // W = 4: cost-aware physical DSpark b=2/3 + selective K=5/7 for B > 16
+    bool c16_intermediate_buckets = false; // W = 4: C=16 intermediate profiled-budget buckets ({44,52,60,72,88,104,112,120})
+    bool default_prefix_split   = false; // W in {3, 4}: DS41_PREFIX_SPLIT defaults on (512+ token shared-prefix splitting)
+    bool default_followup_shared = false; // W in {3, 4}: DS41_FOLLOWUP_SHARED defaults on (4,096-row shared follow-up passes)
+    bool default_packed_short   = false; // W in {3, 4}: DS41_PACKED_SHORT_PREFILL defaults on (4,096-row packed bursts + burst drain)
+    bool packed_short_8k_burst  = false; // W = 4 only: widen default packed-short burst cap from 4,096 to 8,192 rows
+    bool prefix_kept_end  = false;       // W in {1, 2, 3, 4}: keep prompt-end SWA window strips (window_0..39) for zero-replay cached TTFT
+    bool attn_l2pf_max_m16 = false;      // W = 4: DS41_ATTN_L2PF_MAX_M defaults to 16 (W != 4 keeps 12)
+    bool default_rdma_ro   = false;      // W in {2, 3, 4}: DS41_RDMA_RELAXED_ORDERING defaults to 3 (TX + CQE-ordered RX; never slab_mr)
+    bool default_greedy_tree_v2 = false; // W in {2, 3, 4}: DS41_GREEDY_TREE_V2 defaults on
+    bool default_l20_ckpt  = false;      // W in {1, 2, 3, 4}: DS41_L20_CKPT defaults on (256 MiB graceful on W<=2, 512 MiB on W>=3)
+    bool csr_before_shared = false;      // W = 1: read prefill CSR header before joining/launching shared expert
+    bool greedy_ingraph_ycont = false;   // W in {1, 2}: T=0 in-graph BC_TILE=2 Y-tree continuation
 
     // Any projection that reads only this rank's rows and gathers the rest.
     constexpr bool sharded_reads() const noexcept { return sharded_qkv || sharded_engram || sharded_main_proj; }
@@ -99,6 +126,7 @@ constexpr TpFeaturePolicy tp_feature_policy(TpCapabilities c) noexcept {
     [[maybe_unused]] const bool even      = four || two;
     [[maybe_unused]] const bool eq_shares = (c.world_size == 1) || even;
     [[maybe_unused]] const bool ring      = ds41::tp::ring_world(c.world_size);
+    [[maybe_unused]] const bool resident_ring = (c.world_size == 3 || c.world_size == 4);
     [[maybe_unused]] const int  width     = c.inter_per_rank > 0 ? c.inter_per_rank
                                                                  : kMoeInterSize / (c.world_size > 0 ? c.world_size : 1);
     TpFeaturePolicy p{};
@@ -108,12 +136,42 @@ constexpr TpFeaturePolicy tp_feature_policy(TpCapabilities c) noexcept {
     p.uses_rdma         = ring;
     p.nvme_offload      = uses_nvme_offload(c.world_size);
     p.lazy_vision       = uses_nvme_offload(c.world_size);
+    p.vision_rank1_owner = two;
     p.one_w2            = two;
-    p.default_z2b_mxfp8 = (c.world_size == 3 || c.world_size == 4);
-    p.long_core_l2pf    = two;
+    p.short_last_chunk  = two;
+    p.w2_row_table      = two;
+    p.w2_groups         = even;
+    p.w2_row_parts      = four;
+    p.default_z2b_mxfp8 = resident_ring;
+    p.long_core_l2pf    = ring;
     p.gap_l2pf_no_miss  = c.world_size == 1;
     p.roce_td_verbs     = two;
+    p.plan_in_range     = four;
     p.whole_mhc         = c.world_size == 1;
+    p.rotate_idle       = c.world_size == 1;
+    p.read_ahead_tail   = c.world_size == 1; // not measured on two
+    p.shared_copy       = c.world_size == 1;
+    p.renamed_copies    = false; // costs more CPU than it brings across W in 1..4
+    p.prefix_branches   = eq_shares; // neither calculated nor run on three
+    p.cancel_ends_now   = eq_shares; // has not run on three ranks
+    p.picture_defaults  = even; // has not run on three ranks. One has too little free RAM beside chats: slices want one more copy of the rows.
+                                // Requests above 32 MiB: the same sizes, default_body_bytes() in front/src/limits.rs
+    p.sharded_mhc_m9    = even;
+    p.paired_32k_tail_absorb = four;
+    p.wide_mhc_epilogue      = four;
+    p.dspark_wide_phys_blk   = four;
+    p.c16_intermediate_buckets = four;
+    p.default_prefix_split   = resident_ring;
+    p.default_followup_shared = resident_ring;
+    p.default_packed_short   = resident_ring;
+    p.packed_short_8k_burst  = four;
+    p.prefix_kept_end   = valid;
+    p.attn_l2pf_max_m16 = four;
+    p.default_rdma_ro   = (c.world_size >= 2);
+    p.default_greedy_tree_v2 = (c.world_size >= 2);
+    p.default_l20_ckpt  = (c.world_size >= 1 && c.world_size <= 4);
+    p.csr_before_shared = (c.world_size == 1);
+    p.greedy_ingraph_ycont = uses_nvme_offload(c.world_size); // W in {1, 2} only; W in {3, 4} keeps baseline T=0 greedy path
     return p;
 }
 constexpr TpFeaturePolicy tp_feature_policy(int world_size) noexcept { return tp_feature_policy(TpCapabilities{world_size, 0}); }
@@ -219,10 +277,11 @@ constexpr int num_features_off(const TpFeaturePolicy& p) noexcept {
 // Four ranks are the reference: nothing may be off there.
 static_assert(num_features_off(tp_feature_policy(4)) == 0);
 // Two ranks (width 1152) enable split_prefill, w1w3_pipe, lpt_moe, dspark_fast_moe, even_sp_a2a,
-// c1_t1 and gumbel_1ag; only the 8 four-rank-only features remain off.
+// compact_engram and c1_t1; only the 6 four-rank-only features remain off.
 static_assert(tp_feature_policy(2).split_prefill && tp_feature_policy(2).w1w3_pipe &&
               tp_feature_policy(2).lpt_moe && tp_feature_policy(2).dspark_fast_moe &&
-              tp_feature_policy(2).c1_t1 && tp_feature_policy(2).gumbel_1ag && num_features_off(tp_feature_policy(2)) == 8);
+              tp_feature_policy(2).compact_engram && tp_feature_policy(2).c1_t1 &&
+              num_features_off(tp_feature_policy(2)) == 6);
 
 // Comma-separated names of everything that is off, for the boot log.
 inline std::string features_off(const TpFeaturePolicy& p) {

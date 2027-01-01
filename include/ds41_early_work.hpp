@@ -99,15 +99,29 @@ inline constexpr bool engram_l14_on(unsigned m, int M, bool split_graph, bool sh
 //   0  layer 14's as soon as its rows are there, which is beside layer 1's, and layer 1's in its layer
 //   1  layer 14's in the first of layers 2 to 12 that will wait long enough for the drive
 //   2  also layer 1's in the wait of layer 0, the default
-// The start is all that changes, so the bits do not.
-inline constexpr int engram_in_wait_level(int world_size, unsigned m, const char* v) noexcept {
-    if (world_size != 1 || (m & kEngramL14) == 0u) return 0;
+// On two ranks, defaults to 1 only when `compact_engram` is active (else 0 unless explicitly set to "1").
+// Explicit "0" disables; layer 1 stays put on two ranks.
+inline constexpr int engram_in_wait_level(
+    int world_size, unsigned m, const char* v, bool compact_engram = false
+) noexcept {
+    if ((m & kEngramL14) == 0u) return 0;
+    if (world_size == 2) {
+        if (v != nullptr && v[0] != '\0') return (v[0] == '1' && v[1] == '\0') ? 1 : 0;
+        return compact_engram ? 1 : 0;
+    }
+    if (world_size != 1) return 0;
     return v != nullptr && v[0] >= '0' && v[0] <= '2' && v[1] == '\0' ? v[0] - '0' : 2;
 }
 // Two missing experts take the drive 3 ms, of which the experts in RAM leave more than the projection needs. One leaves
 // less than half of that, so it is only taken when few layers are left.
-inline constexpr bool l14_starts_in(uint32_t layer, uint32_t missing) noexcept {
-    return layer >= 2u && (missing >= 2u || (layer >= 8u && missing >= 1u) || layer >= 12u);
+inline constexpr bool l14_starts_in(uint32_t layer, uint32_t missing, int hot = -1) noexcept {
+    // Two ranks: a single read leaves about 0.3 ms after 13 resident experts. Leave L12 and L13 for the host gather.
+    const bool two = hot >= 0;
+    return layer >= 2u && (missing >= 2u || (missing && (layer >= 8u || (two && hot <= 13))) || layer >= (two ? 11u : 12u));
+}
+
+inline constexpr bool wait_for_l14(int world_size, bool alone, float missing) noexcept {
+    return world_size == 1 || (world_size == 2 && alone && missing >= 1.5f);
 }
 
 inline constexpr int seed_row_limit(unsigned m) noexcept {
@@ -115,7 +129,7 @@ inline constexpr int seed_row_limit(unsigned m) noexcept {
 }
 
 // A verify pass has rows that may be rejected. Passes whose rows are all committed
-// seed the window directly (`auto_seed`), and the queued C1 pipeline seeds on its own.
+// seed the window directly (`auto_seed`).
 inline constexpr bool seed_on(unsigned m, int M, bool dspark_window, bool auto_seed, bool queued_c1,
                               int max_tap_rows) noexcept {
     return M >= 2 && M <= seed_row_limit(m) && M <= max_tap_rows &&
@@ -125,6 +139,7 @@ inline constexpr bool seed_on(unsigned m, int M, bool dspark_window, bool auto_s
 // How often each part ran (tests, diagnostics).
 struct Stats {
     uint64_t l14 = 0, seeds = 0, staged_commits = 0, prefetches = 0;
+    uint64_t l14_miss = 0, l14_deadline = 0, l14_aborted = 0;
 };
 
 // Rows [0, M) of the last verify pass, seeded into the staging buffer.

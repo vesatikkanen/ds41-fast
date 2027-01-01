@@ -67,6 +67,7 @@ struct DynamicKConfig {
     offload_price::PlannerPrices prices{};     // Everything of a step but the experts (ds41_offload_step_price.hpp)
     unsigned row_plan               = 0u;      // DS41_OFFLOAD_ROW_PLAN
     PlannerDepth c1_planner_depth   = PlannerDepth::Never; // DS41_TP2_C1_PLANNER_DEPTH, see lone_request_depth_cap()
+    bool     tail_price             = false;
 
     // Full discrete K ladder (highest to lowest) including 4 and 2 for fine Prose control
     static constexpr std::array<uint32_t, 6> kLadder = {5u, 4u, 3u, 2u, 1u, 0u};
@@ -83,6 +84,8 @@ struct DynamicKConfig {
         c.init_p_cold         = ds41::tp3_cost::offload_scale(world_size).init_p_cold;
         c.row_plan            = offload_price::row_plan_from_env(world_size);
         c.prices              = offload_price::for_world(world_size, c.row_plan);
+        const char* tail = std::getenv("DS41_OFFLOAD_TAIL_PRICE");
+        c.tail_price = world_size == 1 && c.row_plan == offload_price::kNarrowMany && tail && std::strcmp(tail, "1") == 0;
         return c;
     }
 };
@@ -90,11 +93,17 @@ struct DynamicKConfig {
 // Step prices for the row budget (ds41_profiled_budget.hpp): the knapsack's own, after a draft pass that is paid already.
 struct RowCost {
     KnapsackPhysics phys{};
-    double          p_cold   = 0.0;
-    double          draft_ms = 0.0;
+    double          p_cold         = 0.0;
+    double          draft_ms       = 0.0;
+    float           ctx_ms_per_1k  = 0.0f;
+    float           ctx_max_tokens = 8192.0f;
 
-    float step_ms(int rows, int requests, int /*drafting*/, float /*mean_ctx*/) const noexcept {
-        return static_cast<float>(draft_ms + KnapsackKAllocator::ver_ms_at(
+    float step_ms(int rows, int requests, int /*drafting*/, float mean_ctx) const noexcept {
+        const float ctx = (ctx_ms_per_1k > 0.0f && std::isfinite(mean_ctx))
+            ? std::max(0.0f, std::min(mean_ctx, ctx_max_tokens))
+            : 0.0f;
+        const double ctx_ms = static_cast<double>(ctx_ms_per_1k) * static_cast<double>(ctx) / 1000.0;
+        return static_cast<float>(draft_ms + ctx_ms + KnapsackKAllocator::ver_ms_at(
             static_cast<uint32_t>(rows), static_cast<uint32_t>(requests), p_cold, phys));
     }
 };
@@ -506,10 +515,27 @@ public:
         return phys;
     }
 
-    RowCost row_cost(uint32_t drafters, uint32_t depth) const noexcept {
-        return {knapsack_physics(), p_cold_ewma_, cfg_.prices.each.draft_ms(drafters, depth)};
+    RowCost row_cost(
+        uint32_t drafters,
+        uint32_t depth,
+        float ctx_ms_per_1k = 0.0f,
+        float ctx_max_tokens = 8192.0f
+    ) const noexcept {
+        return {knapsack_physics(), p_cold_ewma_, cfg_.prices.each.draft_ms(drafters, depth),
+                ctx_ms_per_1k, ctx_max_tokens};
+    }
+    bool widen_knapsack_for_budget(
+        const KnapsackStreamInput* streams,
+        int* slot_k_inout,
+        size_t n_streams,
+        int verify_limit,
+        int draft_row_limit
+    ) const noexcept {
+        return KnapsackKAllocator::widen_for_budget_option(
+            streams, slot_k_inout, n_streams, verify_limit, draft_row_limit, p_cold_ewma_, knapsack_physics());
     }
     unsigned row_plan() const noexcept { return cfg_.row_plan; }
+    bool tail_price(int live, int batch) const noexcept { return cfg_.tail_price && live == 4 && batch == 4; }
     double ver_ms_at(uint32_t verify_rows_m, uint32_t active_reqs, double p_cold_override = -1.0) const noexcept {
         const double pc = (p_cold_override >= 0.0 && std::isfinite(p_cold_override))
             ? std::clamp(p_cold_override, 0.0, 1.0)

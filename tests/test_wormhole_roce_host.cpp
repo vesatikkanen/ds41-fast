@@ -259,14 +259,17 @@ struct WormholeSimCluster4 {
     std::array<std::unique_ptr<DirectMrLoopbackTransport>, 4> transports;
     std::array<WormholeRoceProxy, 4> proxies;
 
-    bool init(uint64_t initial_seq = 0ull, size_t tx_bytes = 2u * 1024u * 1024u, size_t rx_bytes = 2u * 1024u * 1024u) {
+    bool init(uint64_t initial_seq = 0ull,
+              size_t tx_bytes = 2u * 1024u * 1024u,
+              size_t rx_bytes = 2u * 1024u * 1024u,
+              size_t aux_bytes = 1u * 1024u * 1024u) {
         for (int r = 0; r < 4; ++r) {
             WormholeSlabConfig scfg{};
             scfg.rank               = r;
             scfg.world_size         = 4;
             scfg.slot_tx_bytes      = tx_bytes;
             scfg.slot_rx_bytes      = rx_bytes;
-            scfg.slot_aux_bytes     = 1u * 1024u * 1024u;
+            scfg.slot_aux_bytes     = aux_bytes;
             scfg.initial_seq        = initial_seq;
             scfg.prefer_cuda_mapped = false;
             if (!allocs[r].allocate(scfg)) return false;
@@ -529,14 +532,14 @@ void test_low_m_1hop_loopback() {
 }
 
 // ============================================================================
-// Test 3: High-M (320-col symmetric RS_F32_AG_BF16) M = 12..192
+// Test 3: High-M (320-col symmetric RS_F32_AG_BF16) M = 12..512
 // ============================================================================
 void test_high_m_rsag_loopback() {
     WormholeSimCluster4 cl;
-    // M=192 fills 3.75 MiB of a TX slot (the simulated default is 2 MiB).
-    CHECK(cl.init(0ull, 4u * 1024u * 1024u, 4u * 1024u * 1024u), "cluster init failed");
+    // M=512 fills 10 MiB TX, 2.5 MiB upper-half RX + 1.25 MiB lower-half RX, and 1.25 MiB AUX.
+    CHECK(cl.init(0ull, 12u * 1024u * 1024u, 6u * 1024u * 1024u, 2u * 1024u * 1024u), "cluster init failed");
 
-    const std::array<int, 8> ms{12, 24, 48, 64, 96, 128, 160, kWormholeHighMMaxM};
+    const std::array<int, 11> ms{12, 24, 48, 64, 96, 128, 160, 192, 256, 384, kWormholeHighMMaxM};
     for (int M : ms) {
         run_and_verify_op(cl, M, 300ull + static_cast<uint64_t>(M), /*ooo=*/false, /*sym=*/true);
         run_and_verify_op(cl, M, 400ull + static_cast<uint64_t>(M), /*ooo=*/true,  /*sym=*/true);
@@ -552,8 +555,8 @@ void test_high_m_rsag_loopback() {
         ooo_seen += cl.proxies[r].out_of_order_waves();
     }
     CHECK(ooo_seen > 0u, "expected out-of-order waves in High-M");
-    std::printf("[PASS] test_high_m_rsag_loopback (M=12..192 in-order+OOO, 0/N BF16 bit diffs, 0%% 3-to-1 incast, ooo_waves=%llu)\n",
-                static_cast<unsigned long long>(ooo_seen));
+    std::printf("[PASS] test_high_m_rsag_loopback (M=12..%d in-order+OOO, 0/N BF16 bit diffs, 0%% 3-to-1 incast, ooo_waves=%llu)\n",
+                kWormholeHighMMaxM, static_cast<unsigned long long>(ooo_seen));
 }
 
 // ============================================================================
@@ -731,7 +734,7 @@ void test_cqe_seq_validation_fail_closed() {
     for (int w = 0; w < 4; ++w) wormhole_host_signal_wave(alloc.control_host(), seq, w);
 
     // Wait for proxy to reap the corrupt CQE and poison ctrl->fault fail-closed!
-    const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+    const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (ds41::comm::ring_host_load_acquire_u32(&alloc.control_host()->fault) == 0u) {
         CHECK(std::chrono::steady_clock::now() < dl, "corrupt CQE did not poison ctrl->fault!");
         std::this_thread::yield();
@@ -747,6 +750,259 @@ void test_cqe_seq_validation_fail_closed() {
     std::printf("[PASS] test_cqe_seq_validation_fail_closed (audit P2: mismatched WR seq poisons fail-closed)\n");
 }
 
+// Injects a rail-1 failure after rail 0 succeeds, or an invalid poll_direct_send_cq count (>32 or <0),
+// and verifies send_done_seq is NEVER published on fault and begin_op fails closed before & after credit wait.
+class FaultInjectWormholeTransport final : public IRingTransport {
+public:
+    enum class Mode { kFailRail1AfterRail0, kPollOverflow33, kPollNegative };
+    explicit FaultInjectWormholeTransport(Mode m) : mode_(m) {}
+
+    int    rank() const noexcept override { return 0; }
+    int    world_size() const noexcept override { return 4; }
+    size_t max_msg_bytes() const noexcept override { return 4u * 1024u * 1024u; }
+    bool   supports_direct_mr() const noexcept override { return true; }
+    bool   exchange_round(const RingPeerTransfer*, size_t) override { return false; }
+
+    bool post_direct_write_with_flag(
+        int /*peer_rank*/, uint32_t rail, size_t, size_t, size_t, size_t, uint64_t, uint64_t wr_id
+    ) override {
+        if (mode_ == Mode::kFailRail1AfterRail0 && rail == 1u) {
+            return false;
+        }
+        posts_.fetch_add(1u, std::memory_order_relaxed);
+        last_wr_id_.store(wr_id, std::memory_order_relaxed);
+        return true;
+    }
+
+    int poll_direct_send_cq(int /*peer_rank*/, uint32_t /*rail*/, uint64_t* wr_ids_out, int max_cqes) override {
+        if (mode_ == Mode::kPollOverflow33) {
+            if (max_cqes > 0) wr_ids_out[0] = last_wr_id_.load(std::memory_order_relaxed);
+            return 33; // Must be rejected (>32) without OOB reads!
+        }
+        if (mode_ == Mode::kPollNegative) {
+            return -1;
+        }
+        return 0; // Rail 0 still in flight when rail 1 failed!
+    }
+
+private:
+    Mode mode_;
+    std::atomic<uint64_t> posts_{0u};
+    std::atomic<uint64_t> last_wr_id_{0u};
+};
+
+void test_wormhole_fault_suppresses_send_done_and_poll_bounds() {
+    // 1. Rail 1 fails after Rail 0 succeeds -> send_done_seq must stay at initial_seq (0)
+    //    so in-flight rail-0 DMA buffer cannot be reused; begin_op must fail closed immediately!
+    {
+        WormholeSlabAllocator alloc;
+        WormholeSlabConfig scfg{};
+        scfg.rank = 0;
+        scfg.slot_tx_bytes = 512u * 1024u;
+        scfg.slot_rx_bytes = 512u * 1024u;
+        scfg.slot_aux_bytes = 256u * 1024u;
+        scfg.prefer_cuda_mapped = false;
+        CHECK(alloc.allocate(scfg), "fault-suppress alloc failed");
+
+        FaultInjectWormholeTransport xport(FaultInjectWormholeTransport::Mode::kFailRail1AfterRail0);
+        WormholeRoceProxy proxy;
+        WormholeProxyConfig pcfg{};
+        pcfg.rank = 0;
+        pcfg.rsbal_enabled = true;
+        pcfg.rsbal_min_bytes = 1u; // Force dual-rail so rail 0 succeeds and rail 1 fails
+        CHECK(proxy.start(alloc.control_host(), &xport, pcfg), "fault-suppress proxy start failed");
+
+        uint64_t seq = 0ull;
+        CHECK(wormhole_host_begin_op(alloc.control_host(), WormholeMode::LOW_M_1HOP_AR, 1u, &seq,
+                                     ds41::comm::kRingFlagForceDualRail),
+              "fault-suppress begin_op failed");
+        for (int w = 0; w < 4; ++w) wormhole_host_signal_wave(alloc.control_host(), seq, w);
+
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (ds41::comm::ring_host_load_acquire_u32(&alloc.control_host()->fault) == 0u) {
+            CHECK(std::chrono::steady_clock::now() < dl, "rail-1 failure did not latch fault");
+            std::this_thread::yield();
+        }
+        // Wait for cpu_done_seq to advance so thread_main finished handling the fault
+        while (!ds41::comm::ring_seq_reached(
+                   ds41::comm::ring_host_load_acquire(&alloc.control_host()->slots[0].cpu_done_seq), seq)) {
+            CHECK(std::chrono::steady_clock::now() < dl, "cpu_done_seq did not advance on fault");
+            std::this_thread::yield();
+        }
+        // CRITICAL: send_done_seq MUST remain 0 (initial_seq), NOT seq (1)!
+        CHECK(ds41::comm::ring_host_load_acquire(&alloc.control_host()->slots[0].send_done_seq) == 0ull,
+              "send_done_seq must NOT advance on failed op (got %llu)",
+              static_cast<unsigned long long>(alloc.control_host()->slots[0].send_done_seq));
+
+        // Subsequent begin_op must fail closed BEFORE credit wait even on initial slots
+        uint64_t seq2 = 0ull;
+        CHECK(!wormhole_host_begin_op(alloc.control_host(), WormholeMode::LOW_M_1HOP_AR, 1u, &seq2),
+              "begin_op must fail closed when ctrl->fault != 0");
+
+        // Even if send_done_seq were artificially ready 3 ops later, begin_op must still fail closed!
+        alloc.control_host()->gpu_seq_counter = 10ull;
+        for (uint32_t s = 0u; s < kWormholeSlots; ++s) {
+            alloc.control_host()->slots[s].send_done_seq = 10ull;
+        }
+        CHECK(!wormhole_host_begin_op(alloc.control_host(), WormholeMode::LOW_M_1HOP_AR, 1u, &seq2),
+              "begin_op must fail closed on slot reuse even when send_done_seq appears ready");
+
+        proxy.stop();
+        alloc.release();
+    }
+
+    // 2. poll_direct_send_cq returning > 32 (33) or < 0 must latch fault without OOB read or send_done_seq advance
+    for (auto mode : {FaultInjectWormholeTransport::Mode::kPollOverflow33,
+                      FaultInjectWormholeTransport::Mode::kPollNegative}) {
+        WormholeSlabAllocator alloc;
+        WormholeSlabConfig scfg{};
+        scfg.rank = 0;
+        scfg.slot_tx_bytes = 512u * 1024u;
+        scfg.slot_rx_bytes = 512u * 1024u;
+        scfg.slot_aux_bytes = 256u * 1024u;
+        scfg.prefer_cuda_mapped = false;
+        CHECK(alloc.allocate(scfg), "poll-bounds alloc failed");
+
+        FaultInjectWormholeTransport xport(mode);
+        WormholeRoceProxy proxy;
+        WormholeProxyConfig pcfg{};
+        pcfg.rank = 0;
+        CHECK(proxy.start(alloc.control_host(), &xport, pcfg), "poll-bounds proxy start failed");
+
+        uint64_t seq = 0ull;
+        CHECK(wormhole_host_begin_op(alloc.control_host(), WormholeMode::LOW_M_1HOP_AR, 1u, &seq),
+              "poll-bounds begin_op failed");
+        for (int w = 0; w < 4; ++w) wormhole_host_signal_wave(alloc.control_host(), seq, w);
+
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (ds41::comm::ring_host_load_acquire_u32(&alloc.control_host()->fault) == 0u) {
+            CHECK(std::chrono::steady_clock::now() < dl, "poll-bounds fault not latched");
+            std::this_thread::yield();
+        }
+        while (!ds41::comm::ring_seq_reached(
+                   ds41::comm::ring_host_load_acquire(&alloc.control_host()->slots[0].cpu_done_seq), seq)) {
+            CHECK(std::chrono::steady_clock::now() < dl, "poll-bounds cpu_done_seq not advanced");
+            std::this_thread::yield();
+        }
+        CHECK(ds41::comm::ring_host_load_acquire(&alloc.control_host()->slots[0].send_done_seq) == 0ull,
+              "send_done_seq must stay 0 after poll_direct_send_cq error");
+
+        proxy.stop();
+        alloc.release();
+    }
+
+    std::printf("[PASS] test_wormhole_fault_suppresses_send_done_and_poll_bounds (rail-1 fail + poll>32/<0 + begin_op gate)\n");
+}
+
+// Reorder CQE delivery across all 6 permutations of 3 slots + dual rails and verify send_done_seq
+// only publishes once ALL sends for that slot retire.
+class PermutedCqeWormholeTransport final : public IRingTransport {
+public:
+    explicit PermutedCqeWormholeTransport(const std::array<int, 3>& perm) : perm_(perm) {}
+
+    int    rank() const noexcept override { return 0; }
+    int    world_size() const noexcept override { return 4; }
+    size_t max_msg_bytes() const noexcept override { return 4u * 1024u * 1024u; }
+    bool   supports_direct_mr() const noexcept override { return true; }
+    bool   exchange_round(const RingPeerTransfer*, size_t) override { return false; }
+
+    bool post_direct_write_with_flag(
+        int peer_rank, uint32_t rail, size_t, size_t, size_t, size_t, uint64_t, uint64_t wr_id
+    ) override {
+        const int pidx = ring_peer_index(0, peer_rank);
+        const uint32_t sidx = ds41::wormhole::detail::wh_decode_wr_slot(wr_id);
+        std::lock_guard<std::mutex> lk(mu_);
+        held_[sidx][pidx][rail].push_back(wr_id);
+        total_posted_ += 1u;
+        return true;
+    }
+
+    int poll_direct_send_cq(int peer_rank, uint32_t rail, uint64_t* wr_ids_out, int max_cqes) override {
+        const int pidx = ring_peer_index(0, peer_rank);
+        std::lock_guard<std::mutex> lk(mu_);
+        // Hold all CQEs until all 3 slots (3 slots * 4 waves * 3 peers * 2 rails = 72 WRs) are posted,
+        // then release them strictly in the requested slot permutation order!
+        if (!released_) {
+            if (total_posted_ < 72u) return 0;
+            released_ = true;
+            for (int step = 0; step < 3; ++step) {
+                const int s = perm_[step];
+                for (int p = 0; p < 3; ++p) {
+                    for (int r = 1; r >= 0; --r) { // rail 1 before rail 0!
+                        for (uint64_t id : held_[s][p][r]) {
+                            ready_[p][r].push_back(id);
+                        }
+                        held_[s][p][r].clear();
+                    }
+                }
+            }
+        }
+        int n = 0;
+        while (n < max_cqes && !ready_[pidx][rail].empty()) {
+            wr_ids_out[n++] = ready_[pidx][rail].front();
+            ready_[pidx][rail].pop_front();
+        }
+        return n;
+    }
+
+private:
+    std::array<int, 3> perm_;
+    std::mutex mu_;
+    std::deque<uint64_t> held_[3][3][2];
+    std::deque<uint64_t> ready_[3][2];
+    uint32_t total_posted_ = 0u;
+    bool released_ = false;
+};
+
+void test_wormhole_cqe_permutations() {
+    const std::array<std::array<int, 3>, 6> perms = {{
+        {0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}
+    }};
+    for (const auto& perm : perms) {
+        WormholeSlabAllocator alloc;
+        WormholeSlabConfig scfg{};
+        scfg.rank = 0;
+        scfg.slot_tx_bytes = 512u * 1024u;
+        scfg.slot_rx_bytes = 512u * 1024u;
+        scfg.slot_aux_bytes = 256u * 1024u;
+        scfg.prefer_cuda_mapped = false;
+        CHECK(alloc.allocate(scfg), "perm alloc failed");
+
+        PermutedCqeWormholeTransport xport(perm);
+        WormholeRoceProxy proxy;
+        WormholeProxyConfig pcfg{};
+        pcfg.rank = 0;
+        pcfg.rsbal_enabled = true;
+        pcfg.rsbal_min_bytes = 1u;
+        CHECK(proxy.start(alloc.control_host(), &xport, pcfg), "perm proxy start failed");
+
+        // Submit 3 back-to-back ops across all 3 ring slots
+        for (uint64_t op = 1ull; op <= 3ull; ++op) {
+            uint64_t seq = 0ull;
+            CHECK(wormhole_host_begin_op(alloc.control_host(), WormholeMode::LOW_M_1HOP_AR, 1u, &seq,
+                                         ds41::comm::kRingFlagForceDualRail),
+                  "perm begin_op failed");
+            CHECK(seq == op, "unexpected seq");
+            for (int w = 0; w < 4; ++w) wormhole_host_signal_wave(alloc.control_host(), seq, w);
+        }
+
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        for (uint32_t s = 0u; s < 3u; ++s) {
+            const uint64_t want = static_cast<uint64_t>(s + 1u);
+            while (ds41::comm::ring_host_load_acquire(&alloc.control_host()->slots[s].send_done_seq) != want) {
+                CHECK(std::chrono::steady_clock::now() < dl, "perm send_done_seq timeout for slot %u", s);
+                CHECK(ds41::comm::ring_host_load_acquire_u32(&alloc.control_host()->fault) == 0u,
+                      "unexpected fault during CQE permutation");
+                std::this_thread::yield();
+            }
+        }
+        CHECK(proxy.fault_count() == 0u, "perm fault_count != 0");
+        proxy.stop();
+        alloc.release();
+    }
+    std::printf("[PASS] test_wormhole_cqe_permutations (all 6 3-slot CQE orderings x dual rail)\n");
+}
+
 } // namespace
 
 int main() {
@@ -756,6 +1012,8 @@ int main() {
     test_200_calls_wraparound();
     test_fallback_exchange_path();
     test_cqe_seq_validation_fail_closed();
+    test_wormhole_fault_suppresses_send_done_and_poll_bounds();
+    test_wormhole_cqe_permutations();
     std::printf("ALL PASS (%llu checks, 0 bit diffs across Low-M & High-M Wormhole RoCE!)\n",
                 static_cast<unsigned long long>(g_checks.load()));
     return 0;

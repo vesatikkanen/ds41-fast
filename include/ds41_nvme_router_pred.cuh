@@ -23,6 +23,7 @@
 
 #include "ds41_decode_fused.cuh"
 #include "ds41_guess_gate.cuh"
+#include "ds41_guess_mix.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -33,6 +34,7 @@ static_assert(kMaxCandidates <= ds41::tp2::kTp2DoorbellLookaheadMaxK, "A guess h
 
 // What a pick needs besides the scores. As the LAST object of the router kernel it is the pick itself.
 struct Pick {
+    static constexpr bool tiled = false;
     const void*                    gate_bias;      // [384] of layer L+1
     const uint8_t* const*          hot_slot_ptrs;  // [384] of layer L+1, null = not in RAM
     const uint64_t*                d_req_seq;      // [1] request that layer L has just posted
@@ -201,6 +203,54 @@ __device__ __forceinline__ void Pick::operator()(float* raw_scores, int M, int t
     pick_next_layer_cold<128>(*this, raw_scores, M, tid, smem, smem + kNumRoutedExperts);
 }
 
+struct TilePick : Pick {
+    static constexpr bool tiled = true;
+
+    __device__ __forceinline__ void correct_tile(float* raw, int M, int first, int tid, float* z, float* r) const {
+        using ds41::decode_fused::detail::ld_cg_f32;
+        Correction& c = *correction;
+        const int next = int(next_layer), own = next - 1, e = first + tid % 8;
+        const uint64_t key = run_key != nullptr ? *run_key : 0ull;
+        const bool update = key != 0ull && c.guessed_seq[own] + 1ull == *d_req_seq;
+        const float fixed = offset != nullptr ? offset[e] : 0.0f;
+        if (tid < M * 8) {
+            const int i = (tid / 8) * kNumRoutedExperts + e;
+            const float s = z[tid];
+            z[tid] = logit_of(s);
+            if (update) r[tid] = logit_of(ld_cg_f32(real_scores + i));
+            const bool known = key != 0ull && c.error_key[next] == key;
+            const float add = fixed + (known ? ld_cg_f32(&c.error[next][e]) : 0.0f);
+            raw[i] = add == 0.0f ? s : score_of(z[tid] + add);
+        }
+        __syncthreads();
+        if (tid < 8) {
+            float guess = 0.0f, real = 0.0f;
+            for (int m = 0; m < M; ++m) {
+                guess += z[m * 8 + tid];
+                if (update) real += r[m * 8 + tid];
+            }
+            const float n = static_cast<float>(M);
+            if (update) c.error[own][e] = next_error(ld_cg_f32(&c.error[own][e]), c.error_key[own] == key,
+                                                     real / n, ld_cg_f32(&c.guessed[own][e]));
+            c.guessed[next][e] = guess / n + fixed;
+        }
+    }
+
+    // Only the last CTA may change the keys that all tiles read.
+    __device__ __forceinline__ void operator()(float* raw, int M, int tid, uint32_t* smem) const {
+        if (tid == 0) {
+            Correction& c = *correction;
+            const int own = int(next_layer) - 1;
+            const uint64_t seq = *d_req_seq, key = run_key != nullptr ? *run_key : 0ull;
+            if (key != 0ull && c.guessed_seq[own] + 1ull == seq) c.error_key[own] = key;
+            c.guessed_seq[next_layer] = seq;
+        }
+        Pick p = *this;
+        p.correction = nullptr;
+        p(raw, M, tid, smem);
+    }
+};
+
 // As a kernel of its own, one CTA.
 static __global__ void rt_nvme_predict_next_layer_cold_kernel(float* __restrict__ raw_scores, int M, Pick pick) {
     __shared__ uint32_t sm_value[kNumRoutedExperts];
@@ -215,6 +265,7 @@ struct Extras {
     const float*    real_scores = nullptr;
     const uint64_t* run_key     = nullptr;
     const float*    offset      = nullptr;
+    bool            tile        = false;
 };
 
 // `next_*` are those of layer L+1. The caller has posted the request of layer L on a stream that `stream` follows,
@@ -242,9 +293,13 @@ inline cudaError_t launch_nvme_predict_next_layer_cold(
     if (extras.gate4 != nullptr) return ds41::guess_gate::launch(d_x_norm, extras.gate4, d_raw, M, stream, pick);
     // No PDL: a dependent start would tie the kernel to whatever this stream ran before it.
     if (fused) {
-        return ds41::decode_fused::launch_binv_router_only_gemv_p17e(
-            d_x_norm, next_gate_weight, d_raw, M, I_shared, kHiddenSize, stream, /*pdl_override=*/0,
-            /*one_wave_override=*/-1, /*m32_pdl=*/0u, pick);
+        const auto launch = [&](auto last) {
+            return ds41::decode_fused::launch_binv_router_only_gemv_p17e(
+                d_x_norm, next_gate_weight, d_raw, M, I_shared, kHiddenSize, stream, /*pdl_override=*/0,
+                /*one_wave_override=*/-1, /*m32_pdl=*/0u, last);
+        };
+        if (extras.tile && pick.correction != nullptr) return launch(TilePick{pick});
+        return launch(pick);
     }
     const cudaError_t err = ds41::decode_fused::launch_binv_router_only_gemv_p17e(
         d_x_norm, next_gate_weight, d_raw, M, I_shared, kHiddenSize, stream, /*pdl_override=*/0);

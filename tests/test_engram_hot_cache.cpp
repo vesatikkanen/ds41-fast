@@ -26,7 +26,10 @@
 
 // The n-th allocation of at least 32 KiB from now on fails, -1: none.
 std::atomic<long> g_fail_large_alloc{-1};
+// The same for an allocation of any size in this thread.
+thread_local int t_fail_any_alloc = -1;
 void* operator new(std::size_t n) {
+    if (t_fail_any_alloc >= 0 && t_fail_any_alloc-- == 0) throw std::bad_alloc();
     if (n >= 32768u && g_fail_large_alloc.load() >= 0 && g_fail_large_alloc.fetch_sub(1) == 0) throw std::bad_alloc();
     if (void* p = std::malloc(n ? n : 1u)) return p;
     throw std::bad_alloc();
@@ -166,6 +169,15 @@ void test_zero_ulp_bit_exactness() {
     ropts.allow_o_direct_fallback = true;
     ropts.enable_io_uring         = true;
     ropts.slab_bytes              = 2u * 1024u * 1024u;
+    // No memory for the owner of the slab, then of the spare page: each is given back once.
+    for (int i = 0; i < 2; ++i) {
+        RawUringEngramReader failed;
+        t_fail_any_alloc = i;
+        const bool ok = failed.open(contig_path, ropts);
+        CHECK(t_fail_any_alloc < 0, "the allocation was reached");
+        t_fail_any_alloc = -1;
+        CHECK(!ok && !failed.is_open() && failed.slab_data() == nullptr, "a reader that failed keeps no slab");
+    }
     CHECK(reader.open(contig_path, ropts), "open contiguous shard with RawUringEngramReader");
 
     HotCacheConfig cfg;
@@ -1069,6 +1081,455 @@ void test_commit_lanes_beside_lookups() {
     std::printf("[PASS] test_commit_lanes_beside_lookups (%llu hits)\n", static_cast<unsigned long long>(hits.load()));
 }
 
+void test_pressure_trim_env_and_geometry() {
+    // Env parser: strict literal "1" only.
+    CHECK(!parse_engram_pressure_trim_env(nullptr), "null env is off");
+    CHECK(!parse_engram_pressure_trim_env(""), "empty env is off");
+    CHECK(!parse_engram_pressure_trim_env("0"), "0 is off");
+    CHECK(!parse_engram_pressure_trim_env("2"), "malformed 2 is off");
+    CHECK(!parse_engram_pressure_trim_env("10"), "malformed 10 is off");
+    CHECK(!parse_engram_pressure_trim_env("true"), "non-1 string is off");
+    CHECK(!parse_engram_pressure_trim_env(" 1"), "leading space is off");
+    CHECK(parse_engram_pressure_trim_env("1"), "literal 1 enables opt-in");
+
+    // 384 MiB standard grant: 262,144 sets, 132 MiB half / 264 MiB full on both 4 KiB and 64 KiB pages.
+    constexpr size_t kSets384 = 262144u;
+    constexpr size_t kHalf384 = 132ULL * 1024ULL * 1024ULL;
+    constexpr size_t kFull384 = 264ULL * 1024ULL * 1024ULL;
+    for (const size_t ps : {size_t{4096u}, size_t{65536u}}) {
+        const auto c = EngramRowCache4Way::compute_trim_candidates(kSets384, kRowCachePhysicalRowBytes, ps);
+        CHECK(c.half.valid && c.half.new_active_sets == 131072u &&
+                  c.half.start_byte == kHalf384 && c.half.reclaim_bytes == kHalf384 &&
+                  (c.half.start_byte % ps) == 0u && (c.half.reclaim_bytes % ps) == 0u,
+              "384 MiB half-cut exact 132 MiB aligned");
+        CHECK(c.full.valid && c.full.new_active_sets == 0u &&
+                  c.full.start_byte == 0u && c.full.reclaim_bytes == kFull384 &&
+                  (c.full.reclaim_bytes % ps) == 0u,
+              "384 MiB full-cut exact 264 MiB aligned");
+    }
+
+    // 64 MiB grant: 32,768 sets -> 16.5 MiB half / 33 MiB full on 4 KiB and 64 KiB.
+    for (const size_t ps : {size_t{4096u}, size_t{65536u}}) {
+        const auto c = EngramRowCache4Way::compute_trim_candidates(32768u, kRowCachePhysicalRowBytes, ps);
+        CHECK(c.half.valid && c.half.new_active_sets == 16384u &&
+                  c.half.reclaim_bytes == (16384u * 4u * kRowCachePhysicalRowBytes) &&
+                  (c.half.start_byte % ps) == 0u && (c.half.reclaim_bytes % ps) == 0u,
+              "64 MiB half-cut aligned");
+        CHECK(c.full.valid && c.full.new_active_sets == 0u &&
+                  c.full.reclaim_bytes == (32768u * 4u * kRowCachePhysicalRowBytes),
+              "64 MiB full-cut aligned");
+    }
+
+    // Tiny grants & inward rounding:
+    // 128 sets * 1056 B = 135,168 B = 33 * 4 KiB. Half target=64 rounds inward to set_stride=128 -> invalid half, valid full.
+    {
+        const auto c4k = EngramRowCache4Way::compute_trim_candidates(128u, kRowCachePhysicalRowBytes, 4096u);
+        CHECK(!c4k.half.valid && c4k.full.valid && c4k.full.new_active_sets == 0u &&
+                  c4k.full.reclaim_bytes == 33u * 4096u,
+              "128 sets on 4 KiB: half rounds inward to invalid, full valid");
+        // On 64 KiB: logical_end = 135,168 -> end_byte = 2 * 64 KiB = 131,072, set_stride = 2048 -> half invalid, full valid 128 KiB.
+        const auto c64k = EngramRowCache4Way::compute_trim_candidates(128u, kRowCachePhysicalRowBytes, 65536u);
+        CHECK(!c64k.half.valid && c64k.full.valid && c64k.full.reclaim_bytes == 131072u,
+              "128 sets on 64 KiB: end rounded down to 128 KiB");
+        // 16 sets * 1056 B = 16,896 B < 64 KiB -> end_byte == 0 -> both invalid.
+        const auto tiny64 = EngramRowCache4Way::compute_trim_candidates(16u, kRowCachePhysicalRowBytes, 65536u);
+        CHECK(!tiny64.half.valid && !tiny64.full.valid, "tiny grant below 1 page has no trim candidates");
+    }
+
+    // Overflow & invalid parameters fail cleanly.
+    {
+        const auto z0 = EngramRowCache4Way::compute_trim_candidates(0u, kRowCachePhysicalRowBytes, 4096u);
+        const auto z1 = EngramRowCache4Way::compute_trim_candidates(1024u, 0u, 4096u);
+        const auto z2 = EngramRowCache4Way::compute_trim_candidates(1024u, kRowCachePhysicalRowBytes, 6000u);
+        const auto z3 = EngramRowCache4Way::compute_trim_candidates(std::numeric_limits<size_t>::max(), kRowCachePhysicalRowBytes, 4096u);
+        CHECK(!z0.half.valid && !z0.full.valid && !z1.half.valid && !z1.full.valid &&
+                  !z2.half.valid && !z2.full.valid && !z3.half.valid && !z3.full.valid,
+              "invalid/overflow trim candidate inputs rejected");
+    }
+    std::printf("[PASS] test_pressure_trim_env_and_geometry\n");
+}
+
+void test_pressure_trim_payload_and_cut_semantics() {
+    // 1. RowPayload move-only RAII and vector fallback.
+    {
+        RowPayload p;
+        CHECK(p.init_mmap(131072u) && p.uses_mmap() && p.logical_bytes() == 131072u &&
+                  p.mapping_bytes() >= 131072u && p.page_size() >= 4096u && p.data() != nullptr,
+              "RowPayload mmap init");
+        p.data()[0] = 0x5Au;
+        RowPayload moved(std::move(p));
+        CHECK(!p.uses_mmap() && p.data() == nullptr && moved.uses_mmap() && moved.data()[0] == 0x5Au,
+              "RowPayload move construct");
+        RowPayload assigned;
+        assigned = std::move(moved);
+        CHECK(!moved.uses_mmap() && assigned.uses_mmap() && assigned.data()[0] == 0x5Au,
+              "RowPayload move assign");
+        CHECK(!assigned.init_mmap(std::numeric_limits<size_t>::max()), "RowPayload overflow fails cleanly");
+        CHECK(!assigned.uses_mmap() && assigned.data() == nullptr, "failed init_mmap leaves payload empty");
+    }
+
+    // 2. Disabled by default: std::vector path unchanged, trim returns kNotCapable.
+    {
+        RowCacheConfig cfg{};
+        cfg.budget_bytes = 4ULL * 1024ULL * 1024ULL;
+        cfg.enable_pressure_trim_mmap = false;
+        EngramRowCache4Way rc;
+        CHECK(rc.init(cfg) && !rc.pressure_trim_capable() && !rc.payload_uses_mmap(), "disabled uses vector");
+        const auto tr = rc.try_trim_tail_with_ops(4096u, 4096u, [](void*, size_t) noexcept { return 0; });
+        CHECK(tr.reason == RowCacheTrimReason::kNotCapable && !tr.ok(), "disabled trim returns kNotCapable");
+    }
+
+    // Helper: populate keys hitting both lower half [0, half_sets) and upper half [half_sets, num_sets).
+    auto populate_both_halves = [](EngramRowCache4Way& rc, std::vector<RowCacheKey>& lower_keys,
+                                   std::vector<RowCacheKey>& upper_keys) {
+        lower_keys.clear();
+        upper_keys.clear();
+        const size_t half_sets = rc.num_sets() / 2u;
+        const size_t mask = rc.num_sets() - 1u;
+        std::vector<uint8_t> row(rc.row_bytes());
+        for (uint64_t id = 1u; lower_keys.size() < 64u || upper_keys.size() < 64u; ++id) {
+            const RowCacheKey k{1u, 0u, 1u, id};
+            const size_t set_idx = static_cast<size_t>(rowcache_detail::hash_key(k)) & mask;
+            if (set_idx < half_sets && lower_keys.size() < 64u) {
+                fill_deterministic_row(id, row.data(), row.size());
+                if (row[0] == 0u) row[0] = 0xA5u;
+                CHECK(rc.insert(k, row.data(), row.size()), "insert lower key");
+                lower_keys.push_back(k);
+            } else if (set_idx >= half_sets && upper_keys.size() < 64u) {
+                fill_deterministic_row(id, row.data(), row.size());
+                if (row[0] == 0u) row[0] = 0x5Au;
+                CHECK(rc.insert(k, row.data(), row.size()), "insert upper key");
+                upper_keys.push_back(k);
+            }
+        }
+    };
+
+    // 3. Half-cut semantics, pin protection, double-trim, sealed re-insertion, clear() invariant.
+    {
+        RowCacheConfig cfg{};
+        cfg.budget_bytes              = 4ULL * 1024ULL * 1024ULL; // 2,048 sets -> 2,162,688 B (33 * 64 KiB)
+        cfg.enable_cms_admission      = false;
+        cfg.enable_pressure_trim_mmap = true;
+        EngramRowCache4Way rc;
+        CHECK(rc.init(cfg) && rc.pressure_trim_capable() && rc.payload_uses_mmap(), "mmap enabled");
+        CHECK(rc.num_sets() == 2048u && rc.active_sets() == 2048u, "4 MiB -> 2,048 sets");
+        const size_t cap_before = rc.capacity_rows();
+        const size_t mem_before = rc.total_memory_bytes();
+
+        std::vector<RowCacheKey> lower_keys, upper_keys;
+        populate_both_halves(rc, lower_keys, upper_keys);
+        const uint64_t occ_before = rc.occupied_rows();
+        CHECK(occ_before == lower_keys.size() + upper_keys.size(), "initial occupancy exact");
+
+        // Zero need -> kZeroNeed.
+        {
+            int adv_calls = 0;
+            const auto tr = rc.try_trim_tail_with_ops(0u, 4096u, [&](void*, size_t) noexcept { ++adv_calls; return 0; });
+            CHECK(tr.reason == RowCacheTrimReason::kZeroNeed && adv_calls == 0, "zero need rejected");
+        }
+        // Gap > full payload -> kGapExceedsMax, cache untouched and still trimmable later.
+        {
+            int adv_calls = 0;
+            const auto tr = rc.try_trim_tail_with_ops(rc.payload_logical_bytes() + 4096u, 4096u,
+                                                      [&](void*, size_t) noexcept { ++adv_calls; return 0; });
+            CHECK(tr.reason == RowCacheTrimReason::kGapExceedsMax && adv_calls == 0 &&
+                      rc.active_sets() == 2048u && rc.occupied_rows() == occ_before,
+                  "oversized gap skips without mutating");
+        }
+        // Single live advisory pin (even in lower half) blocks trim cleanly.
+        {
+            CHECK(rc.pin_if_present(lower_keys[0]) && rc.is_pinned(lower_keys[0]), "pin lower key");
+            int adv_calls = 0;
+            const auto tr = rc.try_trim_tail_with_ops(4096u, 4096u, [&](void*, size_t) noexcept { ++adv_calls; return 0; });
+            CHECK(tr.reason == RowCacheTrimReason::kPinnedRows && adv_calls == 0 && rc.active_sets() == 2048u,
+                  "live pin blocks trim");
+            CHECK(rc.unpin(lower_keys[0]) && !rc.is_pinned(lower_keys[0]), "unpin lower key");
+        }
+
+        // Half-cut (4 KiB page size -> exact 1,024 sets = 1,081,344 B).
+        void* advised_addr = nullptr;
+        size_t advised_len = 0u;
+        const size_t expected_half = 1024u * 4u * kRowCachePhysicalRowBytes;
+        const auto tr = rc.try_trim_tail_with_ops(4096u, 4096u, [&](void* addr, size_t len) noexcept {
+            advised_addr = addr;
+            advised_len  = len;
+            // Simulate kernel zeroing discarded tail pages.
+            std::memset(addr, 0, len);
+            return 0;
+        });
+        CHECK(tr.ok() && tr.reason == RowCacheTrimReason::kOk &&
+                  tr.old_active_sets == 2048u && tr.new_active_sets == 1024u &&
+                  tr.cleared_rows == upper_keys.size() &&
+                  tr.disabled_bytes == expected_half && tr.reclaimed_bytes == expected_half &&
+                  advised_addr == rc.payload_data() + expected_half && advised_len == expected_half,
+              "half-cut reclaimed exact aligned tail");
+        CHECK(rc.active_sets() == 1024u && rc.occupied_rows() == lower_keys.size(),
+              "occupancy decremented by exact cleared_rows");
+        CHECK(rc.capacity_rows() == cap_before && rc.total_memory_bytes() == mem_before,
+              "capacity_rows and total_memory_bytes unchanged");
+
+        // All lower keys still hit with exact deterministic bytes; guard bytes untouched.
+        std::vector<uint8_t> got(rc.row_bytes()), want(rc.row_bytes());
+        for (const auto& k : lower_keys) {
+            fill_deterministic_row(k.ngram_hash, want.data(), want.size());
+            if (want[0] == 0u) want[0] = 0xA5u;
+            CHECK(rc.contains(k) && rc.lookup(k, got.data(), got.size()) && got == want,
+                  "retained lower key hits with exact bytes");
+        }
+        // All upper keys miss and cannot be pinned/unpinned/reinserted by any path.
+        for (const auto& k : upper_keys) {
+            fill_deterministic_row(k.ngram_hash, want.data(), want.size());
+            CHECK(!rc.contains(k) && !rc.lookup(k, got.data(), got.size()) &&
+                      !rc.pin_if_present(k) && !rc.unpin(k) && !rc.is_pinned(k),
+                  "retired upper key misses all read/pin paths");
+            CHECK(!rc.insert(k, want.data(), want.size()) &&
+                      !rc.insert_advisory(k, want.data(), want.size()) &&
+                      !rc.insert_recorded(k, want.data(), want.size()),
+                  "retired upper key rejected by insert/insert_advisory/insert_recorded");
+        }
+        CHECK(rc.stats().trim_disabled_misses >= upper_keys.size(), "trim_disabled_misses counted");
+
+        // Double-trim rejected (one-shot).
+        {
+            int adv_calls = 0;
+            const auto tr2 = rc.try_trim_tail_with_ops(4096u, 4096u, [&](void*, size_t) noexcept { ++adv_calls; return 0; });
+            CHECK(tr2.reason == RowCacheTrimReason::kAlreadyTrimmed && adv_calls == 0, "second trim rejected");
+        }
+
+        // clear() must NOT re-enable the retired suffix.
+        rc.clear();
+        CHECK(rc.active_sets() == 1024u, "clear keeps active_sets sealed");
+        CHECK(!rc.insert(upper_keys[0], want.data(), want.size()), "retired key still rejected after clear()");
+        CHECK(rc.insert(lower_keys[0], want.data(), want.size()), "retained half still accepts inserts after clear()");
+    }
+
+    // 4. Advise failure: suffix remains sealed, zero reclaimed credit, errno recorded, no stale hits.
+    {
+        RowCacheConfig cfg{};
+        cfg.budget_bytes              = 4ULL * 1024ULL * 1024ULL;
+        cfg.enable_cms_admission      = false;
+        cfg.enable_pressure_trim_mmap = true;
+        EngramRowCache4Way rc;
+        CHECK(rc.init(cfg), "init for advise-fail");
+        std::vector<RowCacheKey> lower_keys, upper_keys;
+        populate_both_halves(rc, lower_keys, upper_keys);
+
+        const auto tr = rc.try_trim_tail_with_ops(4096u, 4096u, [](void* addr, size_t len) noexcept {
+            // Simulate partial kernel discard before returning EINVAL.
+            std::memset(addr, 0, std::min<size_t>(len, 4096u));
+            return EINVAL;
+        });
+        CHECK(!tr.ok() && tr.reason == RowCacheTrimReason::kAdviseFailed &&
+                  tr.advise_errno == EINVAL && tr.reclaimed_bytes == 0u && tr.disabled_bytes > 0u &&
+                  rc.active_sets() == 1024u,
+              "advise failure seals suffix and credits zero bytes");
+        std::vector<uint8_t> got(rc.row_bytes()), want(rc.row_bytes(), 0x33u);
+        CHECK(!rc.lookup(upper_keys[0], got.data(), got.size()) &&
+                  !rc.insert(upper_keys[0], want.data(), want.size()),
+              "sealed suffix has no stale hits after advise failure");
+        const auto tr2 = rc.try_trim_tail_with_ops(4096u, 4096u, [](void*, size_t) noexcept { return 0; });
+        CHECK(tr2.reason == RowCacheTrimReason::kAlreadyTrimmed, "no retry after failed advise");
+    }
+
+    // 5. Full-cut when gap exceeds half-cut but fits full-cut (also tests real OS madvise on Linux).
+    {
+        RowCacheConfig cfg{};
+        cfg.budget_bytes              = 4ULL * 1024ULL * 1024ULL;
+        cfg.enable_cms_admission      = false;
+        cfg.enable_pressure_trim_mmap = true;
+        EngramRowCache4Way rc;
+        CHECK(rc.init(cfg), "init for full-cut");
+        std::vector<RowCacheKey> lower_keys, upper_keys;
+        populate_both_halves(rc, lower_keys, upper_keys);
+        const size_t full_bytes = 2048u * 4u * kRowCachePhysicalRowBytes;
+        const size_t half_bytes = full_bytes / 2u;
+#if defined(__linux__)
+        const auto tr = rc.try_trim_tail(half_bytes + 1u);
+#else
+        const auto tr = rc.try_trim_tail_with_ops(half_bytes + 1u, rc.payload_page_size(),
+                                                  [](void* addr, size_t len) noexcept {
+                                                      std::memset(addr, 0, len);
+                                                      return 0;
+                                                  });
+#endif
+        CHECK(tr.ok() && tr.new_active_sets == 0u && tr.reclaimed_bytes == full_bytes &&
+                  rc.active_sets() == 0u && rc.occupied_rows() == 0ULL,
+              "full-cut zeroes active_sets and occupancy");
+        std::vector<uint8_t> got(rc.row_bytes()), want(rc.row_bytes(), 0x77u);
+        CHECK(!rc.lookup(lower_keys[0], got.data(), got.size()) &&
+                  !rc.insert(lower_keys[0], want.data(), want.size()),
+              "full-cut rejects all lookups and inserts");
+    }
+    std::printf("[PASS] test_pressure_trim_payload_and_cut_semantics\n");
+}
+
+// Concurrent lookups + commit lanes + pressure-trim attempts (run under -fsanitize=thread).
+void test_pressure_trim_beside_lookups_and_commits() {
+    HotCacheConfig cfg = lane_cache_config(size_t{4} << 20);
+    cfg.rowcache_pressure_trim_mmap = true;
+    EngramHotCache cache;
+    CHECK(cache.init(cfg) && cache.rowcache_pressure_trim_capable(), "init mmap 4-way hot cache");
+
+    constexpr uint64_t kIds = 12000u;
+    std::atomic<bool>     stop{false}, exact{true};
+    std::atomic<uint64_t> hits{0u};
+    std::atomic<int>      trimmed_ok{0};
+
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 2; ++t) {
+        readers.emplace_back([&, t] {
+            DetRng rng(1700u + static_cast<uint64_t>(t));
+            std::vector<uint8_t> rows(32u * kPhysicalRowBytes), want(kPhysicalRowBytes);
+            std::vector<EngramLookup> q(32u);
+            ResolveBatchResult r;
+            while (!stop.load(std::memory_order_acquire)) {
+                std::vector<uint8_t> miss(32u, 0u);
+                for (uint32_t i = 0u; i < 32u; ++i) {
+                    q[i] = {lane_key(14u, rng.next_u64() % kIds), 0u, rows.data() + i * kPhysicalRowBytes,
+                            static_cast<uint32_t>(kPhysicalRowBytes), i};
+                }
+                if (!cache.resolve_batch(q.data(), 32u, r)) exact.store(false, std::memory_order_relaxed);
+                for (const auto& m : r.misses) miss[m.lookup_index] = 1u;
+                for (uint32_t i = 0u; i < 32u; ++i) {
+                    if (!miss[i]) {
+                        fill_deterministic_row(q[i].key.ngram_hash, want.data(), kPhysicalRowBytes);
+                        if (std::memcmp(want.data(), q[i].dst_buf, kPhysicalRowBytes) != 0) {
+                            exact.store(false, std::memory_order_relaxed);
+                        }
+                        hits.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                }
+            }
+        });
+    }
+
+    std::thread trimmer([&] {
+        for (int attempt = 0; attempt < 200 && trimmed_ok.load(std::memory_order_acquire) == 0; ++attempt) {
+            const auto tr = cache.rowcache_4way().try_trim_tail_with_ops(
+                4096u, 4096u, [](void* addr, size_t len) noexcept {
+                    std::memset(addr, 0, len);
+                    return 0;
+                });
+            if (tr.ok()) {
+                trimmed_ok.fetch_add(1, std::memory_order_release);
+                break;
+            }
+            if (tr.reason != RowCacheTrimReason::kContended) {
+                exact.store(false, std::memory_order_relaxed);
+                break;
+            }
+            std::this_thread::yield();
+        }
+    });
+
+    ds41::HostWorkerPool pool(4);
+    EngramHotCache::CommitLanes lanes;
+    for (uint64_t round = 0u; round < 8u; ++round) {
+        const LaneBatch b = make_lane_batch(14u, 300u + round, 8000u, kIds);
+        if (!cache.commit_misses_lanes(b.misses, lanes, [&](size_t n, size_t min, auto&& fn) { pool.parallel_for(n, min, fn); })) {
+            exact.store(false, std::memory_order_relaxed);
+        }
+    }
+    trimmer.join();
+    // If all 200 attempts contended under heavy load, run one final idle trim after commits end.
+    if (trimmed_ok.load(std::memory_order_acquire) == 0) {
+        stop.store(true, std::memory_order_release);
+        for (auto& t : readers) t.join();
+        readers.clear();
+        const auto tr = cache.rowcache_4way().try_trim_tail_with_ops(
+            4096u, 4096u, [](void* addr, size_t len) noexcept {
+                std::memset(addr, 0, len);
+                return 0;
+            });
+        if (tr.ok()) trimmed_ok.fetch_add(1, std::memory_order_release);
+    } else {
+        stop.store(true, std::memory_order_release);
+        for (auto& t : readers) t.join();
+    }
+    CHECK(exact.load() && trimmed_ok.load() == 1 && cache.rowcache_4way().active_sets() == cache.rowcache_4way().num_sets() / 2u,
+          "concurrent trim beside lookups and commit lanes stayed race-free and bit-exact");
+    CHECK(cache.rowcache_pressure_trim_max_reclaim_bytes() == 0u,
+          "after one-shot trim completes, pressure_trim_max_reclaim_bytes reports 0");
+    {
+        EngramHotCache fresh;
+        HotCacheConfig fcfg = lane_cache_config(size_t{4} << 20);
+        fcfg.rowcache_pressure_trim_mmap = true;
+        CHECK(fresh.init(fcfg), "fresh mmap-backed cache init");
+        CHECK(!fresh.rowcache_pressure_trim_capable() || fresh.rowcache_pressure_trim_max_reclaim_bytes() > 0u,
+              "fresh mmap-backed cache reports positive max reclaim bytes before trim");
+        EngramHotCache vec_only;
+        HotCacheConfig vcfg = lane_cache_config(size_t{4} << 20);
+        vcfg.rowcache_pressure_trim_mmap = false;
+        CHECK(vec_only.init(vcfg) && vec_only.rowcache_pressure_trim_max_reclaim_bytes() == 0u,
+              "vector-backed cache reports 0 max reclaim bytes");
+    }
+    std::printf("[PASS] test_pressure_trim_beside_lookups_and_commits (%llu hits)\n",
+                static_cast<unsigned long long>(hits.load()));
+}
+
+static void test_tier2_lru_bucket_uniformity() {
+    SessionEngramReplayCache t2;
+    // Budget 16 MiB -> ~50K slots across 16 shards (~3.1K slots/shard, 4096 buckets/shard).
+    CHECK(t2.init(kPhysicalRowBytes, 16ULL * 1024ULL * 1024ULL, /*verify_integrity=*/true),
+          "init 16-shard Tier-2 LRU cache");
+    CHECK(t2.num_shards() == SessionEngramReplayCache::kMaxShards,
+          "Tier-2 LRU cache uses all 16 shards");
+
+    std::vector<uint8_t> row(kPhysicalRowBytes);
+    std::vector<uint8_t> got(kPhysicalRowBytes);
+    constexpr size_t kKeysPerLayer = 12000u;
+    for (uint16_t layer : {uint16_t{1u}, uint16_t{14u}}) {
+        for (size_t i = 0u; i < kKeysPerLayer; ++i) {
+            const EngramKey k{layer, static_cast<uint16_t>(i % 24u), 1u, static_cast<uint64_t>(i + 1u)};
+            fill_deterministic_row(static_cast<uint64_t>(layer) * 1000000ULL + i, row.data(), row.size());
+            CHECK(t2.insert(k, row.data(), row.size()), "insert into Tier-2 LRU");
+        }
+    }
+    CHECK(t2.size() == 2u * kKeysPerLayer, "all 24,000 keys retained without eviction");
+
+    // Verify every shard populates ALL 8/8 mod-8 bucket classes uniformly (no low-3-bit aliasing).
+    size_t worst_chain = 0u;
+    for (size_t s = 0u; s < t2.num_shards(); ++s) {
+        const auto st = t2.shard_bucket_stats_for_test(s);
+        CHECK(st.bucket_count >= 16u && (st.bucket_count & (st.bucket_count - 1u)) == 0u,
+              "shard bucket count is pow2 >= 16");
+        size_t shard_entries = 0u;
+        for (size_t r = 0u; r < 8u; ++r) shard_entries += st.entries_by_mod8[r];
+        CHECK(shard_entries >= 1000u, "each shard populated (~1500 entries expected)");
+        const double expected_per_class = static_cast<double>(shard_entries) / 8.0;
+        for (size_t r = 0u; r < 8u; ++r) {
+            CHECK(st.occupied_by_mod8[r] > 0u,
+                  "all 8/8 mod-8 bucket classes must be non-empty in every shard");
+            const double ratio = static_cast<double>(st.entries_by_mod8[r]) / expected_per_class;
+            CHECK(ratio >= 0.65 && ratio <= 1.35,
+                  "entries per mod-8 bucket class must be uniform across all 8 classes");
+        }
+        if (st.max_chain > worst_chain) worst_chain = st.max_chain;
+    }
+    CHECK(worst_chain <= 12u, "uniform bucket hashing keeps worst chain short");
+
+    // Verify exact lookup across all inserted keys and clean eviction under overload.
+    for (uint16_t layer : {uint16_t{1u}, uint16_t{14u}}) {
+        for (size_t i = 0u; i < 256u; ++i) {
+            const EngramKey k{layer, static_cast<uint16_t>(i % 24u), 1u, static_cast<uint64_t>(i + 1u)};
+            fill_deterministic_row(static_cast<uint64_t>(layer) * 1000000ULL + i, row.data(), row.size());
+            bool corrupted = false;
+            CHECK(t2.lookup(k, got.data(), got.size(), &corrupted) && !corrupted && got == row,
+                  "Tier-2 LRU lookup bit-exact after hash >> 3 bucket fix");
+        }
+    }
+    // Force evictions to exercise hash_remove_shard_locked on shifted buckets.
+    const size_t overload = t2.capacity() + 4096u;
+    for (size_t i = 0u; i < overload; ++i) {
+        const EngramKey k{1u, 0u, 2u, static_cast<uint64_t>(i + 1u)};
+        fill_deterministic_row(0xBEEF0000ULL + i, row.data(), row.size());
+        CHECK(t2.insert(k, row.data(), row.size()), "overload insert");
+    }
+    CHECK(t2.eviction_count() > 0u, "overload triggered LRU evictions");
+    std::printf("[PASS] test_tier2_lru_bucket_uniformity (16 shards x 8/8 mod-8 classes uniform, max_chain=%zu, evictions=%llu)\n",
+                worst_chain, static_cast<unsigned long long>(t2.eviction_count()));
+}
+
 } // namespace
 
 int main() {
@@ -1083,6 +1544,10 @@ int main() {
     test_commit_lanes_same_for_any_threads();
     test_commit_lanes_without_memory();
     test_commit_lanes_beside_lookups();
+    test_pressure_trim_env_and_geometry();
+    test_pressure_trim_payload_and_cut_semantics();
+    test_pressure_trim_beside_lookups_and_commits();
+    test_tier2_lru_bucket_uniformity();
 
     if (g_failures == 0) {
         std::printf("ALL ENGRAM HOT CACHE TESTS PASSED (0 failures)\n");

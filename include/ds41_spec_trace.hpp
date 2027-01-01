@@ -38,6 +38,15 @@ inline std::vector<int> parse_roots(const char* e) {
     return out;
 }
 
+// What rank 0 did behind the pass for JSON schemas, top_p, top_k and min_p. Part of "commit".
+struct Redraw {
+    int    rows       = 0;   // drawn again (schemas), or gathered (the filters)
+    double ms         = 0.0; // the whole time: masks, draws, gathers
+    double filter_ms  = 0.0; // of that the filters on the CPU
+    int    short_rows = 0;   // of `rows`: settled by DS41_FILTER_SHORTLIST without the full filter
+    int    pass_rows  = 0;   // not in `rows`: settled by the lists of the pass, without a gather (DS41_FILTER_PASS_LIST)
+};
+
 struct Step {
     using Clock = std::chrono::steady_clock;
     uint64_t req = 0;
@@ -55,8 +64,7 @@ struct Step {
     int      verified = 0, neural = 0, rows = 1, accepted = 0, forks = 0;
     bool     fork_hit = false;
     std::vector<int32_t> emitted;
-    int      redrawn = 0;        // rows whose token a JSON schema refused
-    double   redraw_ms = 0.0;    // its masks and these draws, part of "commit"
+    Redraw   redraw;
     double   p_cold = 0.0;
     Clock::time_point begin{}, draft0{}, draft1{}, fwd0{}, fwd1{};
 };
@@ -65,13 +73,15 @@ struct Step {
 struct BatchStep {
     struct Request {
         uint64_t req = 0;
-        char     source = '-';      // n: drafter, p: prompt lookup, c: other copies, -: none
+        char     source = '-';      // n: drafter, p: prompt lookup, e: copy with changes, c: other copies, -: none
         int      drafted = 0;       // drafts with a survival estimate
         float    survival[kMaxK]{};
         int      verified = 0, accepted = 0, emitted = 0;
+        int      neural = 0;        // of the verified, from the drafter: with source n the others are a copy behind them
     };
     int    rows = 0;                // verified rows with the roots
     int    drafters = 0, depth = 0; // requests and depth of the draft pass
+    Redraw redraw;
     double p_cold = 0.0;
     Step::Clock::time_point begin{}, fwd0{}, fwd1{};
     std::vector<Request> requests;
@@ -92,21 +102,22 @@ public:
     }
     bool on() const noexcept { return f_ != nullptr; }
 
-    // Draft depth of this request in root mode, 0 in a normal trace.
-    int root_depth(uint64_t req) {
+    // Draft depth of this request in root mode, 0 in a normal trace. `serial` is the number of its admission: a client can use
+    // the number of a request again.
+    int root_depth(uint64_t serial) {
         if (!f_ || roots_.empty()) return 0;
-        note_request(req);
+        note_request(serial);
         return roots_[(seen_ - 1u) % roots_.size()];
     }
 
     template <typename Prompt>
-    void begin_request(uint64_t req, const Prompt& prompt, float temperature, uint64_t seed) {
-        if (!f_ || (header_req_ == req && header_valid_)) return;
-        note_request(req);
-        header_req_ = req;
+    void begin_request(uint64_t serial, uint64_t req, const Prompt& prompt, float temperature, uint64_t seed) {
+        if (!f_ || (header_serial_ == serial && header_valid_)) return;
+        note_request(serial);
+        header_serial_ = serial;
         header_valid_ = true;
         std::fprintf(f_, "{\"req\":%llu,\"T\":%.3f,\"seed\":%llu,\"root\":%d,\"prompt\":", static_cast<unsigned long long>(req),
-                     static_cast<double>(temperature), static_cast<unsigned long long>(seed), root_depth(req));
+                     static_cast<double>(temperature), static_cast<unsigned long long>(seed), root_depth(serial));
         list(prompt.data(), static_cast<int>(prompt.size()));
         std::fputs("}\n", f_);
         have_end_ = false;
@@ -144,11 +155,12 @@ public:
                      s.accepted, s.forks, s.fork_hit ? 1 : 0);
         list(s.emitted.data(), static_cast<int>(s.emitted.size()));
         // Milliseconds: since the last step ended, plan, draft, prepare, verify pass, commit.
-        std::fprintf(f_, ",\"t\":[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f],\"rd\":[%d,%.3f],\"lk\":%llu,\"ms\":%llu,\"nw\":%.3f,\"pc\":%.4f}\n",
+        std::fprintf(f_, ",\"t\":[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f],\"lk\":%llu,\"ms\":%llu,\"nw\":%.3f,\"pc\":%.4f",
                      have_end_ ? ms_between(end_, s.begin) : -1.0, ms_between(s.begin, s.draft0), ms_between(s.draft0, s.draft1),
-                     ms_between(s.draft1, s.fwd0), ms_between(s.fwd0, s.fwd1), ms_between(s.fwd1, now), s.redrawn, s.redraw_ms,
+                     ms_between(s.draft1, s.fwd0), ms_between(s.fwd0, s.fwd1), ms_between(s.fwd1, now),
                      static_cast<unsigned long long>(lookups - lookups_), static_cast<unsigned long long>(misses - misses_),
                      static_cast<double>(wait_ns - wait_ns_) * 1e-6, s.p_cold);
+        end_line(s.redraw);
         lookups_ = lookups;
         misses_ = misses;
         wait_ns_ = wait_ns;
@@ -166,14 +178,15 @@ public:
             std::fprintf(f_, "%s{\"r\":%llu,\"src\":\"%c\",\"sv\":", first ? "" : ",",
                          static_cast<unsigned long long>(r.req), r.source);
             list(r.survival, r.drafted);
-            std::fprintf(f_, ",\"k\":%d,\"a\":%d,\"e\":%d}", r.verified, r.accepted, r.emitted);
+            std::fprintf(f_, ",\"k\":%d,\"kn\":%d,\"a\":%d,\"e\":%d}", r.verified, r.neural, r.accepted, r.emitted);
             first = false;
         }
         // Milliseconds: since the last step ended, up to the verify pass, verify pass, commit.
-        std::fprintf(f_, "],\"t\":[%.3f,%.3f,%.3f,%.3f],\"lk\":%llu,\"ms\":%llu,\"nw\":%.3f,\"pc\":%.4f}\n",
+        std::fprintf(f_, "],\"t\":[%.3f,%.3f,%.3f,%.3f],\"lk\":%llu,\"ms\":%llu,\"nw\":%.3f,\"pc\":%.4f",
                      have_end_ ? ms_between(end_, s.begin) : -1.0, ms_between(s.begin, s.fwd0), ms_between(s.fwd0, s.fwd1),
                      ms_between(s.fwd1, now), static_cast<unsigned long long>(lookups - lookups_),
                      static_cast<unsigned long long>(misses - misses_), static_cast<double>(wait_ns - wait_ns_) * 1e-6, s.p_cold);
+        end_line(s.redraw);
         lookups_ = lookups;
         misses_ = misses;
         wait_ns_ = wait_ns;
@@ -183,8 +196,11 @@ public:
     }
 
 private:
-    void note_request(uint64_t req) noexcept {
-        if (seen_ == 0u || last_req_ != req) { last_req_ = req; ++seen_; }
+    void note_request(uint64_t serial) noexcept {
+        if (seen_ == 0u || last_serial_ != serial) { last_serial_ = serial; ++seen_; }
+    }
+    void end_line(const Redraw& r) {
+        std::fprintf(f_, ",\"rd\":[%d,%.3f,%.3f,%d,%d]}\n", r.rows, r.ms, r.filter_ms, r.short_rows, r.pass_rows);
     }
     void put(int32_t v) { std::fprintf(f_, "%d", v); }
     void put(float v)   { std::fprintf(f_, "%.5g", static_cast<double>(v)); }
@@ -200,7 +216,7 @@ private:
 
     std::FILE* f_ = nullptr;
     std::vector<int> roots_;
-    uint64_t last_req_ = 0, seen_ = 0, header_req_ = 0, lines_ = 0;
+    uint64_t last_serial_ = 0, seen_ = 0, header_serial_ = 0, lines_ = 0;
     uint64_t lookups_ = 0, misses_ = 0, wait_ns_ = 0;
     bool header_valid_ = false, have_end_ = false;
     Step::Clock::time_point end_{};

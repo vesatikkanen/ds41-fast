@@ -113,8 +113,8 @@ static void selective_projections() {
     };
     assert(!projection_enabled(Kind::WqB, cfg.all_dense, cfg.selective));
     assert(!projection_enabled(Kind::WoA, cfg.all_dense, cfg.selective));
-    for (int m = 0; m <= 49; ++m) {
-        const bool valid = m >= 1 && m <= 48;
+    for (int m = 0; m <= 65; ++m) {
+        const bool valid = m >= 1 && m <= static_cast<int>(kZ2bWideMaxM);
         assert(!dispatch(Kind::WqB, m, 8192, 1280));
         assert(!dispatch(Kind::WoA, m, 2048, 4096));
         assert(dispatch(Kind::WoB, m, 5120, 2048) == valid);

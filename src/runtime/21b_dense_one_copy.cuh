@@ -166,7 +166,7 @@ bool Ds41Tp4Runtime::init_dense_one_copy(std::string* err_out) {
         std::fprintf(stderr, "[ds41_memory] rank=%d packed weights: %zu MiB of sorted pages for %llu MiB\n", weights_->rank(),
                      d.gpu.blobs.sorted() >> 20, static_cast<unsigned long long>(stats.z2b_bytes_total >> 20));
     }
-    if (ds41::page_kinds::switch_from_env(weights_->world_size()).speeds() && !ds41::page_kinds::log_speed(d.gpu.blobs.four_layers(), weights_->rank(), "packed weights")) {
+    if (ds41::page_kinds::switch_from_env(weights_->world_size()).weights() && !ds41::page_kinds::log_speed(d.gpu.blobs.four_layers(), weights_->rank(), "packed weights")) {
         return stuck("the GPU does not answer");
     }
     if (!packer->right(some, stats.disabled_by_error)) {
@@ -182,9 +182,14 @@ bool Ds41Tp4Runtime::init_dense_one_copy(std::string* err_out) {
     const uint64_t taken = d.gpu.bytes() + stats.z2b_bytes_total + (d.gpu.blobs.bytes() - d.gpu.blobs.used()) + stats.dspark_z2b_bytes;
     d.unseen.packed(before_mib, packer->raw_bytes >> 20, taken >> 20, read_host_mem_available_mib_cqsp64(), one::cpu_list_mib());
     constexpr double kMiB = 1048576.0;
+    char slow_note[80] = {};
+    if (stats.slow_staging_calls > 0u) {
+        std::snprintf(slow_note, sizeof(slow_note), ", %u slow staging calls, max %.1f ms",
+                      stats.slow_staging_calls, stats.max_staging_ms);
+    }
     std::fprintf(stderr, "[ds41_dense] rank=%d one copy: %u matrices of %.1f MiB packed into %.1f MiB, every byte checked, %.1f MiB stay raw, "
-                 "buffer %.1f MiB, %.2f s (%.2f s packing)\n", weights_->rank(), packer->matrices, static_cast<double>(packer->raw_bytes) / kMiB,
+                 "buffer %.1f MiB, %.2f s (%.2f s packing%s)\n", weights_->rank(), packer->matrices, static_cast<double>(packer->raw_bytes) / kMiB,
                  static_cast<double>(stats.z2b_bytes_total) / kMiB, static_cast<double>(left) / kMiB, static_cast<double>(d.gpu.bytes()) / kMiB,
-                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), stats.encode_ms / 1000.0);
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), stats.encode_ms / 1000.0, slow_note);
     return true;
 }

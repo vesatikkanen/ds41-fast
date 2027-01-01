@@ -268,17 +268,19 @@ inline bool env_c1_bayes_dynamic_tree_enabled() noexcept {
 static constexpr int32_t kC1TreeMaxForksCap = c1::TreeBudget::max_forks;
 
 inline int32_t env_c1_tree_max_forks(bool c1_bayes_dynamic_tree = true,
-                                     int capacity = kC1TreeMaxForksCap) noexcept {
+                                     int capacity = kC1TreeMaxForksCap,
+                                     int world_size = kWorldSize) noexcept {
     const int cap = std::clamp(capacity, 0, c1::TreeBudget::max_forks);
     // Max simultaneous fork branches for C1 Bayes Dynamic Renewal Tree
-    // (`DS41_C1_TREE_MAX_FORKS`: default 1; =2..4 for wider trees, =0 disables fork).
+    // (`DS41_C1_TREE_MAX_FORKS`: default 2 on W in {3, 4}, default 1 on W <= 2; =0 disables fork).
     if (const char* v = std::getenv("DS41_C1_TREE_MAX_FORKS"); v && v[0] != '\0') {
         const int parsed = std::atoi(v);
         if (parsed <= 0) return 0;
         return std::min(cap, parsed);
     }
     (void)c1_bayes_dynamic_tree;
-    return std::min(cap, 1);
+    const int def_forks = (world_size == 3 || world_size == kWorldSize) ? 2 : 1;
+    return std::min(cap, def_forks);
 }
 
 // BINV always uses request-local prices. Only non-BINV may opt into EMA.
@@ -418,7 +420,7 @@ inline uint64_t top8_switch_config_digest_u64(const Top8SwitchConfig& cfg) noexc
     h = mix_f64(h, cfg.posterior_sigma);
     h = mix_u64(h, cfg.bayes_top16 ? 0x4241594500000001ULL : 0x4241594500000000ULL);
     h = mix_u64(h, cfg.tree_prices);
-    if (cfg.ingraph_ycont) h = mix_u64(h, 0x59434f4e54000000ULL | cfg.ingraph_ycont);
+    if (cfg.ingraph_ycont) h = mix_u64(h, 0x59434f4e54330000ULL | cfg.ingraph_ycont);
     if (cfg.conditional_top2) h = mix_u64(h, 0x544F503200000001ULL);
     h = mix_u64(h, cfg.hybrid_toprace ? 0x5452414300000001ULL : 0x5452414300000000ULL);
     return h;
@@ -792,7 +794,7 @@ DS41_GT8_HD void compute_top8_fork_probs(
 
 // Compact 48-byte per-(j, b) DSpark Top-8/Top-16 output record (host + device POD).
 // Transferred ONLY in the single final D2H (never on the RoCE wire; wire stays <= 112 B/rank!).
-// Wave 1 / 
+// Wave 1 /
 //   - When T > 0 (Shared-Gumbel): `p_top1 = pi_primary`, `p_top2 = pi_alt`, `p_top3 = pi_alt2`
 //     (Gumbel-realized / Bayes Top-16 posteriors with exact unseen tail LSE), `pad` bit 0
 //     (`kFlagGumbelPosterior`) set, and `reserved` encodes FP32 `alt_score_gap`!
@@ -862,7 +864,8 @@ struct GraphYContinuation {
     int count = 0;
     DsparkTop8Out rows[ytree_p28a::kMaxContSteps]{};
 
-    bool get(int depth, int alt, int n, int32_t* tokens, double* probs) const noexcept {
+    bool get(int depth, int alt, int n, int32_t* tokens, double* probs,
+             float* confs = nullptr) const noexcept {
         if (depth != 0 || root < 0 || alt != root || n < 1 || n > count ||
             n > ytree_p28a::kMaxContSteps || !tokens || !probs) return false;
         for (int i = 0; i < n; ++i)
@@ -870,6 +873,7 @@ struct GraphYContinuation {
         for (int i = 0; i < n; ++i) {
             tokens[i] = rows[i].primary_id;
             probs[i] = rows[i].p_top1;
+            if (confs) confs[i] = rows[i].conf;
         }
         return true;
     }

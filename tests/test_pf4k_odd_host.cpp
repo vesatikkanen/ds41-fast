@@ -129,7 +129,7 @@ void test_2_auto_mode_policy_and_ram_floor() {
                    "Auto with M<7168 must select Mode 0 SingleBatch");
     }
 
-    const int32_t m1_ms[] = {7168, 7680, 8179, 8192};
+    const int32_t m1_ms[] = {7168, 7680, 8179, 8192, 8193, 8215, 8703};
     for (int32_t M : m1_ms) {
         PingPongConfig cfg;
         cfg.total_tokens = M;
@@ -138,10 +138,10 @@ void test_2_auto_mode_policy_and_ram_floor() {
         cfg.worst_rank_free_mib = 16384;
         const auto sel = select_pingpong_mode(cfg);
         CHECK_TRUE(sel.selected_mode == PingPongMode::kAttnPingPongUnifiedMoe,
-                   "Auto with 7168<=M<=8192 must select Mode 1 AttnPingPongUnifiedMoe");
+                   "Auto (W=4 single-chunk) with 7168<=M<=8703 must select Mode 1 AttnPingPongUnifiedMoe");
     }
 
-    const int32_t hyb_ms[] = {8193, 9216, 10240, 12288, 16115, 16181, 16380, 16384};
+    const int32_t hyb_ms[] = {8704, 9216, 10240, 12288, 16115, 16181, 16380, 16384};
     for (int32_t M : hyb_ms) {
         PingPongConfig cfg;
         cfg.total_tokens = M;
@@ -150,7 +150,7 @@ void test_2_auto_mode_policy_and_ram_floor() {
         cfg.worst_rank_free_mib = 16384;
         const auto sel = select_pingpong_mode(cfg);
         CHECK_TRUE(sel.selected_mode == PingPongMode::kHybrid16kW1W3,
-                   "Auto with hybrid_16k_w1w3=true and M>=8193 must select Mode 4");
+                   "Auto (W=4 single-chunk) with hybrid_16k_w1w3=true and M>=8704 must select Mode 4");
         CHECK_TRUE(sel.split.valid && sel.split.a_tokens + sel.split.b_tokens == M,
                    "Mode 4 split must be valid and sum to M");
     }

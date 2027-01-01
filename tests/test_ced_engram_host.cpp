@@ -16,19 +16,30 @@
 #include "ds41_config.h"
 #include "ds41_engram_draft_prefetch.hpp"
 #include "ds41_engram_hot_cache.hpp"
+#include "ds41_engram_p32k_double_buf.hpp"
 #include "ds41_engram_uring.hpp"
 #include "ds41_prefill_cqsp64_enc.cuh"
 #include "ds41_prefill_cyclic4_ced.cuh"
 #include "ds41_prefix_resume.hpp"
+#include "ds41_tp_policy.hpp"
 
+namespace ds41::runtime {
+inline constexpr int kEngramRowsPerLayer = static_cast<int>(ds41::engram_p32k_dbuf::kEngramRowsPerLayer);
+} // namespace ds41::runtime
+
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -557,6 +568,729 @@ static void test_pass25a_decode_engram_helpers() {
     std::printf("[PASS] test_pass25a_decode_engram_helpers (compact 268B wire M<=1024 + K-cap + env gates)\n");
 }
 
+// Simulated pairwise full-duplex RoCE link that enforces lockstep (nbytes, seq) matching
+// between two peer ranks, mirroring DualRailRoceLink::exchange_full_duplex().
+struct SimRocePipe {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool ready[2] = {false, false};
+    bool done[2] = {false, false};
+    bool aborted = false;
+    size_t nbytes[2] = {0u, 0u};
+    uint32_t seq[2] = {0u, 0u};
+    bool rsbal[2] = {false, false};
+    std::vector<uint8_t> tx[2];
+    int fail_on_call[2] = {0, 0}; // 1-indexed call to fail; 0 = never fail
+    int call_count[2] = {0, 0};
+    uint64_t generation = 0u;
+    int rsbal_true_calls = 0;
+    int rsbal_false_calls = 0;
+
+    bool exchange(int side, const uint8_t* send_buf, uint8_t* recv_buf,
+                  size_t bytes, uint32_t s, bool dual_rail) {
+        std::unique_lock<std::mutex> lk(mu);
+        ++call_count[side];
+        if (aborted || (fail_on_call[side] > 0 && call_count[side] == fail_on_call[side])) {
+            aborted = true;
+            cv.notify_all();
+            return false;
+        }
+        const uint64_t my_gen = generation;
+        ready[side] = true;
+        done[side] = false;
+        nbytes[side] = bytes;
+        seq[side] = s;
+        rsbal[side] = dual_rail;
+        tx[side].assign(send_buf, send_buf + bytes);
+        if (dual_rail) ++rsbal_true_calls;
+        else           ++rsbal_false_calls;
+        const int other = 1 - side;
+        if (ready[other]) {
+            cv.notify_all();
+        } else {
+            cv.wait(lk, [&]() { return ready[other] || aborted || generation != my_gen; });
+        }
+        if (aborted) return false;
+        const bool match = (nbytes[other] == bytes && seq[other] == s);
+        if (match && bytes > 0u) {
+            std::memcpy(recv_buf, tx[other].data(), bytes);
+        }
+        done[side] = true;
+        if (done[other]) {
+            ready[0] = ready[1] = false;
+            done[0] = done[1] = false;
+            nbytes[0] = nbytes[1] = 0u;
+            ++generation;
+            cv.notify_all();
+        } else {
+            cv.wait(lk, [&]() { return aborted || generation != my_gen; });
+        }
+        return !aborted && match;
+    }
+};
+
+struct SimRoceLink {
+    SimRocePipe* pipe = nullptr;
+    int side = 0;
+    size_t cap_bytes = 16u * 1024u * 1024u;
+    std::vector<uint8_t> send_buf;
+    std::vector<uint8_t> recv_buf;
+
+    SimRoceLink(SimRocePipe* p, int s, size_t cap = 16u * 1024u * 1024u)
+        : pipe(p), side(s), cap_bytes(cap), send_buf(cap, 0u), recv_buf(cap, 0u) {}
+
+    size_t direct_wire_capacity_bytes() const noexcept { return cap_bytes; }
+    uint8_t* direct_wire_send_ptr() noexcept { return send_buf.data(); }
+    const uint8_t* direct_wire_recv_ptr() const noexcept { return recv_buf.data(); }
+
+    bool exchange_full_duplex(size_t nbytes, uint32_t seq, bool force_dual_rail) {
+        if (!pipe || nbytes > cap_bytes) return false;
+        return pipe->exchange(side, send_buf.data(), recv_buf.data(), nbytes, seq, force_dual_rail);
+    }
+};
+
+// Shipped ClusterMesh::can_compact_engram_roce, can_async_prefill_engram_roce, and
+// hypercube_allgather_compact_268b extracted straight from src/engine/06_cluster_mesh.cuh.
+struct CompactEngramMesh {
+    static constexpr size_t kRoceBufBytes = 16u * 1024u * 1024u;
+    int rank_ = 0;
+    int world_size_ = 2;
+    ds41::tp::TpFeaturePolicy tp_policy_ = ds41::tp::tp_feature_policy(2);
+    struct { bool direct_mr_active() const noexcept { return true; } } ring_proxy_;
+    bool connected_ = true;
+    bool poisoned_ = false;
+    bool ring_direct_enabled_ = true;
+    bool ring_prefill_ag_enabled_ = true;
+    bool ring_prefill_rs_enabled_ = true;
+    bool rsbal_enabled_ = true;
+    bool ring_fault_flag_ = false;
+    int drain_calls_ = 0;
+    uint32_t engram_seq_ = 100u;
+    std::array<std::unique_ptr<SimRoceLink>, 4> peer_links_{};
+
+    bool ring_direct_active() const noexcept { return ring_direct_enabled_; }
+    bool drain_legacy_qp_gpu_reads() noexcept { ++drain_calls_; return !poisoned_; }
+    bool check_ring_fault(bool /*from_bg_thread*/) const noexcept { return !ring_fault_flag_; }
+
+#include "engram_compact_mesh.inc"
+};
+
+void test_compact_268b_w2_and_w4() {
+    using ds41::engram::kPhysicalRowBytes;
+    using ds41::engram_dpf::kDecodeCompactEntryBytes;
+    using ds41::engram_dpf::write_decode_compact_entry;
+    constexpr size_t kRowsPerTok = ds41::runtime::kEngramRowsPerLayer; // 24
+
+    // 1. Policy + capacity gating on W=2 (peer_links_[2] and peer_links_[3] stay nullptr!).
+    {
+        SimRocePipe pipe01;
+        CompactEngramMesh m0;
+        m0.rank_ = 0;
+        m0.world_size_ = 2;
+        m0.tp_policy_ = ds41::tp::tp_feature_policy(2);
+        m0.peer_links_[1] = std::make_unique<SimRoceLink>(&pipe01, 0);
+        // Explicitly verify peer_links_[2] == nullptr and peer_links_[3] == nullptr!
+        assert(m0.peer_links_[2] == nullptr && m0.peer_links_[3] == nullptr);
+
+        for (int M : {1, 6, 32, 96, 256, 512, 1024}) {
+            assert(m0.can_compact_engram_roce(M));
+        }
+        assert(!m0.can_compact_engram_roce(0));
+        assert(!m0.can_compact_engram_roce(1025));
+        assert(m0.can_async_prefill_engram_roce());
+
+        // Small wire cap rejects oversized M cleanly on W=2.
+        m0.peer_links_[1]->cap_bytes = 24u * kDecodeCompactEntryBytes; // fits M=1 only
+        assert(m0.can_compact_engram_roce(1));
+        assert(!m0.can_compact_engram_roce(2));
+
+        // Poisoned / disconnected / W=3 (compact_engram=false) all return false.
+        m0.peer_links_[1]->cap_bytes = 16u * 1024u * 1024u;
+        m0.poisoned_ = true;
+        assert(!m0.can_compact_engram_roce(1));
+        assert(!m0.can_async_prefill_engram_roce());
+        m0.poisoned_ = false;
+        m0.world_size_ = 3;
+        m0.tp_policy_ = ds41::tp::tp_feature_policy(3);
+        assert(!m0.tp_policy_.compact_engram);
+        assert(!m0.can_compact_engram_roce(1));
+        assert(!m0.can_async_prefill_engram_roce());
+    }
+
+    // 2. Full 2-rank (W=2) 0-ULP bit-exact scatter across M in {1, 6, 32, 96, 256, 1024}
+    //    and ownership splits (0/N, N/0, 1/N-1, balanced N/2).
+    auto run_w2_case = [&](int M, int split_mode, bool from_bg) {
+        const size_t total_rows = static_cast<size_t>(M) * kRowsPerTok;
+        std::vector<uint8_t> truth(total_rows * kPhysicalRowBytes, 0u);
+        std::vector<uint8_t> tx[2];
+        size_t cnt[2] = {0u, 0u};
+
+        for (size_t idx = 0u; idx < total_rows; ++idx) {
+            uint8_t* row = truth.data() + idx * kPhysicalRowBytes;
+            for (size_t b = 0u; b < kPhysicalRowBytes; ++b) {
+                row[b] = static_cast<uint8_t>(((idx * 131u) ^ (b * 17u) ^ static_cast<size_t>(M)) & 0xFFu);
+            }
+            int owner = 0;
+            if (split_mode == 0)      owner = 1;                       // 0 / N
+            else if (split_mode == 1) owner = 0;                       // N / 0
+            else if (split_mode == 2) owner = (idx == 0u) ? 0 : 1;     // 1 / N-1
+            else                      owner = static_cast<int>((idx * 7u + 3u) & 1u); // balanced
+
+            const size_t pos = tx[owner].size();
+            tx[owner].resize(pos + kDecodeCompactEntryBytes);
+            assert(write_decode_compact_entry(tx[owner].data() + pos, static_cast<uint32_t>(idx), row));
+            ++cnt[owner];
+        }
+
+        SimRocePipe pipe01;
+        CompactEngramMesh mesh[2];
+        for (int r = 0; r < 2; ++r) {
+            mesh[r].rank_ = r;
+            mesh[r].world_size_ = 2;
+            mesh[r].tp_policy_ = ds41::tp::tp_feature_policy(2);
+            mesh[r].engram_seq_ = 77u;
+            mesh[r].peer_links_[r ^ 1] = std::make_unique<SimRoceLink>(&pipe01, r);
+            // peer_links_[2] and peer_links_[3] remain nullptr on W=2!
+            assert(mesh[r].peer_links_[2] == nullptr && mesh[r].peer_links_[3] == nullptr);
+        }
+
+        std::vector<uint8_t> dst[2];
+        dst[0].assign(total_rows * kPhysicalRowBytes, 0xCCu);
+        dst[1].assign(total_rows * kPhysicalRowBytes, 0xDDu);
+        bool ok[2] = {false, false};
+
+        std::thread t0([&]() {
+            ok[0] = mesh[0].hypercube_allgather_compact_268b(
+                cnt[0] ? tx[0].data() : nullptr, cnt[0], total_rows, dst[0].data(), from_bg);
+        });
+        std::thread t1([&]() {
+            ok[1] = mesh[1].hypercube_allgather_compact_268b(
+                cnt[1] ? tx[1].data() : nullptr, cnt[1], total_rows, dst[1].data(), from_bg);
+        });
+        t0.join();
+        t1.join();
+
+        assert(ok[0] && ok[1]);
+        assert(mesh[0].engram_seq_ == 79u && mesh[1].engram_seq_ == 79u); // exact +2 symmetry
+        assert(!mesh[0].poisoned_ && !mesh[1].poisoned_);
+        assert(mesh[0].drain_calls_ == (from_bg ? 0 : 1));
+        assert(std::memcmp(dst[0].data(), truth.data(), truth.size()) == 0);
+        assert(std::memcmp(dst[1].data(), truth.data(), truth.size()) == 0);
+
+        const size_t sym0_bytes = std::max(cnt[0], cnt[1]) * kDecodeCompactEntryBytes;
+        if (sym0_bytes >= 16384u) {
+            assert(pipe01.rsbal_true_calls == 2); // both ranks used dual-rail on data exchange
+        } else {
+            assert(pipe01.rsbal_true_calls == 0);
+        }
+    };
+
+    for (int M : {1, 6, 32, 96, 256, 1024}) {
+        run_w2_case(M, 3, /*from_bg=*/true);
+    }
+    run_w2_case(1, 0, /*from_bg=*/true);  // 0 / N
+    run_w2_case(1, 1, /*from_bg=*/true);  // N / 0
+    run_w2_case(6, 2, /*from_bg=*/false); // 1 / N-1, main-thread sync path
+
+    // 3. Full 4-rank (W=4) parity check including (0,1) pair having sym0 == 0 (+4 seq symmetry).
+    {
+        constexpr int M = 8;
+        const size_t total_rows = static_cast<size_t>(M) * kRowsPerTok;
+        std::vector<uint8_t> truth(total_rows * kPhysicalRowBytes, 0u);
+        std::vector<uint8_t> tx[4];
+        size_t cnt[4] = {0u, 0u, 0u, 0u};
+        for (size_t idx = 0u; idx < total_rows; ++idx) {
+            uint8_t* row = truth.data() + idx * kPhysicalRowBytes;
+            for (size_t b = 0u; b < kPhysicalRowBytes; ++b) {
+                row[b] = static_cast<uint8_t>(((idx * 37u) + b) & 0xFFu);
+            }
+            // Place ALL rows on ranks 2 and 3 so pair (0,1) has sym0 == 0!
+            const int owner = 2 + static_cast<int>(idx & 1u);
+            const size_t pos = tx[owner].size();
+            tx[owner].resize(pos + kDecodeCompactEntryBytes);
+            assert(write_decode_compact_entry(tx[owner].data() + pos, static_cast<uint32_t>(idx), row));
+            ++cnt[owner];
+        }
+
+        SimRocePipe p01, p23, p02, p13;
+        CompactEngramMesh mesh[4];
+        for (int r = 0; r < 4; ++r) {
+            mesh[r].rank_ = r;
+            mesh[r].world_size_ = 4;
+            mesh[r].tp_policy_ = ds41::tp::tp_feature_policy(4);
+            mesh[r].engram_seq_ = 40u;
+        }
+        mesh[0].peer_links_[1] = std::make_unique<SimRoceLink>(&p01, 0);
+        mesh[1].peer_links_[0] = std::make_unique<SimRoceLink>(&p01, 1);
+        mesh[2].peer_links_[3] = std::make_unique<SimRoceLink>(&p23, 0);
+        mesh[3].peer_links_[2] = std::make_unique<SimRoceLink>(&p23, 1);
+        mesh[0].peer_links_[2] = std::make_unique<SimRoceLink>(&p02, 0);
+        mesh[2].peer_links_[0] = std::make_unique<SimRoceLink>(&p02, 1);
+        mesh[1].peer_links_[3] = std::make_unique<SimRoceLink>(&p13, 0);
+        mesh[3].peer_links_[1] = std::make_unique<SimRoceLink>(&p13, 1);
+
+        std::vector<uint8_t> dst[4];
+        bool ok[4] = {false, false, false, false};
+        std::thread th[4];
+        for (int r = 0; r < 4; ++r) {
+            dst[r].assign(total_rows * kPhysicalRowBytes, 0xEEu);
+            th[r] = std::thread([&, r]() {
+                ok[r] = mesh[r].hypercube_allgather_compact_268b(
+                    cnt[r] ? tx[r].data() : nullptr, cnt[r], total_rows, dst[r].data(), /*from_bg_thread=*/true);
+            });
+        }
+        for (int r = 0; r < 4; ++r) th[r].join();
+        for (int r = 0; r < 4; ++r) {
+            assert(ok[r]);
+            assert(mesh[r].engram_seq_ == 44u); // exact +4 across all 4 ranks even with sym0==0 on (0,1)
+            assert(std::memcmp(dst[r].data(), truth.data(), truth.size()) == 0);
+        }
+    }
+
+    // 4. Fail-closed checks on W=2: undercount, overcount, OOB idx, null local_entries,
+    //    wire-cap overflow, transport failure (bg vs main poisoning), W=3 rejection.
+    {
+        constexpr size_t kTotal = 24u;
+        std::vector<uint8_t> dst(kTotal * kPhysicalRowBytes, 0u);
+        std::vector<uint8_t> valid_ent(kDecodeCompactEntryBytes, 0u);
+        std::array<uint8_t, kPhysicalRowBytes> raw{};
+        raw.fill(0x5Au);
+        assert(write_decode_compact_entry(valid_ent.data(), 0u, raw.data()));
+
+        // Null local_entries with local_count > 0
+        {
+            SimRocePipe p;
+            CompactEngramMesh m;
+            m.rank_ = 0; m.world_size_ = 2; m.tp_policy_ = ds41::tp::tp_feature_policy(2);
+            m.peer_links_[1] = std::make_unique<SimRoceLink>(&p, 0);
+            assert(!m.hypercube_allgather_compact_268b(nullptr, 1u, kTotal, dst.data(), /*from_bg=*/false));
+            assert(m.poisoned_);
+        }
+        // W=3 rejected (compact_engram == false)
+        {
+            CompactEngramMesh m;
+            m.rank_ = 0; m.world_size_ = 3; m.tp_policy_ = ds41::tp::tp_feature_policy(3);
+            assert(!m.hypercube_allgather_compact_268b(valid_ent.data(), 1u, kTotal, dst.data(), /*from_bg=*/true));
+            assert(!m.poisoned_);
+        }
+        // Wire cap too small
+        {
+            SimRocePipe p;
+            CompactEngramMesh m;
+            m.rank_ = 0; m.world_size_ = 2; m.tp_policy_ = ds41::tp::tp_feature_policy(2);
+            m.peer_links_[1] = std::make_unique<SimRoceLink>(&p, 0, kTotal * kDecodeCompactEntryBytes - 1u);
+            assert(!m.hypercube_allgather_compact_268b(valid_ent.data(), 1u, kTotal, dst.data(), /*from_bg=*/true));
+            assert(!m.poisoned_);
+        }
+        // Undercount on W=2 (tx0=1, rx0=1 != 24 -> MUST fail closed!)
+        {
+            SimRocePipe p;
+            CompactEngramMesh m0, m1;
+            m0.rank_ = 0; m0.world_size_ = 2; m0.tp_policy_ = ds41::tp::tp_feature_policy(2);
+            m1.rank_ = 1; m1.world_size_ = 2; m1.tp_policy_ = ds41::tp::tp_feature_policy(2);
+            m0.peer_links_[1] = std::make_unique<SimRoceLink>(&p, 0);
+            m1.peer_links_[0] = std::make_unique<SimRoceLink>(&p, 1);
+            bool ok0 = true, ok1 = true;
+            std::thread t0([&]() { ok0 = m0.hypercube_allgather_compact_268b(valid_ent.data(), 1u, kTotal, dst.data(), true); });
+            std::thread t1([&]() { ok1 = m1.hypercube_allgather_compact_268b(valid_ent.data(), 1u, kTotal, dst.data(), false); });
+            t0.join(); t1.join();
+            assert(!ok0 && !ok1);
+            assert(!m0.poisoned_ && m1.poisoned_); // bg thread does not poison; main thread does
+        }
+        // Overcount on W=2 (tx0=1, rx0=24 -> tx0+rx0 > 24 -> fail closed!)
+        {
+            SimRocePipe p;
+            CompactEngramMesh m0, m1;
+            m0.rank_ = 0; m0.world_size_ = 2; m0.tp_policy_ = ds41::tp::tp_feature_policy(2);
+            m1.rank_ = 1; m1.world_size_ = 2; m1.tp_policy_ = ds41::tp::tp_feature_policy(2);
+            m0.peer_links_[1] = std::make_unique<SimRoceLink>(&p, 0);
+            m1.peer_links_[0] = std::make_unique<SimRoceLink>(&p, 1);
+            std::vector<uint8_t> ent24(kTotal * kDecodeCompactEntryBytes, 0u);
+            bool ok0 = true, ok1 = true;
+            std::thread t0([&]() { ok0 = m0.hypercube_allgather_compact_268b(valid_ent.data(), 1u, kTotal, dst.data(), true); });
+            std::thread t1([&]() { ok1 = m1.hypercube_allgather_compact_268b(ent24.data(), kTotal, kTotal, dst.data(), true); });
+            t0.join(); t1.join();
+            assert(!ok0 && !ok1);
+        }
+        // Out-of-bounds entry index on W=2 (idx == total_expected_rows -> fail closed!)
+        {
+            SimRocePipe p;
+            CompactEngramMesh m0, m1;
+            m0.rank_ = 0; m0.world_size_ = 2; m0.tp_policy_ = ds41::tp::tp_feature_policy(2);
+            m1.rank_ = 1; m1.world_size_ = 2; m1.tp_policy_ = ds41::tp::tp_feature_policy(2);
+            m0.peer_links_[1] = std::make_unique<SimRoceLink>(&p, 0);
+            m1.peer_links_[0] = std::make_unique<SimRoceLink>(&p, 1);
+            std::vector<uint8_t> bad_ent(kDecodeCompactEntryBytes, 0u);
+            assert(write_decode_compact_entry(bad_ent.data(), 2u, raw.data())); // idx=2 >= total=2
+            std::vector<uint8_t> dst2a(2u * kPhysicalRowBytes, 0u), dst2b(2u * kPhysicalRowBytes, 0u);
+            bool ok0 = true, ok1 = true;
+            std::thread t0([&]() { ok0 = m0.hypercube_allgather_compact_268b(valid_ent.data(), 1u, 2u, dst2a.data(), true); });
+            std::thread t1([&]() { ok1 = m1.hypercube_allgather_compact_268b(bad_ent.data(), 1u, 2u, dst2b.data(), true); });
+            t0.join(); t1.join();
+            assert(!ok0 && !ok1);
+        }
+        // Transport failure during Hop-0 count exchange AND Hop-0 payload exchange on W=2:
+        // verifies bg thread does NOT poison while main thread poisons, and peer unblocks cleanly.
+        for (int fail_call : {1, 2}) {
+            SimRocePipe p;
+            p.fail_on_call[0] = fail_call;
+            CompactEngramMesh m0, m1;
+            m0.rank_ = 0; m0.world_size_ = 2; m0.tp_policy_ = ds41::tp::tp_feature_policy(2);
+            m1.rank_ = 1; m1.world_size_ = 2; m1.tp_policy_ = ds41::tp::tp_feature_policy(2);
+            m0.peer_links_[1] = std::make_unique<SimRoceLink>(&p, 0);
+            m1.peer_links_[0] = std::make_unique<SimRoceLink>(&p, 1);
+            std::vector<uint8_t> ent1(kDecodeCompactEntryBytes, 0u);
+            assert(write_decode_compact_entry(ent1.data(), 1u, raw.data()));
+            std::vector<uint8_t> dst2a(2u * kPhysicalRowBytes, 0u), dst2b(2u * kPhysicalRowBytes, 0u);
+            bool ok0 = true, ok1 = true;
+            std::thread t0([&]() { ok0 = m0.hypercube_allgather_compact_268b(valid_ent.data(), 1u, 2u, dst2a.data(), /*from_bg=*/true); });
+            std::thread t1([&]() { ok1 = m1.hypercube_allgather_compact_268b(ent1.data(), 1u, 2u, dst2b.data(), /*from_bg=*/false); });
+            t0.join(); t1.join();
+            assert(!ok0 && !ok1);
+            assert(!m0.poisoned_ && m1.poisoned_);
+        }
+        // Ring fault detected before entering Hop-0 on bg thread (returns false without poisoning)
+        {
+            SimRocePipe p;
+            CompactEngramMesh m;
+            m.rank_ = 0; m.world_size_ = 2; m.tp_policy_ = ds41::tp::tp_feature_policy(2);
+            m.peer_links_[1] = std::make_unique<SimRoceLink>(&p, 0);
+            m.ring_fault_flag_ = true;
+            assert(!m.hypercube_allgather_compact_268b(valid_ent.data(), 1u, 2u, dst.data(), /*from_bg=*/true));
+            assert(!m.poisoned_);
+        }
+    }
+
+    std::printf("[PASS] test_compact_268b_w2_and_w4 (1-hop W=2 & 2-hop W=4 0-ULP parity + fail-closed)\n");
+}
+
+// Shipped ExternalEngramStore background-RoCE state methods extracted straight from src/engine/07_engram_store.cuh,
+// wired directly into the shipped nvme_offload_fault_vote_locked extracted from src/engine/10_step_common.cuh!
+namespace fault_vote_test {
+struct RealBgRoceStore {
+    enum class PfJobMode { Batch = 0, DraftIncremental = 1 };
+    std::mutex pf_mu_;
+    std::condition_variable pf_cv_;
+    PfJobMode pf_mode_ = PfJobMode::Batch;
+    bool pf_stopping_ = false;
+    bool pf_async_roce_ = false;
+    int  pf_prefill_roce_mode_ = -1;
+    std::array<bool, 2> pf_prefill_roce_layer_{{false, false}};
+    std::array<bool, 2> pf_layer_active_{{false, false}};
+    bool pf_l1_roce_done_ = false;
+    bool pf_l14_roce_done_ = false;
+    bool p32k_c1_armed_ = false;
+    bool p32k_c1_eager_mode_ = false;
+    bool pf_paired_c1_active_ = false;
+    bool pf_c1_l1_roce_done_ = false;
+    bool pf_c1_l14_roce_done_ = false;
+    std::array<bool, 2> pf_c1_layer_active_{{false, false}};
+    bool bg_roce_incomplete_ = false;
+    std::array<bool, 2> pf_exit_before_arm_{{false, false}};
+    std::array<bool, 2> pf_c1_exit_before_arm_{{false, false}};
+    std::atomic<bool> bg_roce_armed_{false};
+    std::atomic<bool> pf_cancel_{false};
+    std::vector<std::string>* log = nullptr;
+
+    void request_cancel_nonblocking() noexcept {
+        if (log) log->push_back("cancel_engram");
+        {
+            std::lock_guard<std::mutex> lk(pf_mu_);
+            pf_cancel_.store(true, std::memory_order_release);
+        }
+        pf_cv_.notify_all();
+    }
+
+#include "engram_bg_roce_state.inc"
+};
+
+struct ds41_engine_t {
+    struct { uint32_t rank = 0u; } cfg;
+    bool offload_active = true;
+    bool fatal_faulted = false;
+    bool terminal_fault = false;
+    uint64_t nvme_offload_step_seq = 0u;
+    std::vector<std::string> log;
+    RealBgRoceStore engram_store;
+
+    struct {
+        bool active = true;
+        std::vector<std::string>* log = nullptr;
+        bool is_active() const noexcept { return active; }
+        void abort_after_vision_fault() noexcept { if (log) log->push_back("abort_ctrl"); }
+        void mark_poisoned() noexcept { if (log) log->push_back("mark_poisoned"); }
+        void note_collective_sync() noexcept { if (log) log->push_back("note_sync"); }
+    } cluster;
+
+    struct {
+        bool offload_faulted = false;
+        bool vote_ret = true;
+        bool vote_all_ok = true;
+        std::vector<std::string>* log = nullptr;
+        bool nvme_offload_is_faulted() const noexcept { return offload_faulted; }
+        bool vote_all_ranks(bool local_ok, bool* all_ok, bool /*work_queued*/) noexcept {
+            if (log) log->push_back(local_ok ? "vote_ok" : "vote_fault");
+            if (all_ok) *all_ok = vote_all_ok;
+            return vote_ret;
+        }
+        void nvme_fault_report(char* buf, size_t n) const noexcept { if (n > 0) buf[0] = '\0'; }
+        void nvme_offload_on_step_complete(uint64_t) noexcept { if (log) log->push_back("step_complete"); }
+    } tp4_runtime;
+
+    ds41_engine_t() {
+        engram_store.log = &log;
+        cluster.log = &log;
+        tp4_runtime.log = &log;
+    }
+};
+
+inline bool nvme_offload_active_locked(const ds41_engine_t* e) noexcept { return e->offload_active; }
+
+#include "nvme_fault_vote.inc"
+} // namespace fault_vote_test
+
+void test_nvme_fault_vote_bg_roce_isolation() {
+    using fault_vote_test::ds41_engine_t;
+    using fault_vote_test::nvme_offload_fault_vote_locked;
+
+    // 1. Healthy step with bg RoCE still in flight on a real worker thread:
+    //    wait_bg_roce_done() blocks until L14 finishes cleanly, then votes healthy!
+    {
+        ds41_engine_t eng;
+        eng.engram_store.pf_async_roce_ = true;
+        eng.engram_store.pf_layer_active_ = {{false, true}};
+        eng.engram_store.pf_l1_roce_done_ = true;
+        eng.engram_store.pf_l14_roce_done_ = false;
+        eng.engram_store.bg_roce_armed_.store(true, std::memory_order_release);
+
+        std::atomic<bool> worker_done{false};
+        std::thread worker([&]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            {
+                std::lock_guard<std::mutex> lk(eng.engram_store.pf_mu_);
+                eng.engram_store.pf_l14_roce_done_ = true;
+                eng.engram_store.pf_layer_active_[1] = false;
+                eng.engram_store.bg_roce_armed_.store(
+                    eng.engram_store.bg_roce_pending_locked() || eng.engram_store.bg_roce_incomplete_,
+                    std::memory_order_release);
+            }
+            worker_done.store(true, std::memory_order_release);
+            eng.engram_store.pf_cv_.notify_all();
+        });
+
+        assert(nvme_offload_fault_vote_locked(&eng, /*fwd_ok=*/true, /*advance=*/true, /*decode=*/true));
+        worker.join();
+        assert(worker_done.load(std::memory_order_acquire));
+        assert(!eng.engram_store.has_bg_roce_pending_or_incomplete());
+        assert(!eng.fatal_faulted && !eng.terminal_fault);
+        assert(eng.nvme_offload_step_seq == 1u);
+        assert(eng.log.size() == 3u &&
+               eng.log[0] == "vote_ok" &&
+               eng.log[1] == "note_sync" &&
+               eng.log[2] == "step_complete");
+    }
+
+    // 2. Real transition tests via extracted record_bg_roce_exit_locked() & arm_async_prefill_roce_locked():
+    //    (a) fail-then-arm (C0 worker exits before arm_async_prefill_roce(true)): latches incomplete on arm!
+    {
+        ds41_engine_t eng;
+        eng.engram_store.pf_prefill_roce_mode_ = 0;
+        eng.engram_store.pf_layer_active_ = {{true, true}};
+        {
+            std::lock_guard<std::mutex> lk(eng.engram_store.pf_mu_);
+            eng.engram_store.pf_l1_roce_done_ = true;
+            eng.engram_store.pf_layer_active_[0] = false;
+            eng.engram_store.record_bg_roce_exit_locked(
+                0, /*is_c1=*/false, /*roce_capable=*/true, /*layer_roce_armed=*/false, /*did_bg_roce=*/false);
+            assert(!eng.engram_store.bg_roce_incomplete_);
+            assert(eng.engram_store.pf_exit_before_arm_[0]);
+            eng.engram_store.arm_async_prefill_roce_locked(/*enable=*/true, /*l1=*/true, /*l14=*/true);
+            assert(eng.engram_store.bg_roce_incomplete_);
+        }
+        assert(eng.engram_store.has_bg_roce_pending_or_incomplete());
+        assert(!nvme_offload_fault_vote_locked(&eng, /*fwd_ok=*/false, /*advance=*/true, /*decode=*/false));
+        assert(eng.fatal_faulted && eng.terminal_fault);
+        assert(eng.log.size() == 3u &&
+               eng.log[0] == "cancel_engram" &&
+               eng.log[1] == "abort_ctrl" &&
+               eng.log[2] == "mark_poisoned");
+    }
+
+    //    (b) arm-then-fail (L1 fails after armed) -> sticky across finish_batch/C1 attach -> vote still aborts!
+    {
+        ds41_engine_t eng;
+        eng.engram_store.pf_async_roce_ = true;
+        eng.engram_store.pf_layer_active_ = {{true, true}};
+        {
+            std::lock_guard<std::mutex> lk(eng.engram_store.pf_mu_);
+            eng.engram_store.pf_l1_roce_done_ = true;
+            eng.engram_store.pf_layer_active_[0] = false;
+            eng.engram_store.record_bg_roce_exit_locked(
+                0, /*is_c1=*/false, /*roce_capable=*/true, /*layer_roce_armed=*/true, /*did_bg_roce=*/false);
+            assert(eng.engram_store.bg_roce_incomplete_);
+            // Simulate subsequent C1 attach or finish_batch clearing layer flags while keeping sticky incomplete.
+            eng.engram_store.pf_l14_roce_done_ = true;
+            eng.engram_store.pf_layer_active_ = {{false, false}};
+            eng.engram_store.bg_roce_armed_.store(eng.engram_store.bg_roce_incomplete_, std::memory_order_release);
+        }
+        assert(eng.engram_store.has_bg_roce_pending_or_incomplete());
+        assert(!nvme_offload_fault_vote_locked(&eng, /*fwd_ok=*/true, /*advance=*/true, /*decode=*/true));
+        assert(eng.fatal_faulted && eng.terminal_fault);
+        assert(eng.nvme_offload_step_seq == 0u);
+        assert(eng.log.size() == 3u &&
+               eng.log[0] == "cancel_engram" &&
+               eng.log[1] == "abort_ctrl" &&
+               eng.log[2] == "mark_poisoned");
+    }
+
+    //    (c) fail-then-arm on paired C1 (eager C1 fails before arm_async_prefill_roce(true)): latches incomplete!
+    {
+        ds41_engine_t eng;
+        eng.engram_store.pf_prefill_roce_mode_ = 0;
+        eng.engram_store.pf_paired_c1_active_ = true;
+        eng.engram_store.pf_c1_layer_active_ = {{true, true}};
+        {
+            std::lock_guard<std::mutex> lk(eng.engram_store.pf_mu_);
+            eng.engram_store.pf_c1_l1_roce_done_ = true;
+            eng.engram_store.pf_c1_layer_active_[0] = false;
+            eng.engram_store.record_bg_roce_exit_locked(
+                0, /*is_c1=*/true, /*roce_capable=*/true, /*layer_roce_armed=*/false, /*did_bg_roce=*/false);
+            assert(eng.engram_store.pf_c1_exit_before_arm_[0]);
+            eng.engram_store.arm_async_prefill_roce_locked(/*enable=*/true, /*l1=*/true, /*l14=*/true);
+            assert(eng.engram_store.bg_roce_incomplete_);
+        }
+        assert(eng.engram_store.has_bg_roce_pending_or_incomplete());
+    }
+
+    //    (d) benign cancel AFTER all armed RoCE exchanges completed cleanly: wait_bg_roce_done() returns true!
+    {
+        ds41_engine_t eng;
+        eng.engram_store.pf_async_roce_ = true;
+        eng.engram_store.pf_layer_active_ = {{false, true}}; // e.g., deferred commit still running after RoCE done
+        eng.engram_store.pf_l1_roce_done_ = true;
+        eng.engram_store.pf_l14_roce_done_ = true;
+        eng.engram_store.bg_roce_armed_.store(true, std::memory_order_release); // conservative hint
+        eng.engram_store.pf_cancel_.store(true, std::memory_order_release);
+        assert(eng.engram_store.wait_bg_roce_done());
+        assert(!eng.engram_store.has_bg_roce_pending_or_incomplete());
+    }
+
+    // 3. Faulted step while bg RoCE is STILL pending: must NEVER call vote_all_ranks on peer_links_!
+    {
+        ds41_engine_t eng;
+        eng.engram_store.pf_async_roce_ = true;
+        eng.engram_store.pf_layer_active_ = {{false, true}};
+        eng.engram_store.pf_l1_roce_done_ = true;
+        eng.engram_store.pf_l14_roce_done_ = false;
+        eng.engram_store.bg_roce_armed_.store(true, std::memory_order_release);
+
+        assert(!nvme_offload_fault_vote_locked(&eng, /*fwd_ok=*/false, /*advance=*/true, /*decode=*/true));
+        assert(eng.fatal_faulted && eng.terminal_fault);
+        assert(eng.nvme_offload_step_seq == 0u);
+        assert(eng.log.size() == 3u &&
+               eng.log[0] == "cancel_engram" &&
+               eng.log[1] == "abort_ctrl" &&
+               eng.log[2] == "mark_poisoned");
+    }
+
+    // 4. Faulted step where local worker already exited on NVMe error BEFORE its armed RoCE
+    //    (inactive, but bg_roce_incomplete_ == true -> peer may still be blocked in Hop-0 count!).
+    //    MUST NOT call vote_all_ranks on peer_links_!
+    {
+        ds41_engine_t eng;
+        eng.engram_store.pf_async_roce_ = true;
+        eng.engram_store.pf_layer_active_ = {{false, false}};
+        eng.engram_store.pf_l1_roce_done_ = true;
+        eng.engram_store.pf_l14_roce_done_ = true;
+        eng.engram_store.bg_roce_incomplete_ = true;
+        eng.engram_store.bg_roce_armed_.store(true, std::memory_order_release);
+
+        assert(eng.engram_store.has_bg_roce_pending_or_incomplete());
+        assert(!nvme_offload_fault_vote_locked(&eng, /*fwd_ok=*/false, /*advance=*/true, /*decode=*/true));
+        assert(eng.fatal_faulted && eng.terminal_fault);
+        assert(eng.log.size() == 3u &&
+               eng.log[0] == "cancel_engram" &&
+               eng.log[1] == "abort_ctrl" &&
+               eng.log[2] == "mark_poisoned");
+    }
+
+    // 5. Faulted step AFTER bg RoCE finished cleanly: cleanly participates in vote_all_ranks(false).
+    {
+        ds41_engine_t eng;
+        eng.engram_store.bg_roce_armed_.store(false, std::memory_order_release);
+        eng.tp4_runtime.vote_all_ok = false;
+        assert(!nvme_offload_fault_vote_locked(&eng, /*fwd_ok=*/false, /*advance=*/true, /*decode=*/true));
+        assert(eng.fatal_faulted && eng.terminal_fault);
+        assert(eng.log.size() == 2u &&
+               eng.log[0] == "vote_fault" &&
+               eng.log[1] == "mark_poisoned");
+    }
+
+    // 6. Paired C1 L1/L14 RoCE completion tracking + cancel wakes wait_bg_roce_done() cleanly.
+    {
+        ds41_engine_t eng;
+        eng.engram_store.pf_prefill_roce_mode_ = 1;
+        eng.engram_store.pf_prefill_roce_layer_ = {{true, true}};
+        eng.engram_store.pf_l1_roce_done_ = true;
+        eng.engram_store.pf_l14_roce_done_ = true;
+        eng.engram_store.pf_paired_c1_active_ = true;
+        eng.engram_store.pf_c1_layer_active_ = {{true, true}};
+        eng.engram_store.pf_c1_l1_roce_done_ = true;
+        eng.engram_store.pf_c1_l14_roce_done_ = false;
+        eng.engram_store.bg_roce_armed_.store(true, std::memory_order_release);
+
+        assert(eng.engram_store.has_bg_roce_pending_or_incomplete());
+        std::thread canceller([&]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            eng.engram_store.request_cancel_nonblocking();
+        });
+        assert(!eng.engram_store.wait_bg_roce_done());
+        canceller.join();
+    }
+
+    std::printf("[PASS] test_nvme_fault_vote_bg_roce_isolation (real extracted store state + zero peer_links_ race)\n");
+}
+
+// ClusterMesh::can_async_engram_roce() as it ships, cut out of the engine. The Engram thread uses the host links behind the
+// back of the main thread, so no transfer of the same chunk may use them. With DS41_SHORT_PREFILL bit 1 a chunk of 256 to
+// 639 rows is split, and its transfers leave the host links only if both prefill exchanges run on the ring.
+struct AsyncEngramMesh {
+    ds41::tp::TpFeaturePolicy tp_policy_ = ds41::tp::tp_feature_policy(4);
+    struct { bool direct_mr_active() const noexcept { return true; } } ring_proxy_;
+    bool connected_ = true, poisoned_ = false, ring_direct_enabled_ = true, ring_decode_ag_enabled_ = true;
+    bool sp_prefill_enabled_ = true, ring_prefill_ag_enabled_ = true, ring_prefill_rs_enabled_ = true;
+    size_t ring_max_elems_ = size_t(1024) * ds41::kHiddenSize;
+    bool ring_direct_active() const noexcept { return true; }
+#include "prefill_ctrl_async.inc"
+};
+
+void test_async_engram_links() {
+    for (int W : {2, 4}) {
+        AsyncEngramMesh m;
+        m.tp_policy_ = ds41::tp::tp_feature_policy(W);
+        assert(m.tp_policy_.compact_engram);
+        for (int rows : {1, 96, 97, 256, 400, 639, 1024}) assert(m.can_async_engram_roce(rows));
+        assert(!m.can_async_engram_roce(0) && !m.can_async_engram_roce(1025));
+        for (int off : {1, 2, 3}) {
+            m.ring_prefill_ag_enabled_ = !(off & 1);
+            m.ring_prefill_rs_enabled_ = !(off & 2);
+            for (int rows : {256, 400, 639}) assert(!m.can_async_engram_roce(rows));
+            assert(m.can_async_engram_roce(96)); // a decode step has no prefill exchange
+            m.sp_prefill_enabled_ = false;       // no chunk is split
+            for (int rows : {96, 256, 400, 639, 1024}) assert(m.can_async_engram_roce(rows));
+            m.sp_prefill_enabled_ = true;
+        }
+    }
+    // W=1 and W=3 remain strictly gated off.
+    for (int W : {1, 3}) {
+        AsyncEngramMesh m;
+        m.tp_policy_ = ds41::tp::tp_feature_policy(W);
+        assert(!m.tp_policy_.compact_engram);
+        assert(!m.can_async_engram_roce(1));
+    }
+    std::printf("[PASS] test_async_engram_links (W=2 & W=4 isolated host links; W=1/3 gated off)\n");
+}
+
 } // namespace
 
 int main() {
@@ -566,6 +1300,9 @@ int main() {
     test_engram_hot_cache_parallel_resolve();
     test_coalesce_scatter_ptrs();
     test_pass25a_decode_engram_helpers();
-    std::printf("ALL Pass 18E + Pass 25A host unit tests PASSED (0 diffs)!\n");
+    test_compact_268b_w2_and_w4();
+    test_nvme_fault_vote_bg_roce_isolation();
+    test_async_engram_links();
+    std::printf("ALL Pass 18E + Pass 25A + W=2 Compact/Async Engram host unit tests PASSED (0 diffs)!\n");
     return 0;
 }

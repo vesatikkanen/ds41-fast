@@ -37,6 +37,8 @@ namespace ds41::tp2 {
 inline constexpr uint32_t kStreamChunkBytes  = 3u * 1024u * 1024u;  // one request to the drive
 inline constexpr uint32_t kStreamWindowBytes = 48u * 1024u * 1024u; // on the drive at a time: 4 ms
 static_assert(kStreamWindowBytes / kStreamChunkBytes <= kReadAheadLane);
+// begin_layer(..., few_guesses): no guess goes out behind this many requests.
+inline constexpr uint32_t kFewGuessRequests = 3u;
 
 // How many experts the next wave takes: at most `full`, so that slots come back one part after the other, and at least
 // `idle`, unless the layer ends. In between it goes as soon as the GPU has nothing else to do.
@@ -57,6 +59,11 @@ public:
         std::function<uint64_t(uint32_t layer, uint16_t eid)> file_offset;
         std::function<bool(uint64_t wave)> wave_done; // has the GPU finished this wave and all before it?
         std::function<void()> on_thread_start;        // CPU affinity
+        // Optional, for slots whose memory changes between two prefills (DS41_TP1_ROTATE_SLOTS). `renew`: has it changed? Puts
+        // the new one in if `free`. `in_use(true)` must grant the loan before looking up addresses or submitting reads.
+        // Only a clean drain() or reset() after GPU sync returns it with `in_use(false)`.
+        std::function<bool(std::vector<Slot>&, bool free)> renew;
+        std::function<bool(bool)>                          in_use;
         NvmeArbiter* arbiter = nullptr;
     };
     struct Stats {
@@ -94,6 +101,7 @@ public:
         layer_ = -1;
         in_flight_ = 0u;
         launched_ = done_ = 0ULL;
+        borrowed_ = false;
         failed_ = stop_ = fail_next_ = false;
         stats_ = Stats{};
         if (own_thread) thread_ = std::thread([this] { run(); });
@@ -118,6 +126,7 @@ public:
         set_busy_locked(false);
         engine_ = nullptr;
         slots_.clear();
+        borrowed_ = false;
         failed_ = false; // the next init() of the runtime may leave the stream off
     }
 
@@ -130,9 +139,12 @@ public:
     uint32_t slot_count() const noexcept { return static_cast<uint32_t>(slots_.size()); }
 
     // The routing of `layer` is known: `needed` are its cold experts in ascending order. Guesses that were wrong lose
-    // their slots.
-    void begin_layer(int layer, const std::vector<uint16_t>& needed) {
+    // their slots. `few_guesses`: a guess goes out only while fewer than kFewGuessRequests are on the drive, so that the
+    // next layer waits for fewer wrong ones. Guesses are behind the needed ones, which have no such limit.
+    void begin_layer(int layer, const std::vector<uint16_t>& needed, bool few_guesses = false) {
         std::lock_guard<std::mutex> lk(mu_);
+        few_guesses_ = few_guesses;
+        if (!take_slots_locked()) return;
         layer_ = layer;
         if (cfg_.arbiter) cfg_.arbiter->set_prefill_layer(layer);
         needed_ = needed;
@@ -162,6 +174,7 @@ public:
     // slots stay free for the ones that the guess misses.
     void guess(int layer, const std::vector<uint16_t>& eids) {
         std::lock_guard<std::mutex> lk(mu_);
+        if (!take_slots_locked()) return;
         for (const uint16_t e : eids) {
             if (find_locked(layer, e) < 0) queue_.push_back({layer, e});
         }
@@ -261,7 +274,8 @@ public:
     }
 
     // Forgets every read and waits until neither the drive nor the GPU uses a slot. Before anything else uses them.
-    bool drain() {
+    // `copies_over`: a sweep broke off between the copies of held experts, and the caller has waited for these copies.
+    bool drain(bool copies_over = false) {
         std::unique_lock<std::mutex> lk(mu_);
         if (!engine_) return true;
         queue_.clear();
@@ -273,10 +287,14 @@ public:
             bool used = false;
             for (size_t i = 0u; i < slots_.size(); ++i) {
                 State& s = slots_[i];
-                if (s.use == Use::Computing && (s.wave == kReleased || s.wave == kHeld)) s.wave = launched_;
+                if (s.use == Use::Computing && s.wave >= kReleased) {
+                    s.wave = launched_;
+                    if (copies_over && done_ == launched_) s = State{}; // no later wave gives it back
+                }
                 if (s.use == Use::Reading || s.use == Use::Ready) drop_locked(i);
                 used = used || s.use != Use::Free;
             }
+            if (!failed_ && !used) return_slots_locked();
             if (failed_ || !used) return !failed_;
             if (steady_now_ns() - t0 > kStallNs) {
                 failed_ = true;
@@ -314,6 +332,7 @@ public:
         done_ = launched_;
         failed_ = fail_next_ = false;
         set_busy_locked(false);
+        return_slots_locked();
         return true;
     }
 
@@ -326,6 +345,7 @@ public:
     // Test hook: reads an expert that no wave takes, and that read counts as failed. Returns once it is on the drive.
     bool start_unused_read_that_fails(int layer, uint16_t eid) {
         std::unique_lock<std::mutex> lk(mu_);
+        if (!take_slots_locked()) return false;
         for (int i = 0; i < 20000 && !failed_; ++i) {
             pump_locked(); // lands and forgets what was there before
             if (in_flight_ == 0u && cur_ < 0 && next_ >= queue_.size() && free_locked() > 0u) {
@@ -370,6 +390,34 @@ private:
         int      layer;
         uint16_t eid;
     };
+
+    // A slot keeps its address from the start of a read to the end of the wave that uses it. If the loan is refused
+    // or memory changed while slots are still busy, the stream fails without reading or touching addresses.
+    bool take_slots_locked() {
+        if (failed_) return false;
+        if (cfg_.in_use && !borrowed_) {
+            if (!cfg_.in_use(true)) {
+                failed_ = true;
+                landed_.notify_all();
+                return false;
+            }
+            borrowed_ = true;
+        }
+        if (!cfg_.renew) return true;
+        const bool free = in_flight_ == 0u && free_locked() == slots_.size();
+        if (cfg_.renew(cfg_.slots, free) && !free) {
+            failed_ = true;
+            landed_.notify_all();
+        }
+        return !failed_;
+    }
+
+    void return_slots_locked() {
+        if (borrowed_) {
+            (void)cfg_.in_use(false);
+            borrowed_ = false;
+        }
+    }
 
     // Nobody needs this expert any more. No further request goes out for it. The slot is free once those on the drive
     // have landed, and until then it stays taken.
@@ -484,11 +532,13 @@ private:
             }
             moved = true;
         }
-        while (!failed_) {
+        while (!failed_ && (!cfg_.in_use || borrowed_)) {
+            const bool no_guess = few_guesses_ && in_flight_ >= kFewGuessRequests; // until one lands
             if (cur_ < 0) {
                 while (next_ < queue_.size() && find_locked(queue_[next_].layer, queue_[next_].eid) >= 0) ++next_;
                 if (next_ >= queue_.size()) break;
                 const bool certain = next_ < certain_;
+                if (no_guess && !certain) break;
                 const int i = take_slot_locked(certain);
                 if (i < 0) break;
                 State& s = slots_[static_cast<size_t>(i)];
@@ -502,6 +552,7 @@ private:
                 cur_ = i;
             }
             State& s = slots_[static_cast<size_t>(cur_)];
+            if (no_guess && s.guess) break;
             const Slot& to = cfg_.slots[static_cast<size_t>(cur_)];
             ExpertReadOp op{};
             op.file_offset = cfg_.file_offset(static_cast<uint32_t>(s.layer), s.eid) + s.asked;
@@ -555,7 +606,8 @@ private:
     uint32_t                  in_flight_ = 0u;
     uint64_t                  launched_ = 0ULL, done_ = 0ULL;
     std::atomic<bool>         failed_{false}; // stays set, except for reset(): the runtime reports it as a fault of the offload
-    bool                      stop_ = false, fail_next_ = false, arbiter_busy_ = false;
+    bool                      few_guesses_ = false; // of the running layer, see begin_layer()
+    bool                      stop_ = false, fail_next_ = false, arbiter_busy_ = false, borrowed_ = false;
     bool                      drive_busy_ = false, idle_full_ = false; // since since_ns_
     uint64_t                  since_ns_ = 0ULL;
     Stats                     stats_{};

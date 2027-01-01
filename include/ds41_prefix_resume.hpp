@@ -169,6 +169,7 @@ enum : int32_t {
     kLevelStrict  = 1,
     kLevelCone    = 2,
     kLevelL20     = 3, // DS41_L20_CKPT (include/ds41_l20_ckpt.hpp); never a DS41_PREFIX_RESUME setting
+    kLevelKeptEnd = 4, // TP4 prompt-end tail checkpoint (include/ds41_kept_end.hpp); the same
 };
 
 // DS41_PREFIX_RESUME: unset or empty -> 2 (cone-minimal, default), 0 off, 1 strict,
@@ -257,7 +258,7 @@ struct Plan {
     // Rows of the first replay chunk. It always ends on a cold chunk boundary (a multiple of
     // C) or at P, so every later replay chunk is identical to the cold run's chunk.
     int32_t first_chunk  = 0;
-    // kLevelL20 only: as in CkptGateResult.
+    // kLevelL20 and kLevelKeptEnd only: as in CkptGateResult.
     bool    micro               = false;
     bool    force_prefill_class = false;
 
@@ -394,17 +395,18 @@ struct ResumeChoice {
     bool    unsafe = false; // DS41_PREFIX_RESUME_VALIDATION only
 };
 // The plans that a submit replaced by a better one, for when it cannot use that one. A Layer-20 plan takes the
-// place of a replay plan, and a running donor or a hold (DS41_PREFIX_INFLIGHT_SHARE) that of either. After the
+// place of a replay plan, a kept prompt end that of either, and a running donor or a hold
+// (DS41_PREFIX_INFLIGHT_SHARE) that of any. After the
 // last of them comes the checkpoint match, then a cold prefill.
 class ResumeFallbacks {
 public:
     void displace(const ResumeChoice& c) noexcept {
         if (c.plan.found && n_ < left_.size()) left_[n_++] = c;
     }
-    // Some rank voted `refused` down. A Layer-20 plan is followed by the replay plan it displaced. After any
-    // other plan the submit tries no second resume.
+    // Some rank voted `refused` down. A Layer-20 plan and a kept prompt end are followed by the plan they
+    // displaced. After any other plan the submit tries no second resume.
     void voted_down(const Plan& refused) noexcept {
-        if (refused.level != kLevelL20) n_ = 0;
+        if (refused.level != kLevelL20 && refused.level != kLevelKeptEnd) n_ = 0;
     }
     // Donor of the next plan, -1 if there is none.
     int32_t donor() const noexcept { return n_ > 0 ? left_[n_ - 1].donor : -1; }
@@ -419,7 +421,7 @@ public:
     }
 
 private:
-    std::array<ResumeChoice, 2> left_{};
+    std::array<ResumeChoice, 3> left_{};
     size_t n_ = 0;
 };
 
@@ -432,12 +434,15 @@ private:
 // Version 6: CMD_FORWARD bit 21 (kFwdFlagVisionClass, DS41_PREFIX_XMODAL).
 // Version 7: all-rank CMD_ADOPT_PARKED admission runs a pre-flush boundary vote before run_resume_admission.
 // Version 8: CMD_FORWARD bit 24 (kFwdFlagForcePrefillClass, DS41_PREFIX_MICRO_CONT).
+// Version 9: CMD_ADOPT_PARKED bit 20 (kAdoptFlagGlpDisable, dual-GLP non-GLP resume guard).
+// Version 10 (qspark fork): no wire change; the fork's ds41_metrics_t is larger than upstream's (ABI 7 against 6), so a
+// fork rank must not resume with an upstream v0.22.1 rank that reports the same version 9.
 // Ranks that disagree about one of these toggles fail at boot. Each has its own bit:
 //   0x00100000 share, 0x00200000 park,
 //   0x00400000 inflight (DS41_PREFIX_INFLIGHT_SHARE, only with level > 0): a CMD_ADOPT_PARKED resume
 //              may name a live donor slot; the wire format is the same,
 //   0x00800000 micro (DS41_PREFIX_MICRO_CONT).
-inline constexpr uint64_t kResumeProtoVersion = 8;
+inline constexpr uint64_t kResumeProtoVersion = 10;
 inline constexpr uint64_t startup_proto_tag(int32_t level, bool share = false, bool park = false,
                                             bool inflight = false, bool micro = false) noexcept {
     return (level <= 0 && !share && !park && !micro)
@@ -500,8 +505,20 @@ inline constexpr uint32_t kAdoptFlagShare = 0x00020000u;
 // DS41_L20_CKPT: resume from a Layer-20 checkpoint of the donor. Payload int32 {boundary, prompt_len, donor_slot}.
 // Ranks agree at startup on ds41::l20_ckpt::startup_tag, so only peers that know this flag receive it.
 inline constexpr uint32_t kAdoptFlagL20 = 0x00040000u;
-inline constexpr uint32_t kAdoptFlagMask = kAdoptFlagResume | kAdoptFlagShare | kAdoptFlagL20;
+// TP4 kept prompt-end tail checkpoint: payload int32 {c, prompt_len, donor_slot}.
+// Ranks agree at startup on ds41::kept_end::startup_tag.
+inline constexpr uint32_t kAdoptFlagKeptEnd    = 0x00080000u;
+// Dual-GLP mode: request resuming via CMD_ADOPT_PARKED is an unsteered stock request
+// (matches kFwdFlagGlpDisable so workers disable GLP steering during L20/kept resume).
+inline constexpr uint32_t kAdoptFlagGlpDisable = 0x00100000u;
+inline constexpr uint32_t kAdoptFlagMask       = kAdoptFlagResume | kAdoptFlagShare | kAdoptFlagL20 | kAdoptFlagKeptEnd;
 inline constexpr bool adopt_has_payload(uint32_t flags) noexcept { return (flags & kAdoptFlagMask) != 0u; }
+inline constexpr uint32_t adopt_glp_flag(bool glp_loaded_active, bool req_glp_active) noexcept {
+    return (glp_loaded_active && !req_glp_active) ? kAdoptFlagGlpDisable : 0u;
+}
+inline constexpr bool adopt_glp_active(bool glp_loaded_active, uint32_t flags) noexcept {
+    return glp_loaded_active && ((flags & kAdoptFlagGlpDisable) == 0u);
+}
 
 // DS41_PREFIX_SHARE (default 1; "0" = consuming adoption as before).
 inline bool share_enabled_from_env() noexcept {
@@ -732,6 +749,33 @@ inline bool continuation_chunks_in_class(int32_t rows, int32_t first, int32_t ch
     return true;
 }
 
+// True if a text continuation of `rows` rows starting with `first` keeps every chunk in the
+// unified BINV text prefill class: either `<= kBinvSmallMaxM` (1..1024, prefill kernels) or
+// `dispatch_class(m, th) == cls`.
+inline bool continuation_chunks_in_text_class(int32_t rows, int32_t first, int32_t chunk, uint32_t cls,
+                                              const DispatchThresholds& th) noexcept {
+    const int32_t c = long_lane_chunk(chunk);
+    if (first <= 0 || first > chunk || first > rows || c <= 0) return false;
+    auto ok_m = [&](int32_t m) noexcept { return m <= kBinvSmallMaxM || dispatch_class(m, th) == cls; };
+    if (!ok_m(first)) return false;
+    int32_t rest = rows - first;
+    while (rest > 0) {
+        const int32_t m = std::min(rest, c);
+        if (!ok_m(m)) return false;
+        rest -= m;
+    }
+    return true;
+}
+
+// True when a batched multi-request text prefill of `total_rows` ran in the unified BINV prefill
+// class (`<= max_record_rows`, text-only) and may record per-slot provenance identical to a solo
+// prefill chunk.
+inline constexpr bool packed_batch_records_provenance(bool binv_exact, int32_t total_rows,
+                                                      bool text_only,
+                                                      int32_t max_record_rows) noexcept {
+    return binv_exact && text_only && total_rows > 0 && total_rows <= max_record_rows;
+}
+
 // DS41_PREFIX_MICRO_CONT: continuation of 1..1024 rows from the prompt-end checkpoint.
 //
 // Let B be the first row of the cold run's last chunk and F = P - B its rows. Every recomputed row
@@ -750,13 +794,24 @@ inline bool continuation_chunks_in_class(int32_t rows, int32_t first, int32_t ch
 //   hit >  B, F between the two (only with DS41_PREFIX_CLASS_MIN_M above 1,025): refused.
 // Every row below hit must come from such chunks (Provenance::relaxed_end). Text prompts only: the
 // caller turns the rule off for prompts with images.
+// Checkpoint id for continuation-only pre-<think> checkpoint at P - 1 (see ds41_pre_think_ckpt.hpp).
+inline constexpr int32_t kCkptPreThink = 2;
+
+inline constexpr bool is_prompt_end_ckpt(int32_t ckpt_id, bool ckpt1_prompt_end) noexcept {
+    return ckpt_id == 0 || (ckpt_id == 1 && ckpt1_prompt_end);
+}
+inline constexpr bool is_cont_prompt_end_ckpt(int32_t ckpt_id, bool ckpt1_prompt_end) noexcept {
+    return ckpt_id == 0 || ckpt_id == kCkptPreThink || (ckpt_id == 1 && ckpt1_prompt_end);
+}
+
 inline CkptGateResult micro_continuation_gate(int32_t ckpt_id, int32_t hit, int32_t prompt_len, int32_t chunk,
-                                              const Provenance& prov, const DispatchThresholds& th) noexcept {
+                                              const Provenance& prov, const DispatchThresholds& th,
+                                              bool ckpt1_prompt_end = false) noexcept {
     CkptGateResult r;
     const int32_t c = long_lane_chunk(chunk);
     const int32_t rows = prompt_len - hit;
     if (c <= kBinvSmallMaxM || hit <= 0 || rows <= 0 || rows > kBinvSmallMaxM) return r;
-    if (ckpt_id != 0) { // the finish-end checkpoint holds decode-written rows
+    if (!is_cont_prompt_end_ckpt(ckpt_id, ckpt1_prompt_end)) { // an uncertified finish ckpt holds decode-written rows
         r.verdict = CkptGate::kNotPromptEnd;
         return r;
     }
@@ -780,21 +835,28 @@ inline CkptGateResult micro_continuation_gate(int32_t ckpt_id, int32_t hit, int3
 inline CkptGateResult checkpoint_gate(int32_t ckpt_id, int32_t hit, int32_t prompt_len, int32_t chunk,
                                       const Provenance& prov,
                                       const DispatchThresholds& th = DispatchThresholds{},
-                                      bool micro_cont_enabled = false) noexcept {
+                                      bool micro_cont_enabled = false,
+                                      bool ckpt1_prompt_end = false) noexcept {
     CkptGateResult r;
     if (chunk <= kBinvSmallMaxM || hit <= 0 || prompt_len <= 0 || hit > prompt_len) return r;
     if (hit == prompt_len) {
-        r.verdict = (ckpt_id == 0) ? CkptGate::kAllow : CkptGate::kNotPromptEnd;
+        r.verdict = is_prompt_end_ckpt(ckpt_id, ckpt1_prompt_end) ? CkptGate::kAllow : CkptGate::kNotPromptEnd;
         return r;
     }
     if (micro_cont_enabled && prompt_len - hit <= kBinvSmallMaxM) {
-        return micro_continuation_gate(ckpt_id, hit, prompt_len, chunk, prov, th);
+        return micro_continuation_gate(ckpt_id, hit, prompt_len, chunk, prov, th, ckpt1_prompt_end);
     }
     const uint32_t cls = dispatch_class(chunk, th);
     const int32_t cold_c = long_lane_chunk(chunk);
-    const int32_t cold_final = prompt_len - ((prompt_len - 1) / cold_c) * cold_c;
-    if (dispatch_class(cold_final, th) != cls) {
+    const int32_t cold_b = ((prompt_len - 1) / cold_c) * cold_c;
+    const int32_t cold_final = prompt_len - cold_b;
+    const bool small_cold_final_text = micro_cont_enabled && cold_final <= kBinvSmallMaxM;
+    if (dispatch_class(cold_final, th) != cls && !small_cold_final_text) {
         r.verdict = CkptGate::kColdFinalClass;
+        return r;
+    }
+    if (small_cold_final_text && !is_cont_prompt_end_ckpt(ckpt_id, ckpt1_prompt_end)) {
+        r.verdict = CkptGate::kNotPromptEnd;
         return r;
     }
     if (prov.relaxed_end < hit) {
@@ -802,7 +864,33 @@ inline CkptGateResult checkpoint_gate(int32_t ckpt_id, int32_t hit, int32_t prom
         return r;
     }
     const int32_t rows = prompt_len - hit;
-    const int32_t c = long_lane_chunk(chunk);
+    const int32_t c = cold_c;
+    if (small_cold_final_text) {
+        // Text continuation > 1024 rows whose cold final chunk is <= 1024 rows (unified BINV text
+        // prefill class): align the lead-in chunk to `cold_b` so `[cold_b, prompt_len)` runs as the
+        // exact cold final chunk, falling back to balanced text-class splits if needed.
+        const int32_t pre_b = cold_b - hit; // > 0 since rows > kBinvSmallMaxM >= cold_final
+        const int32_t rem_b = pre_b % c;
+        const int32_t align_f = (rem_b == 0) ? c : rem_b;
+        const int32_t n = (rows + c - 1) / c;
+        const int32_t rest = rows - (n - 1) * c;
+        const int32_t cands[4] = {
+            align_f,
+            rest,
+            (rows + n - 1) / n,
+            (n >= 2) ? ((c + rest + 1) / 2) : rest,
+        };
+        for (int32_t f : cands) {
+            if (continuation_chunks_in_text_class(rows, f, chunk, cls, th)) {
+                r.verdict = CkptGate::kAllow;
+                r.first_chunk = f;
+                r.force_prefill_class = (f <= kBinvSmallMaxM);
+                return r;
+            }
+        }
+        r.verdict = CkptGate::kContinuationClass;
+        return r;
+    }
     const int32_t n = (rows + c - 1) / c;
     const int32_t rest = rows - (n - 1) * c;
     const int32_t cands[3] = {rest, (rows + n - 1) / n, (n >= 2) ? ((c + rest + 1) / 2) : rest};
@@ -815,6 +903,21 @@ inline CkptGateResult checkpoint_gate(int32_t ckpt_id, int32_t hit, int32_t prom
     }
     r.verdict = CkptGate::kContinuationClass;
     return r;
+}
+
+// DS41_PREFIX_SCAN_SKIP (rank 0): no search through the parked prompts if none can beat the checkpoint.
+inline bool scan_skip_from_env() noexcept {
+    const char* e = std::getenv("DS41_PREFIX_SCAN_SKIP");
+    return e && std::strcmp(e, "1") == 0;
+}
+
+// Both planners replay at least kMinReplay rows. Ties keep the checkpoint.
+// Keep image diagnostics even when no donor can win.
+template<class Marks>
+inline bool skip_parked_scan(int32_t prompt, int32_t hit, const Marks& images,
+                             const std::vector<Marks>& slots) noexcept {
+    return hit > 0 && hit <= prompt && prompt - hit <= kMinReplay && images.empty() &&
+           std::all_of(slots.begin(), slots.end(), [](const auto& m) { return m.empty(); });
 }
 
 // Should a resume plan replace the checkpoint match (hit_len, exact)? Never against an
@@ -915,6 +1018,7 @@ struct InflightRequest {
     // Best reuse the parked slots offer: matched tokens and first recomputed position.
     int32_t  parked_tokens = 0;
     int32_t  parked_start = 0;
+    bool     may_hold = true;  // false: only donors that already hold what the plan keeps
 };
 
 inline bool live_donor_eligible(const LiveDonor& d, const InflightRequest& rq) noexcept {
@@ -973,7 +1077,7 @@ InflightChoice choose_live_donor(const InflightRequest& rq, const std::vector<Li
             const Plan p = plan_best(rq.level, in);
             if (worth(p)) take(now, InflightAction::kAttach, p, d);
         }
-        if (d.prefilling()) {
+        if (rq.may_hold && d.prefilling()) {
             in.donor_len = d.prompt_len;
             in.lcp = lcp;
             in.prov = predict_prompt_provenance(d.prov, d.prefill_done, d.first_chunk, d.prompt_len, rq.chunk, rq.disp,
@@ -987,6 +1091,21 @@ InflightChoice choose_live_donor(const InflightRequest& rq, const std::vector<Li
         return later;
     }
     return now;
+}
+
+// The longest beginning of `rq` that the cache can hold once the running requests have ended, at most: what they share with it,
+// also what they have still to read. The checkpoint at the end of a prompt needs no replay, so it can hold more than any plan above.
+template <class ReuseCap>
+int32_t shared_with_running(const InflightRequest& rq, const std::vector<LiveDonor>& donors, ReuseCap&& reuse_cap) {
+    int32_t best = 0;
+    for (LiveDonor d : donors) {
+        d.waiting = false; // it reads its prompt later
+        if (!live_donor_eligible(d, rq)) continue;
+        const int32_t match = common_prefix_len(d.tokens, static_cast<size_t>(d.prompt_len),
+                                                rq.prompt, static_cast<size_t>(rq.prompt_len));
+        best = std::max(best, std::min(match, static_cast<int32_t>(reuse_cap(d, match))));
+    }
+    return best;
 }
 
 // State of a held request (inactive by default).

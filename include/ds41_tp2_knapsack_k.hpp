@@ -296,6 +296,13 @@ inline bool past_split_limit(uint32_t rows, uint32_t split_row_limit) noexcept {
     return split_row_limit > 0u && rows > split_row_limit;
 }
 
+// Distinct routed experts per layer under calibrated multi-request occupancy.
+inline double expected_distinct_experts(double draws, double n_eff) noexcept {
+    if (!(draws > 0.0)) return 0.0;
+    const double pool = std::clamp(std::isfinite(n_eff) ? n_eff : 140.0, 1.0, static_cast<double>(kNumExperts));
+    return std::clamp(pool * (1.0 - std::exp(-draws / pool)), 0.0, static_cast<double>(kNumExperts));
+}
+
 // Time per layer in which the GPU waits for cold experts. On the split decode path resident experts run during the
 // reads and W2 is read behind W1/W3. A batch past `split_row_limit` takes the prefill bank path and hides nothing.
 inline double exposed_nvme_ms(
@@ -309,6 +316,62 @@ inline double exposed_nvme_ms(
         : 0.0;
     if (bank) return kBankPathSyncMs + read_ms;
     return std::max(0.0, read_ms - std::clamp(phys.overlap_efficiency, 0.0, 1.0) * (0.07 + hot_moe_ms));
+}
+
+// Exact deterministic Poisson-tail expectation E[max(0, read_ms(K) - hide)] per layer for K ~ Poisson(cold_experts).
+// Eliminates Jensen's-inequality underestimation when mean cold_experts < hide while occasional layers miss 2..5+
+// experts. Sums outward from the Poisson mode using lgamma so there is zero underflow and zero boundary switch
+// for any cold_experts > 0; strictly monotone in cold_experts for all hide >= 0, strictly larger on the bank path,
+// and 100% deterministic across ranks (BINV=1).
+inline double exposed_nvme_ms_poisson(
+    const KnapsackPhysics& phys, uint32_t rows, double cold_experts, double hot_moe_ms
+) noexcept {
+    const bool bank = past_split_limit(rows, phys.split_row_limit);
+    if (!std::isfinite(cold_experts) || !(cold_experts > 1e-9)) return bank ? kBankPathSyncMs : 0.0;
+
+    const double blob_mb = static_cast<double>(phys.expert_slot_bytes) / 1e6;
+    const double nvme_bw = std::max(0.5, phys.nvme_bw_gbs);
+    const double per_exp = blob_mb / nvme_bw;
+    if (bank) {
+        const double p_nz = (cold_experts > 40.0) ? 1.0 : (1.0 - std::exp(-cold_experts));
+        return kBankPathSyncMs + phys.nvme_base_lat_ms * p_nz + cold_experts * per_exp;
+    }
+
+    const double pipe = phys.role_major_pipe ? std::clamp(phys.price.role_pipe_factor, 0.1, 1.0) : 1.0;
+    // Slightly gentler overlap (0.88 vs 0.90) matches live GB10 per-layer wait traces across 1S and 2S.
+    const double hide = std::clamp(phys.overlap_efficiency * (0.88 / 0.90), 0.0, 0.95) * (0.07 + hot_moe_ms);
+
+    const double lam = std::min(cold_experts, static_cast<double>(kNumExperts));
+    const int mode = static_cast<int>(std::floor(lam));
+    const double log_p_mode = (mode == 0)
+        ? -lam
+        : (static_cast<double>(mode) * std::log(lam) - lam - std::lgamma(static_cast<double>(mode) + 1.0));
+    const double p_mode = std::exp(log_p_mode);
+
+    double e_wait = 0.0;
+    auto add_term = [&](int k, double pmf) noexcept {
+        if (k <= 0) return;
+        const double read_k = phys.nvme_base_lat_ms + pipe * static_cast<double>(k) * per_exp;
+        if (read_k > hide) e_wait += pmf * (read_k - hide);
+    };
+
+    add_term(mode, p_mode);
+    // Walk downward from mode - 1 down to 1 while pmf >= 1e-12.
+    double pmf_dn = p_mode;
+    for (int k = mode; k > 1; --k) {
+        pmf_dn = pmf_dn * static_cast<double>(k) / lam;
+        if (pmf_dn < 1e-12) break;
+        add_term(k - 1, pmf_dn);
+    }
+    // Walk upward from mode + 1 while pmf >= 1e-12 (bounded by kNumExperts + 64).
+    double pmf_up = p_mode;
+    const int k_max = static_cast<int>(kNumExperts) + 64;
+    for (int k = mode + 1; k <= k_max; ++k) {
+        pmf_up = pmf_up * lam / static_cast<double>(k);
+        add_term(k, pmf_up);
+        if (pmf_up < 1e-12) break;
+    }
+    return e_wait;
 }
 
 // Row limit for the rest of a step. A plan inside the split limit stays inside it, because the drafts added later
@@ -376,21 +439,43 @@ public:
         const uint32_t m = std::max<uint32_t>(1u, verify_rows_m);
         const uint32_t c = std::max<uint32_t>(1u, active_reqs);
         const double pc = std::clamp(std::isfinite(ewma_p_cold) ? ewma_p_cold : 0.0, 0.0, 1.0);
-        const double draws  = expert_draws(c, m - std::min(m, c));
-        const double cold_l = expected_cold_experts(draws, pc, phys.avg_resident_cap);
-        const double hot_l  = expected_hot_experts(draws, pc, phys.avg_resident_cap);
-        if (out_cold_per_layer) *out_cold_per_layer = cold_l;
-
         const double blob_mb = static_cast<double>(phys.expert_slot_bytes) / 1e6;
+        const double dram_bw = std::max(10.0, phys.dram_bw_gbs);
         const double dense_attn_l_ms = phys.price.layer_ms + phys.price.row_ms * static_cast<double>(m);
-        const double hot_moe_l_ms    = (hot_l * blob_mb) / std::max(10.0, phys.dram_bw_gbs);
-        const double cold_moe_l_ms   = (cold_l * blob_mb) / std::max(10.0, phys.dram_bw_gbs);
 
-        double exposed_nvme_l_ms = phys.price.read_share * exposed_nvme_ms(phys, m, cold_l, hot_moe_l_ms);
+        double draws = 0.0;
+        double cold_l = 0.0;
+        double hot_l = 0.0;
+        double hot_moe_l_ms = 0.0;
+        double cold_moe_l_ms = 0.0;
+        double exposed_nvme_l_ms = 0.0;
+
+        if (!phys.price.poisson_nvme_wait) {
+            draws  = expert_draws(c, m - std::min(m, c));
+            cold_l = expected_cold_experts(draws, pc, phys.avg_resident_cap);
+            hot_l  = expected_hot_experts(draws, pc, phys.avg_resident_cap);
+            hot_moe_l_ms  = (hot_l * blob_mb) / dram_bw;
+            cold_moe_l_ms = (cold_l * blob_mb) / dram_bw;
+            exposed_nvme_l_ms = phys.price.read_share * exposed_nvme_ms(phys, m, cold_l, hot_moe_l_ms);
+        } else {
+            draws = static_cast<double>(kTopK) * static_cast<double>(c) +
+                    phys.price.draft_row_experts * static_cast<double>(m - std::min(m, c));
+            const double tot_e = expected_distinct_experts(draws, phys.price.hot_expert_pool);
+            const double n_cold_cap = (phys.avg_resident_cap >= kNumExperts)
+                ? 0.0
+                : static_cast<double>(kNumExperts - phys.avg_resident_cap);
+            cold_l = std::min(n_cold_cap, tot_e * pc);
+            hot_l  = std::min(static_cast<double>(phys.avg_resident_cap), std::max(0.0, tot_e - cold_l));
+            hot_moe_l_ms  = (hot_l * blob_mb) / dram_bw;
+            cold_moe_l_ms = phys.price.cold_dram_mult * (cold_l * blob_mb) / dram_bw;
+            exposed_nvme_l_ms = phys.price.read_share * exposed_nvme_ms_poisson(phys, m, cold_l, hot_moe_l_ms);
+        }
+        if (out_cold_per_layer) *out_cold_per_layer = cold_l;
 
         // Smooth max(rank0, rank1) NVMe tail-skew penalty on exposed NVMe time when linear cold
         // demand exceeds sustainable per-layer overlap budget (> 2.5 cold experts/layer at C>=4).
-        if (c >= 4u && exposed_nvme_l_ms > 0.0) {
+        // On one rank `read_skew == 0.0` (single SSD, zero dual-drive skew).
+        if (c >= 4u && exposed_nvme_l_ms > 0.0 && phys.price.read_skew > 0.0) {
             const double linear_cold_l = draws * pc;
             if (linear_cold_l > offload_price::kSkewFreeColds) {
                 exposed_nvme_l_ms *= (1.0 + phys.price.read_skew * (linear_cold_l - offload_price::kSkewFreeColds));
@@ -572,6 +657,146 @@ public:
         out.clamped_by_layer_cap     = hit_cap && (best_m == layer_row_cap);
         out.digest_u64               = compute_digest(out, ewma_p_cold);
         return out;
+    }
+
+    // Option-aware Stage-1 pre-draft widening when post-draft `profiled_budget` will prune rows at live
+    // calibrated `RowCost`. Stage 1 sees only stream means `p_i`; drafting an extra depth with RAM-pinned
+    // DSpark is cheap while Stage 2 drops low-survival rows before verify (zero verify/NVMe cost).
+    // Preserves K=0 shutdown on cold cliffs (no-op if every slot_k == 0), strictly respects each stream's
+    // `max_k`, single-slot verify headroom `verify_limit - c`, and `draft_row_limit` (zero starvation).
+    // Strictly deterministic across ranks (`BINV=1`, zero clock reads).
+    static bool widen_for_budget_option(
+        const KnapsackStreamInput* streams,
+        int* slot_k_inout,
+        size_t n_streams,
+        int verify_limit,
+        int draft_row_limit,
+        double ewma_p_cold,
+        const KnapsackPhysics& phys
+    ) noexcept {
+        if (!streams || !slot_k_inout || n_streams < 2u) return false;
+        const int c = static_cast<int>(n_streams);
+        if (verify_limit <= c) return false;
+
+        int base_d = 0;
+        for (size_t i = 0u; i < n_streams; ++i) {
+            if (slot_k_inout[i] > base_d) base_d = slot_k_inout[i];
+        }
+        if (base_d <= 0) return false; // Preserve K=0 cold-cliff shutdown and K=0 probe path
+
+        const uint32_t uc = static_cast<uint32_t>(c);
+        const int free_verify_rows = verify_limit - c;
+        const int eff_draft_limit  = std::max(verify_limit, draft_row_limit);
+        const int free_draft_rows  = eff_draft_limit - c;
+        if (free_verify_rows <= 0 || free_draft_rows <= 0) return false;
+
+        const double base_v = ver_ms_at(uc, uc, ewma_p_cold, phys);
+        if (!(base_v > 1e-6)) return false;
+        const int probe_delta = std::max(1, std::min(4, free_verify_rows));
+        const double hi_v = ver_ms_at(uc + static_cast<uint32_t>(probe_delta), uc, ewma_p_cold, phys);
+        const double dm = (hi_v - base_v) / static_cast<double>(probe_delta);
+        const double ms_per_tok = base_v / static_cast<double>(c);
+        const double p_star = (ms_per_tok > 1e-6) ? (dm / ms_per_tok) : 1.0;
+
+        // Per-stream easy-step acceptance (top-quartile step-local surge: +0.16 above stream mean).
+        // Streams already selected by Knapsack stay active; a previously-inactive stream (slot_k == 0)
+        // is woken up only if its total easy-step option surplus across its own economic depths beats
+        // the incremental DSpark token cost of adding that stream at depth `base_d`.
+        std::vector<uint8_t> active(n_streams, 0u);
+        std::vector<int> caps(n_streams, 0);
+        std::vector<double> p_easy_vec(n_streams, 0.0);
+        uint32_t n_act = 0u;
+        for (size_t i = 0u; i < n_streams; ++i) {
+            const int cap_i = std::min<int>({
+                static_cast<int>(std::min<uint32_t>(streams[i].max_k, 5u)),
+                free_verify_rows
+            });
+            caps[i] = std::max(0, cap_i);
+            const double p_i = std::clamp(
+                std::isfinite(streams[i].ewma_accept_prob) ? streams[i].ewma_accept_prob : 0.75, 0.01, 0.99);
+            p_easy_vec[i] = std::min(0.95, p_i + 0.16);
+            if (caps[i] > 0 && slot_k_inout[i] > 0) {
+                active[i] = 1u;
+                ++n_act;
+            }
+        }
+        for (size_t i = 0u; i < n_streams; ++i) {
+            if (active[i] || caps[i] <= 0) continue;
+            const double pe = p_easy_vec[i];
+            if (!(pe > p_star)) continue;
+            double surplus_toks = 0.0;
+            double s_easy = 1.0;
+            for (int d = 1; d <= std::min(caps[i], base_d); ++d) {
+                s_easy *= pe;
+                if (s_easy > p_star) surplus_toks += 0.25 * (s_easy - p_star);
+                else break;
+            }
+            const double add_draft_ms =
+                phys.price.draft_ms(n_act + 1u, static_cast<uint32_t>(base_d)) -
+                phys.price.draft_ms(n_act, static_cast<uint32_t>(base_d));
+            if (surplus_toks > 1.15 * (add_draft_ms / ms_per_tok)) {
+                active[i] = 1u;
+                ++n_act;
+            }
+        }
+        if (n_act == 0u) return false;
+
+        // Per-stream economic option depth ceiling: never shrink Knapsack's allocation, and never raise
+        // a stream to a depth where its own easy-step survival `p_easy^d <= p_star`.
+        const int fair_draft_cap = std::max(base_d, free_draft_rows / static_cast<int>(n_act));
+        const int max_d = std::min({5, base_d + 2, free_verify_rows, fair_draft_cap});
+        std::vector<int> stream_opt_cap(n_streams, 0);
+        for (size_t i = 0u; i < n_streams; ++i) {
+            int k_lim = std::max(0, slot_k_inout[i]);
+            if (active[i]) {
+                double s_easy = std::pow(p_easy_vec[i], static_cast<double>(k_lim));
+                for (int d = k_lim + 1; d <= std::min(caps[i], max_d); ++d) {
+                    s_easy *= p_easy_vec[i];
+                    if (s_easy > p_star) k_lim = d;
+                    else break;
+                }
+            }
+            stream_opt_cap[i] = k_lim;
+        }
+
+        int best_d = base_d;
+        for (int d = base_d + 1; d <= max_d; ++d) {
+            const double extra_draft_ms =
+                phys.price.draft_ms(n_act, static_cast<uint32_t>(d)) -
+                phys.price.draft_ms(n_act, static_cast<uint32_t>(d - 1));
+            double net_gain_toks = 0.0;
+            for (size_t i = 0u; i < n_streams; ++i) {
+                if (!active[i] || d > stream_opt_cap[i]) continue;
+                const double s_easy = std::pow(p_easy_vec[i], static_cast<double>(d));
+                if (s_easy > p_star) {
+                    net_gain_toks += 0.25 * (s_easy - p_star);
+                }
+            }
+            const int total_cand_drafts = static_cast<int>(n_act) * d;
+            if (total_cand_drafts > free_verify_rows) {
+                net_gain_toks *= static_cast<double>(free_verify_rows) / static_cast<double>(total_cand_drafts);
+            }
+            if (net_gain_toks > 1.15 * (extra_draft_ms / ms_per_tok)) {
+                best_d = d;
+            } else {
+                break;
+            }
+        }
+
+        // Apply widened depths strictly inside draft_row_limit and each stream's economic `stream_opt_cap[i]`.
+        int sum_drafts = 0;
+        for (size_t i = 0u; i < n_streams; ++i) sum_drafts += std::max(0, slot_k_inout[i]);
+        bool widened = false;
+        for (int depth = 1; depth <= best_d; ++depth) {
+            for (size_t i = 0u; i < n_streams; ++i) {
+                if (!active[i] || slot_k_inout[i] >= depth || depth > stream_opt_cap[i]) continue;
+                if (sum_drafts >= free_draft_rows) break;
+                slot_k_inout[i] = depth;
+                ++sum_drafts;
+                widened = true;
+            }
+        }
+        return widened;
     }
 
 private:

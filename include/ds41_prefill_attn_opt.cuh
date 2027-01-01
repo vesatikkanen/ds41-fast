@@ -11,6 +11,7 @@
 #include "ds41_config.h"
 #include "ds41_cuda_primitives.cuh"
 #include "ds41_pack.h"
+#include "ds41_prefill_router_schedule.hpp"
 #include "ds41_prefill_tma.cuh"
 
 #include <cuda/atomic>
@@ -898,7 +899,9 @@ __device__ __forceinline__ void pa_ffn_norm_p43b(
 }
 
 // W_ONCE: evict_first on W, for a single row tile that reads it once.
-template <bool OUT_BF16, int EPILOGUE, bool FUSE_FFN = false, bool W_ONCE = false>
+// UNROLL2: 2x stage-unrolled K-loop (compile-time stage 0 then stage 1) preserving the exact
+//   320-MMA accumulator chain (0-ULP bit-exact; inspired by MiaAI-Lab commit a8a18b13, MIT).
+template <bool OUT_BF16, int EPILOGUE, bool FUSE_FFN = false, bool W_ONCE = false, bool UNROLL2 = false>
 __global__ __launch_bounds__(256, 2) void rt_prefill_bf16_64x128_k64_opt_kernel(
     const __nv_bfloat16* __restrict__ X,
     const __nv_bfloat16* __restrict__ W,
@@ -975,41 +978,86 @@ __global__ __launch_bounds__(256, 2) void rt_prefill_bf16_64x128_k64_opt_kernel(
     const int a_r = lane & 15, a_c = lane >> 4;
     const int b_sub = lane & 7, b_hi = (lane & 8) ? 1 : 0, b_c = (lane >> 4) & 1;
 
-    int cur = 0;
-    if (K > 0) {
-        load_st(0, 0);
-        finish_st(0, 0);
-    }
-    #pragma unroll 1
-    for (int k0 = 0; k0 < K; k0 += BK) {
-        const int nxt = cur ^ 1;
-        if (k0 + BK < K) load_st(nxt, k0 + BK);
-        #pragma unroll
-        for (int ki = 0; ki < BK; ki += 16) {
-            const int c0 = ki >> 3;
-            uint32_t ra0[2], ra1[2], ra2[2], ra3[2];
+    if constexpr (UNROLL2) {
+        auto compute_st = [&](auto st_tag) {
+            constexpr int st = decltype(st_tag)::value;
             #pragma unroll
-            for (int mi = 0; mi < 2; ++mi) {
-                const int r = wm + mi * 16 + a_r;
-                pa_ldmatrix_x4(ra0[mi], ra1[mi], ra2[mi], ra3[mi], &smA[cur][r][(c0 + a_c) ^ (r & 7)]);
-            }
-            #pragma unroll
-            for (int ni = 0; ni < 4; ni += 2) {
-                const int rr = wn + (ni + b_hi) * 8 + b_sub;
-                const int cc = c0 + b_c;
-                uint32_t rb0, rb1, rb2, rb3;
-                pa_ldmatrix_x4(rb0, rb1, rb2, rb3, &smB[cur][rr][cc ^ (rr & 7)]);
+            for (int ki = 0; ki < BK; ki += 16) {
+                const int c0 = ki >> 3;
+                uint32_t ra0[2], ra1[2], ra2[2], ra3[2];
                 #pragma unroll
                 for (int mi = 0; mi < 2; ++mi) {
-                    pa_mma_m16n8k16_bf16(d0[mi][ni],     d1[mi][ni],     d2[mi][ni],     d3[mi][ni],     ra0[mi], ra1[mi], ra2[mi], ra3[mi], rb0, rb2);
-                    pa_mma_m16n8k16_bf16(d0[mi][ni + 1], d1[mi][ni + 1], d2[mi][ni + 1], d3[mi][ni + 1], ra0[mi], ra1[mi], ra2[mi], ra3[mi], rb1, rb3);
+                    const int r = wm + mi * 16 + a_r;
+                    pa_ldmatrix_x4(ra0[mi], ra1[mi], ra2[mi], ra3[mi], &smA[st][r][(c0 + a_c) ^ (r & 7)]);
+                }
+                #pragma unroll
+                for (int ni = 0; ni < 4; ni += 2) {
+                    const int rr = wn + (ni + b_hi) * 8 + b_sub;
+                    const int cc = c0 + b_c;
+                    uint32_t rb0, rb1, rb2, rb3;
+                    pa_ldmatrix_x4(rb0, rb1, rb2, rb3, &smB[st][rr][cc ^ (rr & 7)]);
+                    #pragma unroll
+                    for (int mi = 0; mi < 2; ++mi) {
+                        pa_mma_m16n8k16_bf16(d0[mi][ni],     d1[mi][ni],     d2[mi][ni],     d3[mi][ni],     ra0[mi], ra1[mi], ra2[mi], ra3[mi], rb0, rb2);
+                        pa_mma_m16n8k16_bf16(d0[mi][ni + 1], d1[mi][ni + 1], d2[mi][ni + 1], d3[mi][ni + 1], ra0[mi], ra1[mi], ra2[mi], ra3[mi], rb1, rb3);
+                    }
                 }
             }
+        };
+        if (K > 0) {
+            load_st(0, 0);
+            finish_st(0, 0);
         }
-        if (k0 + BK < K) {
-            finish_st(nxt, k0 + BK);
+        #pragma unroll 1
+        for (int k0 = 0; k0 < K; k0 += 2 * BK) {
+            const bool has1 = (k0 + BK < K);
+            if (has1) load_st(1, k0 + BK);
+            compute_st(std::integral_constant<int, 0>{});
+            if (!has1) break;
+            finish_st(1, k0 + BK);
+
+            const bool has2 = (k0 + 2 * BK < K);
+            if (has2) load_st(0, k0 + 2 * BK);
+            compute_st(std::integral_constant<int, 1>{});
+            if (has2) finish_st(0, k0 + 2 * BK);
         }
-        cur = nxt;
+    } else {
+        int cur = 0;
+        if (K > 0) {
+            load_st(0, 0);
+            finish_st(0, 0);
+        }
+        #pragma unroll 1
+        for (int k0 = 0; k0 < K; k0 += BK) {
+            const int nxt = cur ^ 1;
+            if (k0 + BK < K) load_st(nxt, k0 + BK);
+            #pragma unroll
+            for (int ki = 0; ki < BK; ki += 16) {
+                const int c0 = ki >> 3;
+                uint32_t ra0[2], ra1[2], ra2[2], ra3[2];
+                #pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    const int r = wm + mi * 16 + a_r;
+                    pa_ldmatrix_x4(ra0[mi], ra1[mi], ra2[mi], ra3[mi], &smA[cur][r][(c0 + a_c) ^ (r & 7)]);
+                }
+                #pragma unroll
+                for (int ni = 0; ni < 4; ni += 2) {
+                    const int rr = wn + (ni + b_hi) * 8 + b_sub;
+                    const int cc = c0 + b_c;
+                    uint32_t rb0, rb1, rb2, rb3;
+                    pa_ldmatrix_x4(rb0, rb1, rb2, rb3, &smB[cur][rr][cc ^ (rr & 7)]);
+                    #pragma unroll
+                    for (int mi = 0; mi < 2; ++mi) {
+                        pa_mma_m16n8k16_bf16(d0[mi][ni],     d1[mi][ni],     d2[mi][ni],     d3[mi][ni],     ra0[mi], ra1[mi], ra2[mi], ra3[mi], rb0, rb2);
+                        pa_mma_m16n8k16_bf16(d0[mi][ni + 1], d1[mi][ni + 1], d2[mi][ni + 1], d3[mi][ni + 1], ra0[mi], ra1[mi], ra2[mi], ra3[mi], rb1, rb3);
+                    }
+                }
+            }
+            if (k0 + BK < K) {
+                finish_st(nxt, k0 + BK);
+            }
+            cur = nxt;
+        }
     }
 
     #pragma unroll
@@ -1041,6 +1089,113 @@ __global__ __launch_bounds__(256, 2) void rt_prefill_bf16_64x128_k64_opt_kernel(
                                     make_float2(v2, v3), ef);
                 }
             }
+        }
+    }
+}
+
+// ============================================================================
+// 3b. Short-Prefill BF16 Router GEMM Kernel: 16x16x64 2-Stage 32T (1 Warp/CTA)
+//     - Saturates all 48 GB10 SMs on standalone BF16 router calls (17 <= M <= 192,
+//       N=384 -> grid (24, 2..12) = 48..288 CTAs vs 3..9 CTAs in 64x128; 1.26x-2.99x).
+//     - SMEM = 8,192 B/CTA (double-buffered 16x64 X + 16x64 W), 8 FP32 acc/lane.
+//     - Zero split-K, zero atomics, identical 80 x BK=64 (320 m16n8k16 MMA) order
+//       and identical pa_dense_bf16_epilogue<2> -> strictly 0-ULP bit-exact!
+//     - Tile selection inspired by tu95/sparking (fc518ecc, MIT), adapted
+//       there from blaesus/dsgx10 by Andy Shu (MIT). Independent implementation.
+// ============================================================================
+__global__ __launch_bounds__(32, 2) void rt_prefill_router_bf16_16x16_k64_kernel(
+    const __nv_bfloat16* __restrict__ X,
+    const __nv_bfloat16* __restrict__ W,
+    float* __restrict__ Y,
+    int M, int N, int K
+) {
+    constexpr int BM = ds41::prefill_router_schedule::kShort16BM;     // 16
+    constexpr int BN = ds41::prefill_router_schedule::kShort16BN;     // 16
+    constexpr int BK = ds41::prefill_router_schedule::kRouterBK;      // 64
+    constexpr int ROW_U4 = ds41::prefill_router_schedule::kShort16RowU4; // 8
+
+    const int n0 = static_cast<int>(blockIdx.x) * BN;
+    const int m0 = static_cast<int>(blockIdx.y) * BM;
+    if (m0 >= M || n0 >= N) return;
+
+    const int lane = static_cast<int>(threadIdx.x); // 0..31 (single warp)
+    const int g = lane >> 2, t = lane & 3;
+
+    const uint64_t ef = pa_evict_first_pol();
+    const uint64_t w_pol = pa_evict_last_pol();
+
+    __shared__ __align__(16) uint4 smA[2][BM][ROW_U4]; // 4,096 B
+    __shared__ __align__(16) uint4 smB[2][BN][ROW_U4]; // 4,096 B (total 8,192 B/CTA)
+    static_assert(sizeof(smA) + sizeof(smB) == ds41::prefill_router_schedule::kShort16SmemBytes);
+
+    auto load_st = [&](int st, int k0) {
+        #pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int u = it * 32 + lane;
+            const int r = u >> 3, c = u & 7, sw = c ^ (r & 7);
+            const int gm = m0 + r;
+            if (gm < M) pa_cp_async_16b_pol(&smA[st][r][sw], reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm) * K + k0) + c, ef);
+            else        smA[st][r][sw] = make_uint4(0u, 0u, 0u, 0u);
+            const int gn = n0 + r;
+            if (gn < N) pa_cp_async_16b_pol(&smB[st][r][sw], reinterpret_cast<const uint4*>(W + static_cast<size_t>(gn) * K + k0) + c, w_pol);
+            else        smB[st][r][sw] = make_uint4(0u, 0u, 0u, 0u);
+        }
+        pa_cp_async_commit();
+    };
+
+    float d0[2] = {0.0f, 0.0f};
+    float d1[2] = {0.0f, 0.0f};
+    float d2[2] = {0.0f, 0.0f};
+    float d3[2] = {0.0f, 0.0f};
+
+    const int a_r = lane & 15, a_c = lane >> 4;
+    const int b_sub = lane & 7, b_hi = (lane & 8) ? 1 : 0, b_c = (lane >> 4) & 1;
+
+    int cur = 0;
+    if (K > 0) {
+        load_st(0, 0);
+        pa_cp_async_wait0();
+        __syncthreads();
+    }
+    #pragma unroll 1
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        const int nxt = cur ^ 1;
+        if (k0 + BK < K) load_st(nxt, k0 + BK);
+        #pragma unroll
+        for (int ki = 0; ki < BK; ki += 16) {
+            const int c0 = ki >> 3;
+            uint32_t ra0, ra1, ra2, ra3;
+            pa_ldmatrix_x4(ra0, ra1, ra2, ra3, &smA[cur][a_r][(c0 + a_c) ^ (a_r & 7)]);
+            const int rr = b_hi * 8 + b_sub;
+            const int cc = c0 + b_c;
+            uint32_t rb0, rb1, rb2, rb3;
+            pa_ldmatrix_x4(rb0, rb1, rb2, rb3, &smB[cur][rr][cc ^ (rr & 7)]);
+            pa_mma_m16n8k16_bf16(d0[0], d1[0], d2[0], d3[0], ra0, ra1, ra2, ra3, rb0, rb2);
+            pa_mma_m16n8k16_bf16(d0[1], d1[1], d2[1], d3[1], ra0, ra1, ra2, ra3, rb1, rb3);
+        }
+        if (k0 + BK < K) {
+            pa_cp_async_wait0();
+            __syncthreads();
+        }
+        cur = nxt;
+    }
+
+    const int gr0 = m0 + g;
+    const int gr1 = gr0 + 8;
+    #pragma unroll
+    for (int ni = 0; ni < 2; ++ni) {
+        const int gc = n0 + ni * 8 + t * 2;
+        if (gr0 < M && gc + 1 < N) {
+            const float v0 = pa_dense_bf16_epilogue<2>(d0[ni], 1.0f, nullptr, gr0);
+            const float v1 = pa_dense_bf16_epilogue<2>(d1[ni], 1.0f, nullptr, gr0);
+            pa_st_f2_cg_pol(reinterpret_cast<float2*>(Y + static_cast<size_t>(gr0) * N + gc),
+                            make_float2(v0, v1), ef);
+        }
+        if (gr1 < M && gc + 1 < N) {
+            const float v2 = pa_dense_bf16_epilogue<2>(d2[ni], 1.0f, nullptr, gr1);
+            const float v3 = pa_dense_bf16_epilogue<2>(d3[ni], 1.0f, nullptr, gr1);
+            pa_st_f2_cg_pol(reinterpret_cast<float2*>(Y + static_cast<size_t>(gr1) * N + gc),
+                            make_float2(v2, v3), ef);
         }
     }
 }
@@ -1986,9 +2141,32 @@ inline cudaError_t launch_prefill_bf16_opt(
     const __nv_bfloat16* X, const __nv_bfloat16* W, void* Y,
     int M, int N, int K, float scale_out, const float* row_scale, cudaStream_t stream
 ) {
-    const dim3 grid((N + 127) / 128, (M + 63) / 64);
-    rt_prefill_bf16_64x128_k64_opt_kernel<OUT_BF16, EPILOGUE><<<grid, 256, 0, stream>>>(
+    const auto g = ds41::prefill_router_schedule::baseline64x128_grid(M, N);
+    rt_prefill_bf16_64x128_k64_opt_kernel<OUT_BF16, EPILOGUE><<<dim3(g.x, g.y), 256, 0, stream>>>(
         X, W, Y, M, N, K, scale_out, row_scale);
+    return cudaPeekAtLastError();
+}
+
+// GO 2: 2x stage-unrolled K-loop specialization of rt_prefill_bf16_64x128_k64_opt_kernel (0-ULP bit-exact).
+template <bool OUT_BF16 = false, int EPILOGUE = 2>
+inline cudaError_t launch_prefill_bf16_opt_unroll2(
+    const __nv_bfloat16* X, const __nv_bfloat16* W, void* Y,
+    int M, int N, int K, float scale_out, const float* row_scale, cudaStream_t stream
+) {
+    const auto g = ds41::prefill_router_schedule::baseline64x128_grid(M, N);
+    rt_prefill_bf16_64x128_k64_opt_kernel<OUT_BF16, EPILOGUE, false, false, true><<<dim3(g.x, g.y), 256, 0, stream>>>(
+        X, W, Y, M, N, K, scale_out, row_scale);
+    return cudaPeekAtLastError();
+}
+
+// GO 1: Standalone BF16 router 16x16x64 single-warp/CTA launcher (17 <= M <= 192, N=384, K=5120, 0-ULP bit-exact, graph-safe).
+inline cudaError_t launch_prefill_router_bf16_16x16(
+    const __nv_bfloat16* X, const __nv_bfloat16* W, float* Y,
+    int M, int N, int K, cudaStream_t stream
+) {
+    const auto g = ds41::prefill_router_schedule::short16_grid(M, N);
+    rt_prefill_router_bf16_16x16_k64_kernel<<<dim3(g.x, g.y), ds41::prefill_router_schedule::kShort16Threads, 0, stream>>>(
+        X, W, Y, M, N, K);
     return cudaPeekAtLastError();
 }
 

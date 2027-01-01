@@ -7,6 +7,7 @@
 #include "ds41_longctx_decode.hpp"
 #include "ds41_prefill_mhc_direct_ag.cuh"
 #include "ds41_prefill_moe_tma.cuh"
+#include "ds41_router_guard.cuh"
 #include "ds41_scratch_arena.hpp"
 
 #include <algorithm>
@@ -15,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <random>
 #include <vector>
 
@@ -278,7 +280,85 @@ void test_packed_csr_ab_offset_math() {
     }
 }
 
+// A receive buffer that the ring did not fill. The second expert step adds the parts of a row in slot order, tile after
+// tile by ascending expert, and part s waits until the s parts before it are in. Here the tiles run one after the other,
+// so a part that would wait at its turn waits for good.
+bool second_step_ends(const std::vector<int32_t>& ids, int rows) {
+    std::vector<int> added(static_cast<size_t>(rows), 0);
+    for (int e = 0; e < ds41::kNumRoutedExperts; ++e) {
+        for (int i = 0; i < rows * 6; ++i) {
+            if (ids[static_cast<size_t>(i)] != e) continue;
+            if (added[static_cast<size_t>(i / 6)] != i % 6) return false;
+            ++added[static_cast<size_t>(i / 6)];
+        }
+    }
+    return std::all_of(added.begin(), added.end(), [](int n) { return n == 6; });
+}
+
+void test_ring_rows_never_filled() {
+    using namespace ds41::router_guard;
+    const int32_t bad[][6] = {
+        {3, 17, 90, 201, 300, 384},             // no such expert
+        {3, 17, 90, 90, 300, 383},              // the same expert twice
+        {0, 0, 0, 0, 0, 0},                     // a buffer of zeros
+        {-1, 17, 90, 201, 300, 383}, {17, 3, 90, 201, 300, 383}, {3, 17, 90, 201, 383, 300},
+        {0x3f800000, 0x3f800000, 0x40000000, 0x3f000000, 0x3e800000, 0x3f800000}, // other data
+        {3, 17, 90, 201, 300, INT32_MAX}, {INT32_MIN, 17, 90, 201, 300, 383}};
+    constexpr int kBad = static_cast<int>(sizeof(bad) / sizeof(bad[0]));
+    const int M = 640;
+    std::vector<int32_t> raw(static_cast<size_t>(M) * 6), fixed(raw.size());
+    std::vector<int> load(ds41::kNumRoutedExperts, 0);
+    for (int m = 0; m < M; ++m) {
+        uint32_t w[12], before[12];
+        const bool healthy = m % 10 == 9;
+        for (int s = 0; s < 6; ++s) {
+            // Healthy rows reach both ends of the range.
+            const int32_t e = healthy ? ((m / 10) % 2 ? s : 378 + s) : bad[m % kBad][s];
+            const float f = 0.25f + 0.125f * static_cast<float>(s);
+            w[s] = static_cast<uint32_t>(e);
+            std::memcpy(&w[6 + s], &f, 4);
+            raw[static_cast<size_t>(m) * 6 + static_cast<size_t>(s)] = e;
+        }
+        std::memcpy(before, w, sizeof(w));
+        CHECK(ring_row_accept(w, m) == healthy, "a refused row is reported");
+        CHECK((std::memcmp(before, w, sizeof(w)) == 0) == healthy, "only a row that no router can have written changes");
+        for (int s = 0; s < 6; ++s) {
+            const int32_t e = static_cast<int32_t>(w[s]);
+            CHECK(healthy || (w[6 + s] == 0u && e == ring_row_stand_in(m, s)), "a refused row has weight 0");
+            CHECK(e >= 0 && e < ds41::kNumRoutedExperts, "every expert exists");
+            fixed[static_cast<size_t>(m) * 6 + static_cast<size_t>(s)] = e;
+            if (!healthy) ++load[static_cast<size_t>(e)];
+        }
+    }
+    CHECK(!second_step_ends(raw, M), "without the check the second step waits for good");
+    CHECK(second_step_ends(fixed, M), "with it every row gets its six parts");
+    CHECK(*std::max_element(load.begin(), load.end()) <= M / 64 + 1, "no expert gets all refused rows");
+}
+
 } // namespace
+
+// Without the GPU ring the word of a refused row is looked at by all three checks, after the transport's own check:
+// that one may wait for the pass that writes the word.
+void test_ring_word_without_ring() {
+    struct Hooks {
+        std::function<bool()> check_fault, probe_fault;
+        std::function<bool(void*, void*)> check_fault_joined;
+        std::function<void()> poison_ring;
+    };
+    for (const bool transport_ok : {true, false}) for (const bool bad_row : {false, true}) for (int which = 0; which < 3; ++which) {
+        uint32_t word = 0u;
+        int asked = 0, poisoned = 0;
+        const auto transport = [&] { ++asked; if (bad_row) word = ds41::router_guard::kBadRowFault; return transport_ok; };
+        Hooks h{transport, transport, [&](void* a, void* b) { return a == &word && b == &asked && transport(); }, [&] { ++poisoned; }};
+        ds41::router_guard::check_ring_word(h, [&] { return word; }, 0);
+        const bool ok = which == 0 ? h.check_fault() : which == 1 ? h.probe_fault() : h.check_fault_joined(&word, &asked);
+        CHECK(ok == (transport_ok && !bad_row), "a refused row fails the check that ends its own pass");
+        CHECK(asked == 1 && poisoned == (transport_ok && bad_row && which != 1 ? 1 : 0), "the transport is asked once, a probe stops nothing");
+    }
+    Hooks none; // a transport without checks gets none
+    ds41::router_guard::check_ring_word(none, [] { return 1u; }, 0);
+    CHECK(!none.check_fault && !none.probe_fault && !none.check_fault_joined, "no check is made up");
+}
 
 // The scratch of P21B on one rank is d_o_local_, 16 MiB with DS41_SCRATCH_FIT. It holds the pre-mix of every grid, and in
 // the arena it is clear of what the shared expert and the CSR of the layer before have there. The other inputs of the
@@ -332,6 +412,8 @@ int main() {
     test_fp32_3xbf16_split_exact();
     test_twosum_vs_fp64_rsqrt_exact();
     test_packed_csr_ab_offset_math();
+    test_ring_rows_never_filled();
+    test_ring_word_without_ring();
     test_one_rank_scratch();
 
     if (g_failures > 0) {

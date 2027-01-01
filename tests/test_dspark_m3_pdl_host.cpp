@@ -2,11 +2,11 @@
 // Host unit tests for opt-in DSpark M3 Dual-PDL MoE (`DS41_DSPARK_MOE_M3_PDL=0|1`):
 //   1. Strict env parsing (only literal "1" enables M3).
 //   2. Complete P0 Gate 2 dispatch guards (M, H, I_rank, I_shared, E_mtp, topk,
-//      run_shared/shared_replicated, dense FP4, hybrid scales, Z2B shared_w2,
+//      run_shared/shared_replicated, hybrid scales, Z2B shared_w2,
 //      gate weight/bias shape/ndim/nbytes/alignment, expert/scratch validity,
 //      Direct-MR op/M checks).
 //   3. StartupAgreement parity (frozen v0.8.0 digest when off vs fail-closed on
-//      mixed env, PDL, MTP2 demand prune, Direct-MR, dense FP4, or layer mask).
+//      mixed env, PDL, MTP2 demand prune, Direct-MR, or layer mask).
 //   4. Task partitioning, fast division by 18, slot mapping, and ascending-slot
 //      FP32 combine contract for valid top-3 routing (n_active >= 3).
 
@@ -38,7 +38,6 @@ DsparkMoeM3DispatchParams make_valid_params(int M = 5) {
     p.sm_count                   = 48;
     p.run_shared                 = true;
     p.shared_replicated          = false;
-    p.use_dense_fp4              = false;
     p.hybrid_scales_valid        = true;
     p.gate_weight_bf16_valid     = true;
     p.gate_bias_valid            = true;
@@ -187,11 +186,6 @@ void test_dispatch_guards() {
         auto p = make_valid_params();
         p.run_shared = true;
         p.shared_replicated = true;
-        assert(!can_use_dspark_moe_m3_pdl(p));
-    }
-    {
-        auto p = make_valid_params();
-        p.use_dense_fp4 = true;
         assert(!can_use_dspark_moe_m3_pdl(p));
     }
     {
@@ -429,8 +423,6 @@ void test_startup_agreement_parity() {
         /*pdl_enabled=*/true,
         /*mtp2_demand_prune=*/true,
         /*dspark_direct_mr_env=*/true,
-        /*dspark_dense_fp4_env=*/false,
-        /*dspark_dense_fp4_ready=*/false,
         /*dspark_body_opt=*/true,
         /*decode_direct_mr_active=*/true,
         /*fast_p17f=*/true,
@@ -473,20 +465,18 @@ void test_startup_agreement_parity() {
 
     // Test EVERY individual control flag independently (keeping mask & geometry constant!).
     const uint32_t single_ctrl_variants[] = {
-        pack_dspark_m3_control_flags(false, true,  true,  false, false, true,  true,  true,  0, true,  true,  true),  // pdl_enabled
-        pack_dspark_m3_control_flags(true,  false, true,  false, false, true,  true,  true,  0, true,  true,  true),  // mtp2_demand_prune
-        pack_dspark_m3_control_flags(true,  true,  false, false, false, true,  true,  true,  0, true,  true,  true),  // dspark_direct_mr_env
-        pack_dspark_m3_control_flags(true,  true,  true,  true,  false, true,  true,  true,  0, true,  true,  true),  // dspark_dense_fp4_env
-        pack_dspark_m3_control_flags(true,  true,  true,  false, true,  true,  true,  true,  0, true,  true,  true),  // dspark_dense_fp4_ready
-        pack_dspark_m3_control_flags(true,  true,  true,  false, false, false, true,  true,  0, true,  true,  true),  // dspark_body_opt
-        pack_dspark_m3_control_flags(true,  true,  true,  false, false, true,  false, true,  0, true,  true,  true),  // decode_direct_mr_active
-        pack_dspark_m3_control_flags(true,  true,  true,  false, false, true,  true,  false, 0, true,  true,  true),  // fast_p17f
-        pack_dspark_m3_control_flags(true,  true,  true,  false, false, true,  true,  true,  2, true,  true,  true),  // c16_blk=2
-        pack_dspark_m3_control_flags(true,  true,  true,  false, false, true,  true,  true,  3, true,  true,  true),  // c16_blk=3
-        pack_dspark_m3_control_flags(true,  true,  true,  false, false, true,  true,  true,  0, false, true,  true),  // tc_decode_gemv
-        pack_dspark_m3_control_flags(true,  true,  true,  false, false, true,  true,  true,  0, true,  false, true),  // prefill_attn_opt
-        pack_dspark_m3_control_flags(true,  true,  true,  false, false, true,  true,  true,  0, true,  true,  false), // batch_invariant_exact
-        pack_dspark_m3_control_flags(true,  true,  true,  false, false, true,  true,  true,  0, true,  true,  true,  false), // decode_fused
+        pack_dspark_m3_control_flags(false, true,  true,  true,  true,  true,  0, true,  true,  true),  // pdl_enabled
+        pack_dspark_m3_control_flags(true,  false, true,  true,  true,  true,  0, true,  true,  true),  // mtp2_demand_prune
+        pack_dspark_m3_control_flags(true,  true,  false, true,  true,  true,  0, true,  true,  true),  // dspark_direct_mr_env
+        pack_dspark_m3_control_flags(true,  true,  true,  false, true,  true,  0, true,  true,  true),  // dspark_body_opt
+        pack_dspark_m3_control_flags(true,  true,  true,  true,  false, true,  0, true,  true,  true),  // decode_direct_mr_active
+        pack_dspark_m3_control_flags(true,  true,  true,  true,  true,  false, 0, true,  true,  true),  // fast_p17f
+        pack_dspark_m3_control_flags(true,  true,  true,  true,  true,  true,  2, true,  true,  true),  // c16_blk=2
+        pack_dspark_m3_control_flags(true,  true,  true,  true,  true,  true,  3, true,  true,  true),  // c16_blk=3
+        pack_dspark_m3_control_flags(true,  true,  true,  true,  true,  true,  0, false, true,  true),  // tc_decode_gemv
+        pack_dspark_m3_control_flags(true,  true,  true,  true,  true,  true,  0, true,  false, true),  // prefill_attn_opt
+        pack_dspark_m3_control_flags(true,  true,  true,  true,  true,  true,  0, true,  true,  false), // batch_invariant_exact
+        pack_dspark_m3_control_flags(true,  true,  true,  true,  true,  true,  0, true,  true,  true,  false), // decode_fused
     };
     const auto a_off  = make_base_agree(base_proto, tag_off);
     const auto a_on   = make_base_agree(base_proto, tag_on);
@@ -587,9 +577,9 @@ void test_startup_agreement_parity() {
     // Same-geometry, zero-eligibility-mask mismatch on routing arithmetic control.
     {
         const uint32_t ctrl_no_tc = pack_dspark_m3_control_flags(
-            true, true, true, false, false, true, true, true, 0, false, true, false);
+            true, true, true, true, true, true, 0, false, true, false);
         const uint32_t ctrl_tc = pack_dspark_m3_control_flags(
-            true, true, true, false, false, true, true, true, 0, true, true, false);
+            true, true, true, true, true, true, 0, true, true, false);
         const uint64_t g0 = dspark_m3_layer_geometry_digest(3u, 0x0u, fb_base);
         const uint64_t t_a = ds41::dspark_moe_m3_pdl_startup_tag(true, ctrl_no_tc, 0x0u, g0);
         const uint64_t t_b = ds41::dspark_moe_m3_pdl_startup_tag(true, ctrl_tc, 0x0u, g0);

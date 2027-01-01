@@ -46,6 +46,8 @@ public:
     uint32_t         align = 0u; // aligned reads: every request ends on a whole block of the drive or with its expert
     uint32_t         cuts  = 0u; // requests that end inside an expert
     bool             stuck = false;
+    uint64_t         ahead_from  = ~0ULL; // the most requests on the drive when one from this place on goes out
+    size_t           ahead_depth = 0u;
 
     bool init(const UringBackendConfig& cfg, const std::vector<RegisteredBufDesc>& bufs, int) override {
         entries_ = cfg.ring_entries;
@@ -70,6 +72,7 @@ public:
             }
             flying_.push_back(s[i]);
             ++asked;
+            if (s[i].file_offset >= ahead_from) ahead_depth = std::max(ahead_depth, flying_.size());
         }
         return true;
     }
@@ -124,9 +127,22 @@ struct Rig {
     PrefillStream      stream;
     std::atomic<uint64_t> gpu_done{0ULL};
 
+    // `spare`: slots of memory that the stream does not have. `turn` makes it swap some between two prefills.
+    std::vector<PrefillStream::Slot> memory;
+    bool                             turned = false;
+    std::atomic<bool>                lent{false}; // the stream keeps addresses
+
+    // As a decode pass does with DS41_TP1_ROTATE_SLOTS: some slots get other memory, and the old one belongs to somebody else.
+    void turn(std::mt19937& rng, uint32_t slots) {
+        for (uint32_t i = 0u; i < slots; ++i) {
+            if (rng() % 2u) std::swap(memory[i], memory[slots + rng() % (memory.size() - slots)]);
+        }
+        turned = true;
+    }
+
     Rig(uint32_t slots, uint32_t seed, bool thread, uint32_t window = kStreamWindowBytes / kStreamChunkBytes,
-        uint32_t timeout_ms = kDefaultEnterTimeoutMs) {
-        CHECK(slab.alloc(slots * g_slot, true) && pad.alloc(kPageBytes, true));
+        uint32_t timeout_ms = kDefaultEnterTimeoutMs, uint32_t spare = 0u) {
+        CHECK(slab.alloc((slots + spare) * g_slot, true) && pad.alloc(kPageBytes, true));
         auto d = std::make_unique<LazyDrive>(seed);
         drive = d.get();
         Tp2NvmeEngineConfig c{};
@@ -142,6 +158,18 @@ struct Rig {
         s.slot_bytes  = g_slot;
         s.file_offset = offset_of;
         s.wave_done   = [this](uint64_t w) { return w <= gpu_done.load(); };
+        if (spare > 0u) {
+            for (uint32_t i = 0u; i < slots + spare; ++i) memory.push_back({slab.bytes_ptr() + i * g_slot, 0u});
+            s.renew = [this](std::vector<PrefillStream::Slot>& has, bool free) {
+                if (!turned) return false;
+                if (free) {
+                    std::copy_n(memory.begin(), has.size(), has.begin());
+                    turned = false;
+                }
+                return true;
+            };
+            s.in_use = [this](bool on) { lent = on; return true; };
+        }
         CHECK(stream.init(std::move(s), &engine, thread));
     }
     ~Rig() { stream.shutdown(); }
@@ -154,9 +182,10 @@ struct Running {
 };
 
 // Prefills of random layers. `gpu_lag`: how slowly the GPU finishes, in rounds.
-void random_layers(uint32_t seed, uint32_t slots, bool thread) {
+// `spare`: between two prefills some slots get other memory, and whoever has the old one finds nothing written into it.
+void random_layers(uint32_t seed, uint32_t slots, bool thread, uint32_t spare = 0u) {
     std::mt19937 rng(seed);
-    Rig rig(slots, seed, thread, 1u + rng() % 16u);
+    Rig rig(slots, seed, thread, 1u + rng() % 16u, kDefaultEnterTimeoutMs, spare);
     std::deque<Running> gpu;
     const auto finish = [&](uint64_t upto) {
         while (!gpu.empty() && gpu.front().id <= upto) {
@@ -168,6 +197,10 @@ void random_layers(uint32_t seed, uint32_t slots, bool thread) {
     const StreamWaveRule rule{1u + static_cast<uint32_t>(rng() % (slots / 2u)), 1u};
     const StreamWaveRule used{rule.full, 1u + static_cast<uint32_t>(rng() % rule.full)};
     for (int pass = 0; pass < 3; ++pass) {
+        if (spare > 0u) {
+            rig.turn(rng, slots);
+            for (uint32_t i = slots; i < rig.memory.size(); ++i) std::memset(rig.memory[i].ptr, 0xA5, g_slot);
+        }
         for (uint32_t layer = 0u; layer < 12u; ++layer) {
             const uint32_t cold_pct = rng() % 80u, use_pct = 20u + rng() % 81u;
             std::vector<uint16_t> needed, guess;
@@ -175,7 +208,7 @@ void random_layers(uint32_t seed, uint32_t slots, bool thread) {
                 if (rng() % 100u < cold_pct && rng() % 100u < use_pct) needed.push_back(e);
                 if (rng() % 100u < 30u) guess.push_back(e);
             }
-            rig.stream.begin_layer(static_cast<int>(layer), needed);
+            rig.stream.begin_layer(static_cast<int>(layer), needed, (seed + layer) % 2u == 0u);
             if (layer + 1u < 12u && rng() % 4u != 0u) rig.stream.guess(static_cast<int>(layer + 1u), guess);
             std::vector<uint16_t> seeds; // copied out after the end of a coarser wave
             for (const uint16_t e : needed) {
@@ -228,8 +261,90 @@ void random_layers(uint32_t seed, uint32_t slots, bool thread) {
         finish(~0ULL);
         CHECK(rig.stream.drain());
         CHECK(rig.drive->in_flight() == 0u);
+        for (uint32_t i = slots; i < rig.memory.size(); ++i) {
+            const uint8_t* const p = rig.memory[i].ptr;
+            CHECK(p[0] == 0xA5u && std::memcmp(p, p + 1, g_slot - 1u) == 0);
+        }
     }
     CHECK(rig.drive->cuts > 0u);
+}
+
+// Other memory while the stream still uses its slots: that must never happen, and it ends the prefill.
+void other_memory_in_use_fails() {
+    for (const int use : {0, 1, 2}) {
+        Rig rig(8u, 21u, false, 4u, kDefaultEnterTimeoutMs, 8u);
+        std::mt19937 rng(1u);
+        CHECK(!rig.lent);
+        rig.stream.begin_layer(0, {1, 2});
+        CHECK(rig.lent);
+        if (use == 0) rig.stream.pump(); // on the drive
+        if (use > 0) {
+            CHECK(rig.stream.next_wave(0u, {2u, 2u}) == 2u); // there
+            if (use == 2) CHECK(rig.stream.launched(rig.stream.next_id(), 0u, 2u, {}, [] { return true; })); // on the GPU
+        }
+        const uint8_t* const at = rig.stream.slot_ref(0, 1);
+        CHECK((at != nullptr) == (use > 0));
+        rig.turn(rng, 8u);
+        rig.stream.guess(1, {3});
+        CHECK(rig.stream.failed() && rig.lent && rig.stream.slot_ref(0, 1) == at); // the address stays where the bytes went
+        if (use == 1) CHECK(rig.stream.reset() && !rig.lent);
+    }
+    // In use up to the end of the last wave, not only up to that of the last read.
+    Rig rig(8u, 22u, false, 4u, kDefaultEnterTimeoutMs, 8u);
+    rig.stream.begin_layer(0, {1, 2});
+    CHECK(rig.stream.next_wave(0u, {2u, 2u}) == 2u && rig.stream.launched(rig.stream.next_id(), 0u, 2u, {}, [] { return true; }));
+    CHECK(rig.stream.finish_reads() && rig.lent);
+    bool        early = false;
+    std::thread gpu([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        early        = !rig.lent;
+        rig.gpu_done = 1u;
+    });
+    CHECK(rig.stream.drain() && !rig.lent);
+    gpu.join();
+    CHECK(!early);
+
+    // Refused loan: no reads submitted, and reset() must not invoke in_use(false) on an ungranted loan.
+    {
+        Tp2HostNumaSlab slab, pad;
+        CHECK(slab.alloc(4u * g_slot, true) && pad.alloc(kPageBytes, true));
+        Tp2NvmeEngineConfig c{};
+        c.enable_apst_keepalive  = false;
+        c.read_ahead_chunk_bytes = kStreamChunkBytes;
+        c.read_ahead_chunks      = kStreamWindowBytes / kStreamChunkBytes;
+        c.read_ahead_budget      = false;
+        auto d = std::make_unique<LazyDrive>(23u);
+        auto* drv = d.get();
+        Tp2NvmeUringEngine eng;
+        CHECK(eng.init(c, std::move(d), {{slab.data(), slab.alloc_bytes()}, {pad.data(), pad.alloc_bytes()}}, 1u, pad.data()));
+        bool allow = false;
+        int  releases = 0;
+        PrefillStream::Config s{};
+        for (uint32_t i = 0u; i < 4u; ++i) s.slots.push_back({slab.bytes_ptr() + i * g_slot, 0u});
+        s.slot_bytes  = g_slot;
+        s.file_offset = offset_of;
+        s.wave_done   = [](uint64_t) { return true; };
+        s.in_use      = [&](bool on) {
+            if (!on) { ++releases; return true; }
+            return allow;
+        };
+        PrefillStream st;
+        CHECK(st.init(std::move(s), &eng, false));
+        st.begin_layer(0, {1, 2});
+        st.pump();
+        CHECK(st.failed() && drv->in_flight() == 0u && eng.stats().read_ahead_bytes == 0u);
+        CHECK(st.reset() && releases == 0);
+        st.guess(0, {1});
+        st.pump();
+        CHECK(st.failed() && drv->in_flight() == 0u && eng.stats().read_ahead_bytes == 0u);
+        CHECK(st.reset() && releases == 0);
+        CHECK(!st.start_unused_read_that_fails(0, 1) && st.failed() && eng.stats().read_ahead_bytes == 0u);
+        CHECK(st.reset() && releases == 0);
+        allow = true;
+        st.begin_layer(0, {1});
+        CHECK(st.next_wave(0u, {1u, 1u}) == 1u && st.drain() && releases == 1);
+        st.shutdown();
+    }
 }
 
 void a_right_guess_is_read_once() {
@@ -243,6 +358,111 @@ void a_right_guess_is_read_once() {
     CHECK(rig.stream.next_wave(0u, {4u, 3u}) >= 3u);
     for (int i = 0; i < 200; ++i) rig.stream.pump();
     CHECK(rig.stream.stats().read == 6u);
+}
+
+// DS41_PREFILL_EARLY_W13: a wave without cold experts keeps the GPU busy, so the next one waits until it is full.
+void a_wave_of_residents_counts_as_work() {
+    std::vector<uint16_t> needed;
+    for (uint16_t e = 0u; e < 30u; ++e) needed.push_back(e);
+    for (const bool busy : {false, true}) for (uint32_t seed = 1u; seed <= 8u; ++seed) {
+        Rig rig(40u, seed, false);
+        rig.stream.begin_layer(1, needed);
+        CHECK(rig.stream.next_id() == 1u && rig.stream.launched(1u, 0u, 0u, {}, [] { return true; }));
+        if (!busy) rig.gpu_done.store(1u);
+        const uint32_t n = rig.stream.next_wave(0u, {20u, 2u});
+        CHECK(busy ? n == 20u : n >= 2u && n < 20u);
+        for (uint32_t e = 0u; e < n; ++e) CHECK(holds(rig.stream.slot_ref(1, needed[e]), 1u, needed[e]));
+        CHECK(rig.stream.next_id() == 2u && rig.stream.launched(2u, 0u, n, {}, [] { return true; }));
+        rig.gpu_done.store(2u);
+        CHECK(rig.stream.drain() && rig.drive->in_flight() == 0u);
+    }
+}
+
+// few_guesses: a guess goes out only while fewer than kFewGuessRequests are on the drive. Every guess is still read, and
+// nothing changes for the experts that a layer needs.
+void few_guesses_hold_back_guesses_only() {
+    constexpr size_t kWindow = kStreamWindowBytes / kStreamChunkBytes;
+    for (const bool few : {false, true}) for (uint32_t seed = 1u; seed <= 12u; ++seed) {
+        Rig rig(60u, seed, false);
+        const auto ahead = [&](uint32_t layer) { rig.drive->ahead_from = offset_of(layer, 0u) - kTmaAlignBytes; rig.drive->ahead_depth = 0u; };
+        const auto rounds = [&](int n) { for (int i = 0; i < n; ++i) rig.stream.pump(); };
+        const std::vector<uint16_t> needed{1, 2, 3, 4, 5, 6}, next{20, 21, 22, 23, 24, 25, 26, 27, 28, 29};
+        ahead(2u);
+        rig.stream.begin_layer(1, needed, few);
+        rig.stream.guess(2, {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22});
+        rig.stream.pump();
+        CHECK(rig.drive->in_flight() == std::min<size_t>(kWindow, few ? rig.drive->asked : kWindow)); // the needed ones at once
+        CHECK(rig.drive->asked > 3u * kFewGuessRequests && (!few || rig.drive->ahead_depth == 0u));
+        CHECK(rig.stream.next_wave(0u, {6u, 6u}) == 6u); // before any wave has started
+        CHECK(few ? rig.drive->ahead_depth <= kFewGuessRequests : rig.drive->ahead_depth > kFewGuessRequests);
+        CHECK(rig.stream.launched(1u, 0u, 6u, {}, [] { return true; }));
+        rounds(300);
+        CHECK(rig.stream.stats().read == 19u && rig.stream.stats().guessed == 13u); // all of them, nothing stalls
+        CHECK(few ? rig.drive->ahead_depth == kFewGuessRequests : rig.drive->ahead_depth == kWindow);
+        rig.gpu_done.store(1u);
+        rig.stream.guess(2, {30, 31, 32, 33, 34, 35, 36, 37});
+        rig.stream.pump();
+        rig.stream.begin_layer(2, next, few); // in the middle of a guess, and three of its experts were guessed
+        CHECK(rig.stream.stats().guess_used == 3u);
+        rig.stream.pump();
+        CHECK(rig.drive->in_flight() > kFewGuessRequests);
+        for (size_t at = 0u; at < next.size(); at += 5u) {
+            CHECK(rig.stream.next_wave(at, {5u, 5u}) == 5u);
+            for (size_t i = at; i < at + 5u; ++i) CHECK(holds(rig.stream.slot_ref(2, next[i]), 2u, next[i]));
+            const uint64_t id = rig.stream.next_id();
+            CHECK(rig.stream.launched(id, at, 5u, {}, [] { return true; }));
+            rig.gpu_done.store(id);
+        }
+        rounds(100);
+        ahead(4u);
+        rig.stream.begin_layer(3, {}, few); // all in RAM: no wave, and the limit holds from the first request on
+        rig.stream.guess(4, {1, 2, 3, 4, 5, 6, 7, 8});
+        const uint64_t before = rig.drive->asked;
+        rig.stream.pump();
+        CHECK(rig.drive->asked - before == (few ? kFewGuessRequests : kWindow));
+        rounds(300);
+        CHECK(rig.drive->ahead_depth == (few ? kFewGuessRequests : kWindow));
+        ahead(5u);
+        rig.stream.begin_layer(4, {}); // without a word it is off again
+        rig.stream.guess(5, {1, 2, 3, 4, 5, 6, 7, 8});
+        rounds(300);
+        CHECK(rig.drive->ahead_depth == kWindow);
+        CHECK(rig.stream.finish_reads() && rig.stream.drain() && rig.drive->in_flight() == 0u);
+    }
+}
+
+// DS41_PREFILL_SEED_BESIDE: a copy fails behind the last wave, with other copies already queued. The caller waits for those,
+// and then every slot comes back at once, whether that wave is over or not.
+void a_failed_copy_gives_the_slots_back() {
+    for (const bool thread : {false, true}) for (const bool over : {false, true}) for (uint32_t seed = 1u; seed <= 4u; ++seed) {
+        Rig rig(20u, seed, thread);
+        const std::vector<uint16_t> needed{1, 2, 3, 4, 5, 6, 7, 8}, held{2, 4, 5, 8};
+        rig.stream.begin_layer(1, needed);
+        CHECK(rig.stream.next_wave(0u, {8u, 8u}) == 8u && rig.stream.launched(1u, 0u, 8u, held, [] { return true; }));
+        rig.stream.guess(2, {1, 2, 3});
+        if (over) {
+            rig.gpu_done.store(1u);
+            for (int i = 0; i < 100; ++i) thread ? std::this_thread::sleep_for(std::chrono::microseconds(50)) : rig.stream.pump();
+            for (const uint16_t e : held) CHECK(holds(rig.stream.slot_ref(1, e), 1u, e)); // the end of the wave frees no held slot
+        }
+        rig.stream.release_hold(1, 2u); // two copies are queued, the third one fails
+        rig.stream.release_hold(1, 4u);
+        std::thread gpu([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            rig.gpu_done.store(1u);
+        });
+        const uint64_t t0 = steady_now_ns();
+        CHECK(rig.stream.drain(/*copies_over=*/true) && rig.gpu_done.load() == 1u && steady_now_ns() - t0 < 5000000000ULL);
+        gpu.join();
+        std::vector<uint16_t> all;
+        for (uint16_t e = 0u; e < 20u; ++e) all.push_back(e);
+        rig.stream.begin_layer(3, all); // needs every slot
+        CHECK(rig.stream.next_wave(0u, {20u, 20u}) == 20u);
+        for (const uint16_t e : all) CHECK(holds(rig.stream.slot_ref(3, e), 3u, e));
+        CHECK(rig.stream.launched(2u, 0u, 20u, {}, [] { return true; }));
+        rig.gpu_done.store(2u);
+        CHECK(rig.stream.drain());
+    }
 }
 
 // A chunk in parts: every row once, and each part keeps the kernel of the whole chunk.
@@ -480,6 +700,9 @@ int main() {
     for (const uint64_t slot : {kRaw, kCompact}) {
         g_slot = slot;
         a_right_guess_is_read_once();
+        a_wave_of_residents_counts_as_work();
+        few_guesses_hold_back_guesses_only();
+        a_failed_copy_gives_the_slots_back();
         a_failed_read_ends_the_sweep();
         a_reset_takes_back_a_failed_read();
         an_idle_load_fits_into_every_stream();
@@ -491,6 +714,8 @@ int main() {
         a_stuck_read_does_not_hide_behind_others();
         for (uint32_t seed = 1u; seed <= 24u; ++seed) random_layers(seed, 6u + seed, false);
         for (uint32_t seed = 1u; seed <= 8u; ++seed) random_layers(100u + seed, 8u + 3u * seed, true);
+        other_memory_in_use_fails();
+        for (uint32_t seed = 1u; seed <= 8u; ++seed) random_layers(200u + seed, 6u + 2u * seed, seed % 4u == 0u, 4u + seed);
     }
     std::puts("test_tp2_prefill_stream_host: ok");
 }

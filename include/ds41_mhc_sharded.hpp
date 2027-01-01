@@ -52,7 +52,9 @@ inline constexpr int    kGroupsPerRank       = 3;  // 2 full 4-split groups + 1 
 inline constexpr int    kPayloadFloatsPerRow = kGroupsPerRank * kCols; // 72 FP32
 inline constexpr size_t kPayloadBytesPerRow  = static_cast<size_t>(kPayloadFloatsPerRow) * sizeof(float); // 288 B
 inline constexpr size_t kPayloadU16PerRow    = kPayloadBytesPerRow / sizeof(uint16_t); // 144 u16
-inline constexpr int    kMaxRows             = 8;  // paired split40 path (BINV, M <= 8)
+inline constexpr int    kMaxRows             = 8;  // paired split40 path (BINV, M <= 8; two/three ranks cap)
+inline constexpr int    kMaxRowsTp4          = 16; // four-rank default M_TILE=16 sharded attention mHC (M = 1..16)
+inline constexpr int    kMaxRowsM9           = kMaxRowsTp4; // legacy alias (now M <= 16 on four ranks)
 inline constexpr int    kShardGridX          = kOutBlocks;     // 3
 inline constexpr int    kShardGridZ          = kSplitsPerRank; // 10
 inline constexpr int    kShardCtas           = kShardGridX * kShardGridZ; // 30
@@ -246,8 +248,27 @@ inline bool mhc_sharded_value_recognised(const char* v) noexcept {
     return v == nullptr || v[0] == '\0' || ((v[0] == '0' || v[0] == '1') && v[1] == '\0');
 }
 
-// Eligibility for sharding attention mHC: BINV=1 paired split40 path (M=1..8,
-// H=5120, four ranks or three with DS41_TP3_RANK2_BALANCE=1, raw FP32 hc_attn_fn, fused Sinkhorn, Direct-MR transport ready).
+// DS41_MHC_SHARDED_M9 (default 1 on two and four ranks, off on one and three ranks):
+//   unset / "" / "1"  on for two and four ranks (M = 1..16 sharded; 0-ULP, BINV=1)
+//   "0"               off rollback (M <= 8 sharded; M = 9..16 use unsharded split40)
+//   anything else     off, with a warning in the init log
+inline bool parse_mhc_sharded_m9(const char* v, bool by_default = true) noexcept {
+    if (v == nullptr || v[0] == '\0') return by_default;
+    return v[0] == '1' && v[1] == '\0';
+}
+
+inline bool env_mhc_sharded_m9(int world = ds41::kWorldSize) noexcept {
+    const auto pol = ds41::tp::tp_feature_policy(world);
+    return pol.sharded_mhc_m9 && parse_mhc_sharded_m9(std::getenv("DS41_MHC_SHARDED_M9"), true);
+}
+
+inline bool mhc_sharded_m9_value_recognised(const char* v) noexcept {
+    return v == nullptr || v[0] == '\0' || ((v[0] == '0' || v[0] == '1') && v[1] == '\0');
+}
+
+// Eligibility for sharding attention mHC: BINV=1 paired split40 path (M=1..16 on four ranks with
+// DS41_MHC_SHARDED_M9=1 [default], M=1..8 otherwise or on two/three ranks with DS41_TP3_RANK2_BALANCE=1,
+// H=5120, raw FP32 hc_attn_fn, fused Sinkhorn, Direct-MR transport ready).
 struct ShardPolicyInput {
     bool enabled      = false; // DS41_MHC_SHARDED=1 active
     bool binv         = false;
@@ -260,12 +281,15 @@ struct ShardPolicyInput {
     int  world        = 0;
     bool transport_ok = false; // Direct-MR QKV carrying collective & side stream ready
     bool rank2_balance = false; // DS41_TP3_RANK2_BALANCE=1, three ranks only
+    bool m9_enabled   = false; // DS41_MHC_SHARDED_M9=1 (default ON), four ranks only (M <= 16)
 };
 
 inline constexpr bool can_shard(const ShardPolicyInput& in) noexcept {
+    const auto pol = ds41::tp::tp_feature_policy(in.world);
+    const int max_rows = (in.m9_enabled && pol.sharded_mhc_m9) ? kMaxRowsTp4 : kMaxRows;
     return in.enabled && in.binv && in.deferred && in.onthefly_f32 && !in.p41a_terms && in.paired &&
-           in.rows >= 1 && in.rows <= kMaxRows && in.hidden == ds41::kHiddenSize &&
-           ds41::tp::tp_feature_policy(in.world).sharded_mhc && (in.world != 3 || in.rank2_balance) && in.transport_ok;
+           in.rows >= 1 && in.rows <= max_rows && in.hidden == ds41::kHiddenSize &&
+           pol.sharded_mhc && (in.world != 3 || in.rank2_balance) && in.transport_ok;
 }
 
 // Effective switches that change the Direct-MR QKV AllGather wire payload;
@@ -277,6 +301,7 @@ struct ShardAgreement {
     bool p41a_terms     = false;
     bool decode_fused   = true;
     bool tc_decode_gemv = true;
+    bool m9_enabled     = false;
 };
 
 inline uint64_t fold_startup_agreement(uint64_t digest, const ShardAgreement& a) noexcept {
@@ -293,6 +318,14 @@ inline uint64_t fold_startup_agreement(uint64_t digest, const ShardAgreement& a)
     for (uint8_t b : tag) {
         digest ^= static_cast<uint64_t>(b);
         digest *= 1099511628211ULL;
+    }
+    if (a.m9_enabled) {
+        // Distinct from legacy M<=9 tag {'M','9',1u} so M<=16 ranks never mix with M<=8 or M<=9 ranks on the wire.
+        const uint8_t m16_tag[4] = {'M', '1', '6', 1u};
+        for (uint8_t b : m16_tag) {
+            digest ^= static_cast<uint64_t>(b);
+            digest *= 1099511628211ULL;
+        }
     }
     return digest;
 }
@@ -317,7 +350,7 @@ inline bool env_c1_mhc_paired() noexcept {
     return env_flag_atoi_default_on("DS41_C1_MHC_PAIRED");
 }
 
-inline ShardAgreement env_shard_agreement() noexcept {
+inline ShardAgreement env_shard_agreement(int world = ds41::kWorldSize) noexcept {
     ShardAgreement a{};
     const bool behind_on = env_flag_bool_default_on("DS41_MHC_BEHIND_AR");
     a.enabled        = behind_on && env_mhc_sharded();
@@ -326,6 +359,7 @@ inline ShardAgreement env_shard_agreement() noexcept {
     a.p41a_terms     = env_flag_is_one(std::getenv("DS41_P41A_MHC_TERMS"));
     a.decode_fused   = env_flag_atoi_default_on("DS41_DECODE_FUSED");
     a.tc_decode_gemv = env_flag_atoi_default_on("DS41_TC_DECODE_GEMV");
+    a.m9_enabled     = a.enabled && ds41::tp::tp_feature_policy(world).sharded_mhc_m9 && env_mhc_sharded_m9(world);
     return a;
 }
 

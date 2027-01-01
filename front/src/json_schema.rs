@@ -3184,6 +3184,28 @@ pub enum AdvanceStatus {
     DeadEnd,
 }
 
+/// What the engine asks about the tokens of one request (`ds41_grammar_hooks_t`).
+pub trait GrammarSession: Send + Sized + 'static {
+    /// One mask for each draft and one more. Rows with `out_row_active` 0 allow everything.
+    fn build_verify_masks_into(&self, drafts: &[i32], words: usize, out_masks: &mut [u32], out_row_active: &mut [u8]) -> Result<(), ()>;
+    fn advance_committed(&mut self, tokens: &[i32]) -> AdvanceStatus;
+
+    /// Convert this owned session into a non-copyable RAII `OwnedGrammarHooks` handle.
+    fn into_c_hooks(self) -> ffi::OwnedGrammarHooks {
+        let ptr = Box::into_raw(Box::new(self)) as *mut c_void;
+        // Safety: `ptr` is uniquely owned and `c_destroy` frees it exactly once; all callbacks
+        // contain panics via `catch_unwind`.
+        unsafe {
+            ffi::OwnedGrammarHooks::from_raw(ffi::Ds41GrammarHooks {
+                user_ctx: ptr,
+                build_verify_masks: Some(c_build_verify_masks::<Self>),
+                advance_committed: Some(c_advance_committed::<Self>),
+                destroy: Some(c_destroy::<Self>),
+            })
+        }
+    }
+}
+
 pub struct SchemaSession {
     mask: Arc<SchemaMask>,
     state: u32,
@@ -3206,8 +3228,10 @@ impl SchemaSession {
     pub fn current_state(&self) -> u32 {
         self.state
     }
+}
 
-    pub fn build_verify_masks_into(
+impl GrammarSession for SchemaSession {
+    fn build_verify_masks_into(
         &self,
         drafts: &[i32],
         req_vocab_words: usize,
@@ -3271,7 +3295,7 @@ impl SchemaSession {
         Ok(())
     }
 
-    pub fn advance_committed(&mut self, tokens: &[i32]) -> AdvanceStatus {
+    fn advance_committed(&mut self, tokens: &[i32]) -> AdvanceStatus {
         for &tok_i32 in tokens {
             if tok_i32 < 0 {
                 return AdvanceStatus::DeadEnd;
@@ -3305,24 +3329,9 @@ impl SchemaSession {
         }
         AdvanceStatus::Continue
     }
-
-    /// Convert this owned session into a non-copyable RAII `OwnedGrammarHooks` handle.
-    pub fn into_c_hooks(self) -> ffi::OwnedGrammarHooks {
-        let ptr = Box::into_raw(Box::new(self)) as *mut c_void;
-        // Safety: `ptr` is uniquely owned and `c_destroy` frees it exactly once; all callbacks
-        // contain panics via `catch_unwind`.
-        unsafe {
-            ffi::OwnedGrammarHooks::from_raw(ffi::Ds41GrammarHooks {
-                user_ctx: ptr,
-                build_verify_masks: Some(c_build_verify_masks),
-                advance_committed: Some(c_advance_committed),
-                destroy: Some(c_destroy),
-            })
-        }
-    }
 }
 
-unsafe extern "C" fn c_build_verify_masks(
+unsafe extern "C" fn c_build_verify_masks<S: GrammarSession>(
     user_ctx: *mut c_void,
     draft_tokens: *const i32,
     num_drafts: usize,
@@ -3346,7 +3355,7 @@ unsafe extern "C" fn c_build_verify_masks(
         None => return -1,
     };
     let res = catch_unwind(AssertUnwindSafe(|| {
-        let sess = &*(user_ctx as *const SchemaSession);
+        let sess = &*(user_ctx as *const S);
         let drafts = if num_drafts == 0 {
             &[][..]
         } else {
@@ -3362,7 +3371,7 @@ unsafe extern "C" fn c_build_verify_masks(
     res.unwrap_or(-1)
 }
 
-unsafe extern "C" fn c_advance_committed(
+unsafe extern "C" fn c_advance_committed<S: GrammarSession>(
     user_ctx: *mut c_void,
     tokens: *const i32,
     num_tokens: usize,
@@ -3377,7 +3386,7 @@ unsafe extern "C" fn c_advance_committed(
         return -1;
     }
     let res = catch_unwind(AssertUnwindSafe(|| {
-        let sess = &mut *(user_ctx as *mut SchemaSession);
+        let sess = &mut *(user_ctx as *mut S);
         let slice = std::slice::from_raw_parts(tokens, num_tokens);
         match sess.advance_committed(slice) {
             AdvanceStatus::Continue => 0,
@@ -3388,10 +3397,10 @@ unsafe extern "C" fn c_advance_committed(
     res.unwrap_or(-1)
 }
 
-unsafe extern "C" fn c_destroy(user_ctx: *mut c_void) {
+unsafe extern "C" fn c_destroy<S: GrammarSession>(user_ctx: *mut c_void) {
     if !user_ctx.is_null() {
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            drop(Box::from_raw(user_ctx as *mut SchemaSession));
+            drop(Box::from_raw(user_ctx as *mut S));
         }));
     }
 }

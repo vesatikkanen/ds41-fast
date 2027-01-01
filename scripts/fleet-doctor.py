@@ -9,13 +9,14 @@ Credits & Attribution:
     original fleet-doctor and pack-header integrity verification concept.
 
 Checks:
-  1. MemAvailable >= threshold (default 3072 MiB for TP=2, 8192 MiB for TP=4)
+  1. MemAvailable >= threshold (default 3072 MiB across all topologies; override via --min-free-mib)
   2. vm.watermark_boost_factor == 0 (prevents kswapd stalls on GB10 unified RAM)
   3. RoCE interface MTU == expected MTU (default 9000 for direct dual-rail TP=2)
-  4. InfiniBand / RoCE hardware & port error counters (zero error growth check)
+  4. InfiniBand / RoCE hardware & port error counters (single-snapshot nonzero check; for before/after deltas use tools/bench_full_suite.py --check-rdma-hosts)
   5. Pack & DS41EXPB expert-pack presence and header magic / layout validation
   6. Critical DS41_* runtime environment snapshot & deterministic parity digest
   7. MemTotal and Kexec HandOver (KHO): memory that the kernel keeps for itself. Only warns
+  8. vm.swappiness: 0 is recommended (fewer writes to the SSD). Only a note, never a warning
 """
 
 from __future__ import annotations
@@ -185,6 +186,17 @@ def check_watermark_boost(sysctl_path: Path) -> Dict[str, Any]:
             else f"vm.watermark_boost_factor={val} (recommend 0 via sysctl -w vm.watermark_boost_factor=0)"
         ),
     }
+
+
+def check_swappiness(sysctl_path: Path) -> Dict[str, Any]:
+    """Only a note: another value costs writes to the SSD, and no server fails because of it."""
+    name = "vm_swappiness"
+    try:
+        val = int(sysctl_path.read_text(encoding="utf-8", errors="replace").strip())
+    except (OSError, ValueError):
+        return {"name": name, "status": "skip", "detail": f"{sysctl_path} not readable"}
+    note = "" if val == 0 else " (note: 0 writes less to the SSD: sudo sysctl vm.swappiness=0)"
+    return {"name": name, "status": "pass", "value": val, "detail": f"vm.swappiness={val}{note}"}
 
 
 def check_roce_mtu(
@@ -390,14 +402,16 @@ def compute_env_parity_digest(env: Dict[str, str]) -> Dict[str, Any]:
 def run_doctor(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
     min_free = args.min_free_mib
     if min_free is None:
-        min_free = 3072 if args.world_size == 2 else 8192
+        min_free = 3072  # the default of the launcher, for every number of Sparks
+    cable = args.world_size > 1 or bool(args.roce_ifaces)  # one Spark needs none
 
     checks: List[Dict[str, Any]] = [
         check_mem_available(Path(args.meminfo), min_free),
         check_kernel_reserve(Path(args.meminfo), Path(args.osrelease), Path(args.cmdline), Path(args.boot_dir)),
         check_watermark_boost(Path(args.watermark_boost_path)),
-        check_roce_mtu(Path(args.sys_net), args.roce_ifaces, args.expected_mtu),
-        check_roce_counters(Path(args.sys_ib)),
+        check_swappiness(Path(args.swappiness_path)),
+        *([check_roce_mtu(Path(args.sys_net), args.roce_ifaces, args.expected_mtu),
+           check_roce_counters(Path(args.sys_ib))] if cable else []),
         check_pack_presence(Path(args.pack_dir) if args.pack_dir else None, args.rank, args.world_size),
         compute_env_parity_digest(dict(os.environ)),
     ]
@@ -416,14 +430,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--world-size", type=int, default=2, choices=(1, 2, 3, 4))
     p.add_argument("--rank", type=int, default=None, help="Check a single rank pack file (default: all ranks)")
     p.add_argument("--pack-dir", type=str, default=None, help="Directory containing rank{r}.ds41 / rank{r}.experts.bin")
-    p.add_argument("--min-free-mib", type=int, default=None, help="Minimum MemAvailable MiB (default: 3072 TP=2, 8192 TP=4)")
+    p.add_argument("--min-free-mib", type=int, default=None, help="Minimum MemAvailable MiB (default: 3072)")
     p.add_argument("--expected-mtu", type=int, default=9000, help="Expected RoCE interface MTU (default: 9000)")
-    p.add_argument("--roce-ifaces", nargs="*", default=[], help="Explicit RoCE interface names to inspect")
+    p.add_argument("--roce-ifaces", nargs="*", default=[], help="Explicit RoCE interface names to inspect (one Spark: checked only if given)")
     p.add_argument("--meminfo", type=str, default="/proc/meminfo")
     p.add_argument("--osrelease", type=str, default="/proc/sys/kernel/osrelease")
     p.add_argument("--cmdline", type=str, default="/proc/cmdline")
     p.add_argument("--boot-dir", type=str, default="/boot", help="Directory with config-<kernel release>")
     p.add_argument("--watermark-boost-path", type=str, default="/proc/sys/vm/watermark_boost_factor")
+    p.add_argument("--swappiness-path", type=str, default="/proc/sys/vm/swappiness")
     p.add_argument("--sys-net", type=str, default="/sys/class/net")
     p.add_argument("--sys-ib", type=str, default="/sys/class/infiniband")
     p.add_argument("--strict", action="store_true", help="Exit 2 on warnings")

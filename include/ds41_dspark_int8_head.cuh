@@ -39,6 +39,8 @@
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include "ds41_numeric_guard.hpp"
+#include "ds41_tp_layout.hpp"
 #include <cmath>
 #include <cstdint>
 #include <type_traits>
@@ -2327,6 +2329,7 @@ void dspark_markov_argmax_batched_part_kernel(
                             my_id = oid;
                         }
                     }
+                    __syncwarp(); // every lane has read the entry
                     if (lane == 0) {
                         sm_s[wid][bi] = my_s;
                         sm_id[wid][bi] = my_id;
@@ -2403,6 +2406,7 @@ void dspark_markov_argmax_batched_part_kernel(
                                 my_id = oid;
                             }
                         }
+                        __syncwarp(half_mask); // every lane has read the entry
                         if (l16 == 0) {
                             sm_s[wid][bi] = my_s;
                             sm_id[wid][bi] = my_id;
@@ -2646,6 +2650,8 @@ __device__ __forceinline__ void publish_single(
 }
 
 // Device-side W-rank DSpark argmax reducer after `allgather_decode_bytes`.
+// Raw NaN scores promote fail-closed to fault_score() (+inf, token_id = 0). When `vocab_size > 0`,
+// finite non-empty candidates from rank `r` are also validated against rank `r`'s vocab shard.
 template <int W = 4>
 __global__ void dspark_reduce4_argmax_pack_kernel(
     const DsparkStepOut* __restrict__ gathered_4xbc,
@@ -2654,49 +2660,43 @@ __global__ void dspark_reduce4_argmax_pack_kernel(
     int bc,
     int self_rank,
     int pack_offset,
-    ds41::engram_dpf::DsparkStreamMailbox* mb = nullptr
+    ds41::engram_dpf::DsparkStreamMailbox* mb = nullptr,
+    int32_t vocab_size = 0
 ) {
     static_assert(W == 4 || W == 3 || W == 2);
     const int bi = static_cast<int>(blockIdx.x);
     if (bi >= bc || threadIdx.x != 0) return;
 
-    const DsparkStepOut p0 = gathered_4xbc[0 * bc + bi];
-    const DsparkStepOut p1 = gathered_4xbc[1 * bc + bi];
-    DsparkStepOut p2{};
-    if constexpr (W >= 3) p2 = gathered_4xbc[2 * bc + bi]; // two ranks never write row 2
-    DsparkStepOut p3{};
-    if constexpr (W == 4) p3 = gathered_4xbc[3 * bc + bi]; // two/three ranks never write row 3
-
-    double  best_s  = p0.score;
-    int32_t best_id = p0.token_id;
-    if (p1.score > best_s || (p1.score == best_s && p1.token_id < best_id)) {
-        best_s  = p1.score;
-        best_id = p1.token_id;
-    }
-    if constexpr (W >= 3) {
-        if (p2.score > best_s || (p2.score == best_s && p2.token_id < best_id)) {
-            best_s  = p2.score;
-            best_id = p2.token_id;
+    auto load_cand = [&](int r) -> DsparkStepOut {
+        const DsparkStepOut p = gathered_4xbc[r * bc + bi];
+        if (vocab_size > 0) {
+            const ds41::tp::Range rng = ds41::tp::split_blocks(vocab_size, ds41::tp::kScaleBlock, r, W);
+            return ds41::numeric_guard::sanitize_argmax_cand(
+                p, static_cast<int32_t>(rng.begin()), static_cast<int32_t>(rng.end()));
         }
+        return ds41::numeric_guard::sanitize_argmax_cand(p);
+    };
+
+    DsparkStepOut best = load_cand(0);
+    best = ds41::numeric_guard::merge_argmax_cand(best, load_cand(1));
+    if constexpr (W >= 3) {
+        best = ds41::numeric_guard::merge_argmax_cand(best, load_cand(2));
     }
     if constexpr (W == 4) {
-        if (p3.score > best_s || (p3.score == best_s && p3.token_id < best_id)) {
-            best_s  = p3.score;
-            best_id = p3.token_id;
-        }
+        best = ds41::numeric_guard::merge_argmax_cand(best, load_cand(3));
     }
 
     DsparkStepOut winner;
-    winner.score    = best_s;
-    winner.token_id = best_id;
+    winner.score    = best.score;
+    winner.token_id = best.token_id;
     const int sr = (self_rank >= 0 && self_rank < W) ? self_rank : 0;
     winner.conf = gathered_4xbc[sr * bc + bi].conf;
 
     out_all[pack_offset + bi] = winner;
     if (out_prev_toks != nullptr) {
-        out_prev_toks[bi] = best_id;
+        out_prev_toks[bi] = winner.token_id;
     }
-    if (mb && bc == 1) publish_single(mb, pack_offset, best_id);
+    if (mb && bc == 1) publish_single(mb, pack_offset, winner.token_id);
 }
 
 // Fallback strided argmax + packed output + on-device prev_tok update (for non-BF16/no-Markov)
@@ -3173,6 +3173,7 @@ void dspark_markov_top2_clean_batched_part_kernel(
                         const int32_t oi2 = __shfl_down_sync(0xFFFFFFFFu, ia2, off);
                         top2_merge(a1, ia1, a2, ia2, o1, oi1, o2, oi2);
                     }
+                    __syncwarp(); // all lanes have compared with the entry that this lane replaces
                     if (lane == 0) {
                         float   w1 = sm_v1[wid][bi], w2 = sm_v2[wid][bi];
                         int32_t wi1 = sm_id1[wid][bi], wi2 = sm_id2[wid][bi];
@@ -3221,6 +3222,7 @@ void dspark_markov_top2_clean_batched_part_kernel(
                             const int32_t oi2 = __shfl_down_sync(half_mask, ia2, off, 16);
                             top2_merge(a1, ia1, a2, ia2, o1, oi1, o2, oi2);
                         }
+                        __syncwarp(half_mask); // all lanes have compared with the entry that this lane replaces
                         if (l16 == 0) {
                             float   w1 = sm_v1[wid][bi], w2 = sm_v2[wid][bi];
                             int32_t wi1 = sm_id1[wid][bi], wi2 = sm_id2[wid][bi];
@@ -3784,6 +3786,7 @@ void dspark_markov_top4_lse_clean_batched_part_kernel(
                         const float bsum = __shfl_down_sync(0xFFFFFFFFu, asum, off);
                         ds41::gumbel_top8::top4_lse_merge(av, aid, amax, asum, bv, bid, bmax, bsum, inv_t);
                     }
+                    __syncwarp(); // all lanes have compared with the entry that this lane replaces
                     if (lane == 0) {
                         float   wv[4];
                         int32_t wid_arr[4];
@@ -3874,6 +3877,7 @@ void dspark_markov_top4_lse_clean_batched_part_kernel(
                             const float bsum = __shfl_down_sync(half_mask, asum, off, 16);
                             ds41::gumbel_top8::top4_lse_merge(av, aid, amax, asum, bv, bid, bmax, bsum, inv_t);
                         }
+                        __syncwarp(half_mask); // all lanes have compared with the entry that this lane replaces
                         if (l16 == 0) {
                             float   wv[4];
                             int32_t wid_arr[4];
@@ -4573,6 +4577,7 @@ void dspark_markov_asym_lse_clean_batched_part_kernel(
 
                 // Push ONLY beating lanes into sm_v/sm_id in canonical lane order (evicted items fold into tm/ts!)
                 if (beat_mask != 0u) {
+                    __syncwarp(); // every lane has read the last entry
                     float tm = (lane == 0) ? sm_tmax[wid][bi] : 0.0f;
                     float ts = (lane == 0) ? sm_tsum[wid][bi] : 0.0f;
                     uint32_t m = beat_mask;
@@ -4654,6 +4659,7 @@ void dspark_markov_asym_lse_clean_batched_part_kernel(
                     }
 
                     if (beat_mask != 0u) {
+                        __syncwarp(half_mask); // every lane has read the last entry
                         float tm = (l16 == 0) ? sm_tmax[wid][bi] : 0.0f;
                         float ts = (l16 == 0) ? sm_tsum[wid][bi] : 0.0f;
                         uint32_t m = beat_mask;
@@ -6000,6 +6006,13 @@ __global__ void dspark_p19c_pack_qmix_kernel(
     }
 }
 
+// Where a rank writes its packets. The results of all depths lie in `step_pack` on one rank and in a buffer of their own
+// on more (d_out_all). So on one rank the packets take the gather buffer, which nobody else uses there. In `step_pack`
+// the 56 bytes of a packet of a later depth would overwrite the 16-byte results of the first ones.
+inline ds41::propcal_p19c::DsparkP19cGatherPkt* p19c_local_packets(bool exchanged, void* step_pack, void* gather_pack) noexcept {
+    return static_cast<ds41::propcal_p19c::DsparkP19cGatherPkt*>(exchanged ? step_pack : gather_pack);
+}
+
 // Merge W-rank `DsparkP19cGatherPkt`, compute exact causal `r(s_j)` and `alpha_j`,
 // draw mixed token `d_j` via disjoint `kDomainSamMix`, and update `out_prev_toks` + `d_ctx`
 // BEFORE depth `j + 1` runs! (0-ULP canonical rank order 0..W-1 -> W=1 == W=4!)
@@ -6026,16 +6039,15 @@ __global__ void dspark_p19c_reduce_qmix_kernel(
     const int W = (world_size < 1) ? 1 : ((world_size > 4) ? 4 : world_size);
     const int sr = (self_rank >= 0 && self_rank < W) ? self_rank : 0;
 
-    // 1. Reduce global neural draw d_j^D across ranks 0..W-1
-    double best_s = d_gathered[0 * bc + bi].score;
-    int32_t dspark_id = d_gathered[0 * bc + bi].token_id;
+    // 1. Reduce global neural draw d_j^D across ranks 0..W-1 (NaN fails closed to +inf, token_id = 0)
+    struct QmixCand { double score; int32_t token_id; };
+    QmixCand best = ds41::numeric_guard::sanitize_argmax_cand(
+        QmixCand{d_gathered[0 * bc + bi].score, d_gathered[0 * bc + bi].token_id});
     for (int r = 1; r < W; ++r) {
         const auto& pr = d_gathered[r * bc + bi];
-        if (pr.score > best_s || (pr.score == best_s && pr.token_id < dspark_id)) {
-            best_s = pr.score;
-            dspark_id = pr.token_id;
-        }
+        best = ds41::numeric_guard::merge_argmax_cand(best, QmixCand{pr.score, pr.token_id});
     }
+    const int32_t dspark_id = best.token_id;
 
     const auto& self_pkt = d_gathered[sr * bc + bi];
     const int32_t stok   = self_pkt.sam_tok;
@@ -6093,7 +6105,7 @@ __global__ void dspark_p19c_reduce_qmix_kernel(
 
     if (d_out_all) {
         DsparkStepOut o{};
-        o.score    = best_s;
+        o.score    = best.score;
         o.token_id = final_tok;
         o.conf     = self_pkt.conf;
         d_out_all[pack_offset + bi] = o;

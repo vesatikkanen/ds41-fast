@@ -11,6 +11,7 @@
 //                the bits of the same row computed alone in another batch.
 // `bench` prints the cost per layer at the 16K split. Kernels come from the production sources.
 #include "ds41_tp4_runtime.hpp"
+#include "ds41_fork_slot_reserve.hpp"
 #include "ds41_cuda_primitives.cuh"
 #include "ds41_block_verify_cuda.cuh"
 #include "ds41_csa2_longctx.cuh"
@@ -32,8 +33,6 @@
 #include "ds41_router_l2_prefetch_cuda.cuh"
 #include "ds41_pdl_fused_epilogue.cuh"
 #include "ds41_dspark_fast_body.cuh"
-#include "ds41_dspark_gumbel_1ag.cuh"
-#include "ds41_c1_gpu_pipeline.cuh"
 #include "ds41_predraft_compact.hpp"
 #include "ds41_hybrid_toprace.hpp"
 #include "ds41_prefill_attn_opt.cuh"
@@ -356,7 +355,9 @@ unsigned long long test_rows(const Layer& l, Rows& pool, size_t* cases, size_t* 
         // Cold 16K chunk; its tail recomputed by resumes at other offsets; first small PP chunk; odd sizes.
         for (const Chunk c : {Chunk{"cold 16384", 0, 16384}, Chunk{"resume 8192", 8192, 8192}, Chunk{"resume 4096", 12288, 4096},
                               Chunk{"resume 4227", 12157, 4227}, Chunk{"cold 16381", 16384, 16381}, Chunk{"cold 8193", 0, 8193}}) {
-            const auto sp = c.m >= 12288 ? ds41::pingpong::compute_h16_asymmetric_split(c.m) : ds41::pingpong::compute_microbatch_split(c.m);
+            const auto sp = c.m >= 12288 ? ds41::pingpong::compute_h16_asymmetric_split(c.m)
+                          : (c.m >= 7168 ? ds41::pingpong::compute_mode1_asymmetric_split(c.m)
+                                         : ds41::pingpong::compute_microbatch_split(c.m));
             if (!sp.valid) { std::fprintf(stderr, "FAIL: split %d\n", c.m); std::exit(3); }
             for (int rank = 0; rank < 4; ++rank) {
                 // Both halves live in one allocation, B directly after A, like d_h4_a_ rows of a rank.

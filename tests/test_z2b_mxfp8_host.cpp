@@ -8,7 +8,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <random>
+#include <sstream>
+#include <string>
 #include <vector>
 
 using namespace ds41::z2b;
@@ -447,8 +450,9 @@ void test_runtime_bridge_policy() {
     CHECK( should_dispatch_decode(Z2bMatrixKind::WoB, 6u,  5120u, 2048u, false), "wo_b M=6 active");
     CHECK( should_dispatch_decode(Z2bMatrixKind::WoB, 16u, 5120u, 2048u, false), "wo_b M=16 active");
     CHECK( should_dispatch_decode(Z2bMatrixKind::WoB, 48u, 5120u, 2048u, false), "wo_b M=48 active");
-    CHECK(!should_dispatch_decode(Z2bMatrixKind::WoB, 49u, 5120u, 2048u, false), "wo_b M=49 rejected");
-    CHECK(!should_dispatch_decode(Z2bMatrixKind::WoB, 64u, 5120u, 2048u, false), "wo_b M=64 rejected");
+    CHECK( should_dispatch_decode(Z2bMatrixKind::WoB, 49u, 5120u, 2048u, false), "wo_b M=49 active (T_M=4)");
+    CHECK( should_dispatch_decode(Z2bMatrixKind::WoB, 64u, 5120u, 2048u, false), "wo_b M=64 active (T_M=4)");
+    CHECK(!should_dispatch_decode(Z2bMatrixKind::WoB, 65u, 5120u, 2048u, false), "wo_b M=65 rejected");
     CHECK(!should_dispatch_decode(Z2bMatrixKind::WoB, 6u,  2048u, 2048u, false), "wo_b small N rejected");
 
     CHECK(!should_dispatch_decode(Z2bMatrixKind::SharedW2, 1u,  5120u, 576u, false), "sel shared_w2 M=1 rejected");
@@ -456,13 +460,17 @@ void test_runtime_bridge_policy() {
     CHECK(!should_dispatch_decode(Z2bMatrixKind::SharedW2, 16u, 5120u, 576u, false), "sel shared_w2 M=16 rejected");
     CHECK( should_dispatch_decode(Z2bMatrixKind::SharedW2, 17u, 5120u, 576u, false), "sel shared_w2 M=17 active");
     CHECK( should_dispatch_decode(Z2bMatrixKind::SharedW2, 48u, 5120u, 576u, false), "sel shared_w2 M=48 active");
-    CHECK(!should_dispatch_decode(Z2bMatrixKind::SharedW2, 49u, 5120u, 576u, false), "sel shared_w2 M=49 rejected");
+    CHECK( should_dispatch_decode(Z2bMatrixKind::SharedW2, 49u, 5120u, 576u, false), "sel shared_w2 M=49 active (T_M=4)");
+    CHECK( should_dispatch_decode(Z2bMatrixKind::SharedW2, 64u, 5120u, 576u, false), "sel shared_w2 M=64 active (T_M=4)");
+    CHECK(!should_dispatch_decode(Z2bMatrixKind::SharedW2, 65u, 5120u, 576u, false), "sel shared_w2 M=65 rejected");
 
     CHECK(!should_dispatch_decode(Z2bMatrixKind::IdxWqB, 16u, 4096u, 1280u, false), "sel idx_wq_b M=16 rejected");
     CHECK(!should_dispatch_decode(Z2bMatrixKind::IdxWqB, 32u, 4096u, 1280u, false), "sel idx_wq_b M=32 rejected");
     CHECK( should_dispatch_decode(Z2bMatrixKind::IdxWqB, 33u, 4096u, 1280u, false), "sel idx_wq_b M=33 active");
     CHECK( should_dispatch_decode(Z2bMatrixKind::IdxWqB, 48u, 4096u, 1280u, false), "sel idx_wq_b M=48 active");
-    CHECK(!should_dispatch_decode(Z2bMatrixKind::IdxWqB, 49u, 4096u, 1280u, false), "sel idx_wq_b M=49 rejected");
+    CHECK( should_dispatch_decode(Z2bMatrixKind::IdxWqB, 49u, 4096u, 1280u, false), "sel idx_wq_b M=49 active (T_M=4)");
+    CHECK( should_dispatch_decode(Z2bMatrixKind::IdxWqB, 64u, 4096u, 1280u, false), "sel idx_wq_b M=64 active (T_M=4)");
+    CHECK(!should_dispatch_decode(Z2bMatrixKind::IdxWqB, 65u, 4096u, 1280u, false), "sel idx_wq_b M=65 rejected");
 
     CHECK(!should_dispatch_decode(Z2bMatrixKind::WqB, 6u, 8192u, 1280u, false), "sel wq_b rejected");
     CHECK(!should_dispatch_decode(Z2bMatrixKind::WoA, 6u, 2048u, 4096u, false), "sel wo_a rejected");
@@ -470,7 +478,9 @@ void test_runtime_bridge_policy() {
     // 2. ALL_DENSE policy (`all_dense = true`, default DS41_Z2B_ALL_DENSE=1)
     CHECK( should_dispatch_decode(Z2bMatrixKind::WoB,      1u,  5120u, 2048u, true), "all wo_b M=1 active");
     CHECK( should_dispatch_decode(Z2bMatrixKind::WoB,      48u, 5120u, 2048u, true), "all wo_b M=48 active");
-    CHECK(!should_dispatch_decode(Z2bMatrixKind::WoB,      49u, 5120u, 2048u, true), "all wo_b M=49 rejected");
+    CHECK( should_dispatch_decode(Z2bMatrixKind::WoB,      49u, 5120u, 2048u, true), "all wo_b M=49 active (T_M=4)");
+    CHECK( should_dispatch_decode(Z2bMatrixKind::WoB,      64u, 5120u, 2048u, true), "all wo_b M=64 active (T_M=4)");
+    CHECK(!should_dispatch_decode(Z2bMatrixKind::WoB,      65u, 5120u, 2048u, true), "all wo_b M=65 rejected");
     CHECK( should_dispatch_decode(Z2bMatrixKind::WqB,      1u,  8192u, 1280u, true), "all wq_b M=1 active");
     CHECK( should_dispatch_decode(Z2bMatrixKind::WqB,      6u,  8192u, 1280u, true), "all wq_b M=6 active");
     CHECK( should_dispatch_decode(Z2bMatrixKind::WqB,      16u, 8192u, 1280u, true), "all wq_b M=16 active");
@@ -486,11 +496,23 @@ void test_runtime_bridge_policy() {
     CHECK( should_dispatch_decode(Z2bMatrixKind::SharedW2, 6u,  5120u, 576u,  true), "all shared_w2 M=6 active");
     CHECK( should_dispatch_decode(Z2bMatrixKind::SharedW2, 16u, 5120u, 576u,  true), "all shared_w2 M=16 active");
     CHECK( should_dispatch_decode(Z2bMatrixKind::SharedW2, 48u, 5120u, 576u,  true), "all shared_w2 M=48 active");
-    CHECK(!should_dispatch_decode(Z2bMatrixKind::SharedW2, 49u, 5120u, 576u,  true), "all shared_w2 M=49 rejected");
+    CHECK( should_dispatch_decode(Z2bMatrixKind::SharedW2, 49u, 5120u, 576u,  true), "all shared_w2 M=49 active (T_M=4)");
+    CHECK( should_dispatch_decode(Z2bMatrixKind::SharedW2, 64u, 5120u, 576u,  true), "all shared_w2 M=64 active (T_M=4)");
+    CHECK(!should_dispatch_decode(Z2bMatrixKind::SharedW2, 65u, 5120u, 576u,  true), "all shared_w2 M=65 rejected");
     CHECK( should_dispatch_decode(Z2bMatrixKind::IdxWqB,   1u,  4096u, 1280u, true), "all idx_wq_b M=1 active");
     CHECK( should_dispatch_decode(Z2bMatrixKind::IdxWqB,   16u, 4096u, 1280u, true), "all idx_wq_b M=16 active");
     CHECK( should_dispatch_decode(Z2bMatrixKind::IdxWqB,   48u, 4096u, 1280u, true), "all idx_wq_b M=48 active");
-    CHECK(!should_dispatch_decode(Z2bMatrixKind::IdxWqB,   49u, 4096u, 1280u, true), "all idx_wq_b M=49 rejected");
+    CHECK( should_dispatch_decode(Z2bMatrixKind::IdxWqB,   49u, 4096u, 1280u, true), "all idx_wq_b M=49 active (T_M=4)");
+    CHECK( should_dispatch_decode(Z2bMatrixKind::IdxWqB,   64u, 4096u, 1280u, true), "all idx_wq_b M=64 active (T_M=4)");
+    CHECK(!should_dispatch_decode(Z2bMatrixKind::IdxWqB,   65u, 4096u, 1280u, true), "all idx_wq_b M=65 rejected");
+
+    // 2b. Default production combination (`all_dense = true, selective = true`):
+    //     wo_b, shared_w2, idx_wq_b stay active through M=64; wq_b and wo_a stay excluded.
+    CHECK( should_dispatch_decode(Z2bMatrixKind::WoB,      64u, 5120u, 2048u, true, true), "prod selective wo_b M=64 active");
+    CHECK( should_dispatch_decode(Z2bMatrixKind::SharedW2, 64u, 5120u, 576u,  true, true), "prod selective shared_w2 M=64 active");
+    CHECK( should_dispatch_decode(Z2bMatrixKind::IdxWqB,   64u, 4096u, 1280u, true, true), "prod selective idx_wq_b M=64 active");
+    CHECK(!should_dispatch_decode(Z2bMatrixKind::WqB,      48u, 8192u, 1280u, true, true), "prod selective wq_b excluded");
+    CHECK(!should_dispatch_decode(Z2bMatrixKind::WoA,      48u, 2048u, 4096u, true, true), "prod selective wo_a excluded");
 
     // 3. RAM floor guard (8192 MiB floor + 256 MiB headroom)
     CHECK( ram_budget_allows(15360ULL, 580ULL,  8192ULL, 256ULL), "15 GiB easily fits 580 MiB selective Z2B");
@@ -500,6 +522,133 @@ void test_runtime_bridge_policy() {
     CHECK(!ram_budget_allows(8192ULL,  1ULL,    8192ULL, 256ULL), "at floor rejected");
     CHECK(!ram_budget_allows(0ULL,     1ULL,    8192ULL, 256ULL), "0 avail (unreadable meminfo) fails closed");
     CHECK(!ram_budget_allows(15360ULL, ~0ULL,   8192ULL, 256ULL), "overflow need_mib fails closed");
+
+    // 4. Matrix kind / staging direction labels and slow-staging diagnostics
+    CHECK(std::strcmp(matrix_kind_name(Z2bMatrixKind::WoB),      "wo_b")      == 0, "kind name wo_b");
+    CHECK(std::strcmp(matrix_kind_name(Z2bMatrixKind::SharedW2), "shared_w2") == 0, "kind name shared_w2");
+    CHECK(std::strcmp(matrix_kind_name(Z2bMatrixKind::IdxWqB),   "idx_wq_b")  == 0, "kind name idx_wq_b");
+    CHECK(std::strcmp(matrix_kind_name(Z2bMatrixKind::WqB),      "wq_b")      == 0, "kind name wq_b");
+    CHECK(std::strcmp(matrix_kind_name(Z2bMatrixKind::WoA),      "wo_a")      == 0, "kind name wo_a");
+    CHECK(std::strcmp(matrix_kind_name(static_cast<Z2bMatrixKind>(99u)), "unknown") == 0, "kind name unknown");
+    CHECK(std::strcmp(staging_dir_name(true),  "H2D+D2H") == 0, "dir H2D+D2H");
+    CHECK(std::strcmp(staging_dir_name(false), "D2H")     == 0, "dir D2H");
+
+    Z2bBridgeStats st{};
+    CHECK(!record_staging_sample(st, 12.5),  "12.5 ms is not slow");
+    CHECK(!record_staging_sample(st, 499.9), "499.9 ms is not slow");
+    CHECK(st.slow_staging_calls == 0u, "still 0 slow staging calls");
+    CHECK(std::fabs(st.max_staging_ms - 499.9) < 1e-9, "max_staging_ms tracks 499.9");
+    CHECK( record_staging_sample(st, 500.0), "500.0 ms triggers slow staging threshold");
+    CHECK( record_staging_sample(st, 5610.2), "5610.2 ms triggers slow staging threshold");
+    CHECK(!record_staging_sample(st, -1.0),  "negative elapsed clamped cleanly");
+    CHECK(st.slow_staging_calls == 2u, "2 slow staging calls recorded");
+    CHECK(std::fabs(st.max_staging_ms - 5610.2) < 1e-9, "max_staging_ms tracks 5610.2");
+    CHECK(std::fabs(st.staging_ms - (12.5 + 499.9 + 500.0 + 5610.2)) < 1e-6, "staging_ms sum accurate");
+
+    char log_buf[256];
+    const int n = format_slow_staging_log(log_buf, sizeof(log_buf), 1, 27, Z2bMatrixKind::WqB,
+                                          true, false, 20971520u, 1234.56);
+    CHECK(n > 0 && static_cast<size_t>(n) < sizeof(log_buf), "slow staging log fits buffer");
+    CHECK(std::strcmp(log_buf,
+                      "[ds41_z2b] rank=1 slow dense staging transfer: layer=27 kind=wq_b dir=H2D+D2H strided=0 bytes=20971520 elapsed_ms=1234.6") == 0,
+          "slow staging log exact format");
+    format_slow_staging_log(log_buf, sizeof(log_buf), 0, 5, Z2bMatrixKind::WoB,
+                            false, true, 10485760u, 600.0);
+    CHECK(std::strcmp(log_buf,
+                      "[ds41_z2b] rank=0 slow dense staging transfer: layer=5 kind=wo_b dir=D2H strided=1 bytes=10485760 elapsed_ms=600.0") == 0,
+          "slow staging D2H strided format");
+}
+
+// Reference model of hardware PTX scale_vec::1X byte_id selector (BID in [0, 3])
+template <uint16_t BID>
+uint8_t ptx_byte_id_select(uint32_t packed) {
+    static_assert(BID < 4, "BID must be in [0, 3]");
+    return static_cast<uint8_t>((packed >> (8u * BID)) & 0xFFu);
+}
+
+void test_mma_byte_id_selectors() {
+    // 1. Exhaustive bijection across all J in {0, 1, 2, 3} and all 256 byte values
+    //    with asymmetric non-zero neighbors in every other byte lane.
+    for (uint32_t v = 0u; v < 256u; ++v) {
+        const uint8_t n0 = static_cast<uint8_t>((v * 37u + 13u) & 0xFFu);
+        const uint8_t n1 = static_cast<uint8_t>((v * 73u + 91u) & 0xFFu);
+        const uint8_t n2 = static_cast<uint8_t>((v * 131u + 211u) & 0xFFu);
+        const uint32_t p0 = (static_cast<uint32_t>(v) << 0u)  | (static_cast<uint32_t>(n0) << 8u) |
+                            (static_cast<uint32_t>(n1) << 16u) | (static_cast<uint32_t>(n2) << 24u);
+        const uint32_t p1 = (static_cast<uint32_t>(n0) << 0u) | (static_cast<uint32_t>(v) << 8u)  |
+                            (static_cast<uint32_t>(n1) << 16u) | (static_cast<uint32_t>(n2) << 24u);
+        const uint32_t p2 = (static_cast<uint32_t>(n0) << 0u) | (static_cast<uint32_t>(n1) << 8u) |
+                            (static_cast<uint32_t>(v) << 16u)  | (static_cast<uint32_t>(n2) << 24u);
+        const uint32_t p3 = (static_cast<uint32_t>(n0) << 0u) | (static_cast<uint32_t>(n1) << 8u) |
+                            (static_cast<uint32_t>(n2) << 16u) | (static_cast<uint32_t>(v) << 24u);
+
+        CHECK(ptx_byte_id_select<0>(p0) == static_cast<uint8_t>((p0 >> 0u) & 255u) &&
+                  ptx_byte_id_select<0>(p0) == static_cast<uint8_t>(v),
+              "byte_id<0> mismatch");
+        CHECK(ptx_byte_id_select<1>(p1) == static_cast<uint8_t>((p1 >> 8u) & 255u) &&
+                  ptx_byte_id_select<1>(p1) == static_cast<uint8_t>(v),
+              "byte_id<1> mismatch");
+        CHECK(ptx_byte_id_select<2>(p2) == static_cast<uint8_t>((p2 >> 16u) & 255u) &&
+                  ptx_byte_id_select<2>(p2) == static_cast<uint8_t>(v),
+              "byte_id<2> mismatch");
+        CHECK(ptx_byte_id_select<3>(p3) == static_cast<uint8_t>((p3 >> 24u) & 255u) &&
+                  ptx_byte_id_select<3>(p3) == static_cast<uint8_t>(v),
+              "byte_id<3> mismatch");
+    }
+
+    // 2. Odd-panel 16-bit packed scales (J in {0, 1}) with arbitrary upper-16-bit patterns
+    for (uint32_t lo = 0u; lo < 256u; ++lo) {
+        const uint32_t hi = (lo * 53u + 17u) & 0xFFu;
+        const uint32_t s2_zero_hi = lo | (hi << 8u);
+        const uint32_t s2_dirty_hi = s2_zero_hi | (0xA55Au << 16u);
+        CHECK(ptx_byte_id_select<0>(s2_zero_hi) == static_cast<uint8_t>(s2_zero_hi & 255u),
+              "odd panel byte_id<0> zero-hi mismatch");
+        CHECK(ptx_byte_id_select<1>(s2_zero_hi) == static_cast<uint8_t>(s2_zero_hi >> 8u),
+              "odd panel byte_id<1> zero-hi mismatch");
+        CHECK(ptx_byte_id_select<0>(s2_dirty_hi) == static_cast<uint8_t>(lo),
+              "odd panel byte_id<0> ignores upper 16 bits");
+        CHECK(ptx_byte_id_select<1>(s2_dirty_hi) == static_cast<uint8_t>(hi),
+              "odd panel byte_id<1> ignores upper 16 bits");
+    }
+
+    // 3. Source-level structural pin on include/ds41_z2b_mxfp8_cuda.cuh
+    std::string here = __FILE__;
+    const size_t slash = here.find_last_of("/\\");
+    std::string path = (slash == std::string::npos) ? "include/ds41_z2b_mxfp8_cuda.cuh"
+                                                    : here.substr(0, slash) + "/../include/ds41_z2b_mxfp8_cuda.cuh";
+    std::ifstream ifs(path);
+    CHECK(ifs.good(), "open include/ds41_z2b_mxfp8_cuda.cuh");
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    const std::string src = oss.str();
+
+    CHECK(src.find("template <uint16_t BID_A = 0, uint16_t BID_B = 0>") != std::string::npos,
+          "mma_m16n8k32_e4m3_e4m3 templatized on BID_A/BID_B");
+    CHECK(src.find("static_assert(BID_A < 4 && BID_B < 4") != std::string::npos,
+          "mma_m16n8k32_e4m3_e4m3 validates BID_A/BID_B < 4");
+    CHECK(src.find("\"r\"(sfa), \"h\"(bid_a), \"h\"(zero)") != std::string::npos,
+          "mma_m16n8k32_e4m3_e4m3 binds bid_a to PTX %11");
+    CHECK(src.find("\"r\"(sfb), \"h\"(bid_b), \"h\"(zero)") != std::string::npos,
+          "mma_m16n8k32_e4m3_e4m3 binds bid_b to PTX %14");
+
+    // Count all byte_id call sites across apply_pair (x2), wide, TIDE, odd panel, and index
+    auto count_substr = [&](const std::string& pat) {
+        size_t cnt = 0, pos = 0;
+        while ((pos = src.find(pat, pos)) != std::string::npos) {
+            ++cnt;
+            pos += pat.size();
+        }
+        return cnt;
+    };
+    CHECK(count_substr("ptx::mma_m16n8k32_e4m3_e4m3<0, 0>(") == 6u, "6 <0,0> Z2B MMA sites");
+    CHECK(count_substr("ptx::mma_m16n8k32_e4m3_e4m3<1, 1>(") == 6u, "6 <1,1> Z2B MMA sites");
+    CHECK(count_substr("ptx::mma_m16n8k32_e4m3_e4m3<2, 2>(") == 5u, "5 <2,2> Z2B MMA sites");
+    CHECK(count_substr("ptx::mma_m16n8k32_e4m3_e4m3<3, 3>(") == 5u, "5 <3,3> Z2B MMA sites");
+    CHECK(count_substr("ptx::mma_m16n8k32_e4m3_e4m3(") == 0u, "zero legacy untemplatized Z2B MMA calls");
+    CHECK(src.find("(sfa4 >>") == std::string::npos && src.find("(sfb4 >>") == std::string::npos,
+          "zero residual sfa4/sfb4 shift-mask expressions");
+    CHECK(src.find("sfa2 & 255u") == std::string::npos && src.find("sfa2 >> 8u") == std::string::npos,
+          "zero residual sfa2 shift-mask expressions");
 }
 
 }  // namespace
@@ -512,6 +661,7 @@ int main() {
     test_multithread_determinism();
     test_fail_closed_corruption();
     test_runtime_bridge_policy();
+    test_mma_byte_id_selectors();
     if (g_failures == 0) {
         std::printf("PASS: all Z2B-MXFP8 host tests passed with 0 failures!\n");
         return 0;

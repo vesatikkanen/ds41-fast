@@ -6,9 +6,11 @@
 #include "ds41_sampler.hpp"
 #include "ds41_spec_oracle.hpp"
 #include "ds41_startup_agree.hpp"
+#include "ds41_token_list.hpp"
 #include "ds41_tp_layout.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -31,6 +33,15 @@ inline constexpr int32_t kAdvanceComplete = 1;
 inline constexpr int32_t kAdvanceDeadEnd  = -1;
 
 inline bool env_redraw_test() noexcept { const char* v = std::getenv("DS41_REDRAW_TEST"); return v && std::strcmp(v, "1") == 0; }
+inline constexpr TokenFilter kRedrawTestFilters[] = {{0.95f, 0, 0.0f}, {0.9f, 0, 0.0f}, {1.0f, 20, 0.0f}, {1.0f, 0, 0.05f}, {0.8f, 40, 0.01f}};
+
+// Rank 0 settles top_p, top_k and min_p from the eight best logits of a row where they are enough (DS41_FILTER_SHORTLIST=0: always
+// from the whole row). The tokens are the same, so the ranks need not agree on it.
+// On by default across W in 1..4.
+inline bool env_filter_short_list(int world_size) noexcept {
+    const char* v = std::getenv("DS41_FILTER_SHORTLIST");
+    return v && *v ? std::strcmp(v, "0") != 0 : (world_size >= 1 && world_size <= 4);
+}
 
 // StartupAgreement::settings: every rank draws rows again and gathers their logits, so all of them or none must be able to
 // (row_logits_ready).
@@ -108,7 +119,8 @@ public:
     GrammarController(const GrammarController&) = delete;
     GrammarController& operator=(const GrammarController&) = delete;
 
-    GrammarController(GrammarController&& other) noexcept : hooks_(other.hooks_) {
+    GrammarController(GrammarController&& other) noexcept
+        : hooks_(other.hooks_), first_checked_(other.first_checked_), last_token_(other.last_token_) {
         other.hooks_ = ds41_grammar_hooks_t{};
     }
 
@@ -116,6 +128,8 @@ public:
         if (this != &other) {
             reset();
             hooks_ = other.hooks_;
+            first_checked_ = other.first_checked_;
+            last_token_    = other.last_token_;
             other.hooks_ = ds41_grammar_hooks_t{};
         }
         return *this;
@@ -125,9 +139,29 @@ public:
         return hooks_.build_verify_masks != nullptr && hooks_.advance_committed != nullptr;
     }
 
+    // Whether a step of a request that has `generated` tokens needs the masks.
+    bool checks(int32_t generated) const noexcept { return active() && generated >= first_checked_; }
+
+    // This one if such a step needs the masks, else none.
+    const GrammarController* at(int32_t generated) const noexcept { return checks(generated) ? this : nullptr; }
+
+    // How many tokens a step that does not check may still commit. The next one needs a mask, except if `tokens`, the ones that
+    // the step has accepted, end the hooks before.
+    int32_t room(int32_t generated, const int32_t* tokens = nullptr, int32_t n = 0) const noexcept {
+        constexpr int32_t kAll = std::numeric_limits<int32_t>::max();
+        if (!active() || generated >= first_checked_) return kAll;
+        const int32_t left = first_checked_ - generated;
+        for (int32_t j = 0; last_token_ >= 0 && j < std::min(n, left); ++j) {
+            if (tokens[j] == last_token_) return kAll;
+        }
+        return left;
+    }
+
     void reset() noexcept {
         const ds41_grammar_hooks_t old = hooks_;
         hooks_ = ds41_grammar_hooks_t{};
+        first_checked_ = 0;
+        last_token_    = -1;
         if (old.destroy != nullptr) {
             try {
                 old.destroy(old.user_ctx);
@@ -139,7 +173,9 @@ public:
 
     // Takes ownership of `hooks`. Validates operational callbacks, requires `destroy != nullptr`
     // whenever `user_ctx != nullptr`, and rejects self-reinstallation of an already-owned context.
-    bool install(const ds41_grammar_hooks_t* hooks) noexcept {
+    // The first `first_checked` tokens are free: the engine draws them as without hooks and only reports them. The hooks go
+    // once `last_token` is committed (-1: they stay).
+    bool install(const ds41_grammar_hooks_t* hooks, uint32_t first_checked = 0u, int32_t last_token = -1) noexcept {
         if (hooks == nullptr) {
             reset();
             return true;
@@ -155,6 +191,8 @@ public:
         }
         reset();
         hooks_ = *hooks;
+        first_checked_ = static_cast<int32_t>(std::min<uint32_t>(first_checked, std::numeric_limits<int32_t>::max()));
+        last_token_    = last_token;
         return true;
     }
 
@@ -181,15 +219,46 @@ public:
         if (!tokens) return kAdvanceDeadEnd;
         try {
             const int32_t rc = hooks_.advance_committed(hooks_.user_ctx, tokens, num_tokens);
-            // Accept ONLY explicit continue (0) or complete (1); any other code fails closed!
+            // Accept ONLY continue (0) and complete (1); any other code fails closed!
             return (rc == kAdvanceContinue || rc == kAdvanceComplete) ? rc : kAdvanceDeadEnd;
         } catch (...) {
             return kAdvanceDeadEnd;
         }
     }
 
+    // The same for one token of a request. Behind the last token of the hooks they are gone.
+    int32_t commit(int32_t token) noexcept {
+        const int32_t rc = advance_committed(&token, 1u);
+        if (rc == kAdvanceContinue && last_token_ >= 0 && token == last_token_) reset();
+        return rc;
+    }
+
 private:
     ds41_grammar_hooks_t hooks_{};
+    int32_t first_checked_ = 0;
+    int32_t last_token_    = -1;
+};
+
+// What a step without masks has accepted, cut to `room` tokens. If the last one left is a draft, the step ends as if the target
+// had drawn that token itself: the KV rows and the state of the drafter then follow from the count, as after any refused draft.
+struct AcceptedStep {
+    int     tokens   = 0;     // that the step commits
+    int     drafts   = 0;     // accepted in the main path
+    bool    sibling  = false; // a fork goes on behind them
+    int32_t fork     = -1;
+    int32_t cut_hit  = 0;     // draft_end, cold_shield
+    int32_t end_hit  = 0;
+
+    void cut(int32_t room) noexcept {
+        if (tokens <= room) return;
+        tokens  = room;
+        cut_hit = end_hit = 0;
+        if (tokens <= drafts + 1) {
+            drafts  = tokens - 1;
+            sibling = false;
+            fork    = -1;
+        }
+    }
 };
 
 // The pass draws every token without a mask, with the recorded graph and the 4-bit head. The noise of a token depends only on
@@ -217,7 +286,7 @@ constexpr size_t masked_rows_bytes(uint32_t rows, uint32_t words) noexcept {
 template <typename Sample>
 struct SampledPath {
     uint64_t                 request  = 0;
-    const GrammarController* grammar  = nullptr;
+    const GrammarController* grammar  = nullptr; // with a filter also none
     const TokenFilter*       filter   = nullptr; // only for FilteredRedraw
     Sample*                  rows     = nullptr;
     const int32_t*           drafts   = nullptr; // num_rows - 1
@@ -323,10 +392,16 @@ private:
 };
 
 // Requests with top_p, top_k or min_p, with or without a grammar. The pass has drawn without the filters, and its token is the
-// answer if they keep it (ds41_sampler.hpp). To know that, rank 0 needs the whole row. So it gets all logits of every row that
-// counts, kMaxMaskedRows rows at a time, and settles them in the order of the path.
+// answer if they keep it (ds41_sampler.hpp). To know that, rank 0 looks at the lists that the pass left (ds41_token_list.hpp). For
+// a row that they do not settle, or without lists, it needs the whole row. So it gets all logits of these rows, kMaxMaskedRows
+// rows at a time. The rows of a path become final in their order.
 template <typename Sample>
 struct FilteredRedraw {
+    bool   short_list = false; // DS41_FILTER_SHORTLIST
+    int    settled    = 0;     // rows of the last run() that needed the eight best logits only
+    int    from_pass  = 0;     // and those that needed the lists of the pass only, no gather
+    double cpu_ms     = 0.0;   // and the time of all its rows on the CPU
+
     // The memory for a pass of `max_rows` rows, written once so that it is there before the first request needs it.
     void reserve(int32_t vocab, size_t max_rows) {
         const auto take = [](auto& v, size_t n) {
@@ -342,42 +417,67 @@ struct FilteredRedraw {
     }
 
     // `gather(rows, n)` gives the logits of n <= kMaxMaskedRows rows, `vocab` floats each, or nullptr if that failed; then this
-    // returns false. `total` counts the rows gathered. A new token that equals its draft makes more rows count, so this repeats.
-    template <typename Gather>
-    bool run(std::vector<SampledPath<Sample>>& paths, int32_t vocab, Gather&& gather, int* total = nullptr) {
+    // returns false. `lists(row)` gives the lists of the pass for a row. `total` counts the rows gathered. A new token that equals
+    // its draft makes more rows count, so this repeats.
+    template <typename Gather, typename Lists>
+    bool run(std::vector<SampledPath<Sample>>& paths, int32_t vocab, Gather&& gather, Lists&& lists, int* total = nullptr) {
         const uint32_t words = vocab_words(vocab);
+        settled   = 0;
+        from_pass = 0;
+        cpu_ms    = 0.0;
         for (;;) {
             todo.clear();
             masks.clear();
             for (size_t p = 0; p < paths.size(); ++p) collect(paths[p], static_cast<int32_t>(p), words);
             if (todo.empty()) return true;
+            auto t0 = std::chrono::steady_clock::now();
+            const auto stop = [&] { cpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); };
+            for (Todo& t : todo) {
+                const auto& path = paths[static_cast<size_t>(t.path)];
+                const MaskedRow row = path.at(t.row);
+                const Sample& s = path.rows[t.row];
+                const FilteredDraw first{s.token_id, s.best_score, false}; // with a name: nvcc 13.0 cannot parse it inside of the call
+                t.drawn = token_list::settle(lists(row), mask_of(t), race_of(row), *path.filter, first, kept);
+            }
             for (size_t next = 0; next < todo.size();) {
                 MaskedRow rows[kMaxMaskedRows];
-                Todo      group[kMaxMaskedRows];
                 int n = 0;
-                for (; next < todo.size() && n < kMaxMaskedRows; ++next) {
-                    const auto& path = paths[static_cast<size_t>(todo[next].path)];
-                    if (path.num_rows == 0) continue; // an earlier group ended it
-                    group[n]  = todo[next];
-                    rows[n++] = path.at(todo[next].row);
+                const size_t first = next;
+                for (; next < todo.size(); ++next) {
+                    Todo& t = todo[next];
+                    auto& path = paths[static_cast<size_t>(t.path)];
+                    if (path.num_rows == 0) continue; // an earlier row ended it
+                    if (t.drawn.token >= 0) {
+                        if (path.checked == t.row) apply(path, t, true); // else it waits for the row ahead of it
+                        continue;
+                    }
+                    if (n == kMaxMaskedRows) break;
+                    t.at      = n;
+                    rows[n++] = path.at(t.row);
                 }
                 if (n == 0) break;
+                stop();
                 const float* logits = gather(rows, n);
                 if (!logits) return false;
                 if (total) *total += n;
-                for (int i = 0; i < n; ++i) {
-                    auto& path = paths[static_cast<size_t>(group[i].path)];
-                    if (path.num_rows == 0) continue;
-                    Sample& s = path.rows[group[i].row];
-                    const TokenRace race{rows[i].seed, static_cast<uint64_t>(rows[i].position), 1.0 / static_cast<double>(rows[i].temperature)};
-                    const FilteredDraw d = draw_filtered(
-                        logits + static_cast<size_t>(i) * static_cast<size_t>(vocab), vocab,
-                        group[i].mask < 0 ? nullptr : masks.data() + group[i].mask, race, *path.filter, {s.token_id, s.best_score, false}, kept);
-                    s.token_id   = std::max(0, d.token);
-                    s.best_score = d.bad ? numeric_guard::fault_score() : d.score; // -1e300: the grammar allows no token
-                    path.settled(group[i].row);
+                t0 = std::chrono::steady_clock::now();
+                for (size_t k = first; k < next; ++k) {
+                    Todo& t = todo[k];
+                    auto& path = paths[static_cast<size_t>(t.path)];
+                    if (path.num_rows == 0 || t.row < path.checked) continue;
+                    const bool listed = t.drawn.token >= 0;
+                    if (!listed) {
+                        const Sample& s = path.rows[t.row];
+                        const float* row = logits + static_cast<size_t>(t.at) * static_cast<size_t>(vocab);
+                        const FilteredDraw drawn{s.token_id, s.best_score, false};
+                        const TokenRace race = race_of(rows[t.at]);
+                        t.drawn = short_list ? draw_filtered_short(row, vocab, mask_of(t), race, *path.filter, drawn, kept, settled)
+                                             : draw_filtered(row, vocab, mask_of(t), race, *path.filter, drawn, kept);
+                    }
+                    apply(path, t, listed);
                 }
             }
+            stop();
         }
     }
 
@@ -386,12 +486,26 @@ private:
         int32_t   path = 0;
         int32_t   row  = 0;
         ptrdiff_t mask = -1; // place in `masks`, -1: every token is allowed
+        int       at   = -1; // row of the gather
+        FilteredDraw drawn{}; // token -1: not settled yet
     };
     std::vector<Todo>        todo;
     std::vector<int32_t>     tokens;
     std::vector<uint32_t>    path_masks, masks;
     std::vector<uint8_t>     active;
     std::vector<RankedToken> kept;
+
+    const uint32_t* mask_of(const Todo& t) const noexcept { return t.mask < 0 ? nullptr : masks.data() + t.mask; }
+    static TokenRace race_of(const MaskedRow& r) noexcept {
+        return {r.seed, static_cast<uint64_t>(r.position), 1.0 / static_cast<double>(r.temperature)};
+    }
+    void apply(SampledPath<Sample>& path, const Todo& t, bool listed) {
+        Sample& s = path.rows[t.row];
+        s.token_id   = std::max(0, t.drawn.token);
+        s.best_score = t.drawn.bad ? numeric_guard::fault_score() : t.drawn.score; // -1e300: the grammar allows no token
+        path.settled(t.row);
+        from_pass += listed;
+    }
 
     void collect(SampledPath<Sample>& path, int32_t index, uint32_t words) {
         if (path.failed || path.num_rows <= 0) return;
@@ -402,8 +516,9 @@ private:
             return;
         }
         active.assign(n, 0u);
-        path_masks.resize(path.grammar->active() ? n * words : 0u);
-        if (path.grammar->active() &&
+        const bool masked = path.grammar && path.grammar->active();
+        path_masks.resize(masked ? n * words : 0u);
+        if (masked &&
             !path.grammar->build_verify_masks(tokens.data(), n - 1u, words, path_masks.data(), active.data())) {
             path.failed = true;
             return;

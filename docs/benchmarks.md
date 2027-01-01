@@ -8,6 +8,7 @@ This page keeps **measurements on real hardware** (Blackwell GB10) apart from **
 
 | Topology | Results |
 | :--- | :--- |
+| One to four Sparks, newest version | [`speedbench` and `sparkDash` against v0.21.0](#against-v0210) |
 | TP=4 Switched, v0.15.0 | [SparkModelBench and `sparkDash`](tp4.md#results). Everything below that names no other topology was measured on this one too |
 | TP=4 Switchless Ring | [SparkModelBench from v0.18.0; `sparkDash`, `speedbench`, `RealMark` and Vision from v0.17.0](switchless-ring.md#benchmarks) |
 | TP=3 Switchless Ring, v0.20.0 | [`speedbench` and `sparkDash`](tp3.md#benchmarks); SparkModelBench and `RealMark` from v0.16.0 |
@@ -16,12 +17,402 @@ This page keeps **measurements on real hardware** (Blackwell GB10) apart from **
 
 **If you compare topologies:**
 
-- **`speedbench`:** TP=4 Switched used temperature 1 and three seeds, 90 runs in all. One, two and three Sparks used temperature 0 and one run per prompt in each of two starts, with up to 160 tokens per answer.
-- **Prefill:** the README divides the length of the prompt by the full time to the first token. The pages for four Sparks give the rate of `sparkDash`, which is a little higher ([why](#how-sparkdash-measures)).
+- **`speedbench`:** TP=4 Switched used temperature 1 and three seeds, 90 runs in all. TP=4 Switchless Ring has 30 runs. One, two and three Sparks used temperature 0 and one run per prompt in each of two starts, with up to 160 tokens per answer.
+- <a id="speedbench-effort"></a>**`speedbench` and reasoning effort:** tables up to v0.21.0 ran with effort 75 (`--effort high`), while the [v0.22.0 comparison](#against-v0210) uses `speedbench`'s default effort (`low`, inside `chat_template_kwargs`). Up to v0.20.2 the server ignored `low` there and used 75; since v0.20.3 it counts as 50, which gives other prompts, other answers and other tok/s.
+- **Prefill:** the README and the [comparison with v0.21.0](#against-v0210) divide the length of the prompt by the full time to the first token. The pages for four Sparks give the rate of `sparkDash`, which is a little higher ([why](#how-sparkdash-measures)).
 
 The tables on this page were not measured again for v0.15.0, so each one names its release. They use the [example configuration](../scripts/cluster.conf.example) with no GLP vector, and prefix caching is off (`DS41_PREFIX_PARK=0`) except in the prefix caching table.
 
 To run them yourself, see [Qualify and measure](running.md#qualify-and-measure).
+
+## <a id="against-v0210"></a>v0.22.0 against v0.21.0
+
+Measured on 2026-12-31. Default settings of each release (four Sparks: 64 slots on v0.21.0, 128 on v0.22.0; three Sparks: 64; one and two Sparks: 16), clean CUDA 13.5.79 build, vision on, GLP off, GPU clock capped at 2,200&nbsp;MHz, the same Sparks and the same questions for both versions.
+
+- **Four alternating starts (`ABBA`: old, new, new, old)** on every topology, using `speedbench` (`balanced`, `agent`, `longctx`, and `load` up to 128 chats on four Sparks) with `speedbench`'s default reasoning effort (`low`), unlike the older v0.21.0 and earlier tables below which used `--effort high` (effort 75). Both individual starts of each version are listed below; a percentage is shown wherever both starts of v0.22.0 beat both starts of v0.21.0, or both are slower.
+- **0-ULP parity:** all deterministic `T=0` outputs matched bit for bit across all four starts (`18/18` on one, two, three and four Sparks; `8/8 same as c1` across concurrent waves; `32/32` comparable rows across the four-Spark edit/rewrite matrix, plus `3/3` 128-chat rows matching `C=1` on v0.22.0 where v0.21.0 served 64 of 128; `4/4` across the thinking-to-answer code-copy probe).
+- **Local `sparkDash`:** run directly on rank 0 against `127.0.0.1:8199` (no SSH tunnel), 512 tokens, temperature 1, thinking on, 3 reps per start (6 reps per version across the two starts).
+
+### Four Sparks in a cable ring
+
+Final release build. `speedbench` (`balanced`, `agent`, `longctx`, `load` 90&nbsp;s per level with thinking on), four alternating starts (`v0.21.0` A1 / A2 → `v0.22.0` B1 / B2):
+
+| Metric | v0.21.0 (A1 / A2) | v0.22.0 (B1 / B2) | Difference |
+| :--- | ---: | ---: | ---: |
+| Cluster startup, s | 50 / 83 | **31 / 34** | −51% |
+| One chat, average, tok/s | 116.3 / 116.2 | **117.0 / 117.0** | +0.6% |
+| One chat, prose, tok/s | 99.9 / 98.1 | 99.6 / 99.5 | no clear change |
+| One chat, code, tok/s | 129.1 / 128.7 | **130.3 / 130.6** | +1.2% |
+| One chat, structured, tok/s | 129.4 / 129.3 | **129.9 / 130.2** | +0.5% |
+| One chat, agentic, tok/s | 126.3 / 126.0 | **126.9 / 126.7** | +0.5% |
+| One chat, long context, tok/s | 123.5 / 123.4 | 122.6 / 123.0 | **−0.5%** |
+| 4 chats decode, tok/s | 194.6 / 193.9 | **196.0 / 199.2** | +1.7% |
+| 16 chats decode, tok/s | 318.1 / 317.0 | **319.8 / 319.6** | +0.6% |
+| 64 chats decode, tok/s | 520.0 / 493.6 | **551.5 / 554.6** | +9.1% (TTFT med 605/735 → 842/826&nbsp;ms, +24%; p90 1,061/1,184 → 846/829&nbsp;ms, −25%) |
+| Load (90&nbsp;s), 64 chats block, tok/s | 441.9 / 439.0 | **457.7 / 457.0** | +3.8% (per-stream 7.6/7.5 → 8.2/8.1&nbsp;tok/s) |
+| Load (90&nbsp;s), 128 chats block, tok/s | 437.3 / 440.8 *(64 slots)* | **657.0 / 654.7** *(128 slots)* | capacity 64 → 128 (per-stream 7.7/7.6 → 6.1/6.0&nbsp;tok/s; TTFT med ~473 → ~742&nbsp;ms, p90 ~929 → ~1,719&nbsp;ms) |
+| Agent, all 47 turns, tok/s | 124.9 / 124.3 | **125.8 / 125.7** | +0.9% |
+| Agent turn 1 / turns 2+ median, tok/s | 134.0/133.4 · 119.6/118.3 | 130.6/131.1 · 117.5/117.4 | **−2.2%** / **−1.2%** |
+| Agent turns 2+ TTFT, ms | 160.5 / 159.8 | 162.2 / 160.3 | no clear change |
+| Cold prefill 8K, tok/s | 10,550 / 10,512 | **10,903 / 10,857** | +3.3% |
+| Cold prefill 128K, tok/s | 16,123 / 15,993 | **16,548 / 16,592** | +3.2% (8.13/8.20 → 7.92/7.90&nbsp;s) |
+| Cached TTFT 2K, s | 0.429 / 0.431 | **0.070 / 0.073** | −83% |
+| Cached TTFT 8K, s | 0.605 / 0.609 | **0.069 / 0.072** | −88% |
+| Cached TTFT 32K, s | 0.615 / 0.618 | **0.075 / 0.069** | −88% |
+| Cached TTFT 128K, s | 0.736 / 0.736 | **0.074 / 0.074** | −90% |
+| Decode after 128K prompt, tok/s | 103.1 / 101.8 | 98.8 / 99.1 | **−3.4%** *(different texts)* |
+
+*At 128 chats in `load`, v0.21.0 defaults to 64 slots and refuses requests above 64 with HTTP 503, so its 437–441&nbsp;tok/s row reflects 64 active chats; v0.22.0 holds all 128 chats at once (~656&nbsp;tok/s aggregate), while each individual chat runs slower (~6.0 vs ~7.6&nbsp;tok/s per stream).*
+
+High-concurrency, edit/rewrite, and small-loss rows on four Sparks (final release build, exact same four alternating starts, fixed seeds; `32/32` comparable rows 0-ULP bit-identical vs v0.21.0, and `3/3` 128-chat rows match `C=1` on v0.22.0):
+
+| Workload | Chats | Mode | v0.21.0 (A1 / A2) | v0.22.0 (B1 / B2) | Difference | Max TTFT (A → B) |
+| :--- | ---: | :---: | ---: | ---: | ---: | ---: |
+| Prose | 1 | T=1 | 88.6 / 88.2 | 88.3 / 88.7 | no clear change | 0.12 → 0.12&nbsp;s |
+| Prose | 16 | T=1 | 303.7 / 301.2 | 299.5 / 300.3 | **−0.8%** | 0.39 → 0.38&nbsp;s |
+| Prose | 64 | T=0 | 559.8 / 554.6 | 558.7 / 570.8 | no clear change | 0.86 → 0.68&nbsp;s |
+| Prose *(64→128 slots)* | 128 | T=0 | 562.8 / 550.8 *(64/128)* | **807.1 / 810.1** *(128/128)* | capacity 64 → 128 | 0.88 → 1.18&nbsp;s |
+| Code | 1 | T=0 | 111.3 / 111.2 | 110.5 / 110.1 | **−0.9%** | 0.10 → 0.09&nbsp;s |
+| Code | 64 | T=1 | 610.9 / 607.5 | **669.7 / 661.8** | +9.3% | 1.51 → 1.08&nbsp;s |
+| Code | 64 | T=0 | 672.2 / 677.4 | **771.0 / 762.5** | +13.6% | 0.85 → 0.64&nbsp;s |
+| Code *(64→128 slots)* | 128 | T=0 | 679.3 / 680.0 *(64/128)* | **1,008.5 / 1,007.7** *(128/128)* | capacity 64 → 128 | 0.90 → 1.30&nbsp;s |
+| Tool-call edits | 1 | T=1 | 112.1 / 111.9 | 109.7 / 109.5 | **−2.1%** | 0.42 → 0.44&nbsp;s |
+| Tool-call edits | 16 | T=1 | 318.5 / 309.4 | **402.7 / 374.1** | +23.7% | 7.32 → 3.75&nbsp;s |
+| Tool-call edits | 64 | T=1 | 444.6 / 437.7 | **562.4 / 586.7** | +30.2% | 34.7 → 16.6&nbsp;s |
+| Tool-call edits | 1 | T=0 | 223.9 / 221.1 | **340.9 / 342.5** | +53.6% | 0.52 → 0.55&nbsp;s |
+| Tool-call edits | 16 | T=0 | 436.5 / 429.6 | **840.4 / 826.1** | +92.4% | 7.90 → 4.07&nbsp;s |
+| Tool-call edits | 64 | T=0 | 473.3 / 464.6 | **898.6 / 901.8** | +92.0% | 36.9 → 17.5&nbsp;s |
+| Whole-file rewrite | 1 | T=1 | 172.5 / 170.5 | **205.5 / 205.7** | +19.9% | 0.38 → 0.39&nbsp;s |
+| Whole-file rewrite | 16 | T=1 | 375.9 / 384.3 | **395.5 / 387.3** | +3.0% | 6.53 → 3.05&nbsp;s |
+| Whole-file rewrite | 64 | T=1 | 512.8 / 521.1 | **576.0 / 591.5** | +12.9% | 31.4 → 13.2&nbsp;s |
+| Whole-file rewrite | 1 | T=0 | 267.5 / 265.4 | **612.1 / 608.9** | +129.1% | 0.37 → 0.38&nbsp;s |
+| Whole-file rewrite | 16 | T=0 | 588.0 / 574.0 | **1,098.2 / 1,046.5** | +84.6% | 6.67 → 3.27&nbsp;s |
+| Whole-file rewrite | 64 | T=0 | 653.6 / 649.0 | **1,100.6 / 1,046.1** | +64.8% | 34.0 → 12.5&nbsp;s |
+| Single edit, whole file | 1 | T=0 | 279.7 / 277.5 | **610.2 / 605.5** | +118.2% | 0.37 → 0.38&nbsp;s |
+| Single edit, whole file | 16 | T=0 | 599.1 / 596.2 | **1,296.5 / 1,289.0** | +116.3% | 6.68 → 2.96&nbsp;s |
+| Mixed | 1 | T=1 | 111.5 / 111.6 | 111.3 / 111.2 | **−0.2%** | 0.13 → 0.14&nbsp;s |
+| Mixed | 1 | T=0 | 111.5 / 111.5 | 110.6 / 109.2 | **−1.4%** | 0.10 → 0.10&nbsp;s |
+| Mixed | 16 | T=1 | 292.6 / 310.1 | **324.1 / 341.8** | +10.5% | 4.29 → 2.08&nbsp;s |
+| Mixed | 64 | T=1 | 468.6 / 478.8 | **534.9 / 550.5** | +14.6% | 18.8 → 8.0&nbsp;s |
+| Mixed | 16 | T=0 | 385.7 / 379.4 | **433.0 / 443.9** | +14.6% | 5.03 → 2.62&nbsp;s |
+| Mixed | 64 | T=0 | 538.6 / 537.8 | **719.4 / 718.7** | +33.6% | 20.8 → 11.0&nbsp;s |
+| Mixed *(64→128 slots)* | 128 | T=0 | 541.2 / 533.8 *(64/128)* | **799.2 / 823.6** *(128/128)* | capacity 64 → 128 | 19.2 → 22.9&nbsp;s |
+| Thinking→answer code copy | 1 / 4 / 8 / 16 | T=1 (fixed seed) | 130.7/129.4 · 215.6/213.3 · 286.5/284.1 · 366.2/363.7 | 129.4/128.9 · 215.3/216.7 · 286.4/286.1 · **370.6/370.2** | flat at 1–8; **+1.5%** at 16 | 0-ULP |
+
+Local `sparkDash` on four Sparks (`127.0.0.1:8199`, 512 tokens, temperature 1, thinking on, unseeded, 6 reps per version across the two starts — median and mean aggregate tok/s):
+
+| Chats | Prose v0.21.0 (med / mean) | Prose v0.22.0 (med / mean) | Prose TTFT (A → B) | Code v0.21.0 (med / mean) | Code v0.22.0 (med / mean) | Code TTFT (A → B) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 102.9 / 100.5 | 98.8 / 98.8 | 121 → 116&nbsp;ms | 181.2 / 186.8 | 186.2 / 184.5 | 174 → 181&nbsp;ms |
+| 2 | 142.3 / 142.8 | 143.7 / 144.6 | 172 → 168&nbsp;ms | 236.6 / 240.6 | 254.1 / 243.0 | 238 → 230&nbsp;ms |
+| 4 | 202.4 / 201.1 | 202.9 / 202.8 | 204 → 194&nbsp;ms | 323.2 / 324.8 | 320.9 / 313.2 | 314 → 293&nbsp;ms |
+| 8 | 276.1 / 276.3 | 277.6 / 278.0 | 276 → 261&nbsp;ms | 457.2 / 448.6 | 444.6 / 445.7 | 309 → 309&nbsp;ms |
+| 16 | 371.5 / 375.2 | **381.7 / 383.1** (+2.1%) | 282 → 282&nbsp;ms | 572.2 / 562.8 | **594.3 / 591.1** (+5.0%) | 429 → 432&nbsp;ms |
+
+*Unseeded `T=1` `sparkDash` prose at 1 chat spans 92.1–104.7&nbsp;tok/s on v0.21.0 and 95.3–102.5 on v0.22.0; on the fixed-seed prose prompt above, both versions are identical within noise (88.6/88.2 vs 88.3/88.7&nbsp;tok/s).*
+
+**Sustained 128-chat soak (final release build, 15 minutes, thinking on, four Sparks, default settings):** `speedbench load --conc 128 --duration 900` completed **2,249 of 2,249 requests with 0 errors** (all 2,249 with thinking active, 575,744 output tokens, 524,874 reasoning tokens, 619.1&nbsp;tok/s overall block throughput, 5.28&nbsp;tok/s per-stream median, 618.7&nbsp;ms median / 767.6&nbsp;ms p90 TTFT). Steady-state throughput stayed flat between 610.0 and 615.2&nbsp;tok/s across minutes 3–14, with 21.0–21.9&nbsp;GiB (21,457–22,395&nbsp;MiB) `MemAvailable` remaining on all four Sparks after the run and 1 minute later (0 swap growth).
+
+### Three Sparks in a cable ring
+
+`speedbench` (`balanced`, `agent`, `longctx`), four alternating starts (`v0.21.0` A1 / A2 → `v0.22.0` B1 / B2, 64 slots) — measured on an earlier build of v0.22.0; final-build verification follows below:
+
+| Metric | v0.21.0 (A1 / A2) | v0.22.0 (B1 / B2) | Difference |
+| :--- | ---: | ---: | ---: |
+| One chat, average, tok/s | 93.6 / 93.4 | 92.0 / 94.0 | no clear change |
+| One chat, prose, tok/s | 78.0 / 78.2 | **78.4 / 78.4** | +0.4% |
+| One chat, code, tok/s | 99.1 / 98.5 | **100.4 / 100.1** | +1.5% |
+| One chat, multilingual, tok/s | 83.8 / 83.9 | 82.6 / 82.5 | **−1.6%** |
+| 4 chats decode, tok/s | 153.6 / 153.7 | **153.9 / 153.9** | +0.2% |
+| 16 chats decode, tok/s | 249.8 / 249.6 | 249.5 / 248.1 | **−0.4%** |
+| 64 chats TTFT med / p90, ms | 697/700 · 1,264/1,255 | 1,070/957 · **1,073/960** | med **+45%**, p90 −19% |
+| Agent turns 2+ cache hit | 77.6% / 77.6% | **100.0% / 100.0%** | +22.4 pp |
+| Agent turns 2+ TTFT, ms | 420.4 / 424.8 | **207.0 / 207.7** | −51% |
+| Agent turns 2+ e2e, s | 2.153 / 2.157 | **2.022 / 2.023** | −6.1% |
+| Cold prefill 2K, tok/s | 3,946 / 3,939 | 3,879 / 3,854 | **−1.9%** |
+| Cold prefill 8K, tok/s | 8,656 / 8,622 | 8,515 / 8,523 | **−1.4%** |
+| Cold prefill 32K, tok/s | 12,363 / 12,477 | 12,462 / 12,354 | no clear change |
+| Cold prefill 128K, tok/s | 12,940 / 13,043 | 12,772 / 12,892 | **−1.2%** |
+| Cached TTFT 2K, s | 0.524 / 0.522 | **0.086 / 0.084** | −84% |
+| Cached TTFT 8K, s | 0.738 / 0.739 | **0.085 / 0.087** | −88% |
+| Cached TTFT 32K, s | 0.756 / 0.754 | **0.088 / 0.087** | −88% |
+| Cached TTFT 128K, s | 0.914 / 0.912 | **0.089 / 0.091** | −90% |
+| Decode after 32K prompt, tok/s | 86.9 / 82.2 | 80.9 / 81.5 | **−4.0%** |
+
+**Final-build verification on three Sparks (clean release CUDA 13.5 binary, 0-ULP verified):** startup `33 s`, `balanced` one chat average `94.0 tok/s` (`18/18` valid), 4 chats decode `152.9 tok/s` (`8/8 same as c1`), 16 chats decode `249.2 tok/s` (`8/8 same as c1`), fixed-seed `sparkDash code` `310.5 tok/s` at 8 chats and `465.3 tok/s` at 16 chats (`0-ULP`), `longctx` cached TTFT `2K/8K/32K`: `0.085 / 0.086 / 0.088 s` (`32K` cold `12,386 tok/s`, decode `79.1 tok/s`).
+
+Pre-final TP=3 paired edit/code check (single paired run `v0.21.0` → pre-final `v0.22.0`, 0-ULP verified):
+
+- **`sparkDash code` (unseeded `T=1`, 3 reps, medians at 4 / 8 / 16 chats):** `248.3 / 333.4 / 463.5 → 248.9 / 331.2 / 464.6 tok/s`.
+- **Thinking→answer code copy (fixed seed, `T=1`, 1,280 tok, 0-ULP):** 1 / 4 / 8 / 16 chats: `99.8 / 159.3 / 216.7 / 282.4 → 99.0 / 157.1 / 218.4 / 288.6 tok/s`.
+- **Edits & rewrites (0-ULP):** `single_edit` `T=0` 1 / 16 chats `214.7 / 515.8 → 480.5 / 705.8 tok/s` (+124% / +37%); `tool_edit` `T=0` 1 / 16 / 64 chats `177.4 / 370.4 / 383.8 → 286.8 / 513.1 / 542.1 tok/s` (+62% / +39% / +41%); `tool_edit` `T=1` 1 / 16 / 64 chats `107.2 / 264.8 / 357.1 → 111.7 / 301.8 / 416.3 tok/s` (+4% / +14% / +17%); `rewrite` `T=0` 1 / 16 / 64 chats `208.1 / 509.8 / 504.5 → 464.2 / 571.5 / 610.5 tok/s` (+123% / +12% / +21%); `rewrite` `T=1` 1 / 16 / 64 chats `127.5 / 297.3 / 422.3 → 149.3 / 302.3 / 415.6 tok/s` (+17% / +1.7% / −1.6%, max TTFT 39.4 → 17.7&nbsp;s).
+- **Agent & `longctx` re-check:** agent turns 2+ TTFT `208.4 ms` (e2e `2.021 s`, 100% cache hit), cached TTFT `2K/8K/32K/128K`: `0.085 / 0.086 / 0.087 / 0.091 s`, cold 128K prefill `13,009 tok/s`.
+
+### Two Sparks
+
+`speedbench` (`balanced`, `agent`, `longctx`), four alternating starts (`v0.21.0` A1 / A2 → `v0.22.0` B1 / B2, 16 slots) — measured on an earlier build of v0.22.0; final-build verification follows below:
+
+| Metric | v0.21.0 (A1 / A2) | v0.22.0 (B1 / B2) | Difference |
+| :--- | ---: | ---: | ---: |
+| One chat, average, tok/s | 57.9 / 57.9 | **59.4 / 59.4** | +2.6% |
+| One chat, prose, tok/s | 51.4 / 51.4 | **52.4 / 52.7** | +2.2% |
+| One chat, code, tok/s | 62.6 / 62.7 | **64.8 / 65.0** | +3.6% |
+| One chat, structured, tok/s | 67.3 / 67.2 | **70.3 / 70.2** | +4.5% |
+| 4 chats decode, tok/s | 99.3 / 99.6 | **101.3 / 101.7** | +2.1% |
+| 16 chats decode, tok/s | 136.6 / 136.7 | **146.9 / 146.4** | +7.3% |
+| Agent turns 2+ TTFT, ms | 438.7 / 440.4 | **430.6 / 429.3** | −2.2% |
+| Cold prefill 8K, tok/s | 4,099 / 4,084 | **4,160 / 4,156** | +1.6% |
+| Cold prefill 32K, tok/s | 7,066 / 7,055 | **7,085 / 7,098** | +0.4% |
+| Cached TTFT 2K, s | 1.313 / 1.306 | **1.002 / 1.000** | −24% |
+| Cached TTFT 8K, s | 1.717 / 1.716 | **0.968 / 0.965** | −44% |
+| Cached TTFT 32K, s | 1.850 / 1.826 | **1.011 / 1.005** | −45% |
+
+**Final-build verification on two Sparks (clean release binaries, 0-ULP verified):**
+- **CUDA 13.5:** startup `43 s`, `balanced` one chat average `59.4 tok/s`, 4 chats decode `101.2 tok/s` (`8/8 same as c1`), 16 chats decode `145.9 tok/s` (`8/8 same as c1`), `longctx` 32K cold `7,045 tok/s`, cached TTFT `2K/8K/32K`: `1.10 / 0.94 / 1.07 s`.
+- **Thinking→answer code copy (fixed seed, `T=1`, 1,280 tok, 0-ULP):** `v0.21.0` `65.1 / 103.4 / 154.8` → final CUDA 13.5 **`65.3 / 105.1 / 167.8 tok/s`** (+0.3% / +1.6% / +8.4% at 1 / 4 / 16 chats); final CUDA 13.0 **`64.9 / 104.9 / 167.2 tok/s`** (bit-identical hash and step count across CUDA 13.5 and 13.0).
+
+### One Spark
+
+`speedbench` (`balanced`, `longctx`), four alternating starts (`v0.21.0` A1 / A2 → `v0.22.0` B1 / B2, 16 slots) — measured on an earlier build of v0.22.0; final-build verification follows below:
+
+| Metric | v0.21.0 (A1 / A2) | v0.22.0 (B1 / B2) | Difference |
+| :--- | ---: | ---: | ---: |
+| Startup, s | 59 / 59 | **47 / 51** | −17% |
+| One chat, average, tok/s | 21.7 / 21.8 | **21.9 / 21.9** | +0.7% |
+| One chat, prose, tok/s | 20.3 / 20.3 | 20.3 / 20.4 | no clear change |
+| One chat, code, tok/s | 22.8 / 22.8 | **23.1 / 23.0** | +1.1% |
+| One chat, structured, tok/s | 23.8 / 23.8 | 23.7 / 23.7 | **−0.4%** |
+| One chat, multilingual, tok/s | 20.4 / 20.5 | 20.3 / 20.3 | **−0.7%** |
+| One chat, long context, tok/s | 20.4 / 20.7 | **20.9 / 21.0** | +1.9% |
+| 4 chats decode, tok/s | 26.1 / 26.1 | 26.2 / 26.1 | no clear change |
+| 8 chats decode, tok/s | 27.0 / 27.0 | **27.5 / 27.5** | +1.9% |
+| Cold prefill 2K, tok/s | 274 / 272 | 270 / 270 | **−1.0%** |
+| Cold prefill 8K, tok/s | 914 / 917 | 893 / 893 | **−2.5%** |
+| Cold prefill 32K, tok/s | 2,760 / 2,756 | 2,731 / 2,712 | **−1.3%** |
+| Cached TTFT 2K, s | 7.273 / 7.321 | **1.105 / 1.118** | −85% |
+| Cached TTFT 8K, s | 8.887 / 8.820 | **0.759 / 0.755** | −91% |
+| Cached TTFT 32K, s | 8.869 / 8.896 | **1.009 / 0.970** | −89% |
+
+**Final-build verification on one Spark (clean release CUDA 13.5 binary, 0-ULP verified):** startup `45 s`, `balanced` one chat average `21.8 tok/s` (`18/18` valid), 4 chats decode `26.1 tok/s` (`8/8 same as c1`), 8 chats decode `27.3 tok/s` (`8/8 same as c1`), `longctx` cached TTFT `2K/8K/32K`: `1.11 / 0.76 / 0.97 s` (`32K` cold `2,710 tok/s`, decode `21.6 tok/s`).
+
+## <a id="against-v0204"></a>v0.21.0 against v0.20.4
+
+Measured on 2026-12-29. Default settings, CUDA 13.5.79 build, vision on, GLP off, GPU clock capped at 2,200&nbsp;MHz, the same Sparks and the same questions for both versions.
+
+- **Writing, several chats and our own texts:** four starts count each time, old, new, new, old. The answers were equal in all four. "No clear change" means that the two pairs (starts 1 and 2, starts 3 and 4) disagree.
+- **`speedbench`, one chat:** version 0.3.0 quick, `--effort high`, temperature 0, 30 questions, geometric mean.
+- **Several chats as in `sparkDash`:** essays with thinking, temperature 1, 400 tokens per answer, time of the first token included. Five rounds per start on four Sparks, four on three, three on two, two on one.
+- **Reading as in `sparkDash`, and with `speedbench longctx`:** one start of each version, so differences of up to 1% say nothing. The rate is the length of the prompt divided by the full time to the first token. For `sparkDash` it is the median of the single rates, for `speedbench` the median length divided by the median time. The two use different texts. Not done on one Spark.
+
+### Four Sparks in a cable ring
+
+`speedbench`, one chat, tok/s:
+
+| Kind | v0.20.4 | new | Difference |
+| :--- | ---: | ---: | ---: |
+| **Average** | 111.3 | **111.5** | +0.2% |
+| Prose | 96.4 | **96.6** | +0.2% |
+| Code | 123.3 | **123.8** | +0.4% |
+| Structured | 125.9 | **126.1** | +0.2% |
+| Agentic | 125.2 | **125.5** | +0.2% |
+| Multilingual | 96.4 | **96.2** | −0.2% |
+| Long context | 115.3 | **115.7** | +0.4% |
+
+`speedbench longctx`, reading a new text, tok/s:
+
+| Tokens | v0.20.4 | new | Difference |
+| :--- | ---: | ---: | ---: |
+| 8K | 10,559 | **10,491** | −0.6% |
+| 32K | 15,614 | **15,554** | −0.4% |
+| 64K | 15,477 | **15,481** | 0.0% |
+| 128K | 16,132 | **16,256** | +0.8% |
+
+Several chats as in `sparkDash`, all together, tok/s:
+
+| Chats | v0.20.4 | new | Difference |
+| :--- | ---: | ---: | ---: |
+| 4 | 173.7 | **174.0** | +0.2% |
+| 8 | 229.7 | **230.0** | +0.1% |
+
+Reading a new text as in `sparkDash`, tok/s:
+
+| Tokens | v0.20.4 | new | Difference |
+| :--- | ---: | ---: | ---: |
+| 8K | 13,047 | **13,053** | 0.0% |
+| 32K | 17,116 | **17,149** | +0.2% |
+| 64K | 18,170 | **18,095** | −0.4% |
+| 128K | 18,485 | **18,441** | −0.2% |
+
+Our own texts, median seconds to the first token, less is better. The new prompts are manual pages, the next turns are source code behind 16K tokens:
+
+| Prompt | v0.20.4 | new | Difference |
+| :--- | ---: | ---: | ---: |
+| New, 2K | 0.453 | **0.454** | no clear change |
+| New, 8K | 0.788 | **0.789** | no clear change |
+| New, 32K | 2.150 | **2.154** | no clear change |
+| New, 128K | 8.109 | **8.117** | no clear change |
+| Next turn, 100 tokens | 0.155 | **0.155** | no clear change |
+| Next turn, 300 tokens | 0.271 | **0.271** | no clear change |
+
+One chat that writes a list and a source file from its history once more with small changes, after 40K tokens of conversation, at temperature 0 and without thinking: 277.6 → **278.6**&nbsp;tok/s (+0.4%). Most of such a text is copied, so it is much faster than new text.
+
+The libraries measured here are those of the release. Its server was repaired afterwards: a request with pictures that can never fit gets the right error message.
+
+In the runs for reading, our manual pages were read once more, with one start of each version: 1.7% slower with the new version at 32K tokens, 0.8% at 128K. The four starts in the table above show no clear change there.
+
+The four starts replace an earlier series, in which the memory of the Sparks had not been prepared equally. Nothing of it is mixed in.
+
+The control addresses (`DS41_PEERS`) were those of the Wi-Fi in both versions. Better use [those of the cables](switchless-ring.md#wired-200g-control-plane-ds41_peers).
+
+### Three Sparks in a cable ring
+
+`speedbench`, one chat, tok/s:
+
+| Kind | v0.20.4 | new | Difference |
+| :--- | ---: | ---: | ---: |
+| **Average** | 86.6 | **86.7** | no clear change |
+| Prose | 73.7 | **73.7** | no clear change |
+| Code | 97.5 | **97.7** | +0.2% |
+| Structured | 96.5 | **96.4** | no clear change |
+| Agentic | 104.5 | **104.8** | +0.2% |
+| Multilingual | 73.1 | **73.0** | no clear change |
+| Long context | 88.5 | **88.4** | no clear change |
+
+`speedbench longctx`, reading a new text, tok/s:
+
+| Tokens | v0.20.4 | new | Difference |
+| :--- | ---: | ---: | ---: |
+| 8K | 8,618 | **8,582** | −0.4% |
+| 32K | 12,367 | **12,372** | 0.0% |
+| 128K | 12,968 | **12,999** | +0.2% |
+
+Several chats as in `sparkDash`, all together, tok/s:
+
+| Chats | v0.20.4 | new | Difference |
+| :--- | ---: | ---: | ---: |
+| 4 | 133.9 | **134.0** | no clear change |
+| 8 | 177.9 | **177.9** | 0.0% |
+
+Reading a new text as in `sparkDash`, tok/s:
+
+| Tokens | v0.20.4 | new | Difference |
+| :--- | ---: | ---: | ---: |
+| 8K | 10,872 | **10,970** | +0.9% |
+| 32K | 13,829 | **13,851** | +0.2% |
+| 128K | 14,774 | **14,782** | +0.1% |
+
+Our own texts, median seconds to the first token, less is better. The new prompts are manual pages, the next turns are source code behind 16K tokens:
+
+| Prompt | v0.20.4 | new | Difference |
+| :--- | ---: | ---: | ---: |
+| New, 2K | 0.562 | **0.562** | −0.1% |
+| New, 8K | 0.962 | **0.959** | no clear change |
+| New, 32K | 2.688 | **2.684** | no clear change |
+| New, 128K | 10.061 | **10.065** | no clear change |
+| Next turn, 100 tokens | 0.192 | **0.193** | no clear change |
+| Next turn, 300 tokens | 0.335 | **0.336** | no clear change |
+
+One chat that writes a list and a source file from its history once more with small changes, after 40K tokens of conversation, at temperature 0 and without thinking: 215.3 → **215.2**&nbsp;tok/s (no clear change). Most of such a text is copied, so it is much faster than new text.
+
+The libraries measured here are those of the release. Its server was repaired afterwards: a request with pictures that can never fit gets the right error message.
+
+Three Sparks keep the speed settings of v0.20.4, so no gain was expected. When four agents worked at the same time, the first token of their short turns came later with the new version in both pairs, by 0.5% on average: 0.311 → 0.313&nbsp;s.
+
+One more start of the new version was stopped before its first question and repeated, because the experts were read from RAM at 241&nbsp;GB/s. The test asks for at least 242.
+
+An earlier series ended after its first pair: preparing the memory took longer than 8&nbsp;s twice. In the series above both versions had up to 15&nbsp;s for it. In that first pair the new version was 0.7% slower to the first token at 32K tokens and 0.5% at 128K. Nothing of it is mixed in.
+
+The control addresses (`DS41_PEERS`) were those of the Wi-Fi in both versions. Better use [those of the cables](switchless-ring.md#wired-200g-control-plane-ds41_peers).
+
+### Two Sparks
+
+`speedbench`, one chat, tok/s:
+
+| Kind | v0.20.4 | new | Difference |
+| :--- | ---: | ---: | ---: |
+| **Average** | 56.7 | **56.8** | +0.2% |
+| Prose | 50.1 | **50.2** | +0.1% |
+| Code | 61.1 | **61.2** | +0.2% |
+| Structured | 63.0 | **63.1** | +0.1% |
+| Agentic | 65.7 | **66.1** | +0.5% |
+| Multilingual | 48.0 | **48.0** | no clear change |
+| Long context | 59.5 | **59.8** | +0.5% |
+
+`speedbench longctx`, reading a new text, tok/s:
+
+| Tokens | v0.20.4 | new | Difference |
+| :--- | ---: | ---: | ---: |
+| 8K | 4,160 | **4,135** | −0.6% |
+| 32K | 6,895 | **7,169** | +4.0% |
+| 128K | 7,533 | **7,861** | +4.4% |
+
+Several chats as in `sparkDash`, all together, tok/s:
+
+| Chats | v0.20.4 | new | Difference |
+| :--- | ---: | ---: | ---: |
+| 4 | 90.8 | **90.8** | no clear change |
+| 8 | 120.0 | **120.2** | +0.1% |
+
+Reading a new text as in `sparkDash`, tok/s:
+
+| Tokens | v0.20.4 | new | Difference |
+| :--- | ---: | ---: | ---: |
+| 8K | 6,271 | **6,271** | 0.0% |
+| 32K | 8,621 | **9,238** | +7.2% |
+| 128K | 9,184 | **9,896** | +7.8% |
+
+Our own texts, median seconds to the first token, less is better. The new prompts are manual pages, the next turns are source code behind 16K tokens:
+
+| Prompt | v0.20.4 | new | Difference |
+| :--- | ---: | ---: | ---: |
+| New, 2K | 1.499 | **1.502** | no clear change |
+| New, 8K | 2.073 | **2.075** | +0.1% |
+| New, 32K | 4.951 | **4.749** | −4.1% |
+| New, 128K | 17.867 | **17.142** | −4.1% |
+| Next turn, 100 tokens | 0.462 | **0.464** | no clear change |
+| Next turn, 300 tokens | 0.915 | **0.918** | +0.3% |
+
+One chat that writes a list and a source file from its history once more with small changes, after 40K tokens of conversation, at temperature 0 and without thinking: 134.5 → **134.6**&nbsp;tok/s (no clear change). Most of such a text is copied, so it is much faster than new text.
+
+Measured with an earlier build of v0.21.0, except for the two tables on reading as in `sparkDash` and with `speedbench`, which ran with the libraries of the release. On two Sparks the engine makes the same choices in both builds.
+
+The memory was sorted in all four starts that count. Two more starts of the new version were stopped before the first question and repeated: getting the free memory took longer than the limit of 8&nbsp;s, so the engine did not sort it. The third try counted, one more than I had planned. The release waits up to 15&nbsp;s, which helps in most of these cases, but not in all.
+
+### One Spark
+
+`speedbench`, one chat, tok/s:
+
+| Kind | v0.20.4 | new | Difference |
+| :--- | ---: | ---: | ---: |
+| **Average** | 21.7 | **22.2** | +2.4% |
+| Prose | 21.6 | **21.9** | +1.4% |
+| Code | 22.5 | **23.1** | +2.7% |
+| Structured | 23.9 | **24.4** | +2.0% |
+| Agentic | 21.0 | **22.0** | +4.8% |
+| Multilingual | 20.9 | **21.2** | +1.5% |
+| Long context | 20.4 | **20.9** | +2.6% |
+
+Several chats as in `sparkDash`, all together, tok/s:
+
+| Chats | v0.20.4 | new | Difference |
+| :--- | ---: | ---: | ---: |
+| 4 | 29.4 | **30.0** | +2.0% |
+| 8 | 32.4 | **33.1** | +2.3% |
+
+Our own texts, median seconds to the first token, less is better. The new prompts are manual pages, the next turns are source code behind 16K tokens:
+
+| Prompt | v0.20.4 | new | Difference |
+| :--- | ---: | ---: | ---: |
+| New, 2K | 8.535 | **8.511** | −0.3% |
+| New, 8K | 10.126 | **10.136** | no clear change |
+| New, 32K | 13.257 | **13.156** | −0.8% |
+| New, 128K | 33.783 | **33.494** | −0.9% |
+| Next turn, 100 tokens | 2.295 | **2.302** | no clear change |
+| Next turn, 300 tokens | 4.510 | **4.477** | −0.7% |
+
+Measured with an earlier build of v0.21.0. The release differs from it on one Spark in three points: it takes requests of up to 32&nbsp;MiB instead of 128, waits up to 15&nbsp;s instead of 8 for the free memory, and encodes pictures inside the request again. None of them changes a choice of the engine in these questions.
+
+In the last of the four starts, one of v0.20.4, 0.6% fewer experts were in RAM, so the new version may look slightly too good in one of the two pairs. Two starts of the same version differed by up to 0.5% with one chat, 0.9% with 4 and 8 chats, 1.2% in reading new prompts of 32K and 128K tokens, and 1.5% in the next turn of 300 tokens. So only the gains in writing are clear.
 
 ## SparkIndex
 
@@ -78,6 +469,21 @@ Short prompts, 256 output tokens each, `T=0` (v0.12.0). The last column compares
 | 48 | 970.6&nbsp;tok/s | 630.8&nbsp;tok/s | 14/14 |
 | 64 | **1,063.3&nbsp;tok/s** | **730.0&nbsp;tok/s** | 16/16 |
 
+### Short request during solo prefill
+
+Run `python3 tools/bench_pd_retention.py --mode issue90 --url http://127.0.0.1:8199` on an isolated server. The target and actual send offsets are fractions of the solo long request's time to first text. Positive drift means a late send. Use `--max-send-drift-ms 50` to reject trials more than 50 ms early or late. The JSON retains the measurements. Client sends alone cannot establish when the engine started reading a request.
+
+### Pauses when another prompt arrives
+
+Measure both sides of a prefill change. Running streams may pause less while the new requests wait longer for their first text.
+
+On a dedicated, freshly started server with at least 12 slots, run
+`python3 tools/bench_stream_pauses.py --port 8199 --case B`. It sends synthetic prompts to loopback. For this case, eight streams generate 384 tokens each. After ten nonempty text chunks per stream, two uncached prompts of about 65K tokens arrive together. Omit `--case B` to also exercise a single long prompt, staggered streams and shorter arrivals. Case A has 7,800 lines (about 131K prompt tokens). Allow at least 132,000 tokens of context including the 32-token response, or check the exact count with your tokenizer.
+
+- Pool consecutive nonempty text-chunk gaps from the original streams that overlap the arrival window. Include a crossing gap in full. The window starts at the first arrival send after body preparation, connection setup and a common barrier. `arrival_start_s` gives each send time relative to the first resident send. Check their spread for client skew. The window ends at the later first text of the arrivals or the earliest last text of a resident, whichever comes first. Report truncated windows separately. A chunk may contain several tokens.
+- Compare the nearest-rank p95 and maximum gap, each arrival's time to first text, total output tokens per second and the output digest. Reproduce with the same model, warmup, input order and output caps. Repeat on fresh launches. The final replay checks the first arrival's answer and is excluded from throughput.
+- Vary `DS41_PREFILL_SLICE_GAP_MS` for long prompts. For a single prompt within the grace period, try `--case S` and compare [the separate maximum gap](tuning.md#ds41_prefill_slice_max_gap_ms). Keep the other controls fixed.
+
 ## Prefix caching
 
 Time to first token, against a cold prefill of the same prompt. The document rows are one run, the others the median of 3.
@@ -95,6 +501,18 @@ Time to first token, against a cold prefill of the same prompt. The document row
 | 128K document, edit at 64.5K | 5.77&nbsp;s | 2.13&nbsp;s | v0.8.0 |
 
 How it works, and when a prefix is reused: [prefix caching](running.md#multi-turn-prefix-caching). Quality results (RealMark, `qeval`, needles) are in [Quality](quality.md).
+
+### Concurrent edits near the end of a cached prefix
+
+Run `python3 tools/bench_prefix_edits.py --port 8199` on a dedicated, freshly started loopback server with at least four slots and 60K context per stream. Prefer eight slots so an early edit is less likely to evict a different seed. Compare two otherwise identical runs, first with `DS41_L20_CKPT=0` and then with [checkpoints](tuning.md#ds41_l20_ckpt) enabled on every rank. Set the same memory budget on each rank and record it alongside your results.
+
+Each group seeds four distinct synthetic prompts of roughly 54K tokens and issues two concurrent rounds of suffix edits. After three groups, a final edit revisits the first four prefixes. This exercises cache pressure without assuming any particular eviction order. The answer must contain the new number for every edit.
+
+Each phase includes `lanes` in order 0 to 3. Their suffixes have 0, 32, 200 and 375 repeated sentences. Lane 3 reaches beyond the 2,176-token checkpoint range and serves as a control. Compare its six edits separately from the other lanes. `zero_reuse` counts requests with no cached tokens. A warning means all 24 edits were cold. Even nonzero reuse alone does not establish a checkpoint hit.
+
+For each phase, `prefix_outcomes` sums the exact, checkpoint, resume and miss counters across its batches. It is `null` on engines without prefix statistics. Each batch must account for four requests. The counters cannot identify individual lanes or distinguish an L20 checkpoint from another checkpoint. Compare otherwise identical launches with L20 off and on.
+
+Compare first-text median and nearest-rank p95 for seeds, edits and revisits separately. Check the input and cached token counts and compare the output digest before interpreting a speedup. Repeat with matched warmup and alternate launch order. For four revisits the p95 is the maximum. The client rejects cached seeds, incorrect answers and unrelated token generation during a batch.
 
 ## How `sparkDash` measures
 
@@ -184,7 +602,7 @@ Run via `python3 -B -m sim.ds41sim calibrate` (12/12 pass):
 
 | Feature | Verdict | Delta | Notes |
 | :--- | :--- | ---: | :--- |
-| `chained_dspark_skeleton_sam_superblock` | **KEEP** | `+34.75%` | Breaks `block=5` ceiling on 1214 code and parallel tools |
+| `chained_dspark_skeleton_sam_superblock` | **KEEP** | `+34.75%` | Breaks `block=5` ceiling on 1214 code and parallel tools. Not confirmed on real answers, removed across all 1–4 Sparks |
 | `certified_csa2_subpage_pruning_512k` | **KEEP** | `+16.57%` | Higham-certified `0/512` diffs at 512K context |
 | `confidence_row_auction_c16` | **KEEP** | `+16.18%` | Fixed `B=64` budget across 16 streams |
 | `interleaved_short_prefill_c16` | **KEEP** | `-79.90%` | C16 short-prompt p50 TTFT (`3092 -> 622 ms`) |

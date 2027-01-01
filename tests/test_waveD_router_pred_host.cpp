@@ -17,6 +17,7 @@
 // ============================================================================
 
 #include "ds41_cpu_ref.hpp"
+#include "ds41_guess_mix.hpp"
 #include "ds41_nvme_router_pred.hpp"
 #include "ds41_tp2_nvme_proxy.hpp"
 
@@ -381,6 +382,7 @@ public:
 
         doorbell->reset();
         Tp2NvmeProxyConfig pc{};
+        pc.count_named = true;
         pc.pin_cpu        = -1;
         pc.lookahead_max  = c.max_candidates;
         pc.lookahead_whole = c.whole;
@@ -507,7 +509,7 @@ void test_guess_switch() {
 void test_config() {
     std::printf("[1] Flags and layer list\n");
     const auto cfg = [](int world, const char* on, const char* k = nullptr, const char* skip = nullptr) {
-        return rp::resolve_config(world, on, k, skip);
+        return rp::resolve_config(world, on, k, skip, nullptr, nullptr, nullptr, nullptr, "0"); // without the correction, see below
     };
     const rp::Config w1 = cfg(1, nullptr);
     CHECK(w1.enabled && w1.max_candidates == 5u && cfg(2, "1").max_candidates == 3u);
@@ -560,7 +562,7 @@ void test_config() {
     // Two layers ahead needs both layers, and there is no layer behind the last one. Only the exact values count.
     CHECK(!w1.two_layers && w1.whole && !w1.predicts_second(5, 1));
     CHECK(!rp::resolve_config(2, "1", nullptr, nullptr).whole && rp::resolve_config(2, "1", nullptr, nullptr, nullptr, "1").whole);
-    const rp::Config far = rp::resolve_config(1, nullptr, nullptr, nullptr, "2", "1");
+    const rp::Config far = rp::resolve_config(1, nullptr, nullptr, nullptr, "2", "1", nullptr, nullptr, "0");
     CHECK(far.two_layers && far.whole);
     for (int l = -1; l < ds41::kNumLayers; ++l) {
         CHECK(far.predicts_second(l, 3) == (far.predicts(l, 3) && far.predicts(l + 1, 3)));
@@ -593,15 +595,18 @@ void test_config() {
     }
     for (const int w : {3, 4}) CHECK(start(w, "1", nullptr).start == rp::Start::Beside && start(w, "1", "1").start == rp::Start::Beside && start(w, "1", "2").start == rp::Start::Beside);
 
-    // DS41_OFFLOAD_ROUTER_PRED_GATE4 and _LEARN: exactly "1", never without the guess. With _LEARN all layers may guess.
+    // DS41_OFFLOAD_ROUTER_PRED_GATE4 and _LEARN: exactly "1", never without the guess. _LEARN is also on when unset, with one
+    // node. With it all layers may guess.
     CHECK(!w1.gate4 && !w1.learn && w1.one_kernel() && !start(1, "1", "0").one_kernel() && w1.extra_bytes() == 0ULL && w1.gate4_layers() == 35u);
     const auto small = [](int w, const char* on, const char* gate4, const char* learn, const char* skip = nullptr) {
         return rp::resolve_config(w, on, nullptr, skip, nullptr, nullptr, nullptr, gate4, learn);
     };
-    for (const char* bad : {"0", "2", "11", "", " ", "x"}) CHECK(!small(1, "1", bad, bad).gate4 && !small(1, "1", bad, bad).learn);
+    for (const char* bad : {"0", "2", "11", "", " ", "x"}) CHECK(!small(1, "1", bad, bad).gate4 && small(1, "1", bad, bad).learn == (bad[0] == '\0'));
     for (const int w : {1, 2, 3, 4}) {
-        const rp::Config a = rp::resolve_config(w, "1", nullptr, nullptr), g = small(w, "1", "1", nullptr), l = small(w, "1", nullptr, "1");
+        const rp::Config a = small(w, "1", nullptr, "0"), g = small(w, "1", "1", "0"), l = small(w, "1", nullptr, "1");
         CHECK(g.gate4 == (w <= 2) && !g.learn && l.learn == (w == 1) && !l.gate4 && g.one_kernel() == g.gate4 && l.one_kernel() == (w == 1));
+        const rp::Config unset = rp::resolve_config(w, "1", nullptr, nullptr);
+        CHECK(unset.learn == l.learn && unset.layers == l.layers && unset.extra_bytes() == l.extra_bytes());
         CHECK(g.layers == a.layers && (w == 1 || l.layers == a.layers));
         for (const rp::Config& c : {g, l}) CHECK(c.max_candidates == a.max_candidates && c.whole == a.whole && c.start == a.start);
         CHECK(!small(w, "0", "1", "1").gate4 && !small(w, "0", "1", "1").learn);
@@ -618,14 +623,17 @@ void test_config() {
     CHECK(small(1, "1", nullptr, "1", "0-1,15-16").layers == w1.layers);
     CHECK(small(1, "1", nullptr, "1", "5-3").layers == corrected.layers);
     CHECK(small(1, "1", "1", "1", "0-38").extra_bytes() == 0u);
-    ::setenv("DS41_OFFLOAD_ROUTER_PRED_LEARN", "1", 1);
     CHECK(rp::config_from_env(1).learn && rp::config_from_env(1).layers == corrected.layers);
+    for (const int w : {2, 3, 4}) CHECK(!rp::config_from_env(w).learn);
+    ::setenv("DS41_OFFLOAD_ROUTER_PRED_LEARN", "0", 1);
+    CHECK(!rp::config_from_env(1).learn && rp::config_from_env(1).layers == w1.layers);
+    ::setenv("DS41_OFFLOAD_ROUTER_PRED_LEARN", "1", 1);
     CHECK(!rp::config_from_env(1, false).learn && rp::config_from_env(1, false).layers == w1.layers);
     ::unsetenv("DS41_OFFLOAD_ROUTER_PRED_LEARN");
     const rp::Config every = small(1, "1", "1", nullptr, "");
     CHECK(every.gate4_layers() == 39u && every.gate4_index(1) == 0u && every.gate4_index(39) == 38u);
     for (const int w : {1, 2}) { // without a layer that guesses there is nothing to allocate
-        const rp::Config none = small(w, "1", "1", nullptr, "0-38"), last = small(w, "1", "1", nullptr, "0-37");
+        const rp::Config none = small(w, "1", "1", nullptr, "0-38"), last = small(w, "1", "1", "0", "0-37");
         CHECK(none.enabled && none.layers == 0ULL && !none.gate4 && none.extra_bytes() == 0ULL);
         CHECK(last.gate4 && last.gate4_layers() == 1u && last.extra_bytes() == 1105920u);
     }
@@ -1206,6 +1214,7 @@ void test_whole_and_second_layer(int world, uint64_t w13, uint64_t w2) {
     r.step(4u, b);
     CHECK(d.bytes() == w2);
     st = r.proxy.stats();
+    CHECK(st.next_named == 3ULL && st.total_cold_misses == 3ULL); // W2 and far jobs do not double count
     CHECK(st.probation_hits == 3ULL && st.probation_far_hits == 1ULL && st.probation_hit_bytes == 3u * slot);
 
     // W2 still on its way when the request comes: the GPU gets W13 at once and the end of the layer waits for W2.
@@ -1263,6 +1272,8 @@ void test_whole_and_second_layer(int world, uint64_t w13, uint64_t w2) {
     }));
     r.step(11u, f);
     r.step(12u, g);
+    st = r.proxy.stats();
+    CHECK(st.next_named == 6ULL && st.total_cold_misses == 7ULL); // f was named despite the fault, g was only a far guess
 
     // A guess of the current plan never loses its slot to another guess of that plan, however old its bytes are.
     const uint32_t n = cfg.max_candidates;
@@ -1281,6 +1292,17 @@ void test_whole_and_second_layer(int world, uint64_t w13, uint64_t w2) {
     CHECK(stays([&] { return r.engine.stats().read_ahead_bytes == landed && d.in_flight() == 0u; })); // W13 not read again
     CHECK(!r.proxy.is_faulted());
 
+    // The second name is timely even though the first one still occupies the drive.
+    d.forget_reads();
+    const auto pair = r.cold(22u, 2u);
+    d.hold_guesses = true;
+    r.hint(22u, pair);
+    CHECK(eventually([&] { return d.guesses() == kReadAheadMaxChunks; }));
+    r.step(22u, {pair[1]});
+    d.hold_guesses = false;
+    CHECK(eventually([&] { return d.in_flight() == 0u; }));
+    CHECK(r.proxy.stats().next_named == 7ULL && r.proxy.stats().probation_hits == st.probation_hits);
+
     // Marked guesses for a layer that does not exist are dropped.
     d.forget_reads();
     r.hint2(kNumLayers - 1u, {}, {5u});
@@ -1296,8 +1318,11 @@ void test_tail(int world, bool compact) {
     CHECK(form.valid() && form.compact == compact);
     std::printf("[9] W=%d, %s experts: guesses behind the end of a demand read, with more chunks in flight\n", world,
                 compact ? "compact" : "raw");
-    CHECK(!resolve_read_ahead_tail(nullptr) && !resolve_read_ahead_tail("x") && !resolve_read_ahead_tail("0"));
-    CHECK(resolve_read_ahead_tail("1"));
+    for (const bool by_default : {false, true}) {
+        CHECK(resolve_read_ahead_tail(nullptr, by_default) == by_default && resolve_read_ahead_tail("", by_default) == by_default);
+        CHECK(!resolve_read_ahead_tail("x", by_default) && !resolve_read_ahead_tail("0", by_default));
+        CHECK(resolve_read_ahead_tail("1", by_default));
+    }
 
     for (const bool tail : {false, true}) {
         RigConfig cfg{};
@@ -1519,6 +1544,89 @@ void test_correction() {
     CHECK(restore != std::string::npos && told < src.find("snap.resident_in_place", restore)); // before the first return true
 }
 
+// DS41_OFFLOAD_ROUTER_PRED_MIX: the switch, and the arithmetic of the input on states whose answer is known.
+void test_mix() {
+    std::printf("[11] Input of the guess from the four streams\n");
+    namespace gm = ds41::guess_mix;
+    constexpr int H = ds41::kHiddenSize;
+    const auto cfg = [](int w, const char* v, const char* gate4 = nullptr, const char* on = nullptr) {
+        return rp::resolve_config(w, on, nullptr, nullptr, nullptr, nullptr, nullptr, gate4, nullptr, nullptr, v);
+    };
+    for (int w : {1, 2}) {
+        const auto plain = cfg(w, nullptr), mix = cfg(w, "1");
+        CHECK(!plain.mix && mix.mix && mix.learn == (w == 1) && mix.by_misses == (w == 2) && mix.gate4 == (w == 2));
+        CHECK(mix.layers == plain.layers && mix.extra_bytes() == plain.extra_bytes() && mix.start == plain.start);
+        CHECK(!cfg(w, "0").mix && !cfg(w, "").mix && !cfg(w, "11").mix && !cfg(w, "1", nullptr, "0").mix);
+        CHECK(cfg(w, "1", "1").mix && cfg(w, "1", "0").mix);
+        CHECK(!rp::resolve_config(w, nullptr, nullptr, "0-38", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "1").mix);
+        CHECK(mix.predicts(7, 16) && !mix.predicts(7, 17) && !mix.predicts(39, 1));
+    }
+    ::setenv("DS41_OFFLOAD_ROUTER_PRED_MIX", "1", 1);
+    for (int w : {1, 2, 3, 4}) CHECK(rp::config_from_env(w).mix == (w <= 2));
+    ::unsetenv("DS41_OFFLOAD_ROUTER_PRED_MIX");
+    for (const gm::Weights& m : gm::kMix) { // every pair of layers has numbers, and they are of a sane size
+        float sum = 0.0f;
+        for (const float w : m.w) sum += std::fabs(w);
+        CHECK(sum > 0.5f && sum < 4.0f);
+    }
+
+    std::mt19937 rng(3u);
+    std::normal_distribution<float> gauss(0.0f, 1.0f);
+    std::vector<float> s(size_t(4) * H), x(H), here(H), next(H), out(H), twice(H);
+    for (auto& v : s) v = 3.0f * gauss(rng);
+    for (auto& v : here) v = 0.4f + 0.1f * std::fabs(gauss(rng));
+    for (auto& v : next) v = 0.7f + 0.1f * std::fabs(gauss(rng));
+    double sq = 0.0;
+    std::vector<double> z(H);
+    for (auto& v : z) v = gauss(rng), sq += v * v;
+    for (int c = 0; c < H; ++c) x[size_t(c)] = float(z[size_t(c)] / std::sqrt(sq / H)) * here[size_t(c)]; // normalized, as layer L leaves it
+    const auto near = [&](const std::vector<float>& a, const std::vector<float>& b) {
+        for (int c = 0; c < H; ++c) if (!(std::fabs(double(a[size_t(c)]) - b[size_t(c)]) < 1e-5)) return false;
+        return true;
+    };
+    // Only the input: the same direction with the scale of the next layer.
+    std::vector<float> want(H);
+    gm::mix_host(s.data(), x.data(), here.data(), next.data(), {{0, 0, 0, 0, 0.7f}}, out.data());
+    for (int c = 0; c < H; ++c) want[size_t(c)] = x[size_t(c)] / here[size_t(c)] * next[size_t(c)];
+    CHECK(near(out, want));
+    // A small gate already scales each column. Plant a second scaling and a wrong layer.
+    const auto through_gate = [&](bool small, const gm::Weights& mix) {
+        gm::mix_host(s.data(), x.data(), here.data(), gm::output_norm(small, here.data(), next.data()), mix, twice.data());
+        for (int c = 0; c < H; ++c) twice[size_t(c)] *= next[size_t(c)] / here[size_t(c)];
+    };
+    gm::mix_host(s.data(), x.data(), here.data(), gm::output_norm(false, here.data(), next.data()), gm::kMix[7], out.data());
+    through_gate(true, gm::kMix[7]);
+    CHECK(near(out, twice));
+    through_gate(false, gm::kMix[7]);
+    CHECK(!near(out, twice));
+    through_gate(true, gm::kMix[8]);
+    CHECK(!near(out, twice));
+    // Only stream 2: that stream, normalized.
+    gm::mix_host(s.data(), x.data(), here.data(), next.data(), {{0, 0, 0.3f, 0, 0}}, out.data());
+    sq = 0.0;
+    for (int c = 0; c < H; ++c) sq += double(s[size_t(2 * H + c)]) * s[size_t(2 * H + c)];
+    for (int c = 0; c < H; ++c) want[size_t(c)] = float(s[size_t(2 * H + c)] / std::sqrt(sq / H)) * next[size_t(c)];
+    CHECK(near(out, want));
+    // The size of the streams does not matter, their directions do.
+    gm::mix_host(s.data(), x.data(), here.data(), next.data(), gm::kMix[20], out.data());
+    for (auto& v : s) v *= 8.0f;
+    gm::mix_host(s.data(), x.data(), here.data(), next.data(), gm::kMix[20], twice.data());
+    CHECK(near(out, twice) && !near(out, want));
+    // Streams and input that cancel each other (layer 7, the same number in every column): the input as it is.
+    std::vector<float> flat(size_t(4) * H), minus(H, -1.0f), one(H, 1.0f);
+    for (int k = 0; k < 4; ++k) std::fill_n(flat.begin() + k * H, H, k == 0 ? -1.046875f : k == 3 ? 0.0f : 1.0f);
+    gm::mix_host(flat.data(), minus.data(), one.data(), one.data(), gm::kMix[7], out.data());
+    CHECK(out == minus);
+    // No direction at all: the input of layer L as it is. A column without a scale takes nothing from the input.
+    std::fill(s.begin(), s.end(), 0.0f);
+    gm::mix_host(s.data(), x.data(), here.data(), next.data(), gm::kMix[20], out.data());
+    CHECK(out == x);
+    for (auto& v : s) v = gauss(rng);
+    here[7] = 0.0f;
+    gm::mix_host(s.data(), x.data(), here.data(), next.data(), {{0, 0, 0, 0, 1.0f}}, out.data());
+    CHECK(out[7] == 0.0f && std::isfinite(out[8]) && out[8] != 0.0f);
+}
+
 int main(int argc, char** argv) {
     const uint32_t steps = argc > 1 ? static_cast<uint32_t>(std::atoi(argv[1])) : 5000u;
     std::printf("test_waveD_router_pred_host\n");
@@ -1528,14 +1636,17 @@ int main(int argc, char** argv) {
     test_hint_line();
     test_small_gate();
     test_correction();
+    test_mix();
     test_same_residency(steps);
     test_gating(1, 12u * kMiB, 6u * kMiB);
     test_gating(2, 6u * kMiB, 3u * kMiB);
     test_hits(1, 12u * kMiB, 6u * kMiB);
     test_hits(2, 6u * kMiB, 3u * kMiB);
     test_faults_and_teardown(12u * kMiB);
+    ::setenv("DS41_TP2_PROFILE_NVME", "1", 1);
     test_whole_and_second_layer(1, 12u * kMiB, 6u * kMiB);
     test_whole_and_second_layer(2, 6u * kMiB, 3u * kMiB);
+    ::unsetenv("DS41_TP2_PROFILE_NVME");
     for (const bool compact : {false, true}) {
         test_tail(1, compact);
         test_tail(2, compact);

@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <functional>
 #include <mutex>
 #include <system_error>
@@ -110,7 +111,18 @@ public:
         std::lock_guard<std::mutex> call_lk(call_mu_);
         ensure_started();
 
-        std::function<void(size_t, size_t)> wrapped(std::ref(fn));
+        // Every slice must return before we unwind the caller's stack. This
+        // includes slice zero. Only the first error goes back to the caller.
+        std::exception_ptr failure;
+        auto run = [&](size_t first, size_t end) noexcept {
+            try {
+                fn(first, end);
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (!failure) failure = std::current_exception();
+            }
+        };
+        std::function<void(size_t, size_t)> wrapped(std::ref(run));
         {
             std::lock_guard<std::mutex> lk(mu_);
             cur_fn_ = &wrapped;
@@ -123,7 +135,7 @@ public:
 
         // Calling thread executes slice 0
         const size_t e0 = total / static_cast<size_t>(n_active);
-        if (e0 > 0u) fn(0u, e0);
+        if (e0 > 0u) run(0u, e0);
 
         while (remaining_.load(std::memory_order_acquire) > 0) {
             for (int sp = 0; sp < 256; ++sp) {
@@ -140,6 +152,7 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             cur_fn_ = nullptr;
         }
+        if (failure) std::rethrow_exception(failure);
     }
 
     void stop() {

@@ -527,16 +527,25 @@ public:
             hcfg.admit_misses_to_tier2 = true;
             hcfg.use_rowcache_4way = use_rc4;
             hcfg.rowcache_cms_admission = true;
+#if defined(__linux__)
+            const bool want_ptrim = ds41::engram::engram_pressure_trim_enabled_from_env();
+            hcfg.rowcache_pressure_trim_mmap =
+                want_ptrim && (rank_ == 0) && use_rc4 &&
+                (hcfg.tier2_budget_bytes <= ds41::engram::kRowCachePressureTrimMaxBudgetBytes);
+#else
+            hcfg.rowcache_pressure_trim_mmap = false;
+#endif
             cache_enabled_ = hot_cache_.init(hcfg);
         }
 
         std::fprintf(stderr,
             "[ds41_engine] rank=%d Engram L1 read rings=%d\n", rank_, layers_[0].read_rings.size());
         std::fprintf(stderr,
-            "[ds41_engine] rank=%d Engram runtime ready (cache=%zuMiB[auto=%d,avail=%zuMiB,rc4=%d]/%zu rows, shards=%zu, bg_prefetch=%d, draft_pf=%d(l14_c1=%d,l14_multi=%d,forks=%d), prio_l1=%d, sparse_a2a=%d, compact_max_m=%d, gpu_deq=%d, lookahead=%d, v2=%d/%d, parallel_io=2, coalesce=%d(gap=%u))\n",
+            "[ds41_engine] rank=%d Engram runtime ready (cache=%zuMiB[auto=%d,avail=%zuMiB,rc4=%d,ptrim=%d]/%zu rows, shards=%zu, bg_prefetch=%d, draft_pf=%d(l14_c1=%d,l14_multi=%d,forks=%d), prio_l1=%d, sparse_a2a=%d, compact_max_m=%d, gpu_deq=%d, lookahead=%d, v2=%d/%d, parallel_io=2, coalesce=%d(gap=%u))\n",
             rank_, static_cast<size_t>(cache_enabled_ ? (hot_cache_.tier2_memory_bytes() / (1024ull * 1024ull)) : 0u),
             cache_auto_res.used_auto_mode ? 1 : 0, mem_avail_mib,
             hot_cache_.using_rowcache_4way() ? 1 : 0,
+            (cache_enabled_ && hot_cache_.rowcache_pressure_trim_capable()) ? 1 : 0,
             cache_enabled_ ? (hot_cache_.using_rowcache_4way() ? hot_cache_.rowcache_4way().capacity_rows() : hot_cache_.tier2().capacity()) : 0u,
             cache_enabled_ ? (hot_cache_.using_rowcache_4way() ? ds41::engram::EngramRowCache4Way::kNumStripes : hot_cache_.tier2().num_shards()) : 0u,
             prefetch_enabled_ ? 1 : 0,
@@ -596,7 +605,8 @@ public:
         h = fnv1a_update(h, &async_prefill, sizeof(async_prefill));
         h = fnv1a_update(h, &dec_compact, sizeof(dec_compact));
         h = fnv1a_update(h, &compact_max_m, sizeof(compact_max_m));
-        if (c1_p43d_) {
+        // Keep the historical "43D" tag folded unconditionally so startup agreement digest stays unchanged.
+        {
             const uint32_t mode = 0x34334400u | (draft_pf_forks_ ? 1u : 0u) |
                                   (draft_pf_enabled_ ? 2u : 0u); // "43D"
             h = fnv1a_update(h, &mode, sizeof(mode));
@@ -620,12 +630,13 @@ public:
     // Same geometry as the runtime's Mode 4 candidate. The runtime checks
     // resident scratch and agrees across ranks before it starts Engram RoCE.
     // `world` has no default: three ranks cut the chunk at other rows than four.
-    static int prefetch_split(int tokens, bool block_pp, int world) {
+    static int prefetch_split(int tokens, bool block_pp, int world, bool paired_32k_chunk = false) {
         const char* a2a = std::getenv("DS41_SP_WO_A2A");
         if (block_pp || tokens < parse_sp_min_m(world) || (a2a && *a2a && std::atoi(a2a) == 0)) return 0;
         auto cfg = ds41::pingpong::PingPongConfig::from_env();
         cfg.total_tokens = tokens;
         cfg.world_size = world;
+        cfg.paired_32k_chunk = paired_32k_chunk;
         const auto plan = ds41::pingpong::select_pingpong_mode(cfg);
         return plan.selected_mode != ds41::pingpong::PingPongMode::kSingleBatch && plan.split.valid
             ? plan.split.a_tokens : 0;
@@ -789,6 +800,7 @@ public:
     }
 
     bool close(bool preserve_gpu_bufs = false) {
+        fork_overlay_.clear();
         stop_prefetch_thread();
         close_series(preserve_gpu_bufs);
         draft_lanes_.reset();
@@ -857,6 +869,10 @@ public:
         }
         pf_fused_decode_ = false;
         pf_fused_alloc_ok_ = false;
+        bg_roce_incomplete_ = false;
+        pf_exit_before_arm_ = {{false, false}};
+        pf_c1_exit_before_arm_ = {{false, false}};
+        bg_roce_armed_.store(false, std::memory_order_release);
         for (auto& ls : layers_) {
             if (ls.reader) {
                 ls.reader->close();
@@ -871,6 +887,56 @@ public:
 
     bool any_active() const noexcept { return any_active_; }
     bool hot_cache_enabled() const noexcept { return cache_enabled_; }
+    bool pressure_trim_capable() const noexcept {
+        return any_active_ && cache_enabled_ && hot_cache_.rowcache_pressure_trim_capable();
+    }
+    size_t pressure_trim_max_reclaim_bytes() const noexcept {
+        return pressure_trim_capable() ? hot_cache_.rowcache_pressure_trim_max_reclaim_bytes() : 0u;
+    }
+
+    // Opt-in DS41_ENGRAM_PRESSURE_TRIM: non-blocking idle quiescence check under pf_mu_,
+    // releasing pf_mu_ before acquiring cache stripes and advising the retired payload tail.
+    ds41::engram::RowCacheTrimResult try_trim_idle(size_t min_reclaim_bytes) noexcept {
+        ds41::engram::RowCacheTrimResult res{};
+        if (min_reclaim_bytes == 0u) {
+            res.reason = ds41::engram::RowCacheTrimReason::kZeroNeed;
+            return res;
+        }
+        if (!pressure_trim_capable()) {
+            res.reason = ds41::engram::RowCacheTrimReason::kNotCapable;
+            return res;
+        }
+        if (active_cache_ops_.load(std::memory_order_acquire) != 0u ||
+            series_.thread.joinable() ||
+            l14_lookahead_.remaining_pages() > 0u) {
+            res.reason = ds41::engram::RowCacheTrimReason::kBusy;
+            return res;
+        }
+        {
+            std::unique_lock<std::mutex> lk(pf_mu_, std::try_to_lock);
+            if (!lk.owns_lock()) {
+                res.reason = ds41::engram::RowCacheTrimReason::kContended;
+                return res;
+            }
+            const bool pf_busy =
+                pf_stopping_ || outer_prefetch_owner_ ||
+                pf_layer_active_[0] || pf_layer_active_[1] ||
+                pf_c1_layer_active_[0] || pf_c1_layer_active_[1] ||
+                pf_c1_pending_[0] || pf_c1_pending_[1] ||
+                pf_paired_c1_active_ || p32k_c1_armed_ ||
+                la_armed_ || la_launched_ || parked_.held ||
+                (pf_prefill_roce_mode_ == 0);
+            if (pf_busy) {
+                res.reason = ds41::engram::RowCacheTrimReason::kBusy;
+                return res;
+            }
+        }
+        if (active_cache_ops_.load(std::memory_order_acquire) != 0u) {
+            res.reason = ds41::engram::RowCacheTrimReason::kBusy;
+            return res;
+        }
+        return hot_cache_.try_pressure_trim_4way(min_reclaim_bytes);
+    }
 
     // Stage B W2 / Wave A1: Attach unified TP=2 NvmeArbiter & active-inference APST keepalive gating.
     // Supports both per-instance attachment (`attach_tp2_nvme_arbiter` / `attach_nvme_arbiter`)
@@ -1005,6 +1071,7 @@ public:
         if (!any_active_ || !hot_cache_.using_rowcache_4way() || !layers_[1].active || !layers_[1].reader) {
             return 0u;
         }
+        ActiveCacheOpGuard op_guard(active_cache_ops_);
         auto lease = layers_[1].reader->acquire_slab_lease();
         if (!lease || lease.bytes() < ds41::engram::kPageBytes) return 0u;
         return l14_lookahead_.drip_on_layer_gap(
@@ -1044,9 +1111,7 @@ public:
         const int32_t* anchor_positions,
         int B,
         int K,
-        const ds41::engram_dpf::DsparkStreamMailbox* mb,
-        ds41::c1_pipe::DraftStream queued = {},
-        const ds41::c1_pipe::Plan* plan = nullptr
+        const ds41::engram_dpf::DsparkStreamMailbox* mb
     ) {
         if (!any_active_ || !prefetch_enabled_ || !pf_thread_started_ || !draft_pf_enabled_ ||
             !layers_[0].active || !layers_[0].reader ||
@@ -1078,7 +1143,6 @@ public:
                         tv = static_cast<int64_t>(hist[static_cast<size_t>(p)]);
                     }
                 }
-                if (plan) tv = ds41::c1_pipe::history_token(*plan, queued.slot->packet, p, int32_t(tv));
                 if (vision_enabled_ && tv == static_cast<int64_t>(ds41::kImageTokenId)) break; // never cross image boundary
                 draft_pf_hist3_[static_cast<size_t>(b)][static_cast<size_t>(sh)] = tv;
             }
@@ -1086,14 +1150,16 @@ public:
 
         const bool run_l14_draft_pf =
             (B == 1 ? draft_pf_l14_c1_ : draft_pf_l14_multi_) && layers_[1].active && (layers_[1].reader != nullptr);
+        draft_pf_mb_fresh_ = (mb != nullptr);
         {
             std::lock_guard<std::mutex> lk(pf_mu_);
             pf_mode_ = PfJobMode::DraftIncremental;
             draft_pf_B_ = B;
             draft_pf_K_ = K;
             draft_pf_mb_ = mb;
-            draft_pf_stream_ = queued;
             pf_M_ = 0;
+            spec_warm_count_ = 0;
+            spec_warm_cancel_.store(true, std::memory_order_release);
             pf_layer_active_[0] = true;
             pf_layer_active_[1] = run_l14_draft_pf;
             draft_pf_stop_.store(false, std::memory_order_release);
@@ -1105,7 +1171,11 @@ public:
             pf_c1_pending_ = {{false, false}};
             pf_c1_l1_nvme_done_ = false;
             pf_c1_l1_roce_done_ = false;
+            pf_c1_l14_roce_done_ = false;
             pf_l14_roce_done_ = false;
+            pf_exit_before_arm_ = {{false, false}};
+            pf_c1_exit_before_arm_ = {{false, false}};
+            bg_roce_armed_.store(bg_roce_incomplete_, std::memory_order_release);
             (void)pf_gen_.publish_both();
         }
         pf_cv_.notify_all();
@@ -1152,12 +1222,13 @@ public:
         int M,
         bool pingpong_ab_split = false,
         int ma_tokens = 0,
-        int only_li = -1
+        int only_li = -1,
+        bool force_replicated = false
     ) {
         if (!any_active_ || !prefetch_enabled_ || !pf_thread_started_ || M <= 0 || !slot_ids || !positions) {
             return false;
         }
-        const bool valid_pp = pingpong_ab_split && (ma_tokens > 0) && (ma_tokens < M) &&
+        const bool valid_pp = !force_replicated && pingpong_ab_split && (ma_tokens > 0) && (ma_tokens < M) &&
                               (ma_tokens % ds41::tp::sp_half_align(world_size_)) == 0;
         const int eff_ma = valid_pp ? ma_tokens : 0;
         const auto wanted = [only_li](int li) noexcept { return only_li < 0 || only_li == li; };
@@ -1165,6 +1236,7 @@ public:
         // Idempotent fast-path: outer caller (e.g. ds41_engine prefill before broadcast_forward)
         // may already have launched this exact batch+layout prefetch!
         if (pf_M_ == M && pf_pp_ab_split_ == valid_pp && pf_pp_ma_ == eff_ma &&
+            pf_force_replicated_ == force_replicated &&
             (!wanted(0) || pf_layer_[0].next_m0 >= 0) && (!wanted(1) || pf_layer_[1].next_m0 >= 0) &&
             static_cast<int>(batch_slots_.size()) == M &&
             static_cast<int>(batch_positions_.size()) == M &&
@@ -1186,7 +1258,9 @@ public:
                     pf_c1_pending_ = {{false, false}};
                     pf_c1_l1_nvme_done_ = true;
                     pf_c1_l1_roce_done_ = true;
+                    pf_c1_l14_roce_done_ = true;
                     pf_l14_roce_done_ = true;
+                    bg_roce_armed_.store(bg_roce_pending_locked() || bg_roce_incomplete_, std::memory_order_release);
                 }
                 pf_cv_.notify_all();
             }
@@ -1251,12 +1325,14 @@ public:
         }
 
         const bool any_sparse =
-            is_sp_sparse_a2a_eligible(0, M, fuse_decode) ||
-            is_sp_sparse_a2a_eligible(1, M, fuse_decode);
-        const bool compact_m_ok = ds41::engram_dpf::can_use_compact_roce_m(M, sp_min_m_);
+            !force_replicated &&
+            (is_sp_sparse_a2a_eligible(0, M, fuse_decode) ||
+             is_sp_sparse_a2a_eligible(1, M, fuse_decode));
+        const bool compact_m_ok = ds41::engram_dpf::can_use_compact_roce_m(M, sp_min_m_, force_replicated);
 
         const bool async_roce =
             async_roce_enabled_ &&
+            only_li < 0 &&
             !fuse_decode &&
             !any_sparse &&
             compact_m_ok &&
@@ -1291,6 +1367,30 @@ public:
             (cluster_ != nullptr) &&
             cluster_->can_async_prefill_engram_roce();
 
+        const bool use_mb_for_spec_warm = draft_pf_mb_fresh_;
+        draft_pf_mb_fresh_ = false;
+        int next_spec_warm_count = 0;
+        if (cache_enabled_ && !fuse_decode && only_li < 0 && !valid_pp && !force_replicated &&
+            active_tp2_nvme_arbiter() == nullptr &&
+            token_ids != nullptr && M >= 1 && M <= ds41::engram_dpf::kTwoStepMaxBatchM &&
+            positions[0] >= 1) {
+            spec_warm_toks4_.resize(static_cast<size_t>(ds41::engram_dpf::kTwoStepLookaheadMaxCands) * 4u);
+            const int32_t s0 = slot_ids[0];
+            const int32_t* hist_ptr = nullptr;
+            size_t hist_len = 0u;
+            if (slot_history_ && s0 >= 0 && static_cast<size_t>(s0) < slot_history_->size()) {
+                const auto& h = (*slot_history_)[static_cast<size_t>(s0)];
+                hist_ptr = h.data();
+                hist_len = h.size();
+            }
+            next_spec_warm_count = ds41::engram_dpf::build_c1_two_step_lookahead_toks4(
+                slot_ids, token_ids, positions, M, batch_toks4_.data(),
+                hist_ptr, hist_len,
+                use_mb_for_spec_warm ? draft_pf_mb_ : nullptr,
+                vision_enabled_,
+                spec_warm_toks4_.data());
+        }
+
             {
                 std::lock_guard<std::mutex> lk(pf_mu_);
                 pf_mode_ = PfJobMode::Batch;
@@ -1301,9 +1401,12 @@ public:
                 pf_fused_alloc_ok_ = fused_alloc_ok;
                 pf_async_roce_ = async_roce_ready;
                 pf_decode_compact_ = decode_compact;
+                pf_force_replicated_ = force_replicated;
                 pf_async_prefill_capable_ = async_prefill_capable;
                 pf_lookahead_job_ = false;
                 pf_commit_early_ = false;
+                spec_warm_count_ = next_spec_warm_count;
+                spec_warm_cancel_.store(false, std::memory_order_release);
                 pf_prefill_roce_mode_ = async_prefill_capable ? 0 : -1;
                 pf_prefill_roce_layer_ = {{false, false}};
                 pf_l1_nvme_submitted_ = false;
@@ -1322,7 +1425,13 @@ public:
                 pf_c1_pending_ = {{false, false}};
                 pf_c1_l1_nvme_done_ = false;
                 pf_c1_l1_roce_done_ = false;
+                pf_c1_l14_roce_done_ = false;
                 pf_l14_roce_done_ = false;
+                for (int li = 0; li < 2; ++li) {
+                    if (wanted(li)) pf_exit_before_arm_[li] = false;
+                    pf_c1_exit_before_arm_[li] = false;
+                }
+                bg_roce_armed_.store(bg_roce_pending_locked() || bg_roce_incomplete_, std::memory_order_release);
                 // A worker without a job must not wake up: nobody waits for it, and it would read the next job half written.
                 (void)(only_li < 0 ? pf_gen_.publish_both() : pf_gen_.publish_layer(only_li));
             }
@@ -1348,7 +1457,7 @@ public:
             return false;
         }
         const ds41::paired_32k::Paired32kEngramSplit sp{M1, ma1_tokens, M2, ma2_tokens, world_size_};
-        if (!sp.valid()) return false;
+        if (!sp.valid(ds41::paired_32k::max_chunk1_tokens(ds41::paired_32k::kMaxChunk1Tokens, world_size_))) return false;
 
         // Idempotent fast-path if outer engine already armed this exact pair.
         if (p32k_c1_armed_ && p32k_c1_phase_[0] == 0 && p32k_c1_phase_[1] == 0 &&
@@ -1395,7 +1504,9 @@ public:
             pf_paired_c1_active_ = true;
             pf_c1_l1_nvme_done_ = false;
             pf_c1_l1_roce_done_ = false;
+            pf_c1_l14_roce_done_ = false;
             pf_l14_roce_done_ = false;
+            pf_c1_exit_before_arm_ = {{false, false}};
             if (eager_c1) {
                 for (int li = 0; li < 2; ++li) {
                     pf_c1_layer_[li] = PrefetchLayerState{};
@@ -1404,6 +1515,7 @@ public:
                     ++pf_c1_gen_[li];
                 }
             }
+            bg_roce_armed_.store(bg_roce_pending_locked() || bg_roce_incomplete_, std::memory_order_release);
         }
         if (eager_c1) pf_cv_.notify_all();
         return true;
@@ -1429,11 +1541,37 @@ public:
         {
             std::lock_guard<std::mutex> lk(pf_mu_);
             if (pf_mode_ != PfJobMode::Batch || pf_prefill_roce_mode_ != 0) return;
-            pf_prefill_roce_layer_[0] = enable && l1_needed;
-            pf_prefill_roce_layer_[1] = enable && l14_needed;
-            pf_prefill_roce_mode_ = enable ? 1 : -1;
+            arm_async_prefill_roce_locked(enable, l1_needed, l14_needed);
         }
         pf_cv_.notify_all();
+    }
+
+    // Fast atomic check: true if a background Engram prefetch thread may still touch legacy
+    // peer_links_ OR exited without completing an armed exchange (so the peer may still be
+    // blocked on that exchange on the same link). Zero mutex on healthy completed steps.
+    bool has_bg_roce_pending_or_incomplete() noexcept {
+        if (!bg_roce_armed_.load(std::memory_order_acquire)) return false;
+        std::lock_guard<std::mutex> lk(pf_mu_);
+        const bool active = bg_roce_pending_locked() || bg_roce_incomplete_;
+        if (!active) bg_roce_armed_.store(false, std::memory_order_release);
+        return active;
+    }
+
+    // Wait for any in-flight background Engram RoCE exchange to finish before a non-faulted
+    // main-thread collective touches peer_links_. Returns true iff all armed exchanges finished
+    // cleanly (fast-path: 1 atomic load -> true in < 1 ns); returns false if any exchange is still
+    // pending or did not complete cleanly.
+    bool wait_bg_roce_done() noexcept {
+        if (!bg_roce_armed_.load(std::memory_order_acquire)) return true;
+        std::unique_lock<std::mutex> lk(pf_mu_);
+        pf_cv_.wait(lk, [&]() {
+            return !bg_roce_pending_locked() || pf_stopping_ ||
+                   pf_cancel_.load(std::memory_order_acquire);
+        });
+        const bool pending = bg_roce_pending_locked();
+        const bool incomplete = bg_roce_incomplete_;
+        bg_roce_armed_.store(pending || incomplete, std::memory_order_release);
+        return !pending && !incomplete;
     }
 
     // Arm next-chunk Engram lookahead for multi-chunk 32K-128K prefill.
@@ -1452,8 +1590,9 @@ public:
         bool other_prompt = false
     ) {
         clear_lookahead_state();
+        const int min_m = ds41::engram_queue_lookahead::next_chunk_lookahead_min_rows(other_prompt);
         if (!any_active_ || !prefetch_enabled_ || !pf_thread_started_ || !lookahead_enabled_ ||
-            slot_id < 0 || pos0 < 0 || !next_tokens || next_M < 128) {
+            slot_id < 0 || pos0 < 0 || !next_tokens || next_M < min_m) {
             return;
         }
         const bool valid_pp = next_pp_ab && (next_pp_ma > 0) && (next_pp_ma < next_M) &&
@@ -1523,6 +1662,7 @@ public:
         {
             std::lock_guard<std::mutex> lk(pf_mu_);
             draft_pf_stop_.store(true, std::memory_order_release);
+            spec_warm_cancel_.store(true, std::memory_order_release);
             pf_cancel_.store(true, std::memory_order_release);
             if (pf_prefill_roce_mode_ == 0) {
                 pf_prefill_roce_mode_ = -1;
@@ -1546,9 +1686,11 @@ public:
             return;
         }
         clear_lookahead_state();
+        draft_pf_mb_fresh_ = false;
         {
             std::lock_guard<std::mutex> lk(pf_mu_);
             draft_pf_stop_.store(true, std::memory_order_release);
+            spec_warm_cancel_.store(true, std::memory_order_release);
             pf_cancel_.store(true, std::memory_order_release);
         }
         pf_cv_.notify_all();
@@ -1565,7 +1707,11 @@ public:
         pf_c1_pending_ = {{false, false}};
         pf_c1_l1_nvme_done_ = false;
         pf_c1_l1_roce_done_ = false;
+        pf_c1_l14_roce_done_ = false;
         pf_l14_roce_done_ = false;
+        pf_exit_before_arm_ = {{false, false}};
+        pf_c1_exit_before_arm_ = {{false, false}};
+        bg_roce_armed_.store(bg_roce_incomplete_, std::memory_order_release);
     }
 
     // DS41_PREFILL_SLICE: set the current batch aside so that decode can use the workers, buffers and
@@ -1581,11 +1727,12 @@ public:
         auto& p = parked_;
         {
             std::unique_lock<std::mutex> lk(pf_mu_);
+            spec_warm_cancel_.store(true, std::memory_order_release);
             p.unarmed = pf_mode_ == PfJobMode::Batch && pf_M_ > 0 && pf_prefill_roce_mode_ == 0;
             if (p.unarmed) {
                 pf_prefill_roce_mode_ = -1;
-                pf_cv_.notify_all();
             }
+            pf_cv_.notify_all();
             pf_cv_.wait(lk, [&]() {
                 return !pf_layer_active_[0] && !pf_layer_active_[1] &&
                        !pf_c1_layer_active_[0] && !pf_c1_layer_active_[1];
@@ -1607,7 +1754,11 @@ public:
         pf_c1_pending_ = {{false, false}};
         pf_c1_l1_nvme_done_ = false;
         pf_c1_l1_roce_done_ = false;
+        pf_c1_l14_roce_done_ = false;
         pf_l14_roce_done_ = false;
+        pf_exit_before_arm_ = {{false, false}};
+        pf_c1_exit_before_arm_ = {{false, false}};
+        bg_roce_armed_.store(bg_roce_incomplete_, std::memory_order_release);
         return true;
     }
 
@@ -1624,6 +1775,8 @@ public:
             std::lock_guard<std::mutex> lk(pf_mu_);
             swap_parked();
             pf_mode_ = PfJobMode::Batch;
+            spec_warm_count_ = 0;
+            spec_warm_cancel_.store(true, std::memory_order_release);
             pf_cancel_.store(false, std::memory_order_release);
             pf_rows_ready_ = {{false, false}};
             if (p.unarmed && pf_M_ > 0) {
@@ -1645,8 +1798,10 @@ public:
                 pf_l1_roce_done_ = !pf_rows_ready_[0];
                 pf_prefill_roce_mode_ = 0;
                 pf_prefill_roce_layer_ = {{false, false}};
+                pf_exit_before_arm_ = {{false, false}};
                 (void)pf_gen_.publish_both();
             }
+            bg_roce_armed_.store(bg_roce_pending_locked() || bg_roce_incomplete_, std::memory_order_release);
             p.unarmed = false;
         }
         if (relaunch) pf_cv_.notify_all();
@@ -1767,10 +1922,12 @@ public:
             const int32_t* h_positions,
             int M,
             bool pingpong_ab_split,
-            int ma_tokens
+            int ma_tokens,
+            bool force_replicated
         ) -> bool {
             const bool started = this->start_prefetch_for_batch(
-                h_slot_ids, h_token_ids, h_positions, M, pingpong_ab_split, ma_tokens);
+                h_slot_ids, h_token_ids, h_positions, M, pingpong_ab_split, ma_tokens,
+                /*only_li=*/-1, force_replicated);
             // When an outer engine scope (e.g. prompt_logprobs non-blocking abort guard) already
             // owns batch cleanup, keep ownership solely in the outer guard across layout fallbacks!
             return started && !this->outer_prefetch_owner_;
@@ -1800,14 +1957,6 @@ public:
                 h_slot_ids, h_token_ids, h_positions, M1, M2, ma1_tokens, ma2_tokens);
             return started && !this->outer_prefetch_owner_;
         };
-        prov.start_c1_prefetch = [this](ds41::c1_pipe::State& pipe, ds41::engram_dpf::DsparkStreamMailbox* mb) {
-            // Snapshot history here, before host truncation or sibling promotion.
-            const auto& slot = pipe.current();
-            const auto& r = slot.packet;
-            const int32_t anchor = r.kv_len - 1;
-            return start_draft_prefetch(&pipe.plan.slot, &r.tokens[r.emitted - 1], &anchor,
-                1, pipe.plan.draft_k, mb, {&slot, pipe.sequence, mb}, &pipe.plan);
-        };
         prov.startup_spare_bytes = [this](int max_prefill_chunk) { return startup_spare_bytes(max_prefill_chunk); };
         prov.startup_bytes       = [this](int max_prefill_chunk) { return startup_bytes(max_prefill_chunk); };
         if (tp1_ahead_ == 2 && own_raw_rows(sp_min_m_)) {
@@ -1822,6 +1971,44 @@ public:
             this->arm_async_prefill_roce(allow_async_roce, l1_needed, l14_needed);
         };
         return prov;
+    }
+
+    // O(1) zero-copy fork slot_history overlay: eliminates per-step O(F * context_len)
+    // vector copy in exec_prepare_fork_locked while keeping snapshot_toks4 0-ULP bit-identical.
+    bool arm_fork_history_overlay(
+        int32_t src_slot,
+        int32_t base_pos,
+        int32_t num_forks,
+        const int32_t* fork_slots,
+        const int32_t* fork_jstars,
+        const int32_t* fork_lens,
+        const int32_t* fork_alts,
+        const int32_t* f0_cont = nullptr,
+        int32_t f0_cont_cap = 0
+    ) noexcept {
+        return fork_overlay_.arm(
+            src_slot, base_pos, num_forks, fork_slots, fork_jstars, fork_lens, fork_alts,
+            f0_cont, f0_cont_cap);
+    }
+
+    bool has_fork_history_overlay() const noexcept {
+        return fork_overlay_.active;
+    }
+
+    bool is_fork_overlay_slot(int32_t slot) const noexcept {
+        return fork_overlay_.find_fork_index(slot) >= 0;
+    }
+
+    bool update_fork_overlay_token(int32_t slot, int32_t pos, int32_t tok) noexcept {
+        return fork_overlay_.update_fork_token(slot, pos, tok);
+    }
+
+    void clear_fork_history_overlay() noexcept {
+        fork_overlay_.clear();
+    }
+
+    void clear_fork_history_overlay_if_slot(int32_t slot) noexcept {
+        fork_overlay_.clear_if_touches_slot(slot);
     }
 
 private:
@@ -2208,6 +2395,24 @@ private:
             const int64_t t0 = h_token_ids
                 ? static_cast<int64_t>(h_token_ids[m])
                 : static_cast<int64_t>(ds41::kEngramPadTokenId);
+            const int fi = fork_overlay_.find_fork_index(slot);
+            if (fi >= 0) {
+                const int32_t src = fork_overlay_.src_slot;
+                const std::vector<int32_t>* src_hist =
+                    (slot_history_ && src >= 0 && static_cast<size_t>(src) < slot_history_->size())
+                        ? &(*slot_history_)[static_cast<size_t>(src)]
+                        : nullptr;
+                const int32_t* src_ptr = src_hist ? src_hist->data() : nullptr;
+                const size_t   src_len = src_hist ? src_hist->size() : 0u;
+                ds41::vision::build_engram_toks4_with_image_boundary(
+                    t0,
+                    [&](int sh) noexcept -> int64_t {
+                        return fork_overlay_.resolve_token(fi, pos - sh, src_ptr, src_len);
+                    },
+                    t4,
+                    vision_enabled_);
+                continue;
+            }
             const std::vector<int32_t>* hist =
                 (slot_history_ && slot >= 0 && static_cast<size_t>(slot) < slot_history_->size())
                     ? &(*slot_history_)[static_cast<size_t>(slot)]
@@ -2232,6 +2437,7 @@ private:
     // `pool`: DS41_ENGRAM_COMMIT_POOL, the idle workers of this layer help with a large batch. Returns when all are done. The
     // chunk has its rows already, so without memory for this they are just not cached. The threads that call it have no handler.
     void commit_scratch_misses_to_cache(LayerScratch& sc, HostWorkerPool* pool = nullptr) noexcept {
+        ActiveCacheOpGuard op_guard(active_cache_ops_);
         try {
             commit_scratch_misses(sc, pool);
         } catch (const std::exception& e) {
@@ -3289,7 +3495,9 @@ private:
         finish_series();
         if (!pf_thread_started_) return;
         draft_pf_stop_.store(true, std::memory_order_release);
+        spec_warm_cancel_.store(true, std::memory_order_release);
         pf_cancel_.store(true, std::memory_order_release);
+        draft_pf_mb_fresh_ = false;
         {
             std::lock_guard<std::mutex> lk(pf_mu_);
             pf_stopping_ = true;
@@ -3310,6 +3518,52 @@ private:
         pf_M_ = 0;
     }
 
+    void arm_async_prefill_roce_locked(bool enable, bool l1_needed, bool l14_needed) noexcept {
+        pf_prefill_roce_layer_[0] = enable && l1_needed;
+        pf_prefill_roce_layer_[1] = enable && l14_needed;
+        pf_prefill_roce_mode_ = enable ? 1 : -1;
+        if (enable) {
+            for (int li = 0; li < 2; ++li) {
+                if (pf_prefill_roce_layer_[li] &&
+                    (pf_exit_before_arm_[li] || (pf_paired_c1_active_ && pf_c1_exit_before_arm_[li]))) {
+                    bg_roce_incomplete_ = true;
+                }
+            }
+        }
+        bg_roce_armed_.store(bg_roce_pending_locked() || bg_roce_incomplete_, std::memory_order_release);
+    }
+
+    void record_bg_roce_exit_locked(
+        int li, bool is_c1, bool roce_capable, bool layer_roce_armed, bool did_bg_roce
+    ) noexcept {
+        if (roce_capable && !did_bg_roce) {
+            if (layer_roce_armed) {
+                bg_roce_incomplete_ = true;
+            } else if (pf_prefill_roce_mode_ == 0) {
+                if (is_c1) pf_c1_exit_before_arm_[li] = true;
+                else       pf_exit_before_arm_[li] = true;
+            }
+        }
+        bg_roce_armed_.store(bg_roce_pending_locked() || bg_roce_incomplete_, std::memory_order_release);
+    }
+
+    bool bg_roce_pending_locked() const noexcept {
+        if (pf_mode_ != PfJobMode::Batch) return false;
+        const bool batch_may_roce = pf_async_roce_ || pf_prefill_roce_mode_ > 0;
+        if (!batch_may_roce) return false;
+        const bool l0 = pf_layer_active_[0] && !pf_l1_roce_done_ &&
+                        (pf_async_roce_ || pf_prefill_roce_layer_[0]);
+        const bool l1 = pf_layer_active_[1] && !pf_l14_roce_done_ &&
+                        (pf_async_roce_ || pf_prefill_roce_layer_[1]);
+        const bool c1 = pf_paired_c1_active_ &&
+                        ((pf_c1_layer_active_[0] && !pf_c1_l1_roce_done_) ||
+                         (pf_c1_layer_active_[1] && !pf_c1_l14_roce_done_) ||
+                         (p32k_c1_armed_ && !p32k_c1_eager_mode_ &&
+                          ((pf_layer_active_[0] && !pf_c1_l1_roce_done_) ||
+                           (pf_layer_active_[1] && !pf_c1_l14_roce_done_))));
+        return l0 || l1 || c1;
+    }
+
     void wait_prefetch_idle() noexcept {
         if (!pf_thread_started_) return;
         struct Timer { // how long the engine thread stands here (DS41_ENGRAM_STALL_LOG)
@@ -3318,10 +3572,11 @@ private:
             ~Timer() { if (to) to->handover(ds41::engram_stall::now_ns() - t0); }
         } timer{stall_log_ ? &prefill_waits_ : nullptr, stall_log_ ? ds41::engram_stall::now_ns() : 0u};
         std::unique_lock<std::mutex> lk(pf_mu_);
+        spec_warm_cancel_.store(true, std::memory_order_release);
         if (pf_prefill_roce_mode_ == 0) {
             pf_prefill_roce_mode_ = -1;
-            pf_cv_.notify_all();
         }
+        pf_cv_.notify_all();
         pf_cv_.wait(lk, [&]() {
             return !pf_layer_active_[0] && !pf_layer_active_[1] &&
                    !pf_c1_layer_active_[0] && !pf_c1_layer_active_[1];
@@ -3567,7 +3822,6 @@ private:
         const ds41::engram_dpf::DsparkStreamMailbox* const mb;
         const bool forks, coalesce_forks, wfet;
         uint64_t active_ticks;     // last time a read started
-        uint64_t queued_seen = 0u; // the two words idle() can park on, as last read by published()
         uint32_t mailbox_seen = 0u;
         int known = 0; // depths published so far
         // Stall log: the last look at the mailbox, and for each depth a time at which it was not drafted yet.
@@ -3578,7 +3832,8 @@ private:
         DraftLaneRun(ExternalEngramStore& store, int batch, int depths, const ds41::engram_dpf::DsparkStreamMailbox* box)
             : st(store), B(batch), K(depths), mb(box),
               forks(batch == 1 && store.draft_pf_forks_),
-              coalesce_forks(forks && store.c1_p43d_ && store.draft_pf_stream_.slot != nullptr),
+              coalesce_forks(ds41::engram_dpf::should_coalesce_c1_forks(
+                  /*c1_p43d=*/true, batch, store.draft_pf_forks_, /*layer_index=*/0)),
               wfet(ds41::arm64_wfet::enabled(ds41::arm64_wfet::kBitEngram)),
               active_ticks(ds41::arm64_wfet::read_cntvct()),
               poll_ns(store.stall_log_ ? store.stall_.draft_start_ns() : 0u) {}
@@ -3588,12 +3843,6 @@ private:
         }
         int published() noexcept {
             if (!mb) return 0;
-            const auto& stream = st.draft_pf_stream_;
-            // This worker is the only bridge from the queued draft to the mailbox.
-            if (stream.slot) {
-                queued_seen = __atomic_load_n(&stream.slot->drafted_steps, __ATOMIC_ACQUIRE);
-                stream.pump();
-            }
             mailbox_seen = mb->load_published_acquire();
             const int now_known = static_cast<int>(std::min<uint32_t>(mailbox_seen, static_cast<uint32_t>(K)));
             if (st.stall_log_) {
@@ -3640,8 +3889,6 @@ private:
             // Never park with a read in flight: its completion does not touch the parked word.
             if (!wfet || !mb || st.draft_lanes_->busy() || wf::read_cntvct() - active_ticks < wf::spin_ticks()) {
                 cpu_pause_hint();
-            } else if (st.draft_pf_stream_.slot) {
-                wf::park_eq_u64_ticks(&st.draft_pf_stream_.slot->drafted_steps, queued_seen, wf::wfet_ticks());
             } else {
                 wf::park_eq_u32_ticks(&mb->published_steps, mailbox_seen, wf::wfet_ticks());
             }
@@ -3673,7 +3920,7 @@ private:
     //   2. Caps multi-user prefetch depth via `select_draft_pf_k_cap(cur_B, cur_K)` so C8/C16 never flood
     //      the NVMe SSD with discarded tail depths.
     //   3. Defer C1 fork candidates until after primary reads, except for
-    //      P43D coalesced L1 reads on a queued C1 draft.
+    //      coalesced L1 reads on C1 drafts (d=0..1 siblings piggyback on primary L1 reads).
     //   4. L14 waits for the L1 root and follows its completed depths.
     //      Larger batches still yield until L1 catches up to publication.
     void run_incremental_draft_prefetch_layer(
@@ -3722,7 +3969,8 @@ private:
         std::vector<int64_t> toks4_buf;
         std::vector<int64_t> fork_toks4_buf;
         const bool c1_forks = cur_B == 1 && draft_pf_forks_;
-        const bool coalesce_forks = c1_p43d_ && c1_forks && li == 0 && draft_pf_stream_.slot;
+        const bool coalesce_forks = ds41::engram_dpf::should_coalesce_c1_forks(
+            /*c1_p43d=*/true, cur_B, draft_pf_forks_, li);
         if (coalesce_forks) toks4_buf.reserve(static_cast<size_t>(eff_K + 4) * 4u);
         toks4_buf.resize(static_cast<size_t>(cur_B) * 4u);
 
@@ -3755,15 +4003,6 @@ private:
                !pf_cancel_.load(std::memory_order_acquire) &&
                !draft_pf_stop_.load(std::memory_order_acquire)) {
             const uint64_t stall_poll_ns = stall_timed ? ds41::engram_stall::now_ns() : 0u;
-            // L1 is the sole bridge to the ordinary mailbox, even while the
-            // engine thread is committing taps or waiting for the next command.
-            uint64_t queued_steps_seen = 0ull;
-            if (li == 0 && draft_pf_stream_.slot) {
-                if (wfet_on) {
-                    queued_steps_seen = __atomic_load_n(&draft_pf_stream_.slot->drafted_steps, __ATOMIC_ACQUIRE);
-                }
-                draft_pf_stream_.pump();
-            }
             const uint32_t raw_pub = mb->load_published_acquire();
             uint32_t avail = std::min<uint32_t>(raw_pub, static_cast<uint32_t>(eff_K));
             int l1_done_seen = -1;
@@ -3793,9 +4032,6 @@ private:
                             vision_enabled_);
                     }
                 }
-                // P43D: issue the two shallow sibling pairs with their L1
-                // primary reads. Do not start a fork-only NVMe batch just
-                // as the same worker is needed for verification.
                 if (c1_forks) {
                     ds41::engram_dpf::stage_c1_forks(*mb, fetched_j, up_to,
                         toks4_buf, fork_toks4_buf, coalesce_forks);
@@ -3814,10 +4050,7 @@ private:
             } else {
                 if (wfet_on &&
                     (ds41::arm64_wfet::read_cntvct() - last_active_ticks) >= wfet_spin_ticks) {
-                    if (li == 0 && draft_pf_stream_.slot) {
-                        ds41::arm64_wfet::park_eq_u64_ticks(
-                            &draft_pf_stream_.slot->drafted_steps, queued_steps_seen, wfet_ticks);
-                    } else if (li == 1 && raw_pub > avail) {
+                    if (li == 1 && raw_pub > avail) {
                         ds41::arm64_wfet::park_eq_atomic_i32_ticks(
                             &draft_pf_l1_done_phase_, l1_done_seen, wfet_ticks);
                     } else {
@@ -3829,7 +4062,7 @@ private:
             }
             stall_prev_poll_ns = stall_poll_ns;
         }
-        // P43D leaves this deferred list empty on the queued L1 worker.
+        // P43D leaves this deferred list empty on the C1 L1 worker.
         if (!fork_toks4_buf.empty() &&
             !pf_cancel_.load(std::memory_order_acquire) &&
             !draft_pf_stop_.load(std::memory_order_acquire)) {
@@ -3948,6 +4181,7 @@ private:
             bool cur_alloc_ok = false;
             bool cur_async_roce = false;
             bool cur_decode_compact = false;
+            bool cur_force_replicated = false;
             bool cur_async_prefill_capable = false;
             bool cur_rows_ready = false; // unpark_batch(): pf_buf_/pf_scratch_ already hold this layer
             PrefetchLayerState cur_ready_state{};
@@ -3958,6 +4192,7 @@ private:
             bool cur_draft_active = false;
             int cur_draft_B = 0;
             int cur_draft_K = 0;
+            int cur_spec_warm_n = 0;
             const ds41::engram_dpf::DsparkStreamMailbox* cur_draft_mb = nullptr;
             {
                 std::unique_lock<std::mutex> lk(pf_mu_);
@@ -3986,6 +4221,7 @@ private:
                     cur_alloc_ok = cur_is_c1 ? false : pf_fused_alloc_ok_;
                     cur_async_roce = cur_is_c1 ? false : pf_async_roce_;
                     cur_decode_compact = cur_is_c1 ? false : pf_decode_compact_;
+                    cur_force_replicated = cur_is_c1 ? false : pf_force_replicated_;
                     cur_async_prefill_capable = pf_async_prefill_capable_;
                     cur_rows_ready = !cur_is_c1 && pf_mode_ == PfJobMode::Batch && pf_rows_ready_[li];
                     if (cur_rows_ready) cur_ready_state = pf_layer_[li];
@@ -3995,6 +4231,7 @@ private:
                     cur_draft_active = pf_layer_active_[li];
                     cur_draft_B = draft_pf_B_;
                     cur_draft_K = draft_pf_K_;
+                    cur_spec_warm_n = (!cur_is_c1 && !cur_lookahead && !cur_fused && cache_enabled_) ? spec_warm_count_ : 0;
                     cur_draft_mb = draft_pf_mb_;
                 } else {
                     seen_c1_gen = pf_c1_gen_[li];
@@ -4092,9 +4329,9 @@ private:
                                     }
                                     const bool cancelled = pf_cancel_.load(std::memory_order_acquire) ||
                                         (pf_c1_gen_[li] != seen_c1_gen) || !p32k_c1_eager_mode_;
-                                    const bool prev_bad = (li == 0)
+                                    const bool prev_bad = bg_roce_incomplete_ || ((li == 0)
                                         ? (pf_layer_[0].ready && !pf_layer_[0].ok)
-                                        : (pf_layer_[1].ready && !pf_layer_[1].ok);
+                                        : (pf_layer_[1].ready && !pf_layer_[1].ok));
                                     if (!cancelled && !prev_bad && pf_prefill_roce_mode_ > 0 && pf_prefill_roce_layer_[li]) {
                                         do_bg_sparse = true;
                                     } else if (prev_bad) {
@@ -4140,10 +4377,18 @@ private:
                     if (li == 0) {
                         pf_c1_l1_nvme_done_ = true;
                         pf_c1_l1_roce_done_ = true;
+                    } else {
+                        pf_c1_l14_roce_done_ = true;
                     }
+                    const bool c1_roce_capable =
+                        layers_[li].active && layers_[li].reader && layers_[li].is_packed4k &&
+                        world_size_ > 1 && cluster_ != nullptr && cur_async_prefill_capable;
+                    const bool c1_roce_armed =
+                        c1_roce_capable && pf_prefill_roce_mode_ > 0 && pf_prefill_roce_layer_[li];
                     if (!c1_need_commit && !c0_held_commit) {
                         pf_c1_layer_active_[li] = false;
                     }
+                    record_bg_roce_exit_locked(li, /*is_c1=*/true, c1_roce_capable, c1_roce_armed, c1_bg_roce);
                 }
                 pf_cv_.notify_all();
 
@@ -4167,7 +4412,9 @@ private:
 
             if (cur_mode == PfJobMode::DraftIncremental) {
                 if (cur_draft_active) {
-                    run_incremental_draft_prefetch_layer(li, cur_draft_B, cur_draft_K, cur_draft_mb);
+                    ds41::engram_dpf::run_draft_prefetch(draft_pf_stop_, [&] {
+                        run_incremental_draft_prefetch_layer(li, cur_draft_B, cur_draft_K, cur_draft_mb);
+                    });
                     {
                         std::lock_guard<std::mutex> lk(pf_mu_);
                         // Preserve `pf_layer_active_[li]` if a zero-wait `Batch` handoff
@@ -4250,7 +4497,7 @@ private:
                         // Always defer Tier-2 LRU admission off the critical path (ALL M >= 1!)
                         // so L1/L14 RoCE & GPU Segment B never wait on shard locks / CRC32 / LRU writes!
                         const bool defer_commit = cache_enabled_;
-                        used_sparse = is_sp_sparse_a2a_eligible(li, cur_M, cur_fused);
+                        used_sparse = !cur_force_replicated && is_sp_sparse_a2a_eligible(li, cur_M, cur_fused);
                         // A lookahead read hides behind the previous chunk's GPU work: leave the CPU cores alone.
                         pf_scratch_[li].allow_read_rings = !cur_lookahead;
                         if (used_sparse) {
@@ -4304,9 +4551,9 @@ private:
                                     if (pf_stopping_) return;
                                     const bool cancelled =
                                         pf_cancel_.load(std::memory_order_acquire) || (pf_gen_.layer[li] != seen_gen);
-                                    const bool l1_bad =
-                                        (li == 1 && !cur_is_c1) && layers_[0].active && layers_[0].reader &&
-                                        pf_layer_[0].ready && !pf_layer_[0].ok;
+                                    const bool l1_bad = bg_roce_incomplete_ ||
+                                        ((li == 1 && !cur_is_c1) && layers_[0].active && layers_[0].reader &&
+                                         pf_layer_[0].ready && !pf_layer_[0].ok);
                                     if (!cancelled && !l1_bad && pf_prefill_roce_mode_ > 0 && pf_prefill_roce_layer_[li]) {
                                         do_bg_sparse = true;
                                     } else if (l1_bad) {
@@ -4343,7 +4590,7 @@ private:
                                                pf_gen_.layer[li] != seen_gen;
                                     });
                                     if (pf_stopping_) return;
-                                    if (!pf_layer_[0].ready || !pf_layer_[0].ok ||
+                                    if (bg_roce_incomplete_ || !pf_layer_[0].ready || !pf_layer_[0].ok ||
                                         pf_cancel_.load(std::memory_order_acquire) || pf_gen_.layer[li] != seen_gen) {
                                         ok = false;
                                     }
@@ -4383,7 +4630,7 @@ private:
                                                pf_gen_.layer[li] != seen_gen;
                                     });
                                     if (pf_stopping_) return;
-                                    if (!pf_layer_[0].ready || !pf_layer_[0].ok ||
+                                    if (bg_roce_incomplete_ || !pf_layer_[0].ready || !pf_layer_[0].ok ||
                                         pf_cancel_.load(std::memory_order_acquire) || pf_gen_.layer[li] != seen_gen) {
                                         ok = false;
                                     }
@@ -4403,6 +4650,12 @@ private:
                 }
             }
             if (l1_submit_cb) notify_l1_nvme_submitted();
+
+            const bool need_spec_warm =
+                ok && cur_spec_warm_n > 0 && !cur_is_c1 && !cur_lookahead && !cur_fused && cache_enabled_ &&
+                layers_[li].active && layers_[li].reader && layers_[li].is_packed4k &&
+                !pf_cancel_.load(std::memory_order_acquire) &&
+                !spec_warm_cancel_.load(std::memory_order_acquire);
 
             {
                 std::lock_guard<std::mutex> lk(pf_mu_);
@@ -4425,30 +4678,69 @@ private:
                     }
                 } else if (!cur_is_c1) {
                     pf_l14_roce_done_ = true;
+                } else {
+                    pf_c1_l14_roce_done_ = true;
                 }
+                const bool layer_roce_capable =
+                    layers_[li].active && layers_[li].reader && layers_[li].is_packed4k &&
+                    world_size_ > 1 && cluster_ != nullptr && !cur_fused && !cur_lookahead &&
+                    ((cur_async_roce && !cur_is_c1) || cur_async_prefill_capable);
+                const bool layer_roce_armed =
+                    layer_roce_capable &&
+                    ((cur_async_roce && !cur_is_c1) ||
+                     (cur_async_prefill_capable && pf_prefill_roce_mode_ > 0 && pf_prefill_roce_layer_[li]));
                 if (need_deferred_commit && !cur_is_c1 && p32k_c1_eager_mode_ &&
                     pf_c1_pending_[li] && pf_c1_gen_[li] != seen_c1_gen) {
                     c0_held_commit = true;
                     need_deferred_commit = false;
                 }
-                if (!need_deferred_commit && !c0_held_commit) {
+                if (!need_deferred_commit && !need_spec_warm && !c0_held_commit) {
                     pf_layer_active_[li] = false;
                 }
+                record_bg_roce_exit_locked(li, cur_is_c1, layer_roce_capable, layer_roce_armed, did_bg_roce);
             }
             pf_cv_.notify_all();
 
-            // Commit prefill NVMe misses into Tier-2 LRU completely off the GPU critical path!
-            // `pf_layer_active_[li]` stays true until commit finishes so `wait_prefetch_idle()`
-            // strictly protects `pf_scratch_[li]` from reuse on the next batch.
-            if (need_deferred_commit) {
-                if (!pf_cancel_.load(std::memory_order_acquire)) {
+            // Commit NVMe misses into Tier-2 LRU and run optional Grace-CPU 2-step speculative
+            // lookahead warm completely off the GPU critical path (during idle target L15..L39)!
+            // `pf_layer_active_[li]` stays true until finished so `wait_prefetch_idle()` strictly
+            // protects `pf_scratch_[li]` and `spec_warm_scratch_[li]`.
+            if (need_deferred_commit || need_spec_warm) {
+                if (need_deferred_commit && !pf_cancel_.load(std::memory_order_acquire)) {
                     commit_scratch_misses_to_cache(pf_scratch_[li], &pool_for(li));
                 }
-                {
-                    std::lock_guard<std::mutex> lk(pf_mu_);
-                    pf_layer_active_[li] = false;
+                if (need_spec_warm && !pf_cancel_.load(std::memory_order_acquire) &&
+                    !spec_warm_cancel_.load(std::memory_order_acquire)) {
+                    // Let L14 critical-path Batch finish its NVMe read first so speculative
+                    // L1 warming never competes for SSD IOPS during Graph A/B.
+                    bool allow_warm = true;
+                    if (li == 0 && layers_[1].active && layers_[1].reader) {
+                        std::unique_lock<std::mutex> lk(pf_mu_);
+                        pf_cv_.wait(lk, [&]() {
+                            return pf_l14_roce_done_ ||
+                                   pf_layer_[1].ready ||
+                                   !pf_layer_active_[1] ||
+                                   pf_stopping_ ||
+                                   pf_cancel_.load(std::memory_order_acquire) ||
+                                   spec_warm_cancel_.load(std::memory_order_acquire) ||
+                                   pf_gen_.layer[0] != seen_gen;
+                        });
+                        allow_warm = !pf_stopping_ &&
+                                     !pf_cancel_.load(std::memory_order_acquire) &&
+                                     !spec_warm_cancel_.load(std::memory_order_acquire) &&
+                                     pf_gen_.layer[0] == seen_gen;
+                    }
+                    if (allow_warm) {
+                        spec_warm_rows_into_hot_cache(li, cur_spec_warm_n);
+                    }
                 }
-                pf_cv_.notify_all();
+                if (!c0_held_commit) {
+                    {
+                        std::lock_guard<std::mutex> lk(pf_mu_);
+                        pf_layer_active_[li] = false;
+                    }
+                    pf_cv_.notify_all();
+                }
             }
         }
     }
@@ -4541,6 +4833,7 @@ private:
                 cluster_->is_active() &&
                 cluster_->sp_prefill_enabled() &&
                 !pf_fused_decode_ &&
+                (use_c1 || !pf_force_replicated_) &&
                 cur_M >= sp_min_m_;
             const ds41::runtime::SpEngramRows layout{cur_M, cur_pp_ab ? cur_pp_ma : 0, world_size_};
             const int sp_rows = sp_quarter_active ? layout.rows(rank_) : cur_M;
@@ -5100,9 +5393,12 @@ private:
             pf_fused_alloc_ok_ = false;
             pf_async_roce_ = false;
             pf_decode_compact_ = la_decode_compact;
+            pf_force_replicated_ = false;
             pf_async_prefill_capable_ = la_async_prefill_capable;
             pf_lookahead_job_ = true;
             pf_commit_early_ = la_other_prompt_;
+            spec_warm_count_ = 0;
+            spec_warm_cancel_.store(true, std::memory_order_release);
             pf_prefill_roce_mode_ = la_async_prefill_capable ? 0 : -1;
             pf_prefill_roce_layer_ = {{false, false}};
             pf_l1_nvme_submitted_ = false;
@@ -5120,7 +5416,11 @@ private:
             pf_c1_pending_ = {{false, false}};
             pf_c1_l1_nvme_done_ = false;
             pf_c1_l1_roce_done_ = false;
+            pf_c1_l14_roce_done_ = false;
             pf_l14_roce_done_ = false;
+            pf_exit_before_arm_ = {{false, false}};
+            pf_c1_exit_before_arm_ = {{false, false}};
+            bg_roce_armed_.store(bg_roce_incomplete_, std::memory_order_release);
             (void)pf_gen_.publish_both();
         }
         la_launched_ = true;
@@ -5144,7 +5444,6 @@ private:
     // worker needed for verify. Demand fetch still covers chosen forks.
     bool draft_pf_forks_ = ds41::engram_dpf::draft_forks_enabled(
         std::getenv("DS41_ENGRAM_DRAFT_PREFETCH_FORKS"));
-    bool c1_p43d_ = ds41::c1::default_on(std::getenv("DS41_C1_P43D"));
     bool async_roce_enabled_ = ds41::engram_dpf::engram_async_roce_enabled_from_env();
     bool decode_compact_roce_enabled_ = ds41::engram_dpf::engram_decode_compact_roce_enabled_from_env();
     bool pf_pin_enabled_ = ds41::engram_dpf::engram_pf_pin_enabled_from_env();
@@ -5162,6 +5461,7 @@ private:
     uint32_t coalesce_gap_pages_ = ds41::engram::engram_coalesce_gap_pages_from_env();
     ClusterMesh* cluster_ = nullptr;
     const std::vector<std::vector<int32_t>>* slot_history_ = nullptr;
+    ds41::seam_overlap::ForkHistoryOverlay fork_overlay_{};
     StepProfileStats* prof_ = nullptr;
     std::atomic<bool> prof_active_{false};
 
@@ -5173,6 +5473,19 @@ private:
     ds41::engram_stall::PrefillWaits prefill_waits_;
     ds41::engram_stall::Recorder stall_;
     static_assert(ds41::engram_stall::kMaxSlotIds == ds41::kMaxSlots);
+    struct ActiveCacheOpGuard {
+        std::atomic<uint32_t>& counter;
+        explicit ActiveCacheOpGuard(std::atomic<uint32_t>& c) noexcept : counter(c) {
+            counter.fetch_add(1u, std::memory_order_acq_rel);
+        }
+        ~ActiveCacheOpGuard() noexcept {
+            counter.fetch_sub(1u, std::memory_order_acq_rel);
+        }
+        ActiveCacheOpGuard(const ActiveCacheOpGuard&)            = delete;
+        ActiveCacheOpGuard& operator=(const ActiveCacheOpGuard&) = delete;
+    };
+
+    std::atomic<uint32_t> active_cache_ops_{0u};
     ds41::engram::EngramHotCache hot_cache_;
     ds41::engram::L14EngramLookaheadScheduler l14_lookahead_;
     ds41::tp2::NvmeArbiter* tp2_arbiter_ = nullptr;
@@ -5252,6 +5565,7 @@ private:
     bool pf_l1_roce_done_ = false;
     bool pf_async_roce_ = false;
     bool pf_decode_compact_ = false;
+    bool pf_force_replicated_ = false;
     bool pf_async_prefill_capable_ = false;
     bool pf_lookahead_job_ = false;
     bool pf_commit_early_ = false; // the lookahead job is for another prompt
@@ -5270,7 +5584,12 @@ private:
     bool pf_paired_c1_active_ = false;
     bool pf_c1_l1_nvme_done_ = false;
     bool pf_c1_l1_roce_done_ = false;
+    bool pf_c1_l14_roce_done_ = false;
     bool pf_l14_roce_done_ = false;
+    bool bg_roce_incomplete_ = false;
+    std::array<bool, 2> pf_exit_before_arm_{{false, false}};
+    std::array<bool, 2> pf_c1_exit_before_arm_{{false, false}};
+    std::atomic<bool> bg_roce_armed_{false};
     std::array<bool, 2> pf_c1_layer_active_{{false, false}};
     std::array<bool, 2> pf_c1_pending_{{false, false}};
     std::array<uint64_t, 2> pf_c1_gen_{{0u, 0u}};
@@ -5292,8 +5611,124 @@ private:
     std::array<int32_t, ds41::engram_dpf::kMaxDraftBatch> draft_pf_in_toks_{};
     std::array<std::array<int64_t, 3>, ds41::engram_dpf::kMaxDraftBatch> draft_pf_hist3_{};
     const ds41::engram_dpf::DsparkStreamMailbox* draft_pf_mb_ = nullptr;
-    ds41::c1_pipe::DraftStream draft_pf_stream_{};
+    bool draft_pf_mb_fresh_ = false;
+    std::vector<int64_t> spec_warm_toks4_;
+    int spec_warm_count_ = 0;
+    std::array<LayerScratch, 2> spec_warm_scratch_{};
+    std::atomic<bool> spec_warm_cancel_{false};
     std::array<PrefetchLayerState, 2> pf_layer_{};
+
+    // Grace-CPU 2-step read-only speculative warm into Tier-2 `hot_cache_` during idle target
+    // layers L15..L39 (0% GPU/RoCE bandwidth, non-fatal, instant yield to TP2 NvmeArbiter).
+    void spec_warm_rows_into_hot_cache(int li, int n_toks) noexcept {
+        if (li < 0 || li >= 2 || n_toks <= 0 || !cache_enabled_) return;
+        LayerStore& ls = layers_[li];
+        if (!ls.active || !ls.reader || !ls.is_packed4k) return;
+        if (spec_warm_toks4_.size() < static_cast<size_t>(n_toks) * 4u) return;
+        try {
+            if (pf_cancel_.load(std::memory_order_acquire) ||
+                spec_warm_cancel_.load(std::memory_order_acquire)) {
+                return;
+            }
+            LayerScratch& sc = spec_warm_scratch_[li];
+            const uint16_t key_layer = static_cast<uint16_t>(ls.layer_id);
+            const uint32_t key_gen = 1u; // packed4k
+
+            sc.owned_gids.clear();
+            sc.owned_local_rows.clear();
+            sc.owned_gids.reserve(static_cast<size_t>(n_toks) * 8u);
+            sc.owned_local_rows.reserve(static_cast<size_t>(n_toks) * 8u);
+
+            for (int m = 0; m < n_toks; ++m) {
+                const int64_t* t4 = spec_warm_toks4_.data() + static_cast<size_t>(m) * 4u;
+                uint64_t rows[ds41::runtime::kEngramRowsPerLayer];
+                if (!compute_row_ids(li, t4, rows)) return;
+                for (int r = 0; r < ds41::runtime::kEngramRowsPerLayer; ++r) {
+                    const uint64_t gid = rows[r];
+                    uint64_t local_row = 0u;
+                    if (!map_owned_packed4k_row(ls, static_cast<uint32_t>(r), gid, local_row)) continue;
+                    if (std::find(sc.owned_gids.begin(), sc.owned_gids.end(), gid) != sc.owned_gids.end()) continue;
+                    sc.owned_gids.push_back(gid);
+                    sc.owned_local_rows.push_back(local_row);
+                }
+            }
+            const size_t K = sc.owned_gids.size();
+            if (K == 0u ||
+                pf_cancel_.load(std::memory_order_acquire) ||
+                spec_warm_cancel_.load(std::memory_order_acquire)) {
+                return;
+            }
+
+            sc.raw_rows.resize(K * ds41::engram::kPhysicalRowBytes);
+            sc.cache_lookups.resize(K);
+            for (size_t i = 0u; i < K; ++i) {
+                auto& lk = sc.cache_lookups[i];
+                lk.key = ds41::engram::EngramKey{key_layer, 0u, key_gen, sc.owned_gids[i]};
+                lk.nvme_file_offset = 0u;
+                lk.dst_buf = sc.raw_rows.data() + i * ds41::engram::kPhysicalRowBytes;
+                lk.byte_len = static_cast<uint32_t>(ds41::engram::kPhysicalRowBytes);
+                lk.token_pos = 0u;
+            }
+            sc.cache_res.clear();
+            if (!hot_cache_.resolve_batch(sc.cache_lookups.data(), static_cast<uint32_t>(K), sc.cache_res)) {
+                return;
+            }
+            if (sc.cache_res.misses.empty() ||
+                pf_cancel_.load(std::memory_order_acquire) ||
+                spec_warm_cancel_.load(std::memory_order_acquire)) {
+                return;
+            }
+
+            const uint64_t est_bytes =
+                static_cast<uint64_t>(sc.cache_res.misses.size()) * static_cast<uint64_t>(ds41::engram::kPageBytes);
+            EngramArbiterGuard arb_guard(
+                active_tp2_nvme_arbiter(),
+                ds41::tp2::NvmePriority::P2_L14Engram_Lookahead,
+                est_bytes,
+                /*speculative=*/true,
+                /*max_yield_ns=*/0ULL);
+            if (!arb_guard.acquired) return;
+
+            auto lease = ls.reader->acquire_slab_lease();
+            if (!lease) return;
+            auto& tasks = sc.coalesce_plan.mutable_tasks();
+            tasks.clear();
+            tasks.reserve(sc.cache_res.misses.size());
+            for (const auto& miss : sc.cache_res.misses) {
+                const uint32_t raw_i = miss.lookup_index;
+                const uint64_t local_row = sc.owned_local_rows[raw_i];
+                tasks.push_back(ds41::engram::CoalescedPageTask{
+                    ls.data_byte_offset + ds41::engram::packed_page_file_offset(local_row),
+                    raw_i,
+                    static_cast<uint16_t>(ds41::engram::packed_row_offset_in_page(local_row)),
+                    0u
+                });
+            }
+            if (!sc.coalesce_plan.build_from_scratch(ls.reader->max_sqe_bytes(), coalesce_gap_pages_)) {
+                return;
+            }
+            if (pf_cancel_.load(std::memory_order_acquire) ||
+                spec_warm_cancel_.load(std::memory_order_acquire)) {
+                return;
+            }
+            if (!sc.coalesce_plan.execute_and_scatter(
+                    *ls.reader,
+                    lease,
+                    sc.raw_rows.data(),
+                    ds41::engram::kPhysicalRowBytes,
+                    static_cast<uint32_t>(ds41::engram::kPhysicalRowBytes),
+                    ds41::engram::ReadMode::Auto,
+                    K)) {
+                return;
+            }
+            if (!pf_cancel_.load(std::memory_order_acquire) &&
+                !spec_warm_cancel_.load(std::memory_order_acquire)) {
+                commit_scratch_misses_to_cache(sc, &pool_for(li));
+            }
+        } catch (...) {
+            // Non-fatal read-only speculative cache warm.
+        }
+    }
 
     // DS41_PREFILL_SLICE: batch set aside by park_batch(). The buffers are swapped, never copied.
     struct ParkedBatch {
@@ -5312,7 +5747,7 @@ private:
         std::array<PrefetchLayerState, 2> layer{};
         int  M = 0, pp_ma = 0, roce_mode = -1;
         bool pp_ab = false, fused = false, fused_ok = false, async_roce = false;
-        bool compact = false, async_prefill = false, lookahead_job = false, l1_nvme = false, l1_roce = false;
+        bool compact = false, force_replicated = false, async_prefill = false, lookahead_job = false, l1_nvme = false, l1_roce = false;
         std::array<bool, 2> roce_layer{{false, false}};
     } parked_;
     std::array<bool, 2> pf_rows_ready_{{false, false}};
@@ -5349,6 +5784,7 @@ private:
         std::swap(pf_fused_alloc_ok_, p.fused_ok);
         std::swap(pf_async_roce_, p.async_roce);
         std::swap(pf_decode_compact_, p.compact);
+        std::swap(pf_force_replicated_, p.force_replicated);
         std::swap(pf_async_prefill_capable_, p.async_prefill);
         std::swap(pf_lookahead_job_, p.lookahead_job);
         std::swap(pf_l1_nvme_done_, p.l1_nvme);

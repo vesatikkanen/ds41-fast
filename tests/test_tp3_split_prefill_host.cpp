@@ -128,7 +128,7 @@ void test_four_ranks_unchanged() {
         auto c = config(m);
         c.world_size = 4;
         const auto want = m < pp::kAutoPingPongMinTokens ? pp::PingPongMode::kSingleBatch
-                        : m <= 8192 ? pp::PingPongMode::kAttnPingPongUnifiedMoe : pp::PingPongMode::kHybrid16kW1W3;
+                        : m < pp::kTp4SingleChunkHybrid16kMinTokens ? pp::PingPongMode::kAttnPingPongUnifiedMoe : pp::PingPongMode::kHybrid16kW1W3;
         CHECK(pp::select_pingpong_mode(c).selected_mode == want);
         c.requested_mode = pp::PingPongMode::kFullPingPong;
         CHECK(pp::select_pingpong_mode(c).selected_mode == (pp::compute_microbatch_split(m, true, c.min_pingpong_tokens, 4).valid

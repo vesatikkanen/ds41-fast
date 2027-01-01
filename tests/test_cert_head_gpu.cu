@@ -30,7 +30,7 @@ int main() {
     // 1. Exhaustive 0-ULP Parity Matrix (V=4096 fast sweep: all modes, dists,
     //    temps, M=1..16 + wide M=24,64, CUDA Graph capture/replay, surv_cap=16)
     // ------------------------------------------------------------------------
-    const char* mode_names[7] = {"Legacy", "TC+IntPhilox", "hi4->BF16", "hi4->lo4", "DecHi4", "DecHi4+I8", "WideFused(M<=96)"};
+    const char* mode_names[7] = {"Legacy", "TC+IntPhilox", "hi4->BF16", "hi4->lo4", "(removed)", "(removed)", "WideFused(M<=96)"};
     const char* dist_names[4] = {"sharp", "prose", "flat", "exact_tie"};
 
     std::printf("\n[GPU Test 1] Exhaustive 0-ULP parity + CUDA Graph + overflow cap fallback (V=4096)...\n");

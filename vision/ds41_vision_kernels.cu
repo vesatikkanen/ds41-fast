@@ -23,10 +23,13 @@
 #include <dlfcn.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <string>
 
 namespace ds41::vision {
@@ -931,6 +934,19 @@ __global__ void assemble_image_span_kernel(
     span_out[size_t(row) * H + col] = src[col];
 }
 
+// The file that the code at this address was loaded from, also if a link was changed since; "" if unknown.
+inline std::string mapped_file(const void* address) {
+    std::ifstream maps("/proc/self/maps");
+    const auto at = reinterpret_cast<unsigned long>(address);
+    for (std::string line; std::getline(maps, line);) {
+        unsigned long begin = 0u, end = 0u;
+        if (std::sscanf(line.c_str(), "%lx-%lx", &begin, &end) != 2 || at < begin || at >= end) continue;
+        const size_t path = line.find('/');
+        return path == std::string::npos ? std::string() : line.substr(path);
+    }
+    return {};
+}
+
 // Lazy dlopen wrapper for libcublas so text-only servers have ZERO DT_NEEDED
 // dependency on libcublas.so and never load cuBLAS unless --vision is enabled.
 struct LazyCublasApi {
@@ -952,37 +968,45 @@ struct LazyCublasApi {
     FnSetStream set_stream = nullptr;
     FnGemmEx    gemm_ex    = nullptr;
 
+    bool bind(void* from) {
+        create     = from ? reinterpret_cast<FnCreate>(::dlsym(from, "cublasCreate_v2")) : nullptr;
+        destroy    = from ? reinterpret_cast<FnDestroy>(::dlsym(from, "cublasDestroy_v2")) : nullptr;
+        set_stream = from ? reinterpret_cast<FnSetStream>(::dlsym(from, "cublasSetStream_v2")) : nullptr;
+        gemm_ex    = from ? reinterpret_cast<FnGemmEx>(::dlsym(from, "cublasGemmEx")) : nullptr;
+        return create && destroy && set_stream && gemm_ex;
+    }
+
     bool load(std::string* err_out) {
         if (lib) return true;
-        static constexpr const char* kCandidates[] = {
-            "libcublas.so.13",
-            "libcublas.so.12",
-            "libcublas.so",
-            "/usr/local/cuda/lib64/libcublas.so.13",
-            "/usr/local/cuda/lib64/libcublas.so.12",
-            "/usr/local/cuda/lib64/libcublas.so",
-        };
-        for (const char* path : kCandidates) {
-            lib = ::dlopen(path, RTLD_LAZY | RTLD_LOCAL);
-            if (lib) break;
-        }
+        std::string why, warning;
+        bool incomplete = false;
+        lib = choose_cublas(std::getenv("DS41_CUDA_LIB_DIR"), [&](const std::string& path, std::string* w) -> void* {
+            void* const l = ::dlopen(path.c_str(), RTLD_LAZY | RTLD_LOCAL);
+            if (!l) {
+                const char* dl = ::dlerror();
+                why = dl ? dl : "not found";
+                return nullptr;
+            }
+            if (!bind(l)) {
+                incomplete = true;
+                ::dlclose(l);
+                return nullptr;
+            }
+            // The libcublasLt that this libcublas uses.
+            if (void* const lt = ::dlsym(l, "cublasLtGetVersion"))
+                *w = cublas_pair_warning(mapped_file(reinterpret_cast<void*>(create)), mapped_file(lt),
+                                         reinterpret_cast<size_t (*)()>(lt)());
+            return l;
+        }, [](void* l) { ::dlclose(l); }, &warning);
         if (!lib) {
-            const char* dl = ::dlerror();
-            return fail_msg(err_out, std::string("lazy dlopen(libcublas.so) failed: ") + (dl ? dl : "not found"));
+            bind(nullptr);
+            return fail_msg(err_out, incomplete
+                ? std::string("libcublas.so missing required v2 symbols (cublasCreate_v2/cublasGemmEx)")
+                : "lazy dlopen(libcublas.so) failed: " + why);
         }
-        create     = reinterpret_cast<FnCreate>(::dlsym(lib, "cublasCreate_v2"));
-        destroy    = reinterpret_cast<FnDestroy>(::dlsym(lib, "cublasDestroy_v2"));
-        set_stream = reinterpret_cast<FnSetStream>(::dlsym(lib, "cublasSetStream_v2"));
-        gemm_ex    = reinterpret_cast<FnGemmEx>(::dlsym(lib, "cublasGemmEx"));
-        if (!create || !destroy || !set_stream || !gemm_ex) {
-            ::dlclose(lib);
-            lib = nullptr;
-            create = nullptr;
-            destroy = nullptr;
-            set_stream = nullptr;
-            gemm_ex = nullptr;
-            return fail_msg(err_out, "libcublas.so missing required v2 symbols (cublasCreate_v2/cublasGemmEx)");
-        }
+        // Such a pair can work for a while, so it only gets a line in the log, once.
+        static std::atomic<bool> warned{false};
+        if (!warning.empty() && !warned.exchange(true)) std::fprintf(stderr, "[ds41_vision] %s\n", warning.c_str());
         return true;
     }
 

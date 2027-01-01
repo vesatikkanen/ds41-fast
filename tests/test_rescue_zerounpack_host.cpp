@@ -95,9 +95,13 @@ void test_eligibility() {
         return should_use_zero_unpack(true, true, false, routed, shared, 2048, m - 2048,
                                       H, a, b, on, csr);
     };
+    static_assert(kMode1ZeroUnpackMaxM == ds41::pingpong::kTp4SingleChunkHybrid16kMinTokens - 1);
     assert(eligible(3584, true, true, true, true));
     assert(!eligible(3583, true, true, true, true));
-    assert(!eligible(8193, true, true, true, true));
+    assert(eligible(8193, true, true, true, true));
+    assert(eligible(8215, true, true, true, true));
+    assert(eligible(8703, true, true, true, true));
+    assert(!eligible(8704, true, true, true, true));
     setenv("DS41_PREFILL_MODE1_ZERO_UNPACK", "0", 1);
     assert(!eligible(4096, env_prefill_mode1_zero_unpack(), true, true, true));
     unsetenv("DS41_PREFILL_MODE1_ZERO_UNPACK");
@@ -203,7 +207,7 @@ int main() {
     test_proposal_biases();
     test_cdfp16();
     test_eligibility();
-    for (int m : {3584, 4081, 4096, 4155, 8142, 8192}) test_split_rows(m);
+    for (int m : {3584, 4081, 4096, 4155, 8142, 8192, 8193, 8215, 8703}) test_split_rows(m);
     test_wire_and_scratch();
     std::puts("[PASS] 30B proposal guards, CDFP16, split MoE-AG byte parity, wire and scratch bounds");
 }

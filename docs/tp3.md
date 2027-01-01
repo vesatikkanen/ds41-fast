@@ -20,7 +20,9 @@ This page has only what is specific to three Sparks. The steps that all topologi
 - **Pack:** the shards are uneven (24, 24 and 16 attention heads), so a four-rank pack does not work. The engine checks this when it loads.
 - **Output:** not expected to match a four-Spark run bit for bit, because the partial sums are split differently.
 - **Off:** a few fast paths that need four ranks, among them the two- and four-wave sends and tensor-parallel vision. Each rank logs the full list at startup (`world_size=3 (TP3) keeps these off`).
-- **Opt-in and not tested here:** layer 20 checkpoints (`DS41_L20_CKPT=1`).
+- **On by default (TP4 parity):**
+  - Live-verified on three Sparks: layer 20 checkpoints (`DS41_L20_CKPT=1`, 512&nbsp;MiB/rank), EditCopy gutter/JSON/long (`DS41_EDIT_COPY_GUTTER=1`, `DS41_EDIT_COPY_JSON=1`, `DS41_EDIT_COPY_LONG=127`), and 4,096-row batch prefill (`DS41_FOLLOWUP_SHARED=1`, `DS41_PACKED_SHORT_PREFILL=1`, `DS41_PREFIX_SPLIT=1`).
+  - Host-verified parity (pending live three-Spark timing): prompt-end SWA tail checkpoints (`kept_end`, auto-disabled via cluster vote if headroom is tight), pre-`<think>` checkpoints (`DS41_PRE_THINK_CKPT=1`), Latin draft vocabulary (`DS41_DRAFT_VOCAB=1`, auto-skips if free RAM is below headroom), 12&nbsp;MiB / 4-CTA attention-core L2 prefetch (`DS41_ATTN_L2PF_MB=12`), RDMA relaxed ordering (`DS41_RDMA_RELAXED_ORDERING=3`), fused decode KV search (`DS41_KV_SEARCH_ASIDE=3`), grouped decode indexer split (`DS41_IDX_SPLIT=1`), greedy tree V2 + `F=2` forks (`DS41_GREEDY_TREE_V2=1`, `DS41_C1_TREE_MAX_FORKS=2`), Wide-Verify (`DS41_WIDE_VERIFY_MAX_M=1024`), and filtered sampling fast paths (`DS41_FILTER_SHORTLIST=1`, `DS41_FILTER_PASS_LIST=1`).
 
 ## Cables
 
@@ -44,8 +46,8 @@ Copy [`scripts/cluster3.conf.example`](../scripts/cluster3.conf.example) to `clu
 | `DS41_PEERS` | Three addresses at which the Sparks reach each other, for handshakes and control traffic. Best are the **Tailscale** addresses, see [below](#control-traffic-over-the-cables). Management-LAN addresses work too. A cable address needs a route, because only one of the other two Sparks reaches it directly |
 | `DS41_VERBS` | Four devices: two of the cable to the next rank, then two of the cable to the previous rank. Cabled the other way round? Swap the two pairs |
 | `DS41_KV_TOKENS` | `8388608`. This reserves 7&nbsp;GiB of address space, not memory: the [elastic KV pool](tuning.md) maps about 356&nbsp;MiB at the start, grows on demand and stops where less than 3,584&nbsp;MiB (`DS41_MIN_FREE_MIB` + 512) would stay free. How much of the pool fits therefore depends on `MemAvailable`. With `DS41_KV_VMM=0` all of it is allocated at the start, so go back to `2097152` there |
-| `DS41_ENGRAM_CACHE_MIB` | `2048`. The start holds back 4&nbsp;GiB for the KV pool and 4&nbsp;GiB as a floor, so the cache gets its full size from 10,240&nbsp;MiB `MemAvailable` on (`hard_clamped=0` in the log). Three-node starts so far had 9,881 to 13,779&nbsp;MiB, and the lowest one gave the cache 1,689&nbsp;MiB. Raise it only after checking this |
-| `DS41_PREFILL_CHUNK`, `DS41_PF_SCRATCH` | `16384` and `1`, the same on every rank. `DS41_PF_SCRATCH=1` (also the default) shares scratch buffers to save memory. Use a chunk of `8192` on every rank if a node runs short. If a node has less than about 9.1&nbsp;GiB of free memory after loading its pack, all nodes use 8192, and the log says which node it was |
+| `DS41_ENGRAM_CACHE_MIB` | `2048`. The start holds back 4&nbsp;GiB for the KV pool and 4&nbsp;GiB as a floor, so the cache gets its full size from 10,240&nbsp;MiB `MemAvailable` on (`hard_clamped=0` in the log). The v0.22.0 parity defaults reserve ~640&nbsp;MiB of hard buffers (`DS41_L20_CKPT=1`, `DS41_WIDE_VERIFY_MAX_M=1024`, 4K follow-up taps/hidden) plus optional headroom-gated pools (`kept_end`, `DS41_DRAFT_VOCAB`) ahead of Engram sizing, so a tight node gets a smaller Engram cache (or set `DS41_L20_CKPT=0` to reclaim 512&nbsp;MiB). Raise `DS41_ENGRAM_CACHE_MIB` only after checking `hard_clamped=0` in the log |
+| `DS41_PREFILL_CHUNK`, `DS41_PF_SCRATCH` | `16384` and `1`, the same on every rank. `DS41_PF_SCRATCH=1` (also the default) shares scratch buffers to save memory. Use a chunk of `8192` on every rank if a node runs short. If a node has less than about 9.7&nbsp;GiB of free memory after loading its pack, all nodes use 8192, and the log says which node it was |
 | `DS41_VISION` | `1`: images are on. `0` serves text only |
 
 Do not set `DS41_VISION_TP=1` and do not pack with `--shard-vision`. Both need four ranks and stop with an error.
@@ -57,8 +59,8 @@ These switches matter only with three Sparks, or work differently there:
 | `DS41_RING_DIRECT` | `1` | `0` moves the collectives from the GPU ring to the CPU. Decode graphs, split prefill and the uneven QKV, Engram and drafter shards then stay off as well |
 | `DS41_SP_PREFILL` | `1` | `0` returns to one all-reduce of all rows per sublayer |
 | `DS41_PAGE_KINDS` | `1` | The start sorts the memory so that the weights read faster: 4.3 to 4.8% less time per step. The start takes 12 to 16&nbsp;s longer for that, and 0.2 to 0.4&nbsp;GiB less memory stays free ([details](tuning.md#ds41_page_kinds)); `0` = off |
-| `DS41_VISION_DP` | `0` | `1` spreads the images of a request [over all three Sparks](vision.md#several-images-at-once-on-three-or-four-nodes-ds41_vision_dp1) |
-| `DS41_VISION_ASYNC` | `0` | `1` encodes images in slices of up to 40 ms between decode steps, so other streams do not wait for the whole image ([vision.md](vision.md#images-without-a-decode-pause-ds41_vision_async1)). Works the same with four Sparks |
+| `DS41_VISION_DP` | `auto` | Resolves to off on three Sparks because control traffic may cross management LAN/Wi-Fi. Set `1` to opt in and spread the images of a request [over all three Sparks](vision.md#several-images-at-once-on-two-three-or-four-nodes-ds41_vision_dp) |
+| `DS41_VISION_ASYNC` | `0` | `1` encodes images in slices of about 40 ms between decode steps, so other streams do not wait for the whole image ([vision.md](vision.md#images-without-a-decode-pause-ds41_vision_async)). On by default with two and four Sparks, not run on three yet |
 | `DS41_TP3_RANK2_BALANCE` | `0` | `1` gives rank 2, which has 8 attention heads fewer, more of two other projections. The output stays the same |
 | `DS41_TP3_ROUTER_RANK2` | `2` | Rank 2 computes the MoE router for all three ranks in decode passes up to 32 rows (`1` limits to 16 rows, `0` disables), with one small exchange per layer. The output stays bit-identical |
 | `DS41_TP3_QTAIL_HEADS` | `auto` | Rank 2 computes the last 6 (up to 12 rows) or 4 (13–32 rows) Q heads of ranks 0 and 1 and sends them over the ring (`2`, `4`, `6` fix the count; `0` disables). The output stays bit-identical |
@@ -100,7 +102,7 @@ This matters most when the management network is Wi-Fi. Up to v0.19.0, new promp
 | v0.19.0 | 7 of 8 | 2.0 / 2.6&nbsp;s | 18.4&nbsp;s |
 | v0.20.0 | 0 of 8 | 1.4 / 1.5&nbsp;s | 17.0&nbsp;s |
 
-What still goes over `DS41_PEERS`: a few KB for each picture and log probabilities of a prompt. The masks of a JSON schema use the cables, and only when the schema refuses a token ([details](tuning.md#ds41_json_schema)). `DS41_VISION_DP=1` adds up to about 20 MiB for each picture. If RDMA for pictures is not available, another 20 MiB go this way.
+Pictures and log probabilities of a prompt normally use the cables, too ([exceptions](switchless-ring.md#wired-200g-control-plane-ds41_peers)). The masks of a JSON schema use the cables, and only when the schema refuses a token ([details](tuning.md#ds41_json_schema)). `DS41_VISION_DP=1` adds up to about 20 MiB for each picture. If RDMA for pictures is not available, another 20 MiB go this way.
 
 ### Behind a switch
 
@@ -218,9 +220,13 @@ It does the same for `DS41_TP3_ROUTER_RANK2`: the router alone on rank 2, and th
 
 ## Benchmarks
 
+**Newest numbers:** [v0.22.0 against v0.21.0](benchmarks.md#against-v0210). The tables below are older.
+
 Three NVIDIA DGX Sparks in a switchless 200G RoCE ring, default settings, CUDA&nbsp;13.5.79 build, GPU clock capped at 2,200&nbsp;MHz, vision on. Each heading names its version.
 
 ### `speedbench` and `sparkDash` (`v0.20.0`)
+
+All published `speedbench` tables ran with reasoning effort 75: from v0.20.3 on, use `--effort high` to repeat them ([why](benchmarks.md#speedbench-effort)).
 
 | `speedbench` quick, one stream | Decode |
 | :--- | ---: |

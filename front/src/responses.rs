@@ -14,8 +14,9 @@ use crate::dsml_parser::{MarkedText, PostThinkStopFilter, StreamEvent, Streaming
 use crate::encoding1214::{encode_normalized, image_order, normalize_messages, ChatMessage, ContentBlock, THINK_END};
 use crate::json_schema::{self, CompiledSchema};
 use crate::response_store::{above_free_part, heap_bytes, waiting_bytes, History, ResponseStore, StoreLimits};
+use crate::think_budget::{Budget, Constraint};
 use crate::tokenizer1214::BpeTokenizer1214;
-use crate::{ffi, http_json_error, json_escape, parse_json, vision, EngineBackend, GenerationError, JsonVal};
+use crate::{error_text, ffi, http_json_error, json_escape, parse_json, vision, EngineBackend, GenerationError, JsonVal};
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
@@ -35,15 +36,25 @@ pub fn store() -> &'static ResponseStore {
 
 // ---- Errors: every fallible step returns a complete HTTP error response ----
 
-fn error(status: &str, kind: &str, param: Option<&str>, code: Option<&str>, message: &str) -> String {
-    let quoted = |v: Option<&str>| v.map_or("null".to_string(), js);
-    let body = format!(
+fn error_body(kind: &str, param: Option<&str>, code: Option<&str>, message: &str) -> String {
+    let text = |v: &str| format!("\"{}\"", error_text(v));
+    let quoted = |v: Option<&str>| v.map_or("null".to_string(), text);
+    format!(
         "{{\"error\":{{\"message\":{},\"type\":\"{kind}\",\"param\":{},\"code\":{}}}}}",
-        js(message),
+        text(message),
         quoted(param),
         quoted(code)
-    );
-    http_json_error(status, &body)
+    )
+}
+
+fn error(status: &str, kind: &str, param: Option<&str>, code: Option<&str>, message: &str) -> String {
+    let body = error_body(kind, param, code, message);
+    if status.starts_with("503") { crate::try_again(status, &body) } else { http_json_error(status, &body) }
+}
+
+fn error_retry_after(status: &str, kind: &str, param: Option<&str>, code: Option<&str>, message: &str, secs: u32) -> String {
+    let body = error_body(kind, param, code, message);
+    crate::try_again_after(status, &body, secs)
 }
 
 fn invalid(param: &str, message: &str) -> String {
@@ -109,6 +120,8 @@ struct Request {
     store: bool,
     parallel_tool_calls: bool,
     custom_tools: HashSet<String>,
+    /// The tools that were declared in a namespace, as `namespace::name`.
+    namespaced_tools: HashSet<String>,
     metadata: JsonVal,
     effort: Option<String>,
     tools: JsonVal,
@@ -119,6 +132,19 @@ struct Request {
     resolved_model: String,
     ignored: Vec<String>,
     advisory: Vec<String>,
+}
+
+impl Request {
+    /// The tools as they came, their names and the instructions. The tools in chat form are in `chat`.
+    fn own_bytes(&self) -> usize {
+        heap_bytes(&self.tools)
+            + self.instructions.as_ref().map_or(0, String::capacity)
+            + name_bytes(self.custom_tools.iter().chain(&self.namespaced_tools))
+    }
+}
+
+fn name_bytes<'a>(names: impl Iterator<Item = &'a String>) -> usize {
+    names.map(|n| size_of::<String>() + n.capacity()).sum()
 }
 
 fn want_bool(key: &str, v: &JsonVal) -> Result<bool, String> {
@@ -159,6 +185,7 @@ fn parse_request(root: JsonVal, store_enabled: bool) -> Result<Request, String> 
         store: store_enabled,
         parallel_tool_calls: true,
         custom_tools: HashSet::new(),
+        namespaced_tools: HashSet::new(),
         metadata: JsonVal::Obj(Vec::new()),
         effort: None,
         tools: JsonVal::Arr(Vec::new()),
@@ -215,6 +242,7 @@ fn parse_request(root: JsonVal, store_enabled: bool) -> Result<Request, String> 
                 chat.push(("max_completion_tokens".to_string(), value));
             }
             "temperature" | "top_p" | "seed" => chat.push((key, value)),
+            crate::think_budget::FIELD => {} // `create` has read it
             // Not a field of this API. The check of its value and the rest are in `parse_chat_req_params`.
             "metadata" => {
                 let JsonVal::Obj(pairs) = &value else {
@@ -319,73 +347,143 @@ fn parse_request(root: JsonVal, store_enabled: bool) -> Result<Request, String> 
     Ok(r)
 }
 
+/// One `function` or `custom` tool in chat form. `namespace` has the name and the description of the one it is in.
+fn parse_tool(
+    r: &mut Request,
+    names: &mut HashSet<String>,
+    tool: &mut JsonVal,
+    path: &str,
+    namespace: Option<&JsonVal>,
+) -> Result<JsonVal, String> {
+    let kind = str_field(tool, "type").unwrap_or("").to_string();
+    let custom = match kind.as_str() {
+        "function" => false,
+        "custom" => true,
+        _ => {
+            let message = format!("Tool type '{kind}' is not supported; only 'function' and 'custom' tools, run by the client, and namespaces of them are");
+            return Err(unsupported(&format!("{path}.type"), &message));
+        }
+    };
+    let name = str_field(tool, "name").filter(|n| !n.is_empty()).map(str::to_string);
+    let Some(name) = name else {
+        return Err(invalid(&format!("{path}.name"), "Expected a non-empty string"));
+    };
+    let full = full_name(path, &name, namespace.and_then(|n| n.get("name")))?;
+    if !names.insert(full.clone()) {
+        return Err(invalid(&format!("{path}.name"), &format!("Duplicate tool name '{full}'")));
+    }
+    if namespace.is_some() {
+        r.namespaced_tools.insert(full.clone());
+        description(tool, path)?;
+    }
+    let mut description = field(tool, "description").cloned();
+    let parameters = if custom {
+        only_fields(path, tool, &["type", "name", "description", "format"])?;
+        if let Some(format) = field(tool, "format").filter(|f| str_field(f, "type") != Some("text")) {
+            // Grammars are shown to the model, not enforced.
+            let (Some("grammar"), Some(syntax), Some(definition)) =
+                (str_field(format, "type"), str_field(format, "syntax"), str_field(format, "definition"))
+            else {
+                return Err(invalid(&format!("{path}.format"), "Expected type 'text', or 'grammar' with syntax and definition"));
+            };
+            let mut text = description.as_ref().and_then(JsonVal::as_str).unwrap_or("").to_string();
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            let _ = write!(text, "The input must match this {syntax} grammar:\n{definition}");
+            description = Some(s(text));
+            r.advisory.push(format!("{path}.format"));
+        }
+        r.custom_tools.insert(full);
+        let input = obj([("type", s("string")), ("description", s("Raw tool input"))]);
+        Some(obj([
+            ("type", s("object")),
+            ("properties", obj([("input", input)])),
+            ("required", JsonVal::Arr(vec![s("input")])),
+        ]))
+    } else {
+        only_fields(path, tool, &["type", "name", "description", "parameters", "strict"])?;
+        if let JsonVal::Obj(entries) = &mut *tool {
+            let strict = entries.iter().any(|(k, v)| k == "strict" && matches!(v, JsonVal::Bool(true)));
+            if strict {
+                r.ignored.push(format!("{path}.strict"));
+            }
+            entries.retain(|(k, _)| k != "strict");
+            entries.push(("strict".to_string(), JsonVal::Bool(false)));
+        }
+        field(tool, "parameters").cloned()
+    };
+    let mut function = vec![("name".to_string(), s(name))];
+    function.extend(description.map(|d| ("description".to_string(), d)));
+    function.extend(parameters.map(|p| ("parameters".to_string(), p)));
+    function.extend(namespace.map(|n| ("namespace".to_string(), n.clone())));
+    Ok(obj([("type", s("function")), ("function", JsonVal::Obj(function))]))
+}
+
+/// The description of a namespace or of a tool in one.
+fn description<'a>(v: &'a JsonVal, path: &str) -> Result<Option<&'a str>, String> {
+    let text = |d: &'a JsonVal| d.as_str().ok_or_else(|| invalid(&format!("{path}.description"), "Expected a string"));
+    field(v, "description").map(text).transpose()
+}
+
+/// The name the model knows a tool by: `namespace::name`, as in the chat API, or the plain name without a namespace.
+/// A call is split at the first `::`, so here, unlike in the chat API, the name cannot repeat the namespace.
+fn full_name(path: &str, name: &str, namespace: Option<&JsonVal>) -> Result<String, String> {
+    let Some(namespace) = namespace else { return Ok(name.to_string()) };
+    let namespace = namespace_name(&format!("{path}.namespace"), namespace.as_str())?;
+    if name.is_empty() || name.contains("::") {
+        return Err(invalid(&format!("{path}.name"), "Expected a non-empty string without '::' for a tool in a namespace"));
+    }
+    Ok(format!("{namespace}::{name}"))
+}
+
+/// With a `:` at its end the first `::` of the full name would come too early.
+fn namespace_name<'a>(path: &str, name: Option<&'a str>) -> Result<&'a str, String> {
+    name.filter(|n| !n.is_empty() && !n.contains("::") && !n.ends_with(':'))
+        .ok_or_else(|| invalid(path, "Expected a non-empty string without '::' and without ':' at the end"))
+}
+
+/// A namespace is copied for each of its tools, so a short request could take any amount of memory. The descriptions go
+/// into the prompt as often: this is about a million tokens.
+const MAX_NAMESPACE_COPIES: usize = 4 << 20;
+
 /// Convert Responses tools and tool_choice to chat form and build the tools echoed to the client.
 fn parse_tools(r: &mut Request, chat: &mut Vec<(String, JsonVal)>) -> Result<(), String> {
-    let JsonVal::Arr(tools) = &mut r.tools else {
+    let mut tools = std::mem::replace(&mut r.tools, JsonVal::Null);
+    let JsonVal::Arr(entries) = &mut tools else {
         return Err(invalid("tools", "Expected an array"));
     };
     let mut names = HashSet::new();
-    let mut chat_tools = Vec::with_capacity(tools.len());
-    for (i, tool) in tools.iter_mut().enumerate() {
+    let mut chat_tools = Vec::with_capacity(entries.len());
+    let mut copies = 0;
+    for (i, tool) in entries.iter_mut().enumerate() {
         let path = format!("tools[{i}]");
-        let kind = str_field(tool, "type").unwrap_or("").to_string();
-        let custom = match kind.as_str() {
-            "function" => false,
-            "custom" => true,
-            _ => {
-                let message = format!("Tool type '{kind}' is not supported; only 'function' and 'custom' tools, run by the client, are");
-                return Err(unsupported(&format!("{path}.type"), &message));
-            }
-        };
-        let name = str_field(tool, "name").filter(|n| !n.is_empty()).map(str::to_string);
-        let Some(name) = name else {
-            return Err(invalid(&format!("{path}.name"), "Expected a non-empty string"));
-        };
-        if !names.insert(name.clone()) {
-            return Err(invalid(&format!("{path}.name"), &format!("Duplicate tool name '{name}'")));
+        if str_field(tool, "type") != Some("namespace") {
+            chat_tools.push(parse_tool(r, &mut names, tool, &path, None)?);
+            continue;
         }
-        let mut description = field(tool, "description").cloned();
-        let parameters = if custom {
-            only_fields(&path, tool, &["type", "name", "description", "format"])?;
-            if let Some(format) = field(tool, "format").filter(|f| str_field(f, "type") != Some("text")) {
-                // Grammars are shown to the model, not enforced.
-                let (Some("grammar"), Some(syntax), Some(definition)) =
-                    (str_field(format, "type"), str_field(format, "syntax"), str_field(format, "definition"))
-                else {
-                    return Err(invalid(&format!("{path}.format"), "Expected type 'text', or 'grammar' with syntax and definition"));
-                };
-                let mut text = description.as_ref().and_then(JsonVal::as_str).unwrap_or("").to_string();
-                if !text.is_empty() {
-                    text.push_str("\n\n");
-                }
-                let _ = write!(text, "The input must match this {syntax} grammar:\n{definition}");
-                description = Some(s(text));
-                r.advisory.push(format!("{path}.format"));
-            }
-            r.custom_tools.insert(name.clone());
-            let input = obj([("type", s("string")), ("description", s("Raw tool input"))]);
-            Some(obj([
-                ("type", s("object")),
-                ("properties", obj([("input", input)])),
-                ("required", JsonVal::Arr(vec![s("input")])),
-            ]))
-        } else {
-            only_fields(&path, tool, &["type", "name", "description", "parameters", "strict"])?;
-            if let JsonVal::Obj(entries) = &mut *tool {
-                let strict = entries.iter().any(|(k, v)| k == "strict" && matches!(v, JsonVal::Bool(true)));
-                if strict {
-                    r.ignored.push(format!("{path}.strict"));
-                }
-                entries.retain(|(k, _)| k != "strict");
-                entries.push(("strict".to_string(), JsonVal::Bool(false)));
-            }
-            field(tool, "parameters").cloned()
+        only_fields(&path, tool, &["type", "name", "description", "tools"])?;
+        let name = namespace_name(&format!("{path}.name"), str_field(tool, "name"))?;
+        let mut namespace = vec![("name".to_string(), s(name))];
+        namespace.extend(description(tool, &path)?.map(|d| ("description".to_string(), s(d))));
+        // In chat form each tool has the object, and up to three sets have the name.
+        let in_sets = 3 * name.len();
+        let namespace = JsonVal::Obj(namespace);
+        let JsonVal::Obj(fields) = tool else { unreachable!("it has a type") };
+        // The last one, as in `JsonVal::get` and in the answer.
+        let Some((_, JsonVal::Arr(inner))) = fields.iter_mut().rfind(|(k, _)| k == "tools") else {
+            return Err(invalid(&format!("{path}.tools"), "Expected an array"));
         };
-        let mut function = vec![("name".to_string(), s(name))];
-        function.extend(description.map(|d| ("description".to_string(), d)));
-        function.extend(parameters.map(|p| ("parameters".to_string(), p)));
-        chat_tools.push(obj([("type", s("function")), ("function", JsonVal::Obj(function))]));
+        copies += inner.len() * (in_sets + heap_bytes(&namespace));
+        if copies > MAX_NAMESPACE_COPIES {
+            let message = format!("The names and descriptions of the namespaces, once for each tool in them, take more than {} MiB", MAX_NAMESPACE_COPIES >> 20);
+            return Err(invalid("tools", &message));
+        }
+        for (j, tool) in inner.iter_mut().enumerate() {
+            chat_tools.push(parse_tool(r, &mut names, tool, &format!("{path}.tools[{j}]"), Some(&namespace))?);
+        }
     }
+    r.tools = tools;
 
     let choice = match &r.tool_choice {
         JsonVal::Str(c) if matches!(c.as_str(), "auto" | "none" | "required") => {
@@ -411,8 +509,8 @@ fn parse_tools(r: &mut Request, chat: &mut Vec<(String, JsonVal)>) -> Result<(),
                     "named tool_choice conflicts with constrained text.format (json_schema / json_object)",
                 ));
             }
-            let name = str_field(choice, "name").unwrap_or("");
-            if !names.contains(name) || r.custom_tools.contains(name) != (kind == "custom") {
+            let name = full_name("tool_choice", str_field(choice, "name").unwrap_or(""), field(choice, "namespace"))?;
+            if !names.contains(&name) || r.custom_tools.contains(&name) != (kind == "custom") {
                 return Err(invalid("tool_choice", &format!("Tool choice '{name}' does not match a declared {kind} tool")));
             }
             r.advisory.push("tool_choice".to_string());
@@ -466,8 +564,11 @@ fn check_tool_outputs(items: &[&JsonVal], path: &dyn Fn(usize) -> String) -> Res
 
 struct Conversation<'a> {
     messages: Vec<ChatMessage>,
+    /// The files of the images as they come, and where each of them stands in the request.
+    files: Vec<&'a str>,
+    paths: Vec<String>,
+    /// In the order of the prompt, once all messages are there.
     images: Vec<vision::PreparedImage>,
-    image_tokens: u32,
     vision_enabled: bool,
     preparing: &'a vision::Preparing<'a>,
     /// The last message is an assistant turn that following assistant items extend.
@@ -475,7 +576,7 @@ struct Conversation<'a> {
     ignored_detail: bool,
 }
 
-impl Conversation<'_> {
+impl<'a> Conversation<'a> {
     fn push(&mut self, role: &str, blocks: Vec<ContentBlock>) {
         self.open_turn = role == "assistant";
         let message = ChatMessage { role: role.to_string(), blocks, ..Default::default() };
@@ -491,7 +592,7 @@ impl Conversation<'_> {
         self.messages.last_mut().expect("an open turn has a message")
     }
 
-    fn content(&mut self, content: Option<&JsonVal>, path: &str, images_allowed: bool) -> Result<Vec<ContentBlock>, String> {
+    fn content(&mut self, content: Option<&'a JsonVal>, path: &str, images_allowed: bool) -> Result<Vec<ContentBlock>, String> {
         let parts = match content {
             Some(JsonVal::Str(text)) => {
                 let text = ContentBlock::Text(text.clone());
@@ -513,19 +614,14 @@ impl Conversation<'_> {
                 }
                 "input_image" if images_allowed => {
                     let Some(url) = str_field(part, "image_url") else {
-                        return Err(unsupported(&path, "Expected 'image_url' with a base64 PNG or JPEG data URL; file_id is not supported"));
+                        return Err(unsupported(&path, "Expected 'image_url' with a base64 PNG, JPEG or WebP data URL; file_id is not supported"));
                     };
                     self.ignored_detail |= field(part, "detail").is_some_and(|d| d.as_str() != Some("auto"));
-                    // Same decoder, limits and errors as the chat API.
-                    let prepare = || vision::resolve_image_until(vision::data_url_payload(url)?, crate::vision_cache::global(), self.preparing);
-                    let image = crate::add_image(self.vision_enabled, &mut self.images, &mut self.image_tokens, self.preparing, prepare);
-                    blocks.push(image.map_err(|e| {
-                        if crate::vision::is_overload(&e) {
-                            error("503 Service Unavailable", "server_error", Some(&path), None, &e)
-                        } else {
-                            invalid(&path, &e)
-                        }
-                    })?);
+                    // Same limits and errors as the chat API.
+                    let image = crate::add_image(self.vision_enabled, &mut self.files, || vision::data_url_payload(url));
+                    blocks.push(image.map_err(|e| invalid(&path, &e))?);
+                    self.preparing.holds(size_of::<String>() + path.capacity());
+                    self.paths.push(path);
                 }
                 "input_image" => return Err(unsupported(&path, "Images are only supported in user messages and tool outputs")),
                 kind => return Err(unsupported(&path, &format!("Content type '{kind}' is not supported"))),
@@ -535,7 +631,7 @@ impl Conversation<'_> {
         Ok(blocks)
     }
 
-    fn item(&mut self, item: &JsonVal, path: &str) -> Result<(), String> {
+    fn item(&mut self, item: &'a JsonVal, path: &str) -> Result<(), String> {
         match item_type(item) {
             "message" => {
                 let role = str_field(item, "role").unwrap_or("");
@@ -569,19 +665,24 @@ impl Conversation<'_> {
                 let Some(name) = str_field(item, "name").filter(|n| !n.is_empty()) else {
                     return Err(invalid(&format!("{path}.name"), "Expected a non-empty string"));
                 };
-                if field(item, "namespace").is_some() {
-                    return Err(unsupported(&format!("{path}.namespace"), "Tool namespaces are not supported"));
-                }
+                let name = full_name(path, name, field(item, "namespace"))?;
+                let id = str_field(item, "call_id").unwrap_or("").to_string();
                 let params = if kind == "custom_tool_call" {
                     let input = str_field(item, "input").ok_or_else(|| invalid(&format!("{path}.input"), "Expected a string"))?;
                     vec![ToolParam { name: "input".to_string(), is_string: true, value: input.to_string() }]
                 } else {
-                    function_params(str_field(item, "arguments"))
-                        .ok_or_else(|| invalid(&format!("{path}.arguments"), "Expected a string holding a JSON object"))?
+                    let params = function_params(str_field(item, "arguments"));
+                    crate::limits::check_values().map_err(|e| invalid(&format!("{path}.arguments"), &e))?;
+                    let mut params = params.ok_or_else(|| invalid(&format!("{path}.arguments"), "Expected a string holding a JSON object"))?;
+                    if !id.is_empty() {
+                        if let Some(recalled) = crate::tool_recall::global().recall(&id, &name, &params) {
+                            params = recalled;
+                        }
+                    }
+                    params
                 };
-                let id = str_field(item, "call_id").unwrap_or("").to_string();
                 let turn = self.turn();
-                let call = ToolCall { name: name.to_string(), params };
+                let call = ToolCall { name, params };
                 let bytes = call.bytes() + 2 * size_of::<String>() + id.capacity();
                 turn.tool_calls.push(call);
                 turn.tool_call_ids.push(id);
@@ -628,7 +729,7 @@ fn reasoning_text(item: &JsonVal, path: &str) -> Result<String, String> {
 
 /// Render the conversation. `known` is the number of leading items that come from the store.
 fn build_conversation<'a>(
-    items: Vec<&JsonVal>,
+    items: Vec<&'a JsonVal>,
     known: usize,
     r: &Request,
     vision_enabled: bool,
@@ -649,8 +750,9 @@ fn build_conversation<'a>(
     check_tool_outputs(&items, &path)?;
     let mut c = Conversation {
         messages: Vec::new(),
+        files: Vec::new(),
+        paths: Vec::new(),
         images: Vec::new(),
-        image_tokens: 0,
         vision_enabled,
         preparing,
         open_turn: false,
@@ -662,7 +764,7 @@ fn build_conversation<'a>(
         c.push("system", vec![text]);
     }
     for (i, item) in items.into_iter().enumerate() {
-        c.item(item, &path(i))?;
+        if i < known { crate::limits::uncounted(|| c.item(item, &path(i))) } else { c.item(item, &path(i)) }?;
     }
     // Merge first: the images must follow the prompt order of the sorted tool outputs.
     c.messages = normalize_messages(std::mem::take(&mut c.messages));
@@ -685,8 +787,13 @@ fn build_conversation<'a>(
             .blocks
             .push(ContentBlock::ResponseFormat(schema.prompt_repr().to_string()));
     }
-    let mut unordered: Vec<Option<vision::PreparedImage>> = c.images.drain(..).map(Some).collect();
-    c.images = image_order(&c.messages).into_iter().filter_map(|i| unordered[i].take()).collect();
+    let order = image_order(&c.messages);
+    let files: Vec<_> = order.iter().map(|&i| c.files[i]).collect();
+    // Same decoder and errors as the chat API.
+    c.images = vision::prepare_images(&files, crate::vision_cache::global(), preparing).map_err(|(i, e)| {
+        let path = &c.paths[order[i]];
+        if vision::is_overload(&e) { error("503 Service Unavailable", "server_error", Some(path), None, &e) } else { invalid(path, &e) }
+    })?;
     Ok(c)
 }
 
@@ -702,10 +809,11 @@ struct Envelope {
     reasoning_effort: i32,
     ignored: Vec<String>,
     advisory: Vec<String>,
+    budget: Option<Budget>,
 }
 
 impl Envelope {
-    fn new(r: &Request, params: &ffi::Ds41ReqParams) -> Result<Self, String> {
+    fn new(r: &Request, params: &ffi::Ds41ReqParams, budget: Option<Budget>) -> Result<Self, String> {
         let opt = |v: &Option<String>| v.as_deref().map_or("null".to_string(), js);
         let mut fixed = format!(
             "\"background\":false,\"instructions\":{},\"max_output_tokens\":{},\"max_tool_calls\":null,\"metadata\":{},\
@@ -735,13 +843,13 @@ impl Envelope {
             reasoning_effort: params.reasoning_effort,
             ignored: r.ignored.clone(),
             advisory: r.advisory.clone(),
+            budget,
         })
     }
 
-    /// What stays in memory until the answer is complete, with the names of the custom tools.
-    fn kept_bytes(&self, custom_tools: &HashSet<String>) -> usize {
-        let names = self.ignored.iter().chain(&self.advisory).chain(custom_tools);
-        self.fixed.capacity() + names.map(|n| std::mem::size_of::<String>() + n.capacity()).sum::<usize>()
+    /// What stays in memory until the answer is complete, with the names of the custom tools and those in namespaces.
+    fn kept_bytes(&self, custom_tools: &HashSet<String>, namespaced_tools: &HashSet<String>) -> usize {
+        self.fixed.capacity() + name_bytes(self.ignored.iter().chain(&self.advisory).chain(custom_tools).chain(namespaced_tools))
     }
 
     fn render(&self, status: Status, output: &[JsonVal], usage: Option<&Usage>) -> String {
@@ -759,7 +867,7 @@ impl Envelope {
         format!(
             "{{\"id\":\"{}\",\"object\":\"response\",\"created_at\":{},\"completed_at\":{completed_at},\"status\":\"{}\",\
              \"error\":{error},\"incomplete_details\":{incomplete},{},\"store\":{},\"output\":[{}],\"usage\":{},\
-             \"ds41\":{{\"reasoning_effort\":{},\"ignored_parameters\":[{}],\"advisory_parameters\":[{}]}}}}",
+             \"ds41\":{{\"reasoning_effort\":{},\"ignored_parameters\":[{}],\"advisory_parameters\":[{}]{}}}}}",
             self.id,
             self.created_at,
             status.name(),
@@ -770,6 +878,7 @@ impl Envelope {
             self.reasoning_effort,
             list(&self.ignored),
             list(&self.advisory),
+            usage.map_or_else(|| Budget::json(&self.budget, 0, false), |u| Budget::json(&self.budget, u.reasoning, u.thinking_closed)),
         )
     }
 }
@@ -799,6 +908,7 @@ struct Usage {
     cached: usize,
     output: usize,
     reasoning: usize,
+    thinking_closed: bool,
 }
 
 impl Usage {
@@ -825,6 +935,8 @@ enum Open {
 
 struct OpenCall {
     call_id: String,
+    /// Its field in the item, if the tool was declared in one.
+    namespace: Option<String>,
     name: String,
     custom: bool,
     /// Argument JSON so far.
@@ -875,10 +987,12 @@ struct Output {
     id_seed: String,
     next_id: u32,
     custom_tools: HashSet<String>,
+    namespaced_tools: HashSet<String>,
     /// Stop after the first complete call (`parallel_tool_calls: false`).
     single_call: bool,
     items: Vec<JsonVal>,
     open: Option<(String, Open)>,
+    last_completed_call_id: Option<String>,
     stopped: bool,
     malformed: bool,
 }
@@ -892,12 +1006,18 @@ impl Output {
             id_seed: random_hex()?,
             next_id: 0,
             custom_tools: r.custom_tools.clone(),
+            namespaced_tools: r.namespaced_tools.clone(),
             single_call: !r.parallel_tool_calls,
             items: Vec::new(),
             open: None,
+            last_completed_call_id: None,
             stopped: false,
             malformed: false,
         })
+    }
+
+    fn take_completed_call_id(&mut self) -> Option<String> {
+        self.last_completed_call_id.take()
     }
 
     /// Item and call IDs are unrelated to the response ID, which grants access to the history.
@@ -939,6 +1059,9 @@ impl Output {
         let id = self.new_id(prefix);
         let mut fields = vec![("id".to_string(), s(&*id)), ("status".to_string(), s("in_progress"))];
         fields.extend(id_fields.into_iter().map(|(k, v)| (k.to_string(), v)));
+        if let Open::Call(OpenCall { namespace: Some(namespace), .. }) = &item {
+            fields.push(("namespace".to_string(), s(&**namespace)));
+        }
         self.item_event("response.output_item.added", &JsonVal::Obj(fields));
         let part = match &item {
             Open::Reasoning(_) => Some("{\"type\":\"reasoning_text\",\"text\":\"\"}"),
@@ -957,7 +1080,8 @@ impl Output {
         self.items.push(item);
     }
 
-    /// Finish an open reasoning or message item. An open call is dropped: it never completed.
+    /// Finish an open reasoning or message item. An open call is dropped: it never completed. It gets no `done` either, as a
+    /// client may keep and resend what is done, and cut arguments are refused on every later turn.
     fn close_text(&mut self, status: &str) {
         let Some((id, open)) = self.open.take() else { return };
         match open {
@@ -995,6 +1119,7 @@ impl Output {
     }
 
     fn apply(&mut self, event: StreamEvent) {
+        self.last_completed_call_id = None;
         if self.stopped || self.malformed {
             return;
         }
@@ -1029,7 +1154,12 @@ impl Output {
                 self.close_text("completed");
                 let custom = self.custom_tools.contains(&name);
                 let call_id = self.new_id("call");
-                let call = OpenCall { call_id, name, custom, args: String::new(), sent: String::new(), cursor: 0 };
+                let parts = name.split_once("::").filter(|_| self.namespaced_tools.contains(&name));
+                let (namespace, name) = match parts {
+                    Some((namespace, bare)) => (Some(namespace.to_string()), bare.to_string()),
+                    None => (None, name),
+                };
+                let call = OpenCall { call_id, namespace, name, custom, args: String::new(), sent: String::new(), cursor: 0 };
                 self.start(Open::Call(call));
             }
             StreamEvent::ToolArgsDelta { json_delta, .. } => {
@@ -1061,14 +1191,18 @@ impl Output {
             return;
         };
         let common = |kind: &str, key: &'static str, value: String| {
-            obj([
+            let mut item = obj([
                 ("id", s(&*id)),
                 ("type", s(kind)),
                 ("status", s("completed")),
                 ("call_id", s(&*call.call_id)),
                 ("name", s(&*call.name)),
                 (key, s(value)),
-            ])
+            ]);
+            if let (JsonVal::Obj(fields), Some(namespace)) = (&mut item, &call.namespace) {
+                fields.push(("namespace".to_string(), s(&**namespace)));
+            }
+            item
         };
         let item = if call.custom {
             // The model may use another argument shape; pass it on as JSON text.
@@ -1084,6 +1218,7 @@ impl Output {
                 &id,
                 format_args!("\"name\":{},\"arguments\":{}", js(&call.name), js(&call.args)),
             );
+            self.last_completed_call_id = Some(call.call_id.clone());
             common("function_call", "arguments", call.args.clone())
         };
         self.finish_item(item);
@@ -1129,8 +1264,7 @@ fn prepare(
     let kept = vision::reserve_kept(new.max(usize::from(request.previous.is_some())))
         .map_err(|e| error("503 Service Unavailable", "server_error", Some("input"), None, &e))?;
     // The tools are there twice, as they came and in chat form. A new image may wait for its decoder below.
-    let own = heap_bytes(&request.tools) + request.instructions.as_ref().map_or(0, String::capacity);
-    let kept_fields = vision::reserve_kept(above_free_part(own) + above_free_part(heap_bytes(&request.chat)))
+    let kept_fields = vision::reserve_kept(above_free_part(request.own_bytes()) + above_free_part(heap_bytes(&request.chat)))
         .map_err(|e| error("503 Service Unavailable", "server_error", None, None, &e))?;
     let history = match &request.previous {
         None => History::default(),
@@ -1184,7 +1318,14 @@ fn submit_error(rc: i32) -> String {
             error("400 Bad Request", "invalid_request_error", None, None, "The engine rejected the request parameters")
         }
         ffi::DS41_ERR_ADMISSION | ffi::DS41_ERR_OOM_FLOOR => {
-            error("503 Service Unavailable", "server_error", None, Some("server_is_overloaded"), crate::refused_text(rc, "Engine busy or admission rejected"))
+            error_retry_after(
+                "503 Service Unavailable",
+                "server_error",
+                None,
+                Some("server_is_overloaded"),
+                crate::refused_text(rc, "Engine busy or admission rejected"),
+                crate::retry_after_secs(rc),
+            )
         }
         _ => error("500 Internal Server Error", "server_error", None, None, &format!("Engine submit failed (rc={rc})")),
     }
@@ -1196,6 +1337,7 @@ fn generate(
     tokenizer: &BpeTokenizer1214,
     params: &ffi::Ds41ReqParams,
     has_tools: bool,
+    budget: &Option<Budget>,
     out: &mut Output,
     usage: &mut Usage,
     disconnected: &dyn Fn() -> bool,
@@ -1232,6 +1374,7 @@ fn generate(
         // malformed-tool-call / stop detection independent of speculative batching boundaries.
         for token in tokens.iter() {
             let (was_thinking, before) = (parser.in_thinking(), usage.output);
+            let mut forced = was_thinking && Budget::ended(budget, usage.reasoning + 1, true); // if this one ends it
             let (done, _) = crate::decode_step_with_stop_filter(
                 std::slice::from_ref(token),
                 tokenizer,
@@ -1242,13 +1385,22 @@ fn generate(
                 &mut usage.output,
                 &mut raw,
                 &mut text,
+                &mut forced,
             );
             parser.push(&text, false, &crate::format_non_string_param_json, &mut events);
             if was_thinking {
                 usage.reasoning += usage.output - before;
+                usage.thinking_closed = !parser.in_thinking();
             }
             for event in events.drain(..) {
+                let completed_tc = match &event {
+                    StreamEvent::ToolEnd { index } => parser.take_completed_call(*index),
+                    _ => None,
+                };
                 out.apply(event);
+                if let (Some(call_id), Some(tc)) = (out.take_completed_call_id(), completed_tc) {
+                    crate::tool_recall::global().record(&call_id, &tc);
+                }
             }
             if out.stopped {
                 finish = done;
@@ -1264,7 +1416,14 @@ fn generate(
                 finish = Some(code);
                 parser.push(&MarkedText::default(), true, &crate::format_non_string_param_json, &mut events);
                 for event in events.drain(..) {
+                    let completed_tc = match &event {
+                        StreamEvent::ToolEnd { index } => parser.take_completed_call(*index),
+                        _ => None,
+                    };
                     out.apply(event);
+                    if let (Some(call_id), Some(tc)) = (out.take_completed_call_id(), completed_tc) {
+                        crate::tool_recall::global().record(&call_id, &tc);
+                    }
                 }
                 let malformed = out.malformed || parser.had_truncated_tool_call();
                 status = Some(if out.stopped {
@@ -1292,6 +1451,7 @@ fn generate(
         }
         if !out.frames.is_empty() {
             send(Some(&out.frames)).map_err(|_| GenerationError::Disconnected)?;
+            stream.mark_first_event_emitted();
             out.frames.clear();
             idle_until = keepalive.map(|d| Instant::now() + d);
         }
@@ -1306,6 +1466,8 @@ fn create<B: EngineBackend>(
     writer: &mut impl Write,
     disconnected: &dyn Fn() -> bool,
 ) -> Result<(), String> {
+    let budget = Budget::from_request(&root, tokenizer)
+        .map_err(|e| invalid(crate::think_budget::FIELD, &e))?;
     let p = prepare(root, store, tokenizer, backend.vision_enabled(), backend.token_filters(), backend.max_model_len(), disconnected)?;
     let Prepared { mut request, params, mut history, prompt, images, kept, kept_fields } = p;
     let resolved_model = backend
@@ -1317,7 +1479,7 @@ fn create<B: EngineBackend>(
         flags: resolved_model.glp_flag,
         ..Default::default()
     };
-    let grammar = match request.compiled_schema.take() {
+    let schema = match request.compiled_schema.take() {
         Some(schema) => {
             if !backend.grammar_enabled() {
                 return Err(unsupported(
@@ -1337,7 +1499,9 @@ fn create<B: EngineBackend>(
         }
         None => None,
     };
-    let mut envelope = Envelope::new(&request, &params)?;
+    let grammar = Constraint::new(schema, &budget, &params, backend.budget_enabled())
+        .map_err(|e| unsupported(crate::think_budget::FIELD, e))?;
+    let mut envelope = Envelope::new(&request, &params, budget)?;
     let mut out = Output::new(&request)?;
     let mut usage = Usage { input: prompt.len(), ..Usage::default() };
     let has_tools = crate::request_has_tools_enabled(&request.chat);
@@ -1349,8 +1513,11 @@ fn create<B: EngineBackend>(
         items = Vec::new();
         history = History::default();
     }
+    // Half as much more: small strings take more than their size.
+    let input = items.capacity() * size_of::<JsonVal>() + items.iter().map(heap_bytes).sum::<usize>();
+    crate::waitlist::also_holds(input + input / 2 + envelope.kept_bytes(&out.custom_tools, &out.namespaced_tools));
     // Held until the end: the last event has the envelope, too.
-    let _kept_envelope = kept_fields.resize_kept(above_free_part(envelope.kept_bytes(&out.custom_tools)))
+    let _kept_envelope = kept_fields.resize_kept(above_free_part(envelope.kept_bytes(&out.custom_tools, &out.namespaced_tools)))
         .map_err(|e| error("503 Service Unavailable", "server_error", None, None, &e))?;
     let mut stream = match backend.submit_request_full_cancellable(
         &params,
@@ -1394,7 +1561,7 @@ fn create<B: EngineBackend>(
         }
     }
     let mut send = |frames: Option<&str>| crate::write_sse_frame(writer, frames.unwrap_or(crate::OPENAI_SSE_KEEPALIVE));
-    let result = generate(&mut stream, tokenizer, &params, has_tools, &mut out, &mut usage, disconnected, &mut send);
+    let result = generate(&mut stream, tokenizer, &params, has_tools, &envelope.budget, &mut out, &mut usage, disconnected, &mut send);
     // Stop the engine before storing: an early stop leaves the request running.
     drop(stream);
     let status = match result {
@@ -1403,8 +1570,11 @@ fn create<B: EngineBackend>(
         Err(e) if !out.streaming => {
             return Err(error("500 Internal Server Error", "server_error", None, Some(e.code()), &e.message()));
         }
-        Err(e @ GenerationError::GrammarFault) => Status::Failed(e.code(), e.message()),
-        Err(e) => Status::Failed("server_error", e.message()),
+        Err(e) => {
+            out.close_text("incomplete"); // what was sent so far gets its end, and a place in `output`
+            let code = if matches!(e, GenerationError::GrammarFault) { e.code() } else { "server_error" };
+            Status::Failed(code, e.message())
+        }
     };
 
     let full = if envelope.store && matches!(status, Status::Completed | Status::Incomplete) {
@@ -1462,9 +1632,7 @@ pub fn serve<B: EngineBackend>(
     let segments: Vec<&str> = rest.split('/').skip(1).collect();
     let reply = match (method.as_str(), segments.as_slice()) {
         ("POST", []) => {
-            let parsed = parse_json(req.split_once("\r\n\r\n").map_or("", |(_, b)| b));
-            drop(req);
-            match parsed {
+            match crate::parse_body(req) {
                 Ok(root) => create(backend, tokenizer, store, root, writer, disconnected).err(),
                 Err(e) => Some(error("400 Bad Request", "invalid_request_error", None, Some("invalid_json"), &format!("Invalid JSON: {e}"))),
             }

@@ -40,6 +40,11 @@ struct TreeCostV2Config {
     static constexpr double kDefaultStepMs[kMaxM + 1] = {
         0.0, 21.00, 23.42, 25.89, 27.78, 29.85, 31.77, 33.59, 34.87, 38.50
     };
+    // Paired M=8 -> M=9 attention mHC sharding saving on TP4:
+    // 40 layers * (3/4) * 1,966,080 B = 58,982,400 B / 235,000 B/us = 251 us (0.251 ms).
+    static constexpr double kM9ShardedSavingMs     = 0.251;
+    // Incremental Stage A draft cost (K=7 -> K=8 body + rollout) already embedded in full-step step_ms[9].
+    static constexpr double kDefaultK8DraftMs      = 0.25;
     static constexpr double kDefaultSiblingMs      = 1.78;
     static constexpr double kDefaultContMs         = 1.89;
     static constexpr double kDefaultRenewalAlpha   = 1.00;
@@ -57,12 +62,13 @@ struct TreeCostV2Config {
     bool   closed_loop             = true;
     bool   bias_correct            = true;
     bool   plant_id                = false;
-    bool   k8_unlocked             = false; // DS41_C1_K8_UNLOCK_TP3 (three ranks): K=8 needs no 5% lead for its first try
+    bool   k8_unlocked             = false; // DS41_C1_K8_UNLOCK_TP3 (2/3 ranks) or DS41_W4_K8_UNLOCK (4 ranks): drops the untested K=8 option margin & uses the lower M=9 estimate
     bool   has_explicit_step_ms    = false; // True when DS41_C1_TREE_COST_V2_MS / DS41_C1_TREE_V2_STEP_MS parsed
     bool   has_explicit_sibling_ms = false; // True when DS41_C1_TREE_V2_SIBLING_MS parsed
     bool   has_explicit_cont_ms    = false; // True when DS41_C1_TREE_V2_CONT_MS parsed
     bool   stream_prices           = false; // DS41_STREAM_PRICES: the measured offload prices of one stream
-    bool   sampled_stream          = false; // DS41_SAMPLED_STREAM_PLAN: one sampled stream plans with them too
+    bool   sampled_stream          = false; // DS41_SAMPLED_STREAM_PLAN: the better plan of one sampled stream, with offload at those prices
+    bool   sampled_plan            = false; // this step has that plan: only for_step() sets it, so it is no part of the digest
     bool   sampled_sibling         = false; // DS41_SAMPLED_SIBLING: that plan also estimates the second candidate better
     int    offload_world           = 0;     // 1 or 2 when the NVMe offload prices of that rank count are in use, else 0
     double step_ms[kMaxM + 1] = {
@@ -256,6 +262,7 @@ struct TreeCostV2Config {
             if (parsed[i] < parsed[i - 1]) return false;
         }
         for (int i = 1; i <= kMaxM; ++i) step_ms[i] = parsed[i];
+        has_explicit_step_ms = true;
         return true;
     }
 
@@ -285,7 +292,8 @@ struct TreeCostV2Config {
         TreeCostV2Config cfg{};
         cfg.offload_world   = (ds41::tp::uses_nvme_offload(world) && scale.on()) ? world : 0;
         cfg.stream_prices   = cfg.offload_world != 0 && parse_bool("DS41_STREAM_PRICES", true);
-        cfg.sampled_stream  = cfg.stream_prices && parse_bool("DS41_SAMPLED_STREAM_PLAN", true);
+        // Four ranks keep their prices, and there it is off until it is measured. Three do not have it.
+        cfg.sampled_stream  = (cfg.stream_prices || world == 4) && parse_bool("DS41_SAMPLED_STREAM_PLAN", world != 4);
         cfg.sampled_sibling = cfg.sampled_stream && parse_bool("DS41_SAMPLED_SIBLING", true);
         cfg.k8_unlocked     = tp3_cost::k8_unlock_from_env(world);
         TreeCostV2Config estimated{};
@@ -365,7 +373,18 @@ struct TreeCostV2Config {
     // Does this step correct the second candidate? On two nodes only below temperature 0.95. Up to about 0.9 the plan expects
     // too much of it for every kind of text, at 1 for prose only: there the correction took good branches from code and tools.
     bool corrects_sibling(float temperature) const noexcept {
-        return sampled_sibling && (offload_world == 1 || temperature < 0.95f);
+        return sampled_sibling && (offload_world != 2 || temperature < 0.95f);
+    }
+
+    // Temperatures at which four ranks use that plan, without thinking. Calculated from recorded drafts of fresh short prompts:
+    // 0.70, 0.80, 0.85 and 1.0 all gained. Nothing is known below 0.70 and above 1.0, so both ends stand there.
+    static constexpr float kFourPlanFrom = 0.70f, kFourPlanTo = 1.00f;
+
+    // Is a sampled request planned that way in this step? `thinking`: it is between <think> and </think>, where the plan gained
+    // nothing on four ranks. One and two ranks use it at every temperature above 0, for thinking too.
+    bool plans_sampled(float temperature, bool thinking) const noexcept {
+        if (!sampled_plan || !(temperature > 0.0f)) return false;
+        return offload_world != 0 || (!thinking && temperature >= kFourPlanFrom && temperature <= kFourPlanTo);
     }
 
     // The prices of one step. The ones measured with one stream hold only while one request is live: with several, the
@@ -375,7 +394,9 @@ struct TreeCostV2Config {
     // (profiled_budget::blend_tree_probs). `p_cold` < 0: no miss rate is measured, the assumed one stays.
     TreeCostV2Config for_step(double p_cold, int live, int before_split, bool greedy) const noexcept {
         TreeCostV2Config out = *this;
-        const bool former = stream_prices && !(live == 1 && before_split == 1 && (greedy || sampled_stream));
+        const bool alone  = live == 1 && before_split == 1;
+        const bool former = stream_prices && !(alone && (greedy || sampled_stream));
+        out.sampled_plan  = sampled_stream && alone && !greedy;
         if (former) {
             out.stream_prices = false;
             out.init_tps      = former_init_tps;
@@ -390,7 +411,48 @@ struct TreeCostV2Config {
     double primary_ms(int k, const double* plant_t_ms = nullptr) const noexcept {
         const int m = std::clamp(1 + k, 1, kMaxM);
         const double* tbl = plant_t_ms ? plant_t_ms : step_ms;
-        return tbl[m] + std::max(0, 1 + k - m) * (tbl[kMaxM] - tbl[kMaxM - 1]); // behind the table on a straight line
+        const int extra = std::max(0, 1 + k - m);
+        if (extra == 0) return tbl[m];
+        // step_ms[9] carries a conservative neural prior on 4 ranks (+3.63 ms over M=8);
+        // cap copy-tail extrapolation by the measured M=7..8 increment so long copies are not cut short.
+        const double tail_slope = std::max(0.25, std::min(tbl[kMaxM] - tbl[kMaxM - 1], tbl[kMaxM - 1] - tbl[kMaxM - 2]));
+        return tbl[m] + extra * tail_slope;
+    }
+
+    // Paired incremental M=8 -> M=9 verify-only cost delta (excluding incremental draft cost `draft_ms`
+    // already embedded in full-step step_ms[9], and subtracting the 251 us attention mHC sharding
+    // saving when DS41_MHC_SHARDED_M9=1, step_ms[9] is not explicitly overridden, and no live
+    // plant_t_ms measurement is supplied).
+    double m9_verify_delta_ms(
+        bool m9_sharded = false,
+        double draft_ms = kDefaultK8DraftMs,
+        const double* plant_t_ms = nullptr
+    ) const noexcept {
+        const double t7 = primary_ms(7, plant_t_ms);
+        const double t8 = primary_ms(8, plant_t_ms);
+        const double raw_dt = std::max(0.25, t8 - t7);
+        const double d_sub = (std::isfinite(draft_ms) && draft_ms > 0.0)
+            ? std::min(draft_ms, std::max(0.0, raw_dt - 0.25))
+            : 0.0;
+        const double shard_sub = (m9_sharded && !has_explicit_step_ms && offload_world == 0 && plant_t_ms == nullptr)
+            ? kM9ShardedSavingMs
+            : 0.0;
+        return std::max(0.25, raw_dt - d_sub - shard_sub);
+    }
+
+    // Effective full-step M=9 duration for Stage B comparison (applies the 251 us mHC sharding
+    // saving when DS41_MHC_SHARDED_M9=1, step_ms[9] is not explicitly overridden, and no live
+    // plant_t_ms measurement is supplied).
+    double m9_verify_step_ms(
+        bool m9_sharded = false,
+        double kv_delta_ms = 0.0,
+        const double* plant_t_ms = nullptr
+    ) const noexcept {
+        const double kv = (std::isfinite(kv_delta_ms) && kv_delta_ms > 0.0) ? kv_delta_ms : 0.0;
+        const double shard_sub = (m9_sharded && !has_explicit_step_ms && offload_world == 0 && plant_t_ms == nullptr)
+            ? kM9ShardedSavingMs
+            : 0.0;
+        return std::max(1.0, primary_ms(8, plant_t_ms) - shard_sub + kv);
     }
 
     int64_t step_us(int k, int forks, int cont = 0, int64_t kv_delta_us = 0,
@@ -437,9 +499,9 @@ struct TreeCostV2Config {
         if (c.stream_prices) {
             mix_u64(0x53545245414D5052ULL); // "STREAMPR": also decides about the dead-row limit
             mix_q4(c.former_init_tps);      // sampled requests start with it
-            if (c.sampled_stream) mix_u64(0x53414D504C454450ULL); // "SAMPLEDP"
-            if (c.sampled_sibling) mix_u64(0x5349424C494E4746ULL); // "SIBLINGF"
         }
+        if (c.sampled_stream) mix_u64(0x53414D504C454450ULL); // "SAMPLEDP"
+        if (c.sampled_sibling) mix_u64(0x5349424C494E4746ULL); // "SIBLINGF"
         return h;
     }
 };

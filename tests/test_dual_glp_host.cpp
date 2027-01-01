@@ -130,12 +130,12 @@ static std::string write_synthetic_glp_v3_file(const std::string& tag, float alp
 
 static void test_abi_and_flag_resolution() {
     // 1. Backwards-compatible C ABI layout check
-    static_assert(DS41_ABI_VERSION == 5u, "a new ABI version needs a line in ds41_fast.h, and the same number in front/src/ffi.rs");
+    static_assert(DS41_ABI_VERSION == 7u, "a new ABI version needs a line in ds41_fast.h, and the same number in front/src/ffi.rs");
     static_assert(sizeof(ds41_submit_opts_t) == 16u, "ds41_submit_opts_t size must remain 16");
     static_assert(offsetof(ds41_submit_opts_t, cache_salt_hash) == 0u, "");
     static_assert(offsetof(ds41_submit_opts_t, ignore_eos) == 8u, "");
     static_assert(offsetof(ds41_submit_opts_t, flags) == 9u, "");
-    static_assert(offsetof(ds41_submit_opts_t, reserved) == 10u, "");
+    static_assert(offsetof(ds41_submit_opts_t, vision_host_mib) == 10u, "");
     static_assert((DS41_CAP_PER_REQ_GLP & (DS41_CAP_PER_REQ_GLP - 1ULL)) == 0ULL, "power of two");
 
     // 2. resolve_request_glp: stock engine (no --glp loaded)
@@ -440,7 +440,6 @@ static void test_mock_engine_dual_glp_end_to_end() {
         cfg.max_slots = 8;
         cfg.min_free_ram_mib = 1024;
         cfg.reuse_exact = 1;
-        cfg.enable_skeleton_sam = 1;
         cfg.enable_conf_alloc = 1;
         cfg.glp_path = glp_file;
         cfg.glp_alpha = alpha;
@@ -492,6 +491,24 @@ static void test_mock_engine_dual_glp_end_to_end() {
         // Prompt logprobs baseline
         REQUIRE(ds41_engine_prompt_logprobs_ex(
             eng, prompt, 12, nullptr, stock_ref_lp.data(), nullptr, nullptr, nullptr, nullptr) == DS41_OK);
+        ds41_metrics_t counts{};
+        REQUIRE(ds41_engine_metrics(eng, &counts) == DS41_OK);
+        REQUIRE(counts.emitted_tokens_total == stock_ref_tokens.size());
+        int32_t next = -1;
+        float lp = 0.0f;
+        auto cancel = [](void*) { return 1; };
+        REQUIRE(ds41_engine_prompt_logprobs_ex(
+            eng, prompt, 12, nullptr, stock_ref_lp.data(), &next, &lp, cancel, nullptr) == DS41_ERR_CANCELLED);
+        REQUIRE(ds41_engine_metrics(eng, &counts) == DS41_OK);
+        REQUIRE(counts.emitted_tokens_total == stock_ref_tokens.size());
+        REQUIRE(ds41_engine_prompt_logprobs_ex(
+            eng, prompt, 12, nullptr, stock_ref_lp.data(), &next, &lp, nullptr, nullptr) == DS41_OK);
+        REQUIRE(ds41_engine_metrics(eng, &counts) == DS41_OK);
+        REQUIRE(counts.emitted_tokens_total == stock_ref_tokens.size() + 1);
+        REQUIRE(ds41_engine_prompt_logprobs_ex(
+            eng, prompt, 12, nullptr, stock_ref_lp.data(), nullptr, &lp, nullptr, nullptr) == DS41_OK);
+        REQUIRE(ds41_engine_metrics(eng, &counts) == DS41_OK);
+        REQUIRE(counts.emitted_tokens_total == stock_ref_tokens.size() + 1);
         ds41_engine_destroy(eng);
     }
 
@@ -632,6 +649,177 @@ static void test_mock_engine_dual_glp_end_to_end() {
     std::remove(glp_zero_path.c_str());
 }
 
+static std::string read_repo_source_text(const char* rel_path) {
+    std::ifstream in(rel_path, std::ios::binary);
+    REQUIRE(in.good());
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+static std::string compact_code_text(const std::string& src) {
+    std::string out;
+    out.reserve(src.size());
+    bool in_line = false;
+    bool in_block = false;
+    for (size_t i = 0; i < src.size(); ++i) {
+        const char c = src[i];
+        const char n = (i + 1 < src.size()) ? src[i + 1] : '\0';
+        if (in_line) {
+            if (c == '\n') in_line = false;
+            continue;
+        }
+        if (in_block) {
+            if (c == '*' && n == '/') {
+                in_block = false;
+                ++i;
+            }
+            continue;
+        }
+        if (c == '/' && n == '/') {
+            in_line = true;
+            ++i;
+            continue;
+        }
+        if (c == '/' && n == '*') {
+            in_block = true;
+            ++i;
+            continue;
+        }
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        out.push_back(c);
+    }
+    return out;
+}
+
+static void test_l20_and_kept_resume_glp_guard() {
+    namespace pr = ds41::prefix_resume;
+
+    // 1. Wire-flag bit disjointness & payload semantics for kAdoptFlagGlpDisable.
+    static_assert(pr::kResumeProtoVersion >= 9ULL,
+                  "kAdoptFlagGlpDisable on CMD_ADOPT_PARKED wire requires kResumeProtoVersion >= 9");
+    static_assert((pr::kAdoptFlagGlpDisable & (pr::kAdoptFlagMask | 0xFFu)) == 0u,
+                  "kAdoptFlagGlpDisable must not collide with adopt kind or ckpt_id bits");
+    REQUIRE(!pr::adopt_has_payload(pr::kAdoptFlagGlpDisable));
+    REQUIRE(pr::adopt_has_payload(pr::kAdoptFlagL20 | pr::kAdoptFlagGlpDisable));
+    REQUIRE(pr::adopt_has_payload(pr::kAdoptFlagKeptEnd | pr::kAdoptFlagGlpDisable));
+    REQUIRE(pr::adopt_has_payload(pr::kAdoptFlagResume | pr::kAdoptFlagGlpDisable));
+
+    // 2. Exact truth table across stock engine, GLP engine + stock request, GLP engine + GLP request.
+    // Stock engine (glp_loaded_active == false): never sets wire bit, workers always stay unsteered.
+    REQUIRE(pr::adopt_glp_flag(/*glp_loaded_active=*/false, /*req_glp_active=*/false) == 0u);
+    REQUIRE(pr::adopt_glp_flag(/*glp_loaded_active=*/false, /*req_glp_active=*/true) == 0u);
+    REQUIRE(!pr::adopt_glp_active(/*glp_loaded_active=*/false, pr::kAdoptFlagL20));
+    REQUIRE(!pr::adopt_glp_active(/*glp_loaded_active=*/false, pr::kAdoptFlagKeptEnd));
+
+    // GLP-loaded engine + non-GLP stock request: sets kAdoptFlagGlpDisable so every rank disables GLP.
+    const uint32_t stock_l20_flags =
+        pr::kAdoptFlagL20 | pr::adopt_glp_flag(/*glp_loaded_active=*/true, /*req_glp_active=*/false);
+    const uint32_t stock_kept_flags =
+        pr::kAdoptFlagKeptEnd | pr::adopt_glp_flag(/*glp_loaded_active=*/true, /*req_glp_active=*/false);
+    REQUIRE((stock_l20_flags & pr::kAdoptFlagGlpDisable) != 0u);
+    REQUIRE((stock_kept_flags & pr::kAdoptFlagGlpDisable) != 0u);
+    REQUIRE(!pr::adopt_glp_active(/*glp_loaded_active=*/true, stock_l20_flags));
+    REQUIRE(!pr::adopt_glp_active(/*glp_loaded_active=*/true, stock_kept_flags));
+
+    // GLP-loaded engine + steered GLP request: leaves bit clear so every rank keeps GLP active.
+    const uint32_t glp_l20_flags =
+        pr::kAdoptFlagL20 | pr::adopt_glp_flag(/*glp_loaded_active=*/true, /*req_glp_active=*/true);
+    const uint32_t glp_kept_flags =
+        pr::kAdoptFlagKeptEnd | pr::adopt_glp_flag(/*glp_loaded_active=*/true, /*req_glp_active=*/true);
+    REQUIRE((glp_l20_flags & pr::kAdoptFlagGlpDisable) == 0u);
+    REQUIRE((glp_kept_flags & pr::kAdoptFlagGlpDisable) == 0u);
+    REQUIRE(pr::adopt_glp_active(/*glp_loaded_active=*/true, glp_l20_flags));
+    REQUIRE(pr::adopt_glp_active(/*glp_loaded_active=*/true, glp_kept_flags));
+
+    // 3. Guard-model verification: non-GLP resume under --glp cannot inherit glp_step_active_ == true
+    //    on layers >= 20 and always restores prior state on normal or throwing exit.
+    struct SimRuntime {
+        bool glp_loaded = true;
+        bool glp_step_active = true; // default runtime state when --glp is active
+        bool glp_active() const noexcept { return glp_step_active && glp_loaded; }
+        struct Guard {
+            SimRuntime* rt;
+            bool prev;
+            Guard(SimRuntime* r, bool on) noexcept : rt(r), prev(r->glp_step_active) { rt->glp_step_active = on; }
+            ~Guard() noexcept { rt->glp_step_active = prev; }
+        };
+    } sim{};
+    bool saw_glp_in_l20_stock = true;
+    {
+        SimRuntime::Guard g(&sim, pr::adopt_glp_active(sim.glp_loaded, stock_l20_flags));
+        saw_glp_in_l20_stock = sim.glp_active();
+    }
+    REQUIRE(!saw_glp_in_l20_stock);
+    REQUIRE(sim.glp_step_active);
+
+    bool saw_glp_in_kept_stock = true;
+    {
+        SimRuntime::Guard g(&sim, pr::adopt_glp_active(sim.glp_loaded, stock_kept_flags));
+        saw_glp_in_kept_stock = sim.glp_active();
+    }
+    REQUIRE(!saw_glp_in_kept_stock);
+    REQUIRE(sim.glp_step_active);
+
+    bool saw_glp_in_l20_steered = false;
+    {
+        SimRuntime::Guard g(&sim, pr::adopt_glp_active(sim.glp_loaded, glp_l20_flags));
+        saw_glp_in_l20_steered = sim.glp_active();
+    }
+    REQUIRE(saw_glp_in_l20_steered);
+    REQUIRE(sim.glp_step_active);
+
+    // 4. Engine wiring contract across rank 0, workers, and submit/hold call sites (with negative control).
+    const std::string eng_common = compact_code_text(read_repo_source_text("src/engine/10_step_common.cuh"));
+    const std::string eng_worker = compact_code_text(read_repo_source_text("src/engine/11_worker_step.cuh"));
+    const std::string eng_api    = compact_code_text(read_repo_source_text("src/engine/14_c_api.cuh"));
+
+    auto check_wiring = [](const std::string& common, const std::string& worker, const std::string& api) {
+        const size_t guard_pos = common.find(
+            "ds41::runtime::Ds41Tp4Runtime::StepGlpGuardresume_glp_guard(&engine->tp4_runtime,glp_active);");
+        const size_t kept_pos = common.find("engine->tp4_runtime.run_kept_resume(child_slot,keep_len,&rerr)");
+        const size_t l20_pos  = common.find("engine->tp4_runtime.run_l20_resume(child_slot,&rerr)");
+        if (guard_pos == std::string::npos || kept_pos == std::string::npos || l20_pos == std::string::npos) {
+            return false;
+        }
+        if (!(guard_pos < kept_pos && kept_pos < l20_pos)) return false;
+        if (common.find("ds41::prefix_resume::adopt_glp_flag(engine->tp4_runtime.glp_loaded_active(),req_glp_active)") ==
+            std::string::npos) {
+            return false;
+        }
+        if (common.find("resume_child_from_parked_lockstep_locked(engine,r.slot_id,c.slot_id,c.plan,committed,r.glp_active)") ==
+            std::string::npos) {
+            return false;
+        }
+        if (worker.find("ds41::prefix_resume::adopt_glp_active(engine->tp4_runtime.glp_loaded_active(),static_cast<uint32_t>(spec_k_cmd))") ==
+            std::string::npos) {
+            return false;
+        }
+        if (api.find("resume_child_from_parked_lockstep_locked(engine,child,resume_donor,resume_plan,&committed,req_glp_active)") ==
+            std::string::npos) {
+            return false;
+        }
+        return true;
+    };
+    REQUIRE(check_wiring(eng_common, eng_worker, eng_api));
+
+    // Negative controls: removing the guard or dropping wire propagation must fail.
+    {
+        std::string broken = eng_common;
+        const std::string needle = "StepGlpGuardresume_glp_guard(&engine->tp4_runtime,glp_active);";
+        const size_t pos = broken.find(needle);
+        REQUIRE(pos != std::string::npos);
+        broken.erase(pos, needle.size());
+        REQUIRE(!check_wiring(broken, eng_worker, eng_api));
+    }
+    {
+        std::string broken = eng_worker;
+        const std::string needle = "adopt_glp_active";
+        const size_t pos = broken.find(needle);
+        REQUIRE(pos != std::string::npos);
+        broken.replace(pos, needle.size(), "true||");
+        REQUIRE(!check_wiring(eng_common, broken, eng_api));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -640,6 +828,7 @@ int main() {
     test_mixed_class_scheduling_and_prefill_grouping();
     test_decode_graph_key_separation();
     test_mock_engine_dual_glp_end_to_end();
-    std::printf("[PASS] test_dual_glp_host (ABI, cache isolation, mixed scheduling, graph keys, mock E2E)\n");
+    test_l20_and_kept_resume_glp_guard();
+    std::printf("[PASS] test_dual_glp_host (ABI, cache isolation, mixed scheduling, graph keys, L20/kept GLP guard, mock E2E)\n");
     return 0;
 }

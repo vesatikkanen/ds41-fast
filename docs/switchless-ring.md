@@ -50,11 +50,11 @@ Without `SPARKNET_DIR` you get the stock switched library, with no Sparknet code
 
 ### Wired 200G control plane (`DS41_PEERS`)
 
-While the server runs, prompts and answers use the cables. Only pictures and log probabilities of a prompt still go over the management network. The masks of a [JSON schema](tuning.md#ds41_json_schema) do so only with `DS41_RDMA_CTRL=0` or `DS41_ROCE_PREFILL_CTRL=0`.
+While the server runs, prompts, answers and pictures use the cables. With the default settings, the commands for pictures and for the log probabilities of a prompt can still take the management network when too many earlier control messages wait unconfirmed, which is rare. They do so always with `DS41_RDMA_CTRL=0` or if the control channel over the cables could not be set up at the start, and long ones, as well as long masks of a [JSON schema](tuning.md#ds41_json_schema), with `DS41_ROCE_PREFILL_CTRL=0`. **Four Sparks on a switch** send every picture and the prompt behind it over the management network, unless `DS41_VISION_ROCE_BCAST=1` is set ([details](tp4.md#pictures-behind-a-switch)). On a ring, default `DS41_VISION_DP=auto` activates only when all four ranks verify at startup that their `DS41_PEERS` TCP control routes stay on active ConnectX-7 interfaces (including any opposite-rank relay hop); otherwise `auto` stays off so pictures do not cross the management network. The pictures themselves, and at times the commands behind them, cross the management network only with explicit `DS41_VISION_DP=1` or `DS41_RING4_VISION_ROCE=0` (on two Sparks `DS41_TP2_VISION_ROCE=0`, on three `DS41_TP3_VISION_ROCE=0`), and with `DS41_VISION_TP=1` or a `--shard-vision` pack the replies of the other Sparks do.
 
 On Wi-Fi one message can take 0.3&nbsp;s, and more than a second when a packet is lost. Up to v0.19.0 new prompts waited for it too: when all 64 slots held conversations, when the KV pool grew, and after a pause of two seconds or more.
 
-To keep Wi-Fi out completely, point `DS41_PEERS` at IP-routed addresses on your 200G ConnectX-7 ring (with static routes across the ring so rank 0 reaches rank 2 over the cables), and leave `DS41_HOSTS` on your SSH management addresses. On [three Sparks](tp3.md#control-traffic-over-the-cables) the Tailscale addresses do this without routes:
+To keep Wi-Fi out completely, point `DS41_PEERS` at IP-routed addresses assigned directly on your 200G ConnectX-7 cable interfaces (either the cable subnet addresses themselves, `/32` host addresses on a ConnectX-7 port, or VLAN/bond uppers over them, with static routes across the ring so rank 0 reaches rank 2 over the cables), and leave `DS41_HOSTS` on your SSH management addresses. (Loopback/`lo` virtual IPs fail closed under `DS41_VISION_DP=auto`; assign addresses on the ConnectX-7 interfaces or set `DS41_VISION_DP=1` explicitly.) On [three Sparks](tp3.md#control-traffic-over-the-cables) the Tailscale addresses do this without routes:
 
 ```bash
 # Example using RFC 5737 documentation addresses routed over the 200G ConnectX-7 mesh:
@@ -250,6 +250,8 @@ All four devices should grow by a similar amount. `packet_seq_err` in `ports/1/h
 
 ## Benchmarks
 
+**Newest numbers:** [v0.22.0 against v0.21.0](benchmarks.md#against-v0210). The tables below are older.
+
 Measured on four NVIDIA DGX Sparks in a physical switchless 200G RoCE ring (`v0.18.0`, pure built-in defaults, CUDA&nbsp;13.5.79 build with `sparknet v0.8.0`, wired 200G control plane, Vision ON, GLP OFF, `0-ULP` lossless, `0 0 0 0` `packet_seq_err` across all 16 HCAs):
 
 ### SparkModelBench (official 7/7 lanes, `--effort low`, commit `7e5b724`)
@@ -266,6 +268,8 @@ Measured on four NVIDIA DGX Sparks in a physical switchless 200G RoCE ring (`v0.
 
 ### `sparkDash`, `speedbench`, `RealMark` and Vision (`v0.17.0`, capped 2,200&nbsp;MHz)
 
+All published `speedbench` tables ran with reasoning effort 75: from v0.20.3 on, use `--effort high` to repeat them ([why](benchmarks.md#speedbench-effort)).
+
 | Suite | Result |
 | :--- | :--- |
 | **`sparkDash` concurrent decode** (prose, `T=1.0`, thinking on, 400&nbsp;tok/req) | C8 `215.3` · C16 `296.0` · C32 `403.9` · **C64 `553.2`&nbsp;tok/s** |
@@ -273,5 +277,29 @@ Measured on four NVIDIA DGX Sparks in a physical switchless 200G RoCE ring (`v0.
 | **`speedbench` quick** (`30/30` valid, `2/2` sentinels identical) | **107.5&nbsp;tok/s** geomean (`103.8` median, **115.0&nbsp;ms** TTFT): agentic `123.7`, structured `123.1`, code `121.1`, longctx `106.3`, prose `93.9`, multilingual `90.8`&nbsp;tok/s |
 | **`RealMark` quick** (1 lane, 3 tasks, 77K ctx, thinking off) | **1,779.0 · 98.1% (A)** (`3/3` in `37.30&nbsp;s`, `88.8`&nbsp;tok/s decode, `12,430`&nbsp;tok/s prefill, `0%` think leak) |
 | **Multi-image Vision** (`5 × 1400×1400` PNG, default `DS41_RING4_VISION_ROCE=1`) | **PASS** in `2.95–3.23&nbsp;s` (`2.37×` faster than `6.98&nbsp;s` TCP, `0-ULP` bit-identical) |
+
+### v0.20.3 against v0.20.2
+
+Four Sparks in a cable ring at 2,200&nbsp;MHz, default settings, two starts each, the same text in all 30 answers.
+
+| `speedbench` quick, one chat, `--effort high` | v0.20.2 | v0.20.3 |
+| :--- | ---: | ---: |
+| **All 30 prompts** | 108.9 | **110.5&nbsp;tok/s** (+1.5%) |
+| Prose | 94.7 | 96.1&nbsp;tok/s |
+| Code | 120.9 | 123.3&nbsp;tok/s |
+| Long context | 112.5 | 115.3&nbsp;tok/s |
+| Structured | 123.8 | 125.8&nbsp;tok/s |
+| Multilingual | 94.8 | 96.0&nbsp;tok/s |
+
+The sixth kind, agentic, is counted in the total but not listed: the very first question after a start is unsteady (109 to 149&nbsp;tok/s with the same text). Without the first question, all others together went from 108.0 to 110.0&nbsp;tok/s.
+
+| `sparkDash` | v0.20.2 | v0.20.3 |
+| :--- | ---: | ---: |
+| 4 chats together | 169.6 | 168.3&nbsp;tok/s |
+| 8 chats together | 222.5 | **230.2&nbsp;tok/s** (+3.5%) |
+| First token of a new prompt, 16K tokens | 1.074 | 1.078&nbsp;s |
+| 128K tokens | 7.149 | 7.149&nbsp;s |
+
+With four chats, no clear change was measurable. From 4K to 128K tokens the first token differed by less than 0.5%. No conclusion at 256K: one of the four starts differs from the others.
 
 See [TP=4 Switched](tp4.md#results) and [TP=3](tp3.md#benchmarks) for comparison.

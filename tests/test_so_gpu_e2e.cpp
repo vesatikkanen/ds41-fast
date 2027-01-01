@@ -53,7 +53,6 @@ int main(int argc, char** argv) {
     cfg.max_model_len = 1048576;
     cfg.kv_pool_tokens = 2097152;
     cfg.reuse_exact = 1;
-    cfg.enable_skeleton_sam = 1;
     cfg.enable_conf_alloc = 1;
     cfg.enable_prefill_repl = 1;
     cfg.pack_path = pack_path;

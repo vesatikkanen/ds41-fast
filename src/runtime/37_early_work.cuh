@@ -68,8 +68,8 @@ __global__ void rt_early_l2_prefetch_kernel(
 bool Ds41Tp4Runtime::init_early_work(std::string* err_out) {
     const char* env = std::getenv("DS41_EARLY_WORK");
     early_mask_ = ew::mask();
-    // With these non-default kernels a row's bits are not known to be independent of the batch size.
-    if (!tc_decode_gemv_ || dspark_dense_fp4_want_)
+    // With this non-default kernel a row's bits are not known to be independent of the batch size.
+    if (!tc_decode_gemv_)
         early_mask_ &= ~static_cast<unsigned>(ew::kDsparkSeed | ew::kSeedWide);
     if (!weights_->has_dspark())
         early_mask_ &= ~static_cast<unsigned>(ew::kDsparkSeed | ew::kSeedWide | ew::kSeamL2);
@@ -110,7 +110,7 @@ bool Ds41Tp4Runtime::init_early_work(std::string* err_out) {
             dev(reinterpret_cast<void**>(&d_early_act_fp8_), rows * kEngramFlatDim, "d_early_act_fp8") &&
             dev(reinterpret_cast<void**>(&d_early_act_sc_), rows * (kEngramFlatDim / 32), "d_early_act_sc") &&
             dev(reinterpret_cast<void**>(&d_engram_kv_l14_), rows * kEngramKvOutDim * sizeof(__nv_bfloat16), "d_engram_kv_l14") &&
-            (ew::engram_in_wait_level(world, early_mask_, std::getenv("DS41_TP2_ENGRAM_IN_WAIT")) != 2 ||
+            (ew::engram_in_wait_level(world, early_mask_, std::getenv("DS41_TP2_ENGRAM_IN_WAIT"), tp_policy_.compact_engram) != 2 ||
              dev(reinterpret_cast<void**>(&d_engram_kv_l1_), rows * kEngramKvOutDim * sizeof(__nv_bfloat16), "d_engram_kv_l1")) &&
             dev(reinterpret_cast<void**>(&d_seed_stage_), kDsparkLayers * static_cast<size_t>(ew::kSeedMaxRows) * kHeadDim * sizeof(__nv_bfloat16), "d_seed_stage") &&
             host(reinterpret_cast<void**>(&h_early_tx_), rows * l14_slot * sizeof(__nv_bfloat16), "h_early_tx") &&
@@ -343,7 +343,10 @@ void Ds41Tp4Runtime::clear_seed_graphs() noexcept {
 }
 
 void Ds41Tp4Runtime::destroy_early_work() noexcept {
-    if (h_early_stop_) __atomic_store_n(h_early_stop_, early_gen_, __ATOMIC_RELEASE);
+    if (h_early_stop_) {
+        __atomic_store_n(h_early_stop_, early_gen_, __ATOMIC_RELEASE);
+        ds41::arm64_dsb_sy();
+    }
     if (s_early_) { (void)cudaStreamSynchronize(s_early_); (void)cudaStreamDestroy(s_early_); s_early_ = nullptr; }
     clear_seed_graphs();
     staged_seed_.clear();
@@ -374,7 +377,10 @@ bool Ds41Tp4Runtime::start_early_prefetch(const ew::PfSpan (&s)[3], std::string*
 }
 
 void Ds41Tp4Runtime::stop_early_prefetch() noexcept {
-    if (h_early_stop_) __atomic_store_n(h_early_stop_, early_gen_, __ATOMIC_RELEASE);
+    if (h_early_stop_) {
+        __atomic_store_n(h_early_stop_, early_gen_, __ATOMIC_RELEASE);
+        ds41::arm64_dsb_sy();
+    }
 }
 
 bool Ds41Tp4Runtime::join_early_work(std::string* err_out) {
@@ -430,7 +436,18 @@ bool Ds41Tp4Runtime::early_l14_active(int M, bool split_graph) const noexcept {
 
 // Layer 14 Engram projection beside L1..L13. `d_engram_rows_l14_` was filled on `s_early_`. The result
 // (`d_engram_kv_l14_`) has the bits `run_engram_wkv_proj` would give: same quantiser, GEMV and shard.
-bool Ds41Tp4Runtime::run_engram_l14_early(int M, std::string* err_out) {
+bool Ds41Tp4Runtime::run_engram_l14_early(int M, bool in_wait, uint32_t before, std::string* err_out) {
+    if (in_wait) {
+        const bool two = tp_policy_.sharded_engram;
+        const int start = wait_for_opened_layer(before, [two](uint32_t layer, uint32_t missing) {
+            return two || ew::l14_starts_in(layer, missing); // at two ranks the proxy already selected the layer
+        });
+        if (two) {
+            if (start < 0) ++early_stats_.l14_aborted;
+            else if (start >= 11) ++early_stats_.l14_deadline;
+            else ++early_stats_.l14_miss;
+        }
+    }
     const Fp8WeightView& wkv = weights_->layer(ds41::kEngramLayers[1]).engram.wkv;
     const bool sharded = d_sharded_ag_tx_ != nullptr && d_sharded_ag_buf_ != nullptr && M <= sharded_max_m_ &&
         ds41::sharded::should_shard_engram_wkv(weights_->world_size(), M, kEngramKvOutDim,
@@ -494,13 +511,14 @@ bool Ds41Tp4Runtime::run_engram_l1_early(int M, std::string* err_out) {
 // `starts` accepts. The proxy never waits for this thread. After 200 ms the work starts anyway: so it must be right at any
 // time, beside everything the layers in between use.
 template <class F>
-void Ds41Tp4Runtime::wait_for_opened_layer(uint32_t after_seq, F starts) const noexcept {
+int Ds41Tp4Runtime::wait_for_opened_layer(uint32_t after_seq, F starts) const noexcept {
     const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
     while (!tp2_proxy_.is_faulted() && std::chrono::steady_clock::now() < until) {
         const auto o = tp2_proxy_.opened_layer();
-        if (static_cast<int32_t>(o.seq - after_seq) > 0 && starts(o.layer, o.missing)) return;
+        if (static_cast<int32_t>(o.seq - after_seq) > 0 && starts(o.layer, o.missing)) return static_cast<int>(o.layer);
         for (int i = 0; i < 32; ++i) ds41::tp2::cpu_relax();
     }
+    return -1;
 }
 
 // Window KV of every verify row into `d_seed_stage_`. Reads `d_batch_taps_` and the positions the

@@ -108,10 +108,10 @@ static void check_costs() {
     using ds41::StaticSpecCostTable;
     const StaticSpecCostTable cost{};
     assert(cost.floor_us(-1) == 29000 && cost.floor_us(8192) == 29000);
-    assert(cost.floor_us(8193) == 29002 && cost.floor_us(12288) == 36500);
-    assert(cost.floor_us(16384) == 44000 && cost.floor_us(32768) == 58000);
-    assert(cost.floor_us(65536) == 80000 && cost.floor_us(131072) == 122000);
-    assert(cost.floor_us(INT32_MAX) == 122000);
+    assert(cost.floor_us(8193) == 29000 && cost.floor_us(12288) == 29250);
+    assert(cost.floor_us(16384) == 29500 && cost.floor_us(32768) == 30500);
+    assert(cost.floor_us(65536) == 32500 && cost.floor_us(131072) == 36500);
+    assert(cost.floor_us(INT32_MAX) == 36500);
     for (int i = 0; i <= 131072; ++i) {
         assert(cost.floor_us(i) <= cost.floor_us(i + 1));
         if (i <= 8192) assert(cost.floor_us(i) == 29000);
@@ -130,7 +130,12 @@ static void check_costs() {
     assert(cost.tree_cost_digest(true, 1.2) != configured.tree_cost_digest(true, 1.2));
     assert(cost.tree_cost_digest(true, 1.2) != cost.tree_cost_digest(false, 1.2));
     state.reset();
-    assert(state.static_cost.floor_us(65536) == 80000);
+    assert(state.static_cost.floor_us(65536) == 32500);
+    unsetenv("DS41_C1_TREE_FLOOR_MS");
+    unsetenv("DS41_C1_TREE_KV_FLOOR_16K_MS");
+    unsetenv("DS41_C1_TREE_KV_FLOOR_32K_MS");
+    unsetenv("DS41_C1_TREE_KV_FLOOR_64K_MS");
+    unsetenv("DS41_C1_TREE_KV_FLOOR_128K_MS");
 }
 
 static void check_plans() {
@@ -148,7 +153,7 @@ static void check_plans() {
     const ds41::StaticSpecCostTable cost{};
     const auto short_ctx = cost.renewal_cost_us(1024, 1.2);
     const auto long_ctx = cost.renewal_cost_us(65536, 1.2);
-    const double p[] = {.6, .6, .6, .6, .6};
+    const double p[] = {.64, .64, .64, .64, .64};
     C1BayesRenewalTreeController ctrl{};
     auto linear = [&](const auto& prices) {
         return ctrl.plan_ytree(5, p, nullptr, nullptr, -1, 0, nullptr, nullptr, 0, 8, 1, 1.2f, 1.2f, &prices);

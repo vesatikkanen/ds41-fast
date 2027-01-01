@@ -169,7 +169,15 @@ void run(int off, int n) {
         ok(a, f32, "int32 rows"); ok(b, f32, "BF16 rows"); ok(c, i1, "int32 column");
     }
     { // MoE input, index top-k and packed KV rows of all ranks
-        const Bytes row = random_rows(n, c4::kC4MoeAgRowBytes, 10);
+        Bytes row = random_rows(n, c4::kC4MoeAgRowBytes, 10);
+        // Six ascending experts as a router writes them. Row 1 has one that does not exist, row 2 the same one twice.
+        for (int g = 0; g < n; ++g) {
+            int32_t e[6];
+            for (int s = 0; s < 6; ++s) e[s] = (g * 7) % 60 + s * 64;
+            if (g == 1) e[5] = 384;
+            if (g == 2) e[3] = e[2];
+            std::memcpy(row.data() + size_t(g) * c4::kC4MoeAgRowBytes + 5280, e, 24);
+        }
         const auto cols = [&](const Bytes& all, size_t bytes, size_t from, size_t len) {
             Bytes out;
             for (int g = 0; g < n; ++g) out.insert(out.end(), all.begin() + long(size_t(g) * bytes + from), all.begin() + long(size_t(g) * bytes + from + len));
@@ -178,6 +186,11 @@ void run(int off, int n) {
         const Dev in(deal(row, c4::kC4MoeAgRowBytes, off, W, stride, kFill));
         Dev a(size_t(n) * 5120), b(size_t(n) * 160), c(size_t(n) * 24), d(size_t(n) * 24);
         c4::rt_cyclic4_unpack_moe_ag_kernel<W><<<blocks(size_t(n) * c4::kC4MoeAgRowU4), 256>>>(in.p, a.p, b.p, c.as<int32_t>(), d.as<float>(), off, n, stride);
+        for (int g = 1; g < std::min(n, 3); ++g) { // these two come out with experts of their own and weight 0
+            uint8_t* tail = row.data() + size_t(g) * c4::kC4MoeAgRowBytes + 5280;
+            for (int s = 0; s < 6; ++s) { const int32_t e = ds41::router_guard::ring_row_stand_in(g, s); std::memcpy(tail + s * 4, &e, 4); }
+            std::memset(tail + 24, 0, 24);
+        }
         ok(a, cols(row, c4::kC4MoeAgRowBytes, 0, 5120), "MoE fp8"); ok(b, cols(row, c4::kC4MoeAgRowBytes, 5120, 160), "MoE scales");
         ok(c, cols(row, c4::kC4MoeAgRowBytes, 5280, 24), "expert ids"); ok(d, cols(row, c4::kC4MoeAgRowBytes, 5304, 24), "expert weights");
 

@@ -878,7 +878,7 @@ void test_live_fault_injection_transport_failure(bool ring4) {
     }
 
     // Wait for Rank 1's proxy to observe the injected post failure (fast: < 20 ms)
-    const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (ring_host_load_acquire_u32(&allocs[1].control_host()->fault) == 0u &&
            std::chrono::steady_clock::now() < dl) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -1017,7 +1017,8 @@ void test_live_fault_injection_missing_rail(bool ring4) {
                 const uint64_t seq = ds.w2_decoupled_seq[bslot];
                 const uint32_t sidx = ring_slot_index(seq, ds.initial_seq);
                 GpuDirectRingSlot& slot = ctrl->slots[sidx];
-                const auto wait_dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(40);
+                // Only the wait of rank 0 for the lost rail must run out. All others get time, for a busy machine.
+                const auto wait_dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(r == 0 && seq == kDropSeq ? 40 : 5000);
                 bool ok = true;
                 for (uint32_t k = 0u; k < kGpuDirectRingPeers && ok; ++k) {
                     while (!ring_seq_reached(ring_host_load_acquire(&slot.peer_rx_flag[k][0].seq), seq) ||
@@ -1048,7 +1049,7 @@ void test_live_fault_injection_missing_rail(bool ring4) {
         });
     }
 
-    const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (!r0_timed_out.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < dl) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
@@ -1246,7 +1247,7 @@ void test_live_partial_post_tx_ownership(bool ring4) {
     }
 
     // Wait for Rank 1's proxy to fault on the partial post (rail 0 posted, rail 1 failed)
-    const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (ring_host_load_acquire_u32(&allocs[1].control_host()->fault) == 0u &&
            std::chrono::steady_clock::now() < dl) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));

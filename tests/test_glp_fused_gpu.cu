@@ -9,6 +9,7 @@
 // Uses the same include preamble as src/ds41_tp4_runtime.cu so the kernels compile
 // from the very same source files.
 #include "ds41_tp4_runtime.hpp"
+#include "ds41_fork_slot_reserve.hpp"
 #include "ds41_cuda_primitives.cuh"
 #include "ds41_block_verify_cuda.cuh"
 #include "ds41_csa2_longctx.cuh"
@@ -30,8 +31,6 @@
 #include "ds41_router_l2_prefetch_cuda.cuh"
 #include "ds41_pdl_fused_epilogue.cuh"
 #include "ds41_dspark_fast_body.cuh"
-#include "ds41_dspark_gumbel_1ag.cuh"
-#include "ds41_c1_gpu_pipeline.cuh"
 #include "ds41_predraft_compact.hpp"
 #include "ds41_hybrid_toprace.hpp"
 #include "ds41_prefill_attn_opt.cuh"

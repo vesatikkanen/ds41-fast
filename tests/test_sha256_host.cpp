@@ -1,9 +1,11 @@
 // The shared SHA-256: published digests, every length and split around the 64-byte blocks, and the SHA-2 instructions
 // against the portable code.
+#include "ds41_glp.hpp"
 #include "ds41_sha256.hpp"
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -86,6 +88,91 @@ int main() {
     const uint8_t bytes[12] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
     raw.update(bytes, sizeof(bytes));
     check(le.finish() == raw.finish(), "numbers, low byte first");
+
+    // Padding boundaries (55/56/63/64/65 B and multi-block multiples) + empty-span updates vs ds41::glp::sha256_bytes.
+    for (size_t n : {size_t(0), size_t(1), size_t(55), size_t(56), size_t(57), size_t(63), size_t(64), size_t(65),
+                     size_t(119), size_t(120), size_t(127), size_t(128), size_t(129)}) {
+        const uint8_t* p = v.data() + (n % 13);
+        const auto ref = ds41::glp::sha256_bytes(p, n);
+        check(sha::of(p, n) == ref, "boundary vs glp::sha256_bytes", n);
+        sha::Hasher h;
+        h.update(nullptr, 0);
+        h.update(p, 0);
+        h.update(p, n / 2);
+        h.update(nullptr, 0);
+        h.update(p + n / 2, n - n / 2);
+        h.update(p, 0);
+        check(h.finish() == ref, "boundary streaming with empty spans", n);
+    }
+
+    // 4-span cert-int8 streaming parity (h_w, h_sc, h_wn, h_bd) vs legacy concatenated sha_buf + glp::sha256_bytes,
+    // covering block boundaries and realistic shard proportions + 1-byte corruption detection on every span.
+    auto check_cert_4span = [&](size_t vocab_local, size_t hidden_size, bool check_corruption) {
+        const size_t w_bytes = vocab_local * hidden_size;
+        const size_t v_bytes = vocab_local * sizeof(float);
+        std::vector<uint8_t> h_w(w_bytes);
+        std::vector<float> h_sc(vocab_local), h_wn(vocab_local), h_bd(vocab_local);
+        uint32_t s = static_cast<uint32_t>(vocab_local * 2654435761u ^ hidden_size * 40503u ^ 0x12345678u);
+        auto next_u32 = [&]() noexcept -> uint32_t {
+            s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+            return s;
+        };
+        for (size_t i = 0; i < w_bytes; ++i) h_w[i] = static_cast<uint8_t>(next_u32() >> 24);
+        for (size_t i = 0; i < vocab_local; ++i) {
+            h_sc[i] = static_cast<float>(static_cast<int32_t>(next_u32() & 0xFFFFu) - 32768) * 1e-4f;
+            h_wn[i] = static_cast<float>(next_u32() & 0xFFFFu) * 1e-3f;
+            h_bd[i] = static_cast<float>(next_u32() & 0xFFFFu) * 1e-5f;
+        }
+
+        std::vector<uint8_t> concat;
+        concat.reserve(w_bytes + 3u * v_bytes);
+        concat.insert(concat.end(), h_w.begin(), h_w.end());
+        const auto* p_sc = reinterpret_cast<const uint8_t*>(h_sc.data());
+        const auto* p_wn = reinterpret_cast<const uint8_t*>(h_wn.data());
+        const auto* p_bd = reinterpret_cast<const uint8_t*>(h_bd.data());
+        concat.insert(concat.end(), p_sc, p_sc + v_bytes);
+        concat.insert(concat.end(), p_wn, p_wn + v_bytes);
+        concat.insert(concat.end(), p_bd, p_bd + v_bytes);
+        const auto ref = ds41::glp::sha256_bytes(concat.data(), concat.size());
+
+        auto stream_hash = [&]() -> sha::Digest {
+            sha::Hasher h;
+            h.update(h_w.data(), w_bytes);
+            h.update(h_sc.data(), v_bytes);
+            h.update(h_wn.data(), v_bytes);
+            h.update(h_bd.data(), v_bytes);
+            return h.finish();
+        };
+        const auto got = stream_hash();
+        check(got == ref, "cert 4-span streaming parity", vocab_local * 10000 + hidden_size);
+        check(got == sha::of(concat.data(), concat.size()), "cert 4-span vs sha::of", vocab_local);
+
+        if (check_corruption) {
+            auto flip_and_check = [&](uint8_t* ptr, size_t len, const char* label) {
+                for (size_t off : {size_t(0), len / 2, len - 1}) {
+                    ptr[off] ^= 0x01u;
+                    check(stream_hash() != ref, label, off);
+                    ptr[off] ^= 0x01u;
+                    check(stream_hash() == ref, "restore after flip", off);
+                }
+            };
+            flip_and_check(h_w.data(), w_bytes, "1-byte corruption in h_w");
+            flip_and_check(reinterpret_cast<uint8_t*>(h_sc.data()), v_bytes, "1-byte corruption in h_sc");
+            flip_and_check(reinterpret_cast<uint8_t*>(h_wn.data()), v_bytes, "1-byte corruption in h_wn");
+            flip_and_check(reinterpret_cast<uint8_t*>(h_bd.data()), v_bytes, "1-byte corruption in h_bd");
+        }
+    };
+
+    // Block-boundary combinations (w_bytes and v_bytes crossing 55/56/63/64/65 B boundaries).
+    for (size_t vl : {size_t(1), size_t(13), size_t(14), size_t(15), size_t(16), size_t(17)}) {
+        for (size_t hd : {size_t(4), size_t(55), size_t(56), size_t(63), size_t(64), size_t(65)}) {
+            check_cert_4span(vl, hd, vl == 15 && hd == 63);
+        }
+    }
+    // Realistic cert-int8 shard proportions (hidden_size = 5120, multi-MiB weights + 3 float arrays).
+    check_cert_4span(1024, 5120, true);
+    check_cert_4span(4096, 5120, false);
+
     std::printf("test_sha256_host: OK, SHA-2 instructions %s\n", sha::accelerated() ? "compared" : "not on this CPU");
     return 0;
 }

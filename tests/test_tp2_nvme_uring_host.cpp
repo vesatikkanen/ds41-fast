@@ -13,6 +13,7 @@
 //   5. DS41_OFFLOAD_READ_WINDOW: sliding window for reads above 96 MiB, with faults, read-ahead and a busy arbiter
 // ============================================================================
 
+#include "ds41_sched_fifo_guard.hpp"
 #include "ds41_tp2_nvme_uring.hpp"
 
 #include <algorithm>
@@ -31,6 +32,9 @@
 #include <vector>
 
 #include <fcntl.h>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 #include <filesystem>
 #include <fstream>
 #include <unistd.h>
@@ -807,7 +811,9 @@ void test_suite_2_zero_bubble_single_enter_w13_w2() {
             {pad.data(), pad.alloc_bytes()},
         };
         Tp2NvmeUringEngine eng;
-        URING_CHECK(eng.init(Tp2NvmeEngineConfig{}, std::move(sim), bufs, 1u, pad.data(), -1, -1, &arb));
+        Tp2NvmeEngineConfig wave_cfg{};
+        wave_cfg.read_window = false; // explicitly exercise the non-windowed two-phase wave fallback
+        URING_CHECK(eng.init(wave_cfg, std::move(sim), bufs, 1u, pad.data(), -1, -1, &arb));
 
         std::vector<ExpertReadOp> ops(kNumExp);
         for (uint32_t i = 0u; i < kNumExp; ++i) {
@@ -1213,6 +1219,8 @@ void test_suite_5_read_window() {
     using Fault = SlowDrive::Fault;
 
     ::unsetenv("DS41_OFFLOAD_READ_WINDOW");
+    URING_CHECK(Tp2NvmeEngineConfig{}.read_window);
+    ::setenv("DS41_OFFLOAD_READ_WINDOW", "0", 1);
     URING_CHECK(!Tp2NvmeEngineConfig{}.read_window);
     ::setenv("DS41_OFFLOAD_READ_WINDOW", "1", 1);
     URING_CHECK(Tp2NvmeEngineConfig{}.read_window);
@@ -1600,6 +1608,102 @@ void test_suite_5_read_window() {
     std::printf("  PASS Suite 5\n");
 }
 
+void test_suite_6_sched_fifo_rt_budget_guard_all_io_threads() {
+    using namespace ds41::sched_guard;
+    std::printf("Suite 6: SCHED_FIFO RT-budget guard across TP2 NVMe, Engram, and Ring I/O threads...\n");
+
+    // 1. Behavioral test of apply_sched_fifo_guarded across all RT-budget regimes.
+    char tmpl[] = "/tmp/ds41_tp2_rt_budget_XXXXXX";
+    const int fd = ::mkstemp(tmpl);
+    URING_CHECK(fd >= 0);
+    ::close(fd);
+    auto write_proc = [&](const char* content) {
+        std::FILE* fp = std::fopen(tmpl, "w");
+        URING_CHECK(fp != nullptr);
+        URING_CHECK(std::fputs(content, fp) != EOF);
+        URING_CHECK(std::fclose(fp) == 0);
+    };
+
+    // Stock Linux default 950000: MUST skip without invoking elevate_fn.
+    write_proc("950000\n");
+    int calls = 0;
+    auto res = apply_sched_fifo_guarded(45, tmpl, [&](int) noexcept -> int { ++calls; return 0; });
+    URING_CHECK(calls == 0);
+    URING_CHECK(res.status == SchedFifoApplyStatus::kSkipped);
+    URING_CHECK(res.decision.reason == SchedFifoGuardReason::kThrottledBudget);
+    URING_CHECK(res.decision.rt_runtime_us == 950000LL);
+
+    // Unlimited RT (-1): invokes elevate_fn once -> kApplied on rc==0.
+    write_proc("-1\n");
+    int got_prio = 0;
+    res = apply_sched_fifo_guarded(45, tmpl, [&](int prio) noexcept -> int { ++calls; got_prio = prio; return 0; });
+    URING_CHECK(calls == 1 && got_prio == 45);
+    URING_CHECK(res.status == SchedFifoApplyStatus::kApplied && res.err_code == 0);
+    URING_CHECK(res.decision.reason == SchedFifoGuardReason::kAllowed && res.decision.rt_runtime_us == -1LL);
+
+    // Unlimited RT (-1) but EPERM: invokes elevate_fn once -> kDenied with EPERM.
+    res = apply_sched_fifo_guarded(45, tmpl, [&](int) noexcept -> int { ++calls; return EPERM; });
+    URING_CHECK(calls == 2);
+    URING_CHECK(res.status == SchedFifoApplyStatus::kDenied && res.err_code == EPERM);
+
+    // Missing proc file or malformed content or prio <= 0: NEVER calls elevate_fn.
+    res = apply_sched_fifo_guarded(45, "/nonexistent/ds41_rt_budget", [&](int) noexcept -> int { ++calls; return 0; });
+    URING_CHECK(calls == 2 && res.status == SchedFifoApplyStatus::kSkipped &&
+                res.decision.reason == SchedFifoGuardReason::kUnreadableProc);
+
+    write_proc("malformed\n");
+    res = apply_sched_fifo_guarded(45, tmpl, [&](int) noexcept -> int { ++calls; return 0; });
+    URING_CHECK(calls == 2 && res.status == SchedFifoApplyStatus::kSkipped &&
+                res.decision.reason == SchedFifoGuardReason::kMalformedProc);
+
+    write_proc("-1\n");
+    res = apply_sched_fifo_guarded(0, tmpl, [&](int) noexcept -> int { ++calls; return 0; });
+    URING_CHECK(calls == 2 && res.status == SchedFifoApplyStatus::kSkipped &&
+                res.decision.reason == SchedFifoGuardReason::kDisabledByConfig);
+
+    // Exercise the real elevate_current_thread_sched_fifo_guarded wrapper with a throttled budget
+    // (safe on both Linux and macOS: never elevates and returns kSkipped).
+    write_proc("950000\n");
+    const auto real_skip = elevate_current_thread_sched_fifo_guarded("ds41_test", 0, 45, tmpl);
+    URING_CHECK(real_skip.status == SchedFifoApplyStatus::kSkipped);
+    const auto real_disabled = elevate_current_thread_sched_fifo_guarded("ds41_test", 0, 0, tmpl);
+    URING_CHECK(real_disabled.status == SchedFifoApplyStatus::kSkipped &&
+                real_disabled.decision.reason == SchedFifoGuardReason::kDisabledByConfig);
+
+    ::unlink(tmpl);
+
+    // 2. Source-level invariant: every RT thread-pinning site (TP2 NVMe proxy,
+    //    Engram io_uring worker, and GPU direct ring proxy) MUST route SCHED_FIFO
+    //    through elevate_current_thread_sched_fifo_guarded and bounds-check CPU_SETSIZE,
+    //    with zero raw pthread_setschedparam / sched_setscheduler / pthread_attr_setschedpolicy calls.
+    auto read_text = [](const char* path) {
+        std::ifstream f(path);
+        URING_CHECK(f.is_open());
+        return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    };
+    const char* guarded_files[] = {
+        "src/tp2_expert_offload.cpp",
+        "include/ds41_engram_uring.hpp",
+        "src/gpu_direct_ring.cpp",
+    };
+    for (const char* path : guarded_files) {
+        const std::string src = read_text(path);
+        URING_CHECK(src.find("elevate_current_thread_sched_fifo_guarded(") != std::string::npos);
+        URING_CHECK(src.find(">= CPU_SETSIZE") != std::string::npos);
+        URING_CHECK(src.find("pthread_setschedparam(") == std::string::npos);
+        URING_CHECK(src.find("sched_setscheduler(") == std::string::npos);
+        URING_CHECK(src.find("pthread_attr_setschedpolicy(") == std::string::npos);
+    }
+
+    // 3. Out-of-range cpu_id fails closed cleanly (negative on all platforms, >= CPU_SETSIZE on Linux).
+    URING_CHECK(!pin_io_thread(-1, 45));
+#if defined(__linux__)
+    URING_CHECK(!pin_io_thread(CPU_SETSIZE, 45));
+#endif
+
+    std::printf("  PASS Suite 6\n");
+}
+
 } // namespace
 
 int main() {
@@ -1608,6 +1712,7 @@ int main() {
     test_suite_3_arbiter_would_block_vs_fatal();
     test_suite_4_lba_sqe_coalescing();
     test_suite_5_read_window();
+    test_suite_6_sched_fifo_rt_budget_guard_all_io_threads();
     std::printf("[ALL PASS] test_tp2_nvme_uring_host (%d checks passed)\n", g_checks);
     return 0;
 }

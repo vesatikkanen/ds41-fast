@@ -190,10 +190,9 @@ void test_switch() {
 // including after a truncated commit. Hence for every stream event A the
 // indicators agree seed by seed, and sup_A |P_tree(A)-P_target(A)| = 0.
 void test_parity() {
-    using namespace dspark_diet_p20a;
     constexpr int vocab = 8, length = 128;
-    ShortlistCandI8 rows[vocab]{};
-    float embedding[vocab][kShortlistMaxDim]{};
+    MarkovCandI8 rows[vocab]{};
+    float embedding[vocab][kMarkovRowDim]{};
     for (int i = 0; i < vocab; ++i) {
         rows[i].tok_id = i;
         rows[i].base_logit = .125f * i;
@@ -202,7 +201,7 @@ void test_parity() {
         for (int j = 0; j < vocab; ++j) rows[i].mk_w[j] = (3*i+5*j)%9 - 4;
     }
     // A ninth candidate must contribute to residual mass after eviction.
-    ShortlistCandI8 flat[9]{};
+    MarkovCandI8 flat[9]{};
     for (int i = 0; i < 9; ++i) flat[i].tok_id = 8-i;
     const auto evicted = pick_markov8(flat, 9, embedding[0], 1, 1, gt8_neg_inf(), 0, {}, {});
     CHECK(evicted.n_cands == 8 && evicted.primary_id == 0 && std::abs(evicted.pi_tail-1./9) < 1e-6);

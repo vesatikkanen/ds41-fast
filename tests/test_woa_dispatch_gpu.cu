@@ -35,8 +35,6 @@
 #include "ds41_router_l2_prefetch_cuda.cuh"
 #include "ds41_pdl_fused_epilogue.cuh"
 #include "ds41_dspark_fast_body.cuh"
-#include "ds41_dspark_gumbel_1ag.cuh"
-#include "ds41_c1_gpu_pipeline.cuh"
 #include "ds41_predraft_compact.hpp"
 #include "ds41_hybrid_toprace.hpp"
 #include "ds41_prefill_attn_opt.cuh"

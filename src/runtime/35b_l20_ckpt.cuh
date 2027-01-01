@@ -19,24 +19,41 @@
 bool Ds41Tp4Runtime::init_l20_ckpt(std::string* err_out) {
     namespace l20 = ds41::l20_ckpt;
     l20_store_ = l20::Store{};
-    if (!l20::enabled_from_env()) return true;
+    if (!l20::enabled_from_env(weights_->world_size())) return true;
     if (!tp_policy_.l20_ckpt || !micro_cont_runtime_ready() || !l20::requirements_in_env()) {
         std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_L20_CKPT=1: not active, it needs DS41_PREFIX_PARK=1, "
                      "DS41_PREFIX_MICRO_CONT=1, DS41_BATCH_INVARIANT_EXACT=1 and the default CED/SP prefill\n", weights_->rank());
         return true;
     }
-    const uint64_t bytes = l20::budget_from_env();
+    const uint64_t bytes = l20::budget_from_env(weights_->world_size());
     const uint64_t avail_mib = ds41::z2b::read_mem_available_mib();
-    if (avail_mib < (bytes >> 20) + min_free_ram_mib_) {
+    const bool graceful_default = tp_policy_.nvme_offload && !l20::explicit_enabled_in_env();
+    const uint64_t reserve_mib = (bytes >> 20) + min_free_ram_mib_ + (graceful_default ? 512ULL : 0ULL);
+    if (avail_mib < reserve_mib) {
+        if (graceful_default) {
+            std::fprintf(stderr,
+                         "[ds41_tp4] rank=%d DS41_L20_CKPT auto-disabled (need %llu MiB + %llu MiB reserve, available %llu MiB)\n",
+                         weights_->rank(), static_cast<unsigned long long>(bytes >> 20),
+                         static_cast<unsigned long long>(min_free_ram_mib_ + 512ULL),
+                         static_cast<unsigned long long>(avail_mib));
+            return true;
+        }
         if (err_out) {
             *err_out = "DS41_L20_CKPT=1: " + std::to_string(bytes >> 20) + " MiB for DS41_L20_CKPT_MIB would leave less than " +
                        std::to_string(min_free_ram_mib_) + " MiB free (available: " + std::to_string(avail_mib) + " MiB)";
         }
         return false;
     }
-    if (!check_cuda(cudaMalloc(reinterpret_cast<void**>(&d_l20_ckpt_), bytes), "cudaMalloc DS41_L20_CKPT_MIB", err_out)) {
+    if (cudaMalloc(reinterpret_cast<void**>(&d_l20_ckpt_), bytes) != cudaSuccess || d_l20_ckpt_ == nullptr) {
+        if (graceful_default) {
+            (void)cudaGetLastError();
+            d_l20_ckpt_ = nullptr;
+            std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_L20_CKPT auto-disabled (cudaMalloc %llu MiB failed)\n",
+                         weights_->rank(), static_cast<unsigned long long>(bytes >> 20));
+            return true;
+        }
         d_l20_ckpt_ = nullptr;
-        return false;
+        return check_cuda(cudaGetLastError(), "cudaMalloc DS41_L20_CKPT_MIB", err_out);
     }
     l20_store_.init(cfg_.max_slots, bytes, l20::step_from_env(), weights_->world_size());
     return true;
@@ -79,6 +96,7 @@ void Ds41Tp4Runtime::l20_begin_capture(L20Capture& cap, int slot, const ds41::l2
 void Ds41Tp4Runtime::l20_tap_window(int layer, const int32_t* slot_ids, const int32_t* positions, int m,
                                     const uint8_t* mxfp8, const __nv_bfloat16* bf16) {
     L20Capture* const cap = l20_cap_;
+    if (cap != nullptr && cap->kept != 0u) kept_tap(*cap, layer, slot_ids[0], positions[0], m, mxfp8, bf16);
     if (cap == nullptr || !cap->piece || layer >= kNumEncoderLayers || m < kSwaWindow || slot_ids[0] != cap->slot) return;
     const auto& p = *cap->piece;
     for (size_t i = 0; i < p.boundaries.size(); ++i) {
@@ -124,6 +142,7 @@ bool Ds41Tp4Runtime::l20_capture_frontier(std::string* err_out) {
 // The chunk completed and the ring is fault free.
 void Ds41Tp4Runtime::l20_publish_capture() {
     L20Capture* const cap = l20_cap_;
+    if (cap != nullptr && cap->kept != 0u) kept_end_.end(cap->kept);
     if (cap == nullptr || !cap->piece) return;
     constexpr uint32_t kAllLayers = (1u << kNumEncoderLayers) - 1u;
     bool complete = cap->frontier && !cap->copy_failed;
@@ -162,7 +181,6 @@ bool Ds41Tp4Runtime::prepare_l20_resume(int slot_id, int donor_slot, int boundar
         if (!finish_pending_async_checkpoint(err_out)) return false;
     }
     if (!flush_and_sync_pending_dspark_window(err_out)) return false;
-    if (auto* ps = h_c1_) ps->discard();
 
     const int from = std::min(boundary, std::max(0, prompt_len - l20::kTrapRows));
     if (boundary - from > cfg_.max_batch_tokens) return refuse("frontier exceeds max_batch_tokens in prepare_l20_resume");
@@ -215,49 +233,161 @@ bool Ds41Tp4Runtime::run_l20_resume(int slot_id, std::string* err_out) {
         return check_cuda(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream_), what, err_out);
     };
 
-    // 1. window(boundary): one rank has it. The boundary is a multiple of 128, so row k is ring row k.
-    const int32_t wi = rs.window->index_of(rs.boundary);
-    const int owner = rs.window->owners[static_cast<size_t>(wi)];
-    if (R == owner && !copy(x + static_cast<size_t>(R) * l20::kWindowBytes, d_l20_ckpt_ + rs.window->window_off(wi), l20::kWindowBytes, "l20 resume window")) return false;
-    if (!run_sp_allgather_bytes(x + static_cast<size_t>(R) * l20::kWindowBytes, x, l20::kWindowBytes, stream_, err_out)) return false;
-    const size_t ring_elems = static_cast<size_t>(kv_pool_.num_layers()) * kSwaWindow * kHeadDim;
-    if (!copy(kv_pool_.d_win_ring() + static_cast<size_t>(slot_id) * ring_elems, x + static_cast<size_t>(owner) * l20::kWindowBytes,
-              l20::kWindowBytes, "l20 resume ring")) {
+    // Build and validate the deterministic compact owner-run gather plan (identical on all ranks).
+    const int M = rs.boundary - rs.from;
+    const l20::GatherPlan plan = l20::build_gather_plan(rs.window, rs.rows, rs.boundary, rs.from, W);
+    if (!plan.valid()) {
+        if (err_out) *err_out = "run_l20_resume: invalid L20 gather plan (gap or owner mismatch)";
         return false;
     }
 
-    // 2. Frontier rows [from, boundary) to rows [0, M) of d_h4_a_ and d_pre_mix_a_ on every rank.
-    const int M = rs.boundary - rs.from;
-    const int max_q = std::max(1, cfg_.max_batch_tokens / W);
-    for (const auto& part : rs.rows) {
-        for (int half = 0; half < 2; ++half) {
-            std::array<l20::RowRange, kWorldSize> q{}; // W <= kWorldSize
-            int widest = 0;
-            for (int r = 0; r < W; ++r) {
-                q[static_cast<size_t>(r)] = part.piece->held(half, r, part.lo, part.hi);
-                widest = std::max(widest, q[static_cast<size_t>(r)].rows());
+    const size_t ring_elems = static_cast<size_t>(kv_pool_.num_layers()) * kSwaWindow * kHeadDim;
+    auto* const dst_ring = reinterpret_cast<uint8_t*>(kv_pool_.d_win_ring() + static_cast<size_t>(slot_id) * ring_elems);
+    auto* const dst_h4 = reinterpret_cast<uint8_t*>(d_h4_a_);
+    auto* const dst_pm = reinterpret_cast<uint8_t*>(d_pre_mix_a_);
+    const size_t scratch_bytes = static_cast<size_t>(cfg_.max_batch_tokens) * l20::kH4RowBytes;
+    const int32_t owner = plan.window_owner;
+    const int32_t wi = plan.window_index;
+
+    auto pack_batch = [&](uint8_t* base, const l20::GatherBatch& batch) -> bool {
+        uint8_t* h4_dst = base;
+        uint8_t* pm_dst = base + batch.h4_bytes();
+        size_t off_rows = 0u;
+        for (const l20::GatherRun& run : batch.runs) {
+            const auto& piece = *rs.rows[run.part_idx].piece;
+            const size_t n = static_cast<size_t>(run.rows);
+            if (!copy(h4_dst + off_rows * l20::kH4RowBytes,
+                      d_l20_ckpt_ + piece.h4_off(run.src_storage_row),
+                      n * l20::kH4RowBytes, "l20 resume pack h4") ||
+                !copy(pm_dst + off_rows * l20::kPreMixRowBytes,
+                      d_l20_ckpt_ + piece.pre_mix_off(run.src_storage_row),
+                      n * l20::kPreMixRowBytes, "l20 resume pack pre_mix")) {
+                return false;
             }
-            for (int done = 0; done < widest; done += max_q) {
-                const int n = std::min(max_q, widest - done);
-                auto rows_of = [&](int r) { return std::max(0, std::min(n, q[static_cast<size_t>(r)].rows() - done)); };
-                for (int kind = 0; kind < 2; ++kind) { // residual streams, then their pre-mix weights
-                    const size_t row_bytes = kind == 0 ? l20::kH4RowBytes : l20::kPreMixRowBytes;
-                    const size_t qb = static_cast<size_t>(n) * row_bytes;
-                    auto* const dst = kind == 0 ? reinterpret_cast<uint8_t*>(d_h4_a_) : reinterpret_cast<uint8_t*>(d_pre_mix_a_);
-                    if (const int mine = rows_of(R); mine > 0) {
-                        const int32_t at = part.piece->storage_row(half, R, q[static_cast<size_t>(R)].lo + done);
-                        if (!copy(x + static_cast<size_t>(R) * qb,
-                                  d_l20_ckpt_ + (kind == 0 ? part.piece->h4_off(at) : part.piece->pre_mix_off(at)),
-                                  static_cast<size_t>(mine) * row_bytes, "l20 resume pack")) {
-                            return false;
-                        }
+            off_rows += n;
+        }
+        return true;
+    };
+    auto unpack_batch = [&](const uint8_t* base, const l20::GatherBatch& batch) -> bool {
+        const uint8_t* h4_src = base;
+        const uint8_t* pm_src = base + batch.h4_bytes();
+        size_t off_rows = 0u;
+        for (const l20::GatherRun& run : batch.runs) {
+            const size_t n = static_cast<size_t>(run.rows);
+            const size_t to = static_cast<size_t>(run.dst_row);
+            if (!copy(dst_h4 + to * l20::kH4RowBytes,
+                      h4_src + off_rows * l20::kH4RowBytes,
+                      n * l20::kH4RowBytes, "l20 resume unpack h4") ||
+                !copy(dst_pm + to * l20::kPreMixRowBytes,
+                      pm_src + off_rows * l20::kPreMixRowBytes,
+                      n * l20::kPreMixRowBytes, "l20 resume unpack pre_mix")) {
+                return false;
+            }
+            off_rows += n;
+        }
+        return true;
+    };
+
+    if (!tp_policy_.uses_rdma) {
+        // Single-rank local copy (no collective needed).
+        if (!copy(dst_ring, d_l20_ckpt_ + rs.window->window_off(wi), l20::kWindowBytes, "l20 resume ring")) return false;
+        for (const l20::GatherRun& run : plan.owners[0].runs) {
+            const auto& piece = *rs.rows[run.part_idx].piece;
+            const size_t n = static_cast<size_t>(run.rows);
+            const size_t to = static_cast<size_t>(run.dst_row);
+            if (!copy(dst_h4 + to * l20::kH4RowBytes,
+                      d_l20_ckpt_ + piece.h4_off(run.src_storage_row),
+                      n * l20::kH4RowBytes, "l20 resume local h4") ||
+                !copy(dst_pm + to * l20::kPreMixRowBytes,
+                      d_l20_ckpt_ + piece.pre_mix_off(run.src_storage_row),
+                      n * l20::kPreMixRowBytes, "l20 resume local pre_mix")) {
+                return false;
+            }
+        }
+    } else if (comm_.broadcast_bytes) {
+        // Compact owner-run broadcast path: each owner rank broadcasts ONLY its actual held
+        // frontier runs (plus the 2.5 MiB window on window_owner). Zero padding, zero transfers
+        // for ranks holding 0 rows and no window.
+        const auto& w_plan = plan.owners[static_cast<size_t>(owner)];
+        const bool piggyback_window = (w_plan.total_bytes() <= scratch_bytes);
+        if (!piggyback_window) {
+            if (l20::kWindowBytes > scratch_bytes) {
+                if (err_out) *err_out = "run_l20_resume: scratch smaller than kWindowBytes";
+                return false;
+            }
+            if (R == owner && !copy(x, d_l20_ckpt_ + rs.window->window_off(wi), l20::kWindowBytes, "l20 resume window")) return false;
+            if (!comm_.broadcast_bytes(owner, x, l20::kWindowBytes, stream_, comm_seq_++)) {
+                if (err_out) *err_out = "run_l20_resume: broadcast_bytes window failed";
+                return false;
+            }
+            if (!copy(dst_ring, x, l20::kWindowBytes, "l20 resume ring")) return false;
+        }
+        const int32_t max_bcast_rows = static_cast<int32_t>(std::max<size_t>(1u, scratch_bytes / l20::kFrontierRowBytes));
+        for (int r = 0; r < W; ++r) {
+            const auto& op = plan.owners[static_cast<size_t>(r)];
+            const bool send_win = piggyback_window && op.has_window;
+            if (!send_win && op.total_rows == 0) continue;
+            if (send_win) {
+                l20::GatherBatch single{op.total_rows, op.runs};
+                const size_t total_b = l20::kWindowBytes + single.total_bytes();
+                if (R == r) {
+                    if (!copy(x, d_l20_ckpt_ + rs.window->window_off(wi), l20::kWindowBytes, "l20 resume window") ||
+                        !pack_batch(x + l20::kWindowBytes, single)) {
+                        return false;
                     }
-                    if (!run_sp_allgather_bytes(x + static_cast<size_t>(R) * qb, x, qb, stream_, err_out)) return false;
-                    for (int r = 0; r < W; ++r) {
-                        if (rows_of(r) <= 0) continue;
-                        const size_t to = static_cast<size_t>(q[static_cast<size_t>(r)].lo + done - rs.from);
-                        if (!copy(dst + to * row_bytes, x + static_cast<size_t>(r) * qb, static_cast<size_t>(rows_of(r)) * row_bytes, "l20 resume unpack")) return false;
-                    }
+                }
+                if (!comm_.broadcast_bytes(r, x, total_b, stream_, comm_seq_++)) {
+                    if (err_out) *err_out = "run_l20_resume: broadcast_bytes owner bundle failed";
+                    return false;
+                }
+                if (!copy(dst_ring, x, l20::kWindowBytes, "l20 resume ring") ||
+                    !unpack_batch(x + l20::kWindowBytes, single)) {
+                    return false;
+                }
+                continue;
+            }
+            const auto batches = l20::slice_owner_runs(op.runs, max_bcast_rows);
+            for (const l20::GatherBatch& batch : batches) {
+                if (R == r && !pack_batch(x, batch)) return false;
+                if (!comm_.broadcast_bytes(r, x, batch.total_bytes(), stream_, comm_seq_++)) {
+                    if (err_out) *err_out = "run_l20_resume: broadcast_bytes frontier failed";
+                    return false;
+                }
+                if (!unpack_batch(x, batch)) return false;
+            }
+        }
+    } else {
+        // Fallback when broadcast_bytes is not wired (e.g. host/mock rigs):
+        // 1. window(boundary)
+        if (R == owner && !copy(x + static_cast<size_t>(R) * l20::kWindowBytes, d_l20_ckpt_ + rs.window->window_off(wi), l20::kWindowBytes, "l20 resume window")) return false;
+        if (!run_sp_allgather_bytes(x + static_cast<size_t>(R) * l20::kWindowBytes, x, l20::kWindowBytes, stream_, err_out)) return false;
+        if (!copy(dst_ring, x + static_cast<size_t>(owner) * l20::kWindowBytes, l20::kWindowBytes, "l20 resume ring")) return false;
+
+        // 2. Coalesced per-rank frontier gather (merges all pieces, halves, H4 + pre_mix per rank).
+        const int32_t max_q_rows = static_cast<int32_t>(
+            std::max<size_t>(1u, (scratch_bytes / static_cast<size_t>(W)) / l20::kFrontierRowBytes));
+        std::array<std::vector<l20::GatherBatch>, kWorldSize> per_rank_batches{};
+        size_t n_rounds = 0u;
+        for (int r = 0; r < W; ++r) {
+            per_rank_batches[static_cast<size_t>(r)] = l20::slice_owner_runs(plan.owners[static_cast<size_t>(r)].runs, max_q_rows);
+            n_rounds = std::max(n_rounds, per_rank_batches[static_cast<size_t>(r)].size());
+        }
+        for (size_t ri = 0u; ri < n_rounds; ++ri) {
+            int32_t round_rows = 0;
+            for (int r = 0; r < W; ++r) {
+                if (ri < per_rank_batches[static_cast<size_t>(r)].size()) {
+                    round_rows = std::max(round_rows, per_rank_batches[static_cast<size_t>(r)][ri].total_rows);
+                }
+            }
+            if (round_rows <= 0) continue;
+            const size_t qb = static_cast<size_t>(round_rows) * l20::kFrontierRowBytes;
+            if (ri < per_rank_batches[static_cast<size_t>(R)].size()) {
+                if (!pack_batch(x + static_cast<size_t>(R) * qb, per_rank_batches[static_cast<size_t>(R)][ri])) return false;
+            }
+            if (!run_sp_allgather_bytes(x + static_cast<size_t>(R) * qb, x, qb, stream_, err_out)) return false;
+            for (int r = 0; r < W; ++r) {
+                if (ri < per_rank_batches[static_cast<size_t>(r)].size()) {
+                    if (!unpack_batch(x + static_cast<size_t>(r) * qb, per_rank_batches[static_cast<size_t>(r)][ri])) return false;
                 }
             }
         }
@@ -270,10 +400,12 @@ bool Ds41Tp4Runtime::run_l20_resume(int slot_id, std::string* err_out) {
         ForwardOutput fo{};
         fo.skip_lm_head = true;
         l20_frontier_active_ = true;
-        const bool ok = forward_tokens(slots.data(), tokens.data(), positions.data(), M, nullptr, &fo, nullptr, nullptr, err_out,
-                                       static_cast<uint32_t>(rs.prompt_len));
-        l20_frontier_active_ = false;
-        return ok;
+        struct FrontierGuard {
+            bool& flag;
+            ~FrontierGuard() noexcept { flag = false; }
+        } frontier_guard{l20_frontier_active_};
+        return forward_tokens(slots.data(), tokens.data(), positions.data(), M, nullptr, &fo, nullptr, nullptr, err_out,
+                              static_cast<uint32_t>(rs.prompt_len));
     }
     if (!check_cuda(cudaStreamSynchronize(stream_), "sync run_l20_resume", err_out)) {
         mark_teardown_quarantined();

@@ -32,7 +32,12 @@ def metrics(port):
                     values[name] = int(value)
     finally:
         conn.close()
-    require(values["ds41_active_slots"] == values["ds41_queue_depth"] == 0, "engine busy")
+    for key in ("active_slots", "queue_depth", "waitlist_requests", "scoring_active", "scoring_queued"):
+        name = "ds41_" + key
+        if key in ("active_slots", "queue_depth"):
+            require(name in values, f"missing metric {name}")
+        require(values.get(name, 0) == 0, f"engine busy: {name}")
+    require("ds41_numerical_faults_total" in values, "missing numerical fault counter")
     require(values["ds41_numerical_faults_total"] == 0, "numerical fault")
     return values
 
@@ -44,7 +49,7 @@ def panel(i):
 
     width, height = 1722, 966
     header = struct.pack(">2I5B", width, height, 8, 2, 0, 0, 0)
-    pixels = (b"\0" + bytes((220 + i, 7, 21)) * width) * height
+    pixels = (b"\0" + bytes((220 + i % 36, 7 + i // 36, 21)) * width) * height
     png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
            + chunk(b"IDAT", zlib.compress(pixels, 1)) + chunk(b"IEND", b""))
     url = "data:image/png;base64," + base64.b64encode(png).decode("ascii")

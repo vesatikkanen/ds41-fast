@@ -141,7 +141,11 @@ The server listens on `127.0.0.1:8199` of rank 0 only and has no authentication.
 
 ## Results
 
+**Newest numbers:** [v0.22.0 against v0.21.0](benchmarks.md#against-v0210). The tables below are older.
+
 Measured on 2026-12-27 with one 200G cable and v0.20.0: default settings, CUDA 13.5.79 build, vision on, GLP off, GPU clock capped at 2,200&nbsp;MHz. After the start, 6.6&nbsp;GiB of memory were free on each Spark, and RAM held 273 of the 384 experts per layer on average.
+
+All published `speedbench` tables ran with reasoning effort 75: from v0.20.3 on, use `--effort high` to repeat them ([why](benchmarks.md#speedbench-effort)).
 
 | [`speedbench`](https://github.com/knapcio/speedbench) quick, one stream | Decode |
 | :--- | ---: |
@@ -189,7 +193,7 @@ Low reasoning effort, suite `19827fe1b246`. The SparkIndex was calculated with t
 - **Speed depends on the text.** A new topic needs other experts, so answers get slower for a while. Many requests on different topics compete for the same places in RAM. The slower drive of the two sets the pace.
 - **Memory is tight.** Below 3,072&nbsp;MiB of free memory on either Spark the engine is stopped, so that the machine does not hang (`WATCHDOG_KILL` in the log). A long prompt or an image that does not fit gets HTTP 503; send it again when others are done.
 - **A drive or a cable that fails** ends the running requests, and the cluster needs a [new start](running.md#after-an-error-that-stops-the-engine).
-- **Not available:** `DS41_VISION_TP` and `--shard-vision` (four Sparks), and `DS41_C1_GPU_PIPELINE` together with `DS41_OFFLOAD_EMBED=1`. `DS41_L20_CKPT=1` can be switched on, but it has not been tested on two Sparks.
+- **Not available:** `DS41_VISION_TP` and `--shard-vision` (four Sparks).
 
 More: [known limits](one-and-two-sparks-details.md#known-limits).
 
@@ -201,7 +205,7 @@ More: [known limits](one-and-two-sparks-details.md#known-limits).
 | Everything is slower than in the results | Check that both devices of the cable are in `DS41_VERBS`, and measure the cable as shown [above](#cable-and-addresses) |
 | New conversations with the same system prompt and tools start slowly | `DS41_PREFIX_SPLIT=1` keeps that part for later ones ([details](one-and-two-sparks-details.md#shared-beginnings-of-conversations)) |
 | Other programs run on the same Spark, and the server stops with `WATCHDOG_KILL` in the log | `auto` counts only the memory that is free at the start. Start the other programs first, or leave more room: set `DS41_TP2_AVG_CAP` to 24 less than `avg_cap=` in the log of the start, together with `DS41_TP2_PREFILL_BANK_SLOTS=48`, which `auto` uses too if at least 48&nbsp;GiB are free. That leaves about 4.5&nbsp;GiB more on each Spark, and answers get a little slower |
-| Long prompts or images get HTTP 503, and the message names memory | Look for `avg_cap=` in the log of the start and set `DS41_TP2_AVG_CAP` to 16 less. Each further step down frees about 360&nbsp;MiB on each Spark. With a number, `DS41_PREFILL_LONG_ROWS` is off, and `DS41_TP2_PREFILL_BANK_SLOTS` is `8` unless you set it |
+| Long prompts or images get HTTP 503, and the message names memory | To keep long prefill, try `DS41_TP2_EXTRA_HEADROOM_MIB=2048` with `DS41_TP2_AVG_CAP=auto` and restart both Sparks. For a fixed budget, look for `avg_cap=` in the startup log and set `DS41_TP2_AVG_CAP` to 16 less. Each further step down frees about 360&nbsp;MiB on each Spark. With a number, `DS41_PREFILL_LONG_ROWS` is off, and `DS41_TP2_PREFILL_BANK_SLOTS` is `8` unless you set it |
 | Everything pauses for seconds after days of use | Free memory is in small pieces: [Long pauses](running.md#long-pauses) |
 
 <a id="settings--tuning"></a>
@@ -214,6 +218,7 @@ The defaults are good values for two Sparks, and the launcher sets the same ones
 | Setting | Default | What it does |
 | :--- | :--- | :--- |
 | `DS41_TP2_AVG_CAP` | `auto` | Memory for experts: `auto` fills what is free, a number is the average per layer in places of 9&nbsp;MiB. Experts are stored a little smaller, so more of them fit than the number says |
+| `DS41_TP2_EXTRA_HEADROOM_MIB` | `0` | With two Sparks and `DS41_TP2_AVG_CAP=auto`, increase the startup memory target on each Spark by this many MiB for KV growth and images. Fewer experts may stay in RAM, which can slow generation. The runtime memory floor stays the same. Use whole numbers from `0` to `8192`. Larger values are capped at `8192`. Invalid values give `0` |
 | `DS41_DECODE_SHARE` | `0` | Percent of the time for running answers while prompts are being read, up to `90` |
 | `DS41_PREFIX_SPLIT` | `0` | `1` computes the shared beginning of new conversations only once |
 | `DS41_VISION` | `1` | `0` turns images off. This saves no memory while nobody sends one: the encoder is loaded for the first image |
@@ -247,7 +252,7 @@ The next ones make the engine faster. None of them changes the output. `0` turns
 | `DS41_DSPARK_HEAD_G16`, `DS41_DSPARK_HEAD_BF16_REFINE` | `1` | The draft model shares the last matrix of the main model, which saves 281&nbsp;MiB per Spark |
 | `DS41_GB10_DISPLAY_CARVEOUT` | `1` | Uses the display memory of Sparks without a desktop session |
 | `DS41_PREFILL_STREAM` | `1` | The SSD keeps reading while the GPU computes a prompt |
-| `DS41_TP2_PREFILL_ONE_W2`, `DS41_ENC_CQSP64`, `DS41_CED_TAIL_ROWS`, `DS41_PREFILL_EVEN_ROWS`, `DS41_PREFILL_LONG_ROWS` | on | Long prompts with fewer passes, less work and less data on the cable |
+| `DS41_TP2_PREFILL_ONE_W2`, `DS41_PREFILL_W2_GROUP`, `DS41_ENC_CQSP64`, `DS41_CED_TAIL_ROWS`, `DS41_PREFILL_EVEN_ROWS`, `DS41_PREFILL_LONG_ROWS` | on | Long prompts with fewer passes, less work and less data on the cable |
 | `DS41_TP2_PREFILL_SEED` | `1` | The most used experts of a prompt stay in RAM for its answer |
 
 [Tuning](tuning.md) has the other settings, also those that are off by default. [One and two Sparks: details](one-and-two-sparks-details.md) explains how each change works, with measurements.

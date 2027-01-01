@@ -3975,25 +3975,14 @@ inline cudaError_t launch_dspark_moe_sublayer_fast(
     cudaStream_t aux_stream = nullptr,
     cudaEvent_t ev_in_ready = nullptr,
     cudaEvent_t ev_shared_done = nullptr,
-    ds41::dspark_diet_p20a::DsparkMxfp4SharedBundle sh_fp4 = {},
     DsparkW2DirectMrSink w2_dmr = {},
     const ds41::dspark_expert_cache::DsparkExpertWait& expert_wait = {}
 ) {
     // 1. Fork before routing. Shared reads the already quantized input and
     // uses private scratch. Only routed W2 needs the result.
-    // Fused Shared Expert (`w1+w3+SwiGLU+quant -> w2`, MXFP4 when dense FP4 active!)
-    const bool use_sh_fp4 = sh_fp4.valid() && (sh_fp4.w1.rows == I_shared) && (sh_fp4.w1.cols == H);
+    // Fused Shared Expert (`w1+w3+SwiGLU+quant -> w2`)
     auto run_shared_on = [&](cudaStream_t st) -> cudaError_t {
         cudaError_t serr = cudaSuccess;
-        if (use_sh_fp4) {
-            ds41::dspark_diet_p20a::cuda::launch_dspark_shared_w1w3_swiglu_quant_mxfp4_p20a(
-                d_x_fp8, d_x_sc, sh_fp4.w1, sh_fp4.w3,
-                d_sh_scratch_gu, d_sh_arrive, d_sh_act_fp8, d_sh_act_sc, M, I_shared, H, st);
-            if ((serr = cudaGetLastError()) != cudaSuccess) return serr;
-            ds41::dspark_diet_p20a::cuda::launch_shared_w2_mxfp4_p20a(
-                d_sh_act_fp8, d_sh_act_sc, sh_fp4.w2, d_shared_out, M, H, I_shared, st);
-            return cudaGetLastError();
-        }
         if ((serr = launch_dspark_shared_w1w3_swiglu_quant(
                 d_x_fp8, d_x_sc, d_sh_w1_fp8, d_sh_w1_sc, d_sh_w3_fp8, d_sh_w3_sc,
                 d_sh_scratch_gu, d_sh_arrive, d_sh_act_fp8, d_sh_act_sc, M, I_shared, H, st)) != cudaSuccess) {

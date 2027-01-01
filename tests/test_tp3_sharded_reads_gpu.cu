@@ -5,14 +5,13 @@
 // main_proj and 8544/8544/8512 of the Engram wkv. Each publishes the widest shard and leaves the end of
 // its payload unused. The shards of all ranks run one after the other into the layout of the all-gather.
 // The result must have the bits of the same projection on one rank, for three ranks and for four:
-//   1. wq_a + wkv of a target layer (MXFP8) and of the drafter (MXFP4), every load path, with and
+//   1. wq_a + wkv of a target layer (MXFP8), every load path, with and
 //      without PDL. Unused elements are NaN before and must be NaN after.
 //   2. The q/kv norms from the gather buffer, and from the ring slots as each of the ranks.
 //   3. The Direct-MR sink, which must publish the same element count on every rank.
-//   4. main_proj (MXFP4), and the unpack of main_proj and Engram wkv, 16-byte aligned or not. A payload
+//   4. The unpack of main_proj and Engram wkv, 16-byte aligned or not. A payload
 //      packed without the unused ends must not pass.
 #include "ds41_decode_fused.cuh"
-#include "ds41_dspark_diet_cuda.cuh"
 #include "ds41_sharded_reads.cuh"
 #include "ds41_wormhole_roce.cuh"
 
@@ -82,9 +81,6 @@ struct Fixture {
         GPU(cudaGetLastError());
         return p;
     }
-    dspark_diet_p20a::DsparkMxfp4WeightView fp4(int rows, int cols, uint32_t seed) {
-        return {bytes(size_t(rows) * cols / 2, seed, 0), bytes(size_t(rows) * cols / 32, seed + 1, 2), rows, cols};
-    }
 
     uint8_t* a = bytes(size_t(Mmax) * TapDim, 41, 1);
     uint8_t* sa = bytes(size_t(Mmax) * TapDim / 32, 53, 2);
@@ -92,7 +88,6 @@ struct Fixture {
     uint8_t* sq8 = bytes(size_t(Q) * H / 1024, 29, 2);
     uint8_t* kv8 = bytes(size_t(D) * H, 19, 1);
     uint8_t* skv8 = bytes(size_t(D) * H / 1024, 31, 2);
-    dspark_diet_p20a::DsparkMxfp4WeightView q4 = fp4(Q, H, 61), kv4 = fp4(D, H, 71), main4 = fp4(H, TapDim, 81);
 
     BF* whole = mem.alloc<BF>(size_t(Mmax) * (Q + D));
     BF* ag = mem.alloc<BF>(size_t(Mmax) * (EngramWkv + 4 * 32));
@@ -134,17 +129,11 @@ struct Fixture {
     }
     void wipe(void* p, size_t bytes) { GPU(cudaMemsetAsync(p, 0xff, bytes, stream)); }
 
-    // The rows of one rank, or all of them. fp4: the weights of the drafter.
-    void project(bool fp4, BF* dst, int m, sharded::RowShard q, sharded::RowShard k, int pdl, DenseLoad load,
+    // The rows of one rank, or all of them.
+    void project(BF* dst, int m, sharded::RowShard q, sharded::RowShard k, int pdl, DenseLoad load,
                  decode_fused::QkvDirectMrSink sink = {}) {
-        if (fp4) {
-            dspark_diet_p20a::cuda::launch_fused_qkv_shard_mxfp4_p20a(
-                a, sa, q4, kv4, dst, m, q.rows, k.rows, H, q.first, k.first, stream, sink);
-            GPU(cudaGetLastError());
-        } else {
-            GPU(decode_fused::launch_fused_qkv_shard_mxfp8_p12(a, sa, q8, sq8, kv8, skv8, dst, m, q.rows, k.rows, H,
-                                                               q.first, k.first, stream, pdl, sink, load));
-        }
+        GPU(decode_fused::launch_fused_qkv_shard_mxfp8_p12(a, sa, q8, sq8, kv8, skv8, dst, m, q.rows, k.rows, H,
+                                                           q.first, k.first, stream, pdl, sink, load));
     }
     void norms(const BF* gathered, const comm::GpuRingDevState* ring, int world, int m, int pdl, DenseLoad load) {
         wipe(qr, size_t(m) * Q * 2); wipe(kv, size_t(m) * D * 2);
@@ -169,17 +158,17 @@ bool ends_unused(const Words& ag, int world, size_t payload, Used used) {
     return true;
 }
 
-void check_qkv(Fixture& f, bool fp4) {
+void check_qkv(Fixture& f) {
     for (int m : {1, 2, 5, 8, 9, 16, 17, 32, 33, 64, 65, 96, 128}) {
-        for (int variant = 0; variant < (fp4 ? 1 : 6); ++variant) { // the FP4 kernel has one load path and no PDL
+        for (int variant = 0; variant < 6; ++variant) {
             const int pdl = variant & 1;
             const auto load = static_cast<DenseLoad>(variant / 2);
             f.wipe(f.whole, size_t(m) * (Q + D) * 2);
-            f.project(fp4, f.whole, m, {0, Q, Q}, {0, D, D}, pdl, load);
+            f.project(f.whole, m, {0, Q, Q}, {0, D, D}, pdl, load);
             const Words want_q = f.host(f.whole, size_t(m) * Q), want_kv = f.host(f.whole + size_t(m) * Q, size_t(m) * D);
             Words want_norms;
             for (int world : {4, 3}) {
-                const Case c{fp4 ? "drafter QKV" : "QKV", world, m, variant};
+                const Case c{"QKV", world, m, variant};
                 require(std::count(want_q.begin(), want_q.end(), Unused) == 0 &&
                         std::count(want_kv.begin(), want_kv.end(), Unused) == 0, c, "NaN in the reference");
                 const size_t payload = size_t(m) * sharded::qkv_shard(0, world).slot();
@@ -190,7 +179,7 @@ void check_qkv(Fixture& f, bool fp4) {
                 f.wipe(f.ag, world * payload * 2);
                 for (int r = 0; r < world; ++r) {
                     const auto s = sharded::qkv_shard(r, world);
-                    f.project(fp4, f.ag + r * payload, m, s.q, s.kv, pdl, load);
+                    f.project(f.ag + r * payload, m, s.q, s.kv, pdl, load);
                 }
                 f.wipe(f.qr, size_t(m) * Q * 2);
                 f.wipe(f.kv, size_t(m) * D * 2);
@@ -225,7 +214,7 @@ void check_qkv(Fixture& f, bool fp4) {
                     decode_fused::QkvDirectMrSink sink{f.ctrl, f.rds, f.wave, comm::kRingFlagDefault};
                     if (world != 4) sink.elem_count_override = payload;
                     const auto s = sharded::qkv_shard(self, world);
-                    f.project(fp4, f.spare, m, s.q, s.kv, pdl, load, sink);
+                    f.project(f.spare, m, s.q, s.kv, pdl, load, sink);
                     f.norms(nullptr, f.rds, world, m, pdl, load);
                     require(f.normed(m) == want_norms, c, "norms of the ring slots differ");
                     require(f.host(f.ag, world * payload) == gathered, c, "the send slot differs from the gather buffer");
@@ -238,35 +227,7 @@ void check_qkv(Fixture& f, bool fp4) {
             }
         }
     }
-    std::printf("PASS %s: shards, norms and Direct-MR of 3 and 4 ranks match one rank, M=1..128\n",
-                fp4 ? "drafter QKV (MXFP4)" : "QKV (MXFP8)");
-}
-
-void check_main_proj(Fixture& f) {
-    for (int m : {1, 4, 8, 16, 17, 64, 128}) {
-        auto run = [&](BF* dst, sharded::RowShard s) {
-            dspark_diet_p20a::cuda::launch_linear_mxfp4_bf16_p20a(f.a, f.sa, f.main4, dst, m, s.rows, TapDim, s.first, 0,
-                                                                  f.stream);
-            GPU(cudaGetLastError());
-        };
-        f.wipe(f.out, size_t(m) * H * 2);
-        run(f.out, {0, H, H});
-        const Words want = f.host(f.out, size_t(m) * H);
-        for (int world : {3, 4}) {
-            const Case c{"main_proj", world, m, 0};
-            require(std::count(want.begin(), want.end(), Unused) == 0, c, "NaN in the reference");
-            const size_t payload = size_t(m) * sharded::row_shard(H, 0, world).slot;
-            f.wipe(f.ag, world * payload * 2);
-            for (int r = 0; r < world; ++r) run(f.ag + r * payload, sharded::row_shard(H, r, world));
-            f.wipe(f.out, size_t(m) * H * 2);
-            GPU(sharded::launch_unpack_shards_bf16(f.ag, f.out, m, H, world, f.stream));
-            require(f.host(f.out, want.size()) == want, c, "differs from one rank");
-            require(ends_unused(f.host(f.ag, world * payload), world, payload,
-                                [&](int r) { return size_t(m) * sharded::row_shard(H, r, world).rows; }),
-                    c, "a shard wrote past its rows");
-        }
-    }
-    std::puts("PASS main_proj (MXFP4): shards of 3 and 4 ranks match one rank, M=1..128");
+    std::puts("PASS QKV (MXFP8): shards, norms and Direct-MR of 3 and 4 ranks match one rank, M=1..128");
 }
 
 // The payloads are packed here on the host, and neighbouring elements differ.
@@ -308,9 +269,7 @@ int main() {
         return 2;
     }
     Fixture f;
-    check_qkv(f, false);
-    check_qkv(f, true);
-    check_main_proj(f);
+    check_qkv(f);
     check_unpack(f, "main_proj", H);
     check_unpack(f, "Engram wkv", EngramWkv);
     std::puts("test_tp3_sharded_reads_gpu: ALL PASSED");

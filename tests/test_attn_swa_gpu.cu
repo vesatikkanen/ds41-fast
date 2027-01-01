@@ -1145,6 +1145,42 @@ static void benchmark_gb10_cold_l2(BenchBufs& B, cudaStream_t stream) {
     cudaEventDestroy(e1);
 }
 
+static void test_short_graph(BenchBufs& b, cudaStream_t stream) {
+    for (int m : {1, 7}) for (int ratio : {0, 1, 2}) {
+        auto launch = [&](bool ref, int pos) {
+            launch_flash_decode_cqsp_splitk<false>(
+                b.d_Q, b.d_kv_cur, b.d_win_ring, b.d_win_prev, b.d_comp_fp4, b.d_comp_bf16,
+                b.d_page_tables, b.d_topk, b.d_topk_n, b.d_topk_phys, b.d_slot_ids, b.d_positions,
+                b.d_sink, ds41::pack::DTYPE_F32, b.d_freqs, nullptr,
+                ref ? b.d_fp8_ref : b.d_fp8_tst, ref ? b.d_sc_ref : b.d_sc_tst, b.d_split_o, b.d_split_ml,
+                1.f / std::sqrt(float(kHeadDim)), m, b.kH, 0, 1, b.kLayers, ratio == 1 ? 3 : (ratio ? 0 : -1), ratio,
+                b.kMaxPagesPerSlot, pos >= 16384 ? 16384 : 64, ratio ? 3 : 1, stream);
+        };
+        b.setup_batch(m, 32, ratio, true);
+        launch(true, 31);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        cudaGraph_t graph{};
+        cudaGraphExec_t exec{};
+        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        launch(false, 31);
+        CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+        CUDA_CHECK(cudaGraphInstantiate(&exec, graph, 0));
+        for (int pos : {32, 511, 31}) {
+            b.setup_batch(m, pos + 1, ratio, true);
+            const size_t n = size_t(m) * b.kH * kHeadDim;
+            CUDA_CHECK(cudaMemsetAsync(b.d_fp8_tst, 0xa5, n, stream));
+            CUDA_CHECK(cudaMemsetAsync(b.d_sc_tst, 0xa5, n / 32, stream));
+            launch(true, pos);
+            CUDA_CHECK(cudaGraphLaunch(exec, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            REQUIRE(count_byte_diffs(b.d_fp8_ref, b.d_fp8_tst, n) == 0);
+            REQUIRE(count_byte_diffs(b.d_sc_ref, b.d_sc_tst, n / 32) == 0);
+        }
+        CUDA_CHECK(cudaGraphExecDestroy(exec));
+        CUDA_CHECK(cudaGraphDestroy(graph));
+    }
+}
+
 int main() {
     cudaDeviceProp prop{};
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
@@ -1158,6 +1194,7 @@ int main() {
 
     BenchBufs B;
     B.init();
+    test_short_graph(B, stream);
 
     test_part1_head_split_parity(B, stream);
     test_part1b_tail_window_24_heads(B, stream);
@@ -1167,6 +1204,6 @@ int main() {
 
     B.destroy();
     CUDA_CHECK(cudaStreamDestroy(stream));
-    std::printf("\nALL Pass 17G GPU 0-ULP parity & GB10 benchmark tests PASSED!\n");
+    std::printf("\nALL Pass 17G GPU 0-ULP parity & GB10 benchmark tests PASSED!\nPASS\n");
     return 0;
 }

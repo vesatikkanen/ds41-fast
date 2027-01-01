@@ -4,10 +4,214 @@
 
 ### Observability (sparkDash)
 
-- **ABI v5: prefill and prefix-cache token counters.** `ds41_metrics_t` gained `prefill_tokens_total` (prompt tokens that actually ran through prefill: cold chunks and prefix-resume replay) and `cached_tokens_total` (prompt tokens served from the parked prefix cache without recompute). Upstream v0.20.0 also calls its layout `4` (with `min_p` and `ds41_tokenizer_t`), so the fork's larger struct is **`5`**; `ds41-serve` and `libds41_fast.so` must be rebuilt and deployed together, as with any ABI bump.
+- **ABI v7: prefill and prefix-cache token counters.** `ds41_metrics_t` gained `prefill_tokens_total` (prompt tokens that actually ran through prefill: cold chunks and prefix-resume replay) and `cached_tokens_total` (prompt tokens served from the parked prefix cache without recompute). Upstream v0.22.1 calls its own layout `6` (v0.20.4 added `vision_host_mib`, v0.21.0 added `ds41_engine_set_request_grammar_v2`), so the fork's larger struct is **`7`**; `ds41-serve` and `libds41_fast.so` must be rebuilt and deployed together, as with any ABI bump.
 - **New Prometheus series on `GET /metrics`:** `ds41_prefill_tokens_total` and `ds41_cached_tokens_total` (counters), plus `ds41_slots_total` (slot capacity) and `ds41_kv_pool_tokens` (KV pool capacity in tokens) gauges. `ds41_emitted_tokens_total` is the output-token counter; `ds41_active_slots`, `ds41_queue_depth` and `ds41_kv_used_tokens` describe the live scheduler and KV state. Upstream's `ds41_prefix_*`, `ds41_numerical_faults_total` and frontend latency series are kept alongside.
 - **`GET /v1/models` now reports `"owned_by": "ds41"`**, so clients such as sparkDash can identify the engine from the model card alone.
-- **Merged upstream v0.20.2** (v0.19.0 → v0.20.2): see the upstream sections below. The fork's `deploy/qspark/` is unchanged; the ABI v5 metrics patch is re-applied on top of upstream's v0.20.2 code.
+- **Merged upstream v0.22.1** (v0.20.2 → v0.22.1): see the upstream sections below. The fork's `deploy/qspark/` is unchanged apart from its README notes; the ABI v7 metrics patch is re-applied on top of upstream's v0.22.1 code.
+
+## v0.22.1 — 2026-12-31
+
+Maintenance and speed-fix release for v0.22.0: 5.7× faster cached follow-up turns on two Sparks, faster single-chat decode after long prompts across topologies, GLP resume correctness, waitlist KV-pressure handling, and community PRs. Output stays bit-for-bit identical (`0-ULP`).
+
+**Faster**
+
+- **Two Sparks, cached follow-up turns (`prefix_kept_end`):** enabled prompt-end SWA tail checkpoints on TP=2 (matching TP=1, TP=3 and TP=4). Verified with `DS41_PREFIX_DIGEST=1` across 2K, 16K and 32K prompts: identical repeat TTFT drops from ~1.01&nbsp;s to **0.17–0.18&nbsp;s** (**5.7× faster**), 100% `0-ULP` bit-identical.
+- **Faster single-chat decode after long prompts (16K–128K):** capped long-context neural draft depth to `K<=7` (`M<=8`) and recalibrated the KV-cost floor curve so the tree planner no longer overspends per-step decode latency at high KV occupancy. Verified in four-start alternating ABBA:
+  - **One Spark** (`T=0`, identical hashes): +4.5% warm / +12.9% cold at 32K, +5.3% warm at 128K (−2.0% cold at 128K); +4.9% at 32K in `speedbench longctx`.
+  - **Two Sparks** (`T=0`, identical hashes): flat at 12K (45.06/45.13 vs 44.97/44.86&nbsp;tok/s), **+1.6%** at 32K (49.22/49.08 → 50.02/49.85&nbsp;tok/s, −1.8&nbsp;ms/step), **+0.8%** at 96K (51.67/51.63 → 52.22/51.87&nbsp;tok/s, −4.3&nbsp;ms/step).
+  - **Three Sparks:** at 32K (`T=0`, identical hashes, warm), about **+4%** against the clean baseline start (77.14 → 80.09/79.72&nbsp;tok/s, +3.6%, consistent with +4.1% in an earlier 5-arm check; the second baseline start was an anomalous slow run at 69.65&nbsp;tok/s / 38.95&nbsp;ms/step vs 35.17&nbsp;ms/step on the same text and drafts). After 128K: **+4.4%** on `speedbench longctx` (varying texts: 74.9/77.0 → 79.9/78.7&nbsp;tok/s; +10.2% on an earlier pre-final build), and **−0.7%** on fixed-text `T=0` warm (identical hashes: 74.39/74.07 → 73.63/73.78&nbsp;tok/s, 37.3 → 33.3&nbsp;ms/step with fewer tokens per step).
+  - **Four Sparks:** not measured on v0.22.1 (the `K<=7` cap from 16K and recalibrated curve are active by default on TP=4; long-prompt TP=4 verification is scheduled when four-node cabling is restored).
+
+**Fixed**
+
+- **GLP resume guard:** `run_l20_resume` and `run_kept_resume` now run under `StepGlpGuard` so requests without GLP steering cannot inherit steering during checkpoint resume when `--glp` is active. Bumped prefix-resume wire protocol from 8 to 9 (`kAdoptFlagGlpDisable`), rejecting mixed v0.22.0 / v0.22.1 clusters cleanly at startup.
+- **Opt-in waitlist under temporary KV pressure** ([#146](https://github.com/knapcio/ds41-fast/issues/146), [PR #147](https://github.com/knapcio/ds41-fast/pull/147) by `@Muwahhidun`): when `DS41_WAITLIST` is enabled and slots are free but KV reservations are temporarily full while other requests are active, incoming requests now wait in the queue instead of returning HTTP 503 immediately.
+- **Engram Tier-2 LRU hash indexing:** shifted hash bits (`hash >> 3`) for shard bucket indexing so all buckets in each shard are utilized instead of collapsing onto 1/8 of buckets.
+- **Immediate CUDA error checks** (Refs [#144](https://github.com/knapcio/ds41-fast/issues/144)): added immediate `check_cuda` checks after indexer prep, scale, and TP=4 merge launches so any device fault is attributed to the exact kernel.
+- **GCC 13 host-test build** ([PR #135](https://github.com/knapcio/ds41-fast/pull/135) by `@sntcodes`): fixed spurious GCC 13 warning in edit-copy allocation hooks.
+
+**Added**
+
+- **TP=2 automatic expert-sizing headroom** ([PR #142](https://github.com/knapcio/ds41-fast/pull/142) by `@l1m3syc`): optional per-rank headroom setting for auto expert sizing when serving long prompts and images.
+- **Prompt scoring observability & benchmark tools** ([PR #136](https://github.com/knapcio/ds41-fast/pull/136), [PR #137](https://github.com/knapcio/ds41-fast/pull/137), [PR #138](https://github.com/knapcio/ds41-fast/pull/138), [PR #139](https://github.com/knapcio/ds41-fast/pull/139), [PR #140](https://github.com/knapcio/ds41-fast/pull/140) by `@sntcodes`): active/queued prompt scoring gauges on `/metrics`, cleaner edit/vision/offset benchmark tooling.
+- **Contributor guidelines & templates:** added `CONTRIBUTING.md`, PR template, and bug report template.
+
+**Upgrade:** stop all Sparks, replace `ds41-serve`, `libds41_fast.so`, and `scripts/` on every node, then start ([steps](docs/running.md#upgrading-to-v0221)). Mixed v0.22.0 and v0.22.1 nodes refuse to start together. Packs and settings stay the same.
+
+## v0.22.0 — 2026-12-31
+
+Up to 128 chats at once with four Sparks, much faster rewrites of whole files, an earlier first token in cached chats, and faster starts.
+
+**Faster**
+
+- **[All speeds against v0.21.0](docs/benchmarks.md#against-v0210)** with one, two, three and four Sparks (four Sparks measured on the final release build; full four-start tables for one to three Sparks were measured on an earlier v0.22.0 build with final-build verification runs documented on the same page). The output stays the same, bit for bit.
+- **Four Sparks, up to 128 chats at once:** the default is now 128 slots instead of 64 (v0.21.0 refused requests above 64 with HTTP 503). All 128 chats together reach about 656&nbsp;tok/s in the 90-second load test (compared to ~439&nbsp;tok/s for 64 active chats in v0.21.0); each individual chat runs slower at 128 chats (~6.0 vs ~7.6&nbsp;tok/s per stream, with TTFT med ~742 vs ~473&nbsp;ms and p90 ~1,719 vs ~929&nbsp;ms). At 64 chats, throughput gains 3.8% in load and 9.1% in decode (`speedbench balanced`), with p90 TTFT down 25% while median TTFT rises 24% (`605/735 → 842/826`&nbsp;ms).
+- **Four and three Sparks, copied text:** when an answer repeats a long verbatim span from the chat, far more of it is now checked in one step. On four Sparks at `T=0`, whole-file rewrites run at 610 vs 266&nbsp;tok/s (+129%) for one chat and 1,073 vs 651&nbsp;tok/s (+65%) for 64; single-file edits reach 608 vs 279 (+118%) for one chat and 1,293 vs 598 (+116%) for 16; tool-call edits gain 54% at 1 chat and 92% at 16–64 chats. At `T=1`, gains are smaller: whole-file rewrites gain 20% at 1 chat and 13% at 64, and tool-call edits gain 24–30% at 16–64 chats (while 1-chat `T=1` tool-call edits are 2.1% slower). On three Sparks (single paired run on a pre-final build, `T=0`), single-file edits gain 124% at 1 chat and 37% at 16, and tool-call edits gain 39–62%. For multi-chat runs, long copy drafts engage only after a confirmed verbatim run from an earlier phase and drop back to short drafts on any miss, keeping ordinary multi-chat code about as fast as v0.21.0.
+- **The next turn of a cached chat:** the server now continues exactly where the cached prompt ends. The first token comes 83 to 91% earlier with one, three and four Sparks, and 24 to 45% earlier with two. For a cached prompt of 32K tokens that is 0.62 → 0.07&nbsp;s with four Sparks and 8.88 → 0.99&nbsp;s with one. Short-prompt bursts bypass the 20-layer checkpoint replay so concurrent short prompts stay packed.
+- **Three Sparks, coding agents:** from the second turn on, the whole earlier prompt comes from the cache (100% instead of 77.6%). The first token comes after 0.21 instead of 0.42&nbsp;s, and a turn takes 6.1% less time.
+- **Two Sparks:** one chat is 2.6% faster on average (57.9 → 59.4&nbsp;tok/s), code 3.6%, and 16 chats together 7.3%.
+- **One Spark:** one chat is about as fast as v0.21.0 (21.8 vs 21.7–21.8&nbsp;tok/s), and 8 chats together gain about 1% (27.3 vs 27.0&nbsp;tok/s).
+- **One and four Sparks, one chat:** answers behind a long prompt are 1.9% faster with one Spark (earlier build). With four Sparks, `speedbench` code gains 1.2% (`128.9 → 130.5`&nbsp;tok/s) and average gains 0.6% (`116.3 → 117.0`&nbsp;tok/s), while single-chat prose is unchanged (`99.0 → 99.6` on `balanced`, `88.4 → 88.5` on fixed-seed `T=1`). Notable losses are listed honestly in the [benchmark tables](docs/benchmarks.md#against-v0210), including four-Spark decode after a 128K prompt (−3.4%, different texts), three-Spark decode after a 32K prompt (−4.0%) and 64-chat median TTFT (+45%), and small single-chat losses (−0.9% to −2.1% on `T=0` code/mixed and `T=1` tool-call edits).
+- **Starts:** four Sparks are ready after 31–34 instead of 50–83&nbsp;s, one Spark after 47–51 instead of 59&nbsp;s ([#127](https://github.com/knapcio/ds41-fast/issues/127), [PR #134](https://github.com/knapcio/ds41-fast/pull/134)).
+- **Reading new prompts:** four Sparks are 3.3% faster at 8K tokens and 3.2% at 128K (`16,058 → 16,570`&nbsp;tok/s), two Sparks 1.6% at 8K. With one Spark, cold prefill is 1.0–2.5% slower at 2K–32K, and with three Sparks 1.2–1.9% slower at 2K, 8K and 128K (see the tables).
+
+**Added**
+
+- **More free memory with two Sparks:** with vision on, each Spark has 1,024&nbsp;MiB more to spare, because the vision part is loaded only when it is needed.
+- **Tool calls stay in the cache:** some clients send the arguments of an earlier tool call back in another order. The server now keeps the order the model wrote, so the chat still matches its cached prompt. If the client changed a value, its version is used.
+- **Memory pressure on `/metrics`:** rank 0 shows how short of memory it is, and how many requests were refused to keep enough memory free.
+- **Per-minute usage log, rank phase timing and tool namespaces:** optional per-minute server usage totals (`DS41_USAGE_LOG`, [PR #94](https://github.com/knapcio/ds41-fast/pull/94)), opt-in per-rank aggregate phase timing ([PR #93](https://github.com/knapcio/ds41-fast/pull/93)), `prompt_logprobs` emitted-token accounting ([PR #97](https://github.com/knapcio/ds41-fast/pull/97)) and `/v1/responses` tool namespaces ([PR #100](https://github.com/knapcio/ds41-fast/pull/100)).
+- **Memory back for a picture, off by default:** with `DS41_ENGRAM_PRESSURE_TRIM=1`, an idle server that is short of memory for a new picture gives back part of its Engram cache.
+
+**Fixed**
+
+- **Long runs that ended with a timeout** ([#125](https://github.com/knapcio/ds41-fast/issues/125)): this should no longer happen. The GPU and the network now both wait up to 30&nbsp;s, a full send queue is tried again with growing pauses, and a lost Spark is noticed while nothing runs (`DS41_LINK_GUARD`, now on by default). A 90-minute test on two Sparks (earlier v0.22.0 build, before the 30&nbsp;s timeout alignment) answered all 559 requests without an error, and a 15-minute sustained 128-chat test with thinking on four Sparks (final build) answered all 2,249 requests with 0 errors and flat throughput (610–615&nbsp;tok/s steady state across minutes 3–14, 21.0–21.9&nbsp;GiB free RAM left per Spark).
+- **Network between the Sparks:** the size of every transfer is checked, the first error is the one reported, and the right RoCE address is chosen and checked for each device. The network threads also check their real-time limits.
+- **Memory while chats grow:** the server keeps room for the running answers, and every Spark holds back the memory that vision will need.
+
+**Removed:** five experimental switches that were off by default and made the engine slower ([PR #131](https://github.com/knapcio/ds41-fast/pull/131), [PR #133](https://github.com/knapcio/ds41-fast/pull/133)).
+
+**Not changed:** JSON schemas are still enforced only with `DS41_JSON_SCHEMA=1`.
+
+**Upgrade:** stop all Sparks, replace the server **and** the library on all of them, renew `scripts/`, then start ([steps](docs/running.md#upgrading-to-v0220)). A Spark with this version and one with v0.21.0 or older refuse to start together (startup protocol 31). The packs stay the same. With four Sparks, look at `DS41_MAX_SLOTS` in your `cluster.conf`: the old example had `64` there, and that line still counts. Set it to `128` for the new default, or leave `64` to stay as before.
+
+## v0.21.0 — 2026-12-29
+
+Faster long prompts with two Sparks, faster answers with one, larger requests and more new pictures with two and four, WebP pictures, and many repairs.
+
+**Added**
+
+- **Larger requests with two and four Sparks:** up to 128&nbsp;MiB instead of 32, about 60 screenshots of 1.5&nbsp;MB, if the RAM is free when one comes ([limits](docs/vision.md#the-size-of-a-request)). One Spark keeps 32&nbsp;MiB, because the experts leave too little RAM for more. `DS41_HTTP_BODY_MIB` sets another size. A client that is still sending now usually gets the `413`, too; before, the connection was often cut.
+- **More new pictures in one request with two and four Sparks**, for example all of a chat after a restart: they are encoded one after another, so their pixels no longer add up, and with enough free RAM their tokens may be up to 131,072 instead of 26,214 ([limits](docs/vision.md#guardrails--limits)). Other answers go on meanwhile (`DS41_VISION_ASYNC`, now on by default there). The price: beside a chat that is writing, the first word about four new pictures comes later, after 3.30 instead of 2.15&nbsp;s on four Sparks and 6.33 instead of 4.44&nbsp;s on two. The longest pause of that chat falls from 1.99 to 0.57&nbsp;s and from 1.56 to 0.23&nbsp;s. The first picture after a start takes up to 0.2&nbsp;s longer. On two Sparks a request above the old limit can be refused with "try again in a minute". With little free memory it can take several tries, and on a server that has been in use for a while it may not work at all. Send fewer new pictures per request then ([more](docs/vision.md#guardrails--limits)). The memory for pixels can be raised with `DS41_VISION_HOST_MIB`. Asked for by `@Muwahhidun` ([#79](https://github.com/knapcio/ds41-fast/issues/79)).
+- **One and three Sparks keep the old values** for both, 32&nbsp;MiB and 26,214 tokens, and `DS41_VISION_ASYNC` stays off. On three the new ones have not run yet. On one, many pictures beside a chat could need more memory than is free; you can [turn it on](docs/vision.md#images-without-a-decode-pause-ds41_vision_async) there.
+- **`/v1/models`** also shows `max_output_tokens` and `default_output_tokens` ([#78](https://github.com/knapcio/ds41-fast/issues/78)).
+- **A waiting list instead of "engine busy", off by default:** with `DS41_WAITLIST=64`, up to 64 requests wait for a free slot instead of getting HTTP 503 or 529 at once ([how it works](docs/running.md#when-all-slots-are-busy)). Tested on one Spark: 24 of 24 waiting requests got their answer. A client that leaves while it waits is tested without hardware only. Thanks to `@trevtravtrev` for the idea ([PR #77](https://github.com/knapcio/ds41-fast/pull/77)).
+- **A budget for the thinking:** `thinking_token_budget` in a chat request ends the thinking after so many tokens, so that `max_tokens` leaves room for the answer or a tool call ([how](docs/running.md#a-budget-for-the-thinking)). `thinking_budget_reached` in the answer says if it happened. Requests without it are as before. Asked for by `@Muwahhidun` ([#78](https://github.com/knapcio/ds41-fast/issues/78)).
+- **Helper agents that start from one long chat, off by default:** with `DS41_PREFIX_BRANCHES=1` the chat and its helpers stay in the prefix cache more often on one, two and four Sparks. In a simulation such groups waited 24% less for their first tokens with two Sparks and 17% less with four; it is not measured on a server yet, and one Spark gains less. It needs 16 slots, and with three or four chats, late side questions or edits of earlier messages can make it read up to a third more ([more](docs/tuning.md#ds41_prefix_branches)).
+- **Vision takes WebP pictures, too** (issue&nbsp;#84 and PR&nbsp;#86, both by `@trevtravtrev`): lossy and lossless, with or without alpha. Of an animated file the model sees the first frame. The decoder is part of the server, so there is nothing to install, and the limits are the same as for PNG and JPEG.
+- **Better plan for drafts on four Sparks (`DS41_SAMPLED_STREAM_PLAN=1`, off):** at temperatures from 0.70 to 1.0 and without thinking, one chat can plan its drafts with the better estimate that one and two Sparks already use. No speed measured yet. Same output.
+- **Copied lines without line numbers (`DS41_EDIT_COPY_GUTTER=1`, off):** when a coding agent shows a file with line numbers, drafts for the edit leave the numbers out from the second line on. No speed measured yet. Same output.
+- **One and two Sparks, reading prompts:** one GPU kernel of the shared expert is about 5% faster when built with CUDA 13.3 or newer. What a whole prompt gains is not measured. Same output.
+
+**Faster**
+
+- **[All speeds against v0.20.4](docs/benchmarks.md#against-v0204)** with one, two, three and four Sparks.
+- **Two Sparks, long prompts:** the last step of the experts takes its rows in two halves and reads less memory. The first token comes about 4 to 5% earlier at 128K tokens. At 32K it is about 4% with source code. With English text it can be almost nothing: two of three prompts gained 0 to 1.5%, one about 4% ([measured](docs/one-and-two-sparks-details.md#that-pass-in-two-halves-of-the-rows)). Prompts below 12K tokens do not change. Same output, `DS41_PREFILL_W2_GROUP=0` turns it off.
+- **One Spark, one chat:** likely experts are read from the SSD a little earlier, so the drive has no pause in between. In a test of this change alone, prose was 1.3% faster, stories 1.2%, code 1.6%, and answers behind a prompt of 32K tokens 1.7%. The answers stay the same, [`DS41_OFFLOAD_READ_AHEAD_TAIL=0`](docs/tuning.md#ds41_offload_read_ahead_tail) turns it off.
+- **Four Sparks, `top_p`, `top_k` and `min_p`:** most tokens need no second read of the head ([`DS41_FILTER_PASS_LIST`](docs/tuning.md#ds41_filter_pass_list)). With `top_p` 0.95: +3.3, +1.6 and +3.0% with 1, 4 and 8 chats, measured with our own test texts. The answers stay the same. Update all nodes together: v0.20.4 or older on one of them is refused.
+- **Fewer wrong guesses with one or two chats on one, two and four Sparks:** one of the sources of guessed tokens is gone there. Three Sparks keep it. It looked for earlier text of the same shape with other names in it, and about 1 of 6 guesses was right, less than they cost. Measured on two Sparks: two chats that write code at temperature 0 are 1.3% faster (79.5 → 80.5&nbsp;tok/s), one chat and other texts stay the same within the noise. Not measured on one and four Sparks. The answers stay the same; only with [`DS41_SPEC_VERIFY_MODE`](docs/tuning.md) set to something else than its default `gumbel` and a temperature above 0, the same seed can give another, equally right text. Found by Christopher Owen, `@christopherowen`.
+- **Tables with a line of several MB:** copied drafts with changes (`DS41_EDIT_COPY`) read the whole line again for every token, up to 4&nbsp;ms of CPU time at 4&nbsp;MB. Now they look at the first 16,000 bytes of a line, and they no longer take a value from the wrong column when a line is long. Found by Christopher Owen, `@christopherowen`.
+
+**Fixed**
+
+- **One and two Sparks, a slower server after some starts:** when it took longer than 8&nbsp;s to get the free memory, `DS41_PAGE_KINDS` left the experts in unsorted memory, and each step took 0.7 to 1.8% longer until the next start. That was 8 of 54 starts on one Spark and 3 of 66 on two. It now waits up to 15&nbsp;s, so such a start may take about 10&nbsp;s longer. It can still give up, for example right after another server has ended. The server then works as before, only a little slower.
+- **A resend right after a cancel** is no longer refused when all places are taken: it waits until the cancelled request has left its place. v0.20.3 and v0.20.4 had this fault, too.
+- **A JPEG in CMYK colours** gets an error that says so and asks for RGB.
+- **An idle server drops stored conversations for a new picture** also with `DS41_VISION_ASYNC=1`.
+- **A damaged token in a draft** ends only its own request, with a [numerical fault](docs/running.md#numerical-faults), and no longer the engine.
+- **Two reads that came before their wait:** with `DS41_P41B_DENSE=0` (not the default) and up to 8 tokens in a step, a kernel could read numbers that were not finished yet, and results were wrong. The other place is on the default path, but there the numbers were always ready.
+- No memory for the early Engram reads of drafts no longer ends the server.
+- `scripts/fleet-doctor` asks for the 3,072&nbsp;MiB of free memory that the launcher asks for, on any number of Sparks, and no longer looks for a cable with one Spark.
+- When the model wrote `</think>` twice in a row, the second one stood at the start of the answer. A stop word like `think` matched in it, and the answer was empty.
+- **Waiting for good after a fault of the ring** (found by Christopher Owen, `@christopherowen`): when the connection between the Sparks failed during a prompt of 640 tokens or more, or with three Sparks during an answer, the GPU could wait for good, and the server had to be killed. Now the pass ends, and the request fails with the ring's fault. Expert numbers that arrive damaged without a fault of the ring fail the request too. Not seen live, found by reading the code.
+- **Missing barriers in GPU kernels** (found by Christopher Owen, `@christopherowen`): in the draft model, long prompts, the attention and two switches that are off by default, threads could write a value that others were still reading. No wrong answer is known from it. The results stay the same.
+- **One Spark, reading likely experts in a pause (`DS41_TP2_IDLE_LOAD`):** it began up to two seconds after the last answer instead of one, and after an answer that needed no pass through the model it went on at once.
+- **One Spark:** the thread that loads experts of the draft model no longer needs new memory for its lists. If the system had refused it, the server would have ended; nobody has seen that.
+- **`DS41_SPEC_VERIFY_MODE=block` and `c1_block` on two to four Sparks:** one Spark that is short of memory could make all of them wait for good. These modes now run with `DS41_PROPCAL_ONLINE` off, and nothing has to be changed. Only a server with `DS41_PROPCAL_ONLINE=1` in its settings no longer starts with them and says why, unless `DS41_PROPCAL_5X4=0` is set, too. The same goes for two combinations of `token`, `block` or `c1_block` with other settings that are off by default. The default `gumbel` is not affected.
+- **Clients that leave during a long scoring** (`prompt_logprobs`) left their prompts and pictures in memory until it ended. Now they go at once, except pictures that are just being read and requests on the waiting list.
+- **Stop sequences** may have 64&nbsp;KiB together. Above that a request gets HTTP&nbsp;400. Before, only the size of the request limited them, and each running answer kept them twice.
+
+**Recommended:** `vm.swappiness=0` on every Spark, so that Linux writes less to the SSD ([how](docs/running.md#swap)). `scripts/fleet-doctor.py` shows the value.
+
+**New settings:** most of them are off. What each one does and its default are in the [table of defaults](docs/tuning.md#shipped-defaults).
+
+**Upgrade:** stop all Sparks, replace the server **and** the library on all of them, renew `scripts/`, then start ([steps](docs/running.md#upgrading-to-v0210)). A Spark with this version and one with v0.20.4 or older refuse to start together. The packs stay the same, the settings too, except `DS41_PROPCAL_ONLINE=1` together with `block` or `c1_block` (see "Fixed"). Without a switch, two and four Sparks get the new limits for requests and pictures ([how to go back](docs/running.md#upgrading-to-v0210)).
+
+## v0.20.4 — 2026-12-28
+
+Repairs, above all for long chats with pictures. Nothing in this version is meant to make answers faster or slower.
+
+**Pictures**
+
+- **Long chats with many pictures go on** (issue&nbsp;[#87](https://github.com/knapcio/ds41-fast/issues/87) by `@trevtravtrev`): the limits of 128 pictures and 26,214 image tokens now count only new pictures. Old ones in the prefix cache are free, up to 1,024 in a chat. After a restart of the server they count again, and the error says what to do ([limits](docs/vision.md#guardrails--limits)).
+- **More new pictures in one request:** the memory for their pixels (256&nbsp;MiB) can be raised with `DS41_VISION_HOST_MIB` ([how](docs/vision.md#the-memory-for-pixels)). Asked for by `@Muwahhidun` ([#79](https://github.com/knapcio/ds41-fast/issues/79)).
+
+**Fixed**
+
+- **Pictures normally no longer wait for the network of `DS41_PEERS`.** Their commands, and those for the log probabilities of a prompt, now use the cables on two and three Sparks and on a ring of four ([exceptions](docs/switchless-ring.md#wired-200g-control-plane-ds41_peers)). **Four Sparks on a switch** still send pictures and the prompt behind them over that network, unless you turn on `DS41_VISION_ROCE_BCAST=1` ([how](docs/tp4.md#pictures-behind-a-switch)). Before, one that reached a Spark more than 30&nbsp;s late stopped the engine. This may be the cause of [#80](https://github.com/knapcio/ds41-fast/issues/80) (reported by `@Muwahhidun`), which is not proven. The logs now show waits of one second or more for such a command. If a Spark then loses the connection or waits in vain for the prompt behind a picture, its log also says how the command of the picture came and how long ago that Spark was done with it, which leaves out a wait for the other Sparks before that.
+- **Sorted memory with kernel 7.0 and driver 580:** three of four Sparks threw the sorting away, because the kind of 2.6 to 5.0% of the memory pages stayed unclear and 2% was the limit. Now it counts whether enough pages of a known kind are there for the weights ([`DS41_PAGE_KINDS`](docs/tuning.md#ds41_page_kinds)). As on all sorted machines, 0.3 to 0.5&nbsp;GiB less stay free then on four Sparks. Sorting decides only where the weights lie, not what they are: on one Spark three test texts were the same as with v0.20.3.
+- **Three and four Sparks, a new picture that never got in:** when stored conversations had filled the memory, every new picture got HTTP `503`, also on an idle server. It now drops as many of them as the picture needs, as with one and two Sparks. Not yet with `DS41_VISION_ASYNC=1`, which is off by default.
+- **Four Sparks, stored conversations and the watchdog:** they could fill the memory down to the limit at which the watchdog stops the server (`DS41_MIN_FREE_MIB`). Now 512&nbsp;MiB stay free between the two, as on one to three Sparks. With the default settings and 23&nbsp;GB free after the start the limit is never reached.
+- **Two to four Sparks with `DS41_KV_VMM=0`** (not the default): a request that continued a stored conversation and then found too little memory could stop the engine. Now only that request fails, as long as all Sparks can undo it together.
+- **`DS41_SPEC_VERIFY_MODE=token`, `block` and `c1_block` on one Spark:** the first request with a temperature stopped the engine (`token id -2013235812 is outside the vocabulary`), in v0.19.0 to v0.20.3. The default `gumbel` and two to four Sparks were not affected.
+
+**Changed**
+
+- **`/v1/messages`** counts the thinking in `usage.output_tokens_details.thinking_tokens`, as Anthropic's API does. It counts the first thinking section of an answer, up to `</think>`. Thanks to Julien Malka, `@JulienMalka` ([#83](https://github.com/knapcio/ds41-fast/pull/83)).
+
+**Upgrade:** stop all Sparks, replace the server **and** the library on all of them, renew `scripts/`, then start ([steps](docs/running.md#upgrading-to-v0204)). The packs and settings stay the same. Mixed versions refuse to start. On four Sparks the start now asks for 512&nbsp;MiB more free memory ([if it is refused](docs/running.md#upgrading-to-v0204)).
+
+## v0.20.3 — 2026-12-28
+
+All 30 answers matched those of v0.20.2 on one, two and four Sparks. Clients that send `reasoning_effort` in `chat_template_kwargs` can get other answers now (see Fixed). Unless a line says otherwise, speed is one chat over 30 prompts, with the GPU clock capped at 2,200&nbsp;MHz.
+
+**Compared with v0.20.2** (v0.20.2 → v0.20.3)
+
+| `speedbench`, one chat, same 30 answers | One Spark | Two Sparks | Four Sparks |
+| :--- | ---: | ---: | ---: |
+| All 30 prompts, tok/s | 21.38 → **21.88** (+2.4%) | 56.90 → 56.95 | 108.9 → **110.5** (+1.5%) |
+
+| `sparkDash` | One Spark | Two Sparks | Four Sparks |
+| :--- | ---: | ---: | ---: |
+| 4 chats together, tok/s | 29.53 → 30.86 | 88.49 → 88.41 | 169.6 → 168.3 |
+| 8 chats together, tok/s | 31.75 → 32.08 | 118.98 → 118.77 | 222.5 → **230.2** (+3.5%) |
+| First token of a new prompt, 128K tokens | 24.63 → 24.87&nbsp;s | 14.36 → 14.33&nbsp;s | 7.15 → 7.15&nbsp;s |
+
+Means of two to four starts each. A percentage stands only where every start of v0.20.3 was faster than every start of v0.20.2.
+
+- **One Spark:** the first token of short prompts comes after 2.20 instead of 2.36&nbsp;s. **The price:** long prompts are read about 1% slower ([all lengths](docs/tp1.md#long-prompts-against-v0202)).
+- **Two Sparks:** ordinary writing does not get faster. Faster are follow-up questions in chats with thinking, and `top_p`.
+- **Four Sparks:** prose 94.7 → 96.1, code 120.9 → 123.3&nbsp;tok/s with one chat ([more](docs/switchless-ring.md#v0203-against-v0202)).
+
+**Faster**
+
+- **Follow-up questions in chats with thinking:** the engine goes on from right before the last thinking instead of reading older text again ([`DS41_PRE_THINK_CKPT`](docs/tuning.md#ds41_pre_think_ckpt)). First token with 300 new tokens, switch off → on, the same answers:
+
+  | Chat so far | One Spark | Two Sparks | Four Sparks |
+  | :--- | ---: | ---: | ---: |
+  | 6,000 tokens | 6.51 → **3.49**&nbsp;s | 1.32 → **0.62**&nbsp;s | 0.575 → **0.254**&nbsp;s |
+  | 16,384 tokens | 7.22 → **3.57**&nbsp;s | 1.75 → **0.66**&nbsp;s | 0.747 → **0.285**&nbsp;s |
+  | 33,000 tokens | 10.22 → **3.67**&nbsp;s | 1.81 → **0.63**&nbsp;s | 0.794 → **0.261**&nbsp;s |
+
+  It works for chats without tools from 512 tokens on. On by default with one, two and four Sparks, off with three. The setting must be the same on all Sparks, otherwise the start stops and names it. `DS41_PRE_THINK_CKPT=0` switches it off. **The price:**
+  - **A long first question right behind a follow-up** can start later: about 0.3&nbsp;s on one Spark at 16,384 tokens when all long texts are of one kind (no difference with ordinary texts in a single test), 2.41 instead of 2.34&nbsp;s on two. On four it was not slower.
+  - **Other running answers** can stop once for up to about 1.5&nbsp;s on two Sparks (single on/off test, follow-ups of up to 2,000 new tokens), as with a first question of that length. On one Spark, pauses of up to 7&nbsp;s were seen in a load test; their cause was not examined.
+  - **Several follow-ups at once on one Spark** are read one after the other. Four with 300 new tokens each, in chats of 4,000 tokens, started after 3.3 to 12.2&nbsp;s. With nothing stored all four start after 8.6&nbsp;s, so the last one waits longer. In chats of 15,200 tokens it was 3.3 to 12.8 against 17.5&nbsp;s.
+- **Four Sparks, +1.2%:** more weights are loaded beside the attention ([`DS41_ATTN_L2PF_MB=12`](docs/tuning.md#ds41_attn_l2pf_mb)). Two Sparks have it already.
+- **Four Sparks, +0.6%, prose +1%:** while a text uses Latin or Greek letters, the draft model leaves out the tokens of other scripts ([`DS41_DRAFT_VOCAB`](docs/tuning.md#ds41_draft_vocab)). One and two Sparks have it already. With 4 and 8 chats there was no clear difference. It takes about 290&nbsp;MB per Spark. `0` on all four switches it off. The setting must be the same on all Sparks, otherwise the start stops and names it. The start log of each Spark says how many rows its drafts read, or why it is not active.
+- **One Spark, +0.9% (tested alone, two starts each):** a new expert stays where it was read, without a copy ([`DS41_TP1_ROTATE_SLOTS`](docs/one-and-two-sparks-details.md#experts-that-stay-where-they-were-read)). `0` switches it off.
+- **One Spark, +0.7% (tested alone, two starts each):** guesses of the next experts learn from their last errors ([`DS41_OFFLOAD_ROUTER_PRED_LEARN`](docs/one-and-two-sparks-details.md#read-ahead-for-the-next-layer)). `0` switches it off.
+- **`top_p`, `top_k` and `min_p`:** less work on the CPU ([`DS41_FILTER_SHORTLIST`](docs/tuning.md#ds41_filter_shortlist)). Measured with our own test texts, not the 30 prompts. With `top_p` 0.95 and 1, 4 and 8 chats: +10.0, +16.8 and +20.5% on four Sparks, +4.5, +8.5 and +9.7% on two (single test, one start each), +1.9, +1.2 and +1.2% on one. A request that sets none of these gains nothing. Off with three Sparks, not measured there. `0` switches it off.
+
+**New switches, off by default**
+
+- `DS41_EDIT_COPY_CHATS=8` offers [copied drafts with changes](docs/tuning.md#ds41_edit_copy_chats) with 2 to 8 chats at once, too. Not measured on Sparks yet.
+- `DS41_COPY_DRAFT_CHATS=1` keeps the word-for-word lookup for a chat that writes alone. A gain is not confirmed yet.
+
+**Fixed**
+
+- **`reasoning_effort` in `chat_template_kwargs` counts now**, with thinking on and unless the field at the top level sets one. Until now it was ignored and the effort was 75. A client that sends `low` there goes from 75 to 50; `high` stays at 75.
+  - `speedbench` sends `low` there by default. To compare with the published tables or an older version, use [`--effort high`](docs/benchmarks.md#speedbench-effort).
+- `/v1/responses`: when the engine fails in the middle of a stream, the text so far is closed and listed in the answer. An open tool call is left out.
+- **Crash after pictures:** if `libcublas.so.13` and `libcublasLt.so.13` have different versions, the server can end during a picture, or on one and two Sparks by default 60&nbsp;s after the last one. With `DS41_CUDA_LIB_DIR` the engine now looks for a `libcublas.so.13` that fits, first in that folder, then in the same places as before. File names and versions decide what fits. When none fits, it takes the one it would have taken before, or the one in the folder if there is no other, and the log warns. **A warning does not prevent a crash: use both files of one version** ([where they are](docs/running.md#optional-side-by-side-cuda-13579-build-ptx-9192)). Found and first repaired by Adam Lau, `@we11adam` ([#85](https://github.com/knapcio/ds41-fast/pull/85)).
+- When one of the readers of Engram rows breaks, later prompts no longer read these rows twice. Too little memory in one of them no longer ends the server at once.
+- On some systems (reported with kernel 7.0 and driver 580) `DS41_PAGE_KINDS` gave up with "not sorted … too few pages are certain", and the start went on without sorted memory. The answers were right, only the speedup was missing. A page that was read a moment ago is faster there, and the sorting checked itself with such pages.
+- `DS41_PAGE_KINDS=0` no longer measures the memory at the start. An empty value now means the default.
+- The start log also shows `DS41_KV_SEARCH_ASIDE` when it is on by default.
+
+**Tested:** I saw no wrong answers in load tests with 438 requests on one Spark, 740 on two and 1,920 on four. I did not run v0.20.3 live on three Sparks.
+
+**Upgrade:** stop all Sparks, replace the server and the library at the paths of `DS41_SERVE_BIN` and `DS41_LIB`, renew `scripts/`, then start ([steps](docs/running.md#upgrading-to-v0203)). The packs stay the same. On one Spark the engine locks about 11&nbsp;GiB more RAM (calculated), so `ulimit -l` should say `unlimited` ([why](docs/tp1.md#if-the-start-fails)).
 
 ## v0.20.2 — 2026-12-27
 
@@ -320,7 +524,7 @@ All results below were verified on three NVIDIA DGX Sparks in a switchless 200G 
 - **Eight drafts for a single stream on three nodes (`DS41_C1_K8_UNLOCK_TP3`, new, default `1`):** `K=8` has been allowed since v0.11.1 but never ran at short context. It had to promise 5% more than `K=7` until its first run, and the built-in price of nine rows allows 1–2% at most. Three nodes now skip the 5% and use a lower price for the ninth row, taken from very few measured steps. Expected: up to 3% on structured output, up to 1% on code, nothing on prose. Not timed yet. Four nodes ignore the switch, and their plans and startup digest are unchanged.
 - **Tiled prefill MoE kernels at the three-node expert width:** the W1/W3 kernels (P43A queue, pipelined kernel for paired and single chunks) and the W2 kernel P24A now also exist for 768 columns, from the same templates as the 576-column ones. `make test-tp3-prefill-moe-gpu` (new) compares both widths with the decode kernels, every output byte, on one GB10. It compiles with CUDA 13.0 but has not run on a GPU yet. Three nodes use these kernels for split prefill (next entry). Four nodes run the same machine code as before.
 - **Sequence-parallel and split prefill on three nodes:** each rank keeps a third of the rows of a chunk (5462, 5462 and 5460 of 16,384), with CQSP-64 encoder attention and a split `wo_b`. Chunks above 8,192 rows run as two halves that overlap their compute with the wire (ping-pong), two chunks can run as a pair (paired 32K), and the W2 kernel writes straight into the send slot of the GPU ring, also with its send on a second stream (`DS41_W2_DECOUPLED_TX=2`, the default). Engram rows go only to the rank that needs them. Every rank logs `split prefill (ping-pong, paired 32K, decoupled W2): on` or `off`; it needs the GPU ring, and `DS41_SP_PREFILL=0` turns all of it off. The ring waits of prefill release the receive slot of the operation before, so long runs of band sends do not stop at the fourth one. Host tests and `make test-ring3-gpu` cover the exchanges. `scripts/cluster3.conf.example` now sets `DS41_PREFILL_CHUNK=16384` with `DS41_PF_SCRATCH=1`. Not run on three nodes yet. Four nodes are unchanged.
-- **Images without a decode pause (`DS41_VISION_ASYNC=1`, new, opt-in, default `0`):** rank 0 encodes an image in slices of up to 40 ms between decode steps instead of inside the submit, where every stream waited about 8.4 s for a 1400×1400 image. `DS41_VISION_ASYNC_QUANTUM_MS` sets the slice. The cuts are ranges of attention query rows and change no bit. Same on three and four nodes; not with `DS41_VISION_TP=1` or `--shard-vision`. Off, nothing changes. Host-tested, not run on a GPU yet. See [vision.md](docs/vision.md#images-without-a-decode-pause-ds41_vision_async1).
+- **Images without a decode pause (`DS41_VISION_ASYNC=1`, new, opt-in, default `0`):** rank 0 encodes an image in slices of up to 40 ms between decode steps instead of inside the submit, where every stream waited about 8.4 s for a 1400×1400 image. `DS41_VISION_ASYNC_QUANTUM_MS` sets the slice. The cuts are ranges of attention query rows and change no bit. Same on three and four nodes; not with `DS41_VISION_TP=1` or `--shard-vision`. Off, nothing changes. Host-tested, not run on a GPU yet. See [vision.md](docs/vision.md#images-without-a-decode-pause-ds41_vision_async).
 - **Several images at once (`DS41_VISION_DP=1`, new, opt-in, default `0`):** on three or four nodes every node encodes whole images with the full ViT weights it already has, so a request with several images no longer encodes them one after the other on rank 0. Image `i` goes to rank `i % world_size`; a single image stays on rank 0. No extra weights, `211.3 MiB` workspace on ranks 1 and up, and no change at all while it is off. Tensor-parallel vision stays four-rank only, because 16 heads and the 2816 and 5120 MLP channels do not split by 3. Not measured on real nodes yet.
 - **ViT attention on tensor cores (`DS41_VISION_VIT_MMA=1`, new, opt-in, default `0`):** a second kernel for the 32 attention layers of the image encoder, for any number of nodes and also with `DS41_VISION_DP=1` or `DS41_VISION_TP=1`. It needs no extra memory. Image features differ from the default kernel by rounding; while it is off nothing changes. All ranks need the same value. It builds with CUDA 13.0 and 13.5 and has not run on a GPU yet; `make bench-vision-vit-mma-gpu` (new) checks and times it on one GB10. See [vision.md](docs/vision.md#faster-vit-attention-ds41_vision_vit_mma1).
 - **More work for rank 2 of three (`DS41_TP3_RANK2_BALANCE`, new, default `0`):** rank 2 has 8 fewer attention heads than the others and waits for them. `1` gives it 4 of the 10 attention mHC sums and 18,176 of the 25,600 rows of layer 14's Engram projection. Output is bit-identical by construction and in the host test. Both parts need the GPU ring. It has not run on a GPU. See [tuning.md](docs/tuning.md).
@@ -490,7 +694,7 @@ Four nodes, no GLP vector, Vision on (default), CUDA 13.5.79 build with runtime 
   - `4 × 93K` distinct simultaneous prompts: sorted TTFTs **`5.77 / 11.87 / 18.12 / 24.55 s`** (`4.0×` faster first token, `15.08 s` mean).
   - `C=4 @ 100K`: cold median TTFT **`28.3 s → 17.1 s` (`-39.7%`)**; steady cached decode **`177.8 tok/s`** (`46.0 tok/s/stream`, `54.84 ms/step`, `21.8–22.7 GiB` free RAM/node).
   - `C=8 @ 100K`: cold median TTFT **`53.4 s → 35.4 s` (`-33.7%`)**; steady cached decode **`220.4 tok/s`** (`29.4 tok/s/stream`, `20.6–22.0 GiB` free RAM/node for `810K` active KV).
-- **`speedbench` quick (`T=1.0`, thinking on, effort low):** `100.7 tok/s` geomean (`100.4 tok/s` median), Prose **`88.5 tok/s`**, Structured **`116.1 tok/s`**, `90/90` valid, `2/2` sentinels identical.
+- **`speedbench` quick (`T=1.0`, thinking on, effort low sent, but the server used 75):** `100.7 tok/s` geomean (`100.4 tok/s` median), Prose **`88.5 tok/s`**, Structured **`116.1 tok/s`**, `90/90` valid, `2/2` sentinels identical.
 - **`sparkDash` concurrent decode (distinct prose, 400 tokens):** `156.2 tok/s` at 4 streams, `205.2` at 8, **`294.0`** at 16, `392.7` at 32, **`538.6 tok/s`** at 64 (`+7.2%` vs v0.11.0).
 - **`sparkDash` cold prefill (synthetic prompts):** **`13,234 tok/s`** at 4K, **`16,072 tok/s`** at 8K, `15,629` at 16K, `17,224` at 32K, **`17,702 tok/s`** at 64K (`3.82 s` TTFT), `17,567` at 128K, **`17,210 tok/s`** at 256K (`15.35 s` TTFT).
 - **RigMark & SparkModelBench lanes:** Code **`131.4 tok/s`**, Prose **`82.3 tok/s`**, Structured **`176.5 tok/s`**, `C=4` TTFT **`0.33 s`** (down from `0.40 s`), `C=8` **`288.4 tok/s`** (`0.35 s` TTFT), Staggered `C4` **`14.22 s`** (`13.94 s` best round), `24/24` 2-hop needles (`52.90 s`), Prompt NLL **`1.29487`** short mix / `0.55445` long 32K (`0` non-finite).
@@ -1006,7 +1210,6 @@ Outputs matched cold prefill on all 18 validation cases (`T=0` and seeded `T=1`,
 - `DS41_PREFIX_RESUME=2` is experimental: its bit identity across chunk shapes is established by the validation runs above, not by proof. `DS41_PREFIX_RESUME=1` replays the same chunks as a cold prefill.
 - The failed-admission rollback path of prefix resume is covered by host tests; no admission vote failed in the cluster runs.
 - The BF16 all-gather of `DS41_GLP_FUSED` is covered by host tests and end-to-end output hashes; there is no GPU buffer-level comparison yet.
-
 
 ## v0.7.4 — 2026-12-17
 

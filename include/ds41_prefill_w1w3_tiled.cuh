@@ -68,7 +68,7 @@ inline constexpr int kW1W3P24dMinMAuto    = 4096;
 inline constexpr int kW1W3P24dMinMForce   = 129;
 inline constexpr int kW1W3P24dWsMinMAuto  = 12000;
 inline constexpr int kP43aMinM            = 3584; // Matches the minimum ping-pong chunk size.
-inline constexpr int kP43aMaxM            = 32768; // Supports paired 32K W1/W3 (<= 2432 hot tiles << 65535)
+inline constexpr int kP43aMaxM            = 33024; // Supports paired 32K + 256-row tail absorption (<= 2448 hot tiles << 65535)
 
 struct P24dWorkItem {
     // M offsets are multiples of 96. Low two bits count additional tiles
@@ -210,11 +210,18 @@ DS41_P24D_HD void emit_p43a(int ei, int rows, int begin, int total, int limit,
         int pos = NT * (idx + (before < other ? before : other));
         const int room = (wave + 1) * run - idx;
         const int end = first + room < tiles ? first + room : tiles;
-        // Keep equal weight panels adjacent, but bound X reuse distance
-        // across the N panels even for a very large expert.
-        for (int n = 0; n < NT; ++n)
+        // Keep equal weight panels adjacent for short runs, and swap to M-tile
+        // outer / N-panel inner when a single expert fills >= 6 tiles in a wave
+        // so all NT panels of one M-tile reuse the activation block in L2.
+        if (end - first >= 6) {
             for (int j = first; j < end && pos < limit; ++j)
-                out[pos++] = {96 * j, uint16_t(ei), uint16_t(n)};
+                for (int n = 0; n < NT && pos < limit; ++n)
+                    out[pos++] = {96 * j, uint16_t(ei), uint16_t(n)};
+        } else {
+            for (int n = 0; n < NT; ++n)
+                for (int j = first; j < end && pos < limit; ++j)
+                    out[pos++] = {96 * j, uint16_t(ei), uint16_t(n)};
+        }
         idx += end - first;
         first = end;
         ++wave;
@@ -622,6 +629,7 @@ struct CsrWork96T {
     int sparse_cutoff = -1;
     int group = 1;
     bool p43a = false;
+    bool whole_small_only = false;
 
     __device__ __forceinline__ void operator()(int ei, int rows) const {
         if (!items) return;
@@ -631,7 +639,7 @@ struct CsrWork96T {
             __shared__ int tail_sums[2][12];
             // Pulling a multi-tile expert's tail into a separate launch
             // would stream its weights twice. Only size whole small experts.
-            const int shape = p43a && rows > 96 ? 96 : p37b::tail_tile(rows, sparse_cutoff);
+            const int shape = (p43a || whole_small_only) && rows > 96 ? 96 : p37b::tail_tile(rows, sparse_cutoff);
             const int off = rows > 0 ? ((rows - 1) / 96) * 96 : 0;
             #pragma unroll
             for (int j = 0; j < 2; ++j) {
@@ -672,7 +680,7 @@ static __global__ void rt_p24d_build_work_96_kernel(
     int32_t* __restrict__ out_num_work,
     bool sized = false, int sparse_cutoff = -1,
     int32_t* sparse_ei = nullptr, int32_t* num_sparse = nullptr, uint32_t* sparse_ctr = nullptr,
-    int group = 1, bool p43a = false
+    int group = 1, bool p43a = false, bool whole_small_only = false
 ) {
     const int ei = threadIdx.x;
     const int rows = ei < *d_num_active ? expert_offs[ei + 1] - expert_offs[ei] : 0;
@@ -687,7 +695,7 @@ static __global__ void rt_p24d_build_work_96_kernel(
             *sparse_ctr = 0;
         }
     }
-    CsrWork96T<InterWidth>{out_items, out_num_work, n_tiles, max_work, reuse, sized, sparse_cutoff, group, p43a}(ei, rows);
+    CsrWork96T<InterWidth>{out_items, out_num_work, n_tiles, max_work, reuse, sized, sparse_cutoff, group, p43a, whole_small_only}(ei, rows);
 }
 
 // ============================================================================
@@ -1333,9 +1341,8 @@ void rt_prefill_moe_w1w3_p24d_384t_kernel(
         const int warp_id = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
         const int wm = (warp_id / 6) * (M_TILE / 2), wn = (warp_id % 6) * 32;
         const int a_lane_r = lane & 15, a_lane_c = lane >> 4;
-        const int m_sub_act = min(M_SUB, max(0, (m_valid - wm + 15) >> 4));
-        const bool warp_active = (m_sub_act > 0) && (n0 + wn < I_dim);
-        const bool warp_full   = (m_sub_act == 3);
+        const int m_sub_act = (n0 + wn < I_dim) ? min(M_SUB, max(0, (m_valid - wm + 15) >> 4)) : 0;
+        const bool warp_active = (m_sub_act > 0);
 
         float g0[M_SUB][4], g1[M_SUB][4], g2[M_SUB][4], g3[M_SUB][4];
         float u0[M_SUB][4], u1[M_SUB][4], u2[M_SUB][4], u3[M_SUB][4];
@@ -1348,53 +1355,48 @@ void rt_prefill_moe_w1w3_p24d_384t_kernel(
             }
         }
 
-        auto compute_st = [&](auto st_tag) {
-            constexpr int st = decltype(st_tag)::value;
-            if (!warp_active) return;
-            const uint4* smA_c  = &sm.u.p.smA[st][0];
-            const uint4* smB1_c = &sm.u.p.smB1[st][0];
-            const uint4* smB3_c = &sm.u.p.smB3[st][0];
-            const uint32_t sfa0 = sm.smSFA[st][(t & 1) ? (wm + 0  + g + 8) : (wm + 0  + g)];
-            [[maybe_unused]] const uint32_t sfa1 = M_SUB < 2 ? 0u : sm.smSFA[st][(t & 1) ? (wm + 16 + g + 8) : (wm + 16 + g)];
-            [[maybe_unused]] const uint32_t sfa2 = M_SUB < 3 ? 0u : sm.smSFA[st][(t & 1) ? (wm + 32 + g + 8) : (wm + 32 + g)];
-            uint32_t sfb1_pk[4], sfb3_pk[4];
-            #pragma unroll
-            for (int ni = 0; ni < 4; ++ni) {
-                sfb1_pk[ni] = sm.smSFB1[st][wn + ni * 8 + g];
-                sfb3_pk[ni] = sm.smSFB3[st][wn + ni * 8 + g];
-            }
-            auto compute_kb = [&](auto kb_tag) {
-                constexpr int kb_in = decltype(kb_tag)::value;
-                const int ac = kb_in * 2 + a_lane_c;
-                if constexpr (M_SUB == 3) {
-                  if (warp_full) {
-                    uint32_t a00, a01, a02, a03, a10, a11, a12, a13, a20, a21, a22, a23;
-                    const int r0 = wm + 0  + a_lane_r; detail::p24d_ldmatrix_x4(a00, a01, a02, a03, &smA_c[r0 * 8 + (ac ^ (r0 & 7))]);
-                    const int r1 = wm + 16 + a_lane_r; detail::p24d_ldmatrix_x4(a10, a11, a12, a13, &smA_c[r1 * 8 + (ac ^ (r1 & 7))]);
-                    const int r2 = wm + 32 + a_lane_r; detail::p24d_ldmatrix_x4(a20, a21, a22, a23, &smA_c[r2 * 8 + (ac ^ (r2 & 7))]);
-                    #pragma unroll
-                    for (int ni = 0; ni < 4; ++ni) {
-                        const int col = wn + ni * 8 + g;
-                        uint32_t b0, b1;
-                        detail::p24d_load_expand_b(smB1_c, col, kb_in, t, b0, b1);
-                        ds41::prefill_moe_tma::p18c_mma_m16n8k32_e4m3_e2m1_bid<kb_in>(g0[0][ni], g1[0][ni], g2[0][ni], g3[0][ni], a00, a01, a02, a03, b0, b1, sfa0, sfb1_pk[ni]);
-                        ds41::prefill_moe_tma::p18c_mma_m16n8k32_e4m3_e2m1_bid<kb_in>(g0[1][ni], g1[1][ni], g2[1][ni], g3[1][ni], a10, a11, a12, a13, b0, b1, sfa1, sfb1_pk[ni]);
-                        ds41::prefill_moe_tma::p18c_mma_m16n8k32_e4m3_e2m1_bid<kb_in>(g0[2][ni], g1[2][ni], g2[2][ni], g3[2][ni], a20, a21, a22, a23, b0, b1, sfa2, sfb1_pk[ni]);
-                        detail::p24d_load_expand_b(smB3_c, col, kb_in, t, b0, b1);
-                        ds41::prefill_moe_tma::p18c_mma_m16n8k32_e4m3_e2m1_bid<kb_in>(u0[0][ni], u1[0][ni], u2[0][ni], u3[0][ni], a00, a01, a02, a03, b0, b1, sfa0, sfb3_pk[ni]);
-                        ds41::prefill_moe_tma::p18c_mma_m16n8k32_e4m3_e2m1_bid<kb_in>(u0[1][ni], u1[1][ni], u2[1][ni], u3[1][ni], a10, a11, a12, a13, b0, b1, sfa1, sfb3_pk[ni]);
-                        ds41::prefill_moe_tma::p18c_mma_m16n8k32_e4m3_e2m1_bid<kb_in>(u0[2][ni], u1[2][ni], u2[2][ni], u3[2][ni], a20, a21, a22, a23, b0, b1, sfa2, sfb3_pk[ni]);
-                    }
-                    return;
-                  }
+        // Hoist CTA-uniform full_tile dispatch outside the K-loop (no divergent __syncthreads(),
+        // 0 spills, 0-ULP identical K32 order). mbarrier.try_wait.parity already orders async
+        // TMA writes to CTA generic reads, so fence.proxy.async.shared::cta is only needed at
+        // mbar init and before smOut reuse.
+        const bool full_tile = (m_valid == M_TILE) && (n0 + N_TILE <= I_dim);
+        auto run_k_loop = [&](auto full_tag) {
+            constexpr bool FULL = decltype(full_tag)::value;
+            auto compute_st = [&](auto st_tag) {
+                constexpr int st = decltype(st_tag)::value;
+                if constexpr (!FULL) {
+                    if (!warp_active) return;
                 }
-                {
+                const uint4* smA_c  = &sm.u.p.smA[st][0];
+                const uint4* smB1_c = &sm.u.p.smB1[st][0];
+                const uint4* smB3_c = &sm.u.p.smB3[st][0];
+                const uint32_t sfa0 = sm.smSFA[st][(t & 1) ? (wm + 0  + g + 8) : (wm + 0  + g)];
+                [[maybe_unused]] const uint32_t sfa1 = M_SUB < 2 ? 0u : sm.smSFA[st][(t & 1) ? (wm + 16 + g + 8) : (wm + 16 + g)];
+                [[maybe_unused]] const uint32_t sfa2 = M_SUB < 3 ? 0u : sm.smSFA[st][(t & 1) ? (wm + 32 + g + 8) : (wm + 32 + g)];
+                uint32_t sfb1_pk[4], sfb3_pk[4];
+                #pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    sfb1_pk[ni] = sm.smSFB1[st][wn + ni * 8 + g];
+                    sfb3_pk[ni] = sm.smSFB3[st][wn + ni * 8 + g];
+                }
+                auto compute_kb = [&](auto kb_tag) {
+                    constexpr int kb_in = decltype(kb_tag)::value;
+                    const int ac = kb_in * 2 + a_lane_c;
                     uint32_t a00, a01, a02, a03;
                     [[maybe_unused]] uint32_t a10 = 0, a11 = 0, a12 = 0, a13 = 0;
+                    [[maybe_unused]] uint32_t a20 = 0, a21 = 0, a22 = 0, a23 = 0;
                     const int r0 = wm + 0 + a_lane_r; detail::p24d_ldmatrix_x4(a00, a01, a02, a03, &smA_c[r0 * 8 + (ac ^ (r0 & 7))]);
-                    if constexpr (M_SUB >= 2) if (m_sub_act >= 2) {
-                        const int r1 = wm + 16 + a_lane_r;
-                        detail::p24d_ldmatrix_x4(a10, a11, a12, a13, &smA_c[r1 * 8 + (ac ^ (r1 & 7))]);
+                    if constexpr (M_SUB >= 2) {
+                        if (FULL || m_sub_act >= 2) {
+                            const int r1 = wm + 16 + a_lane_r;
+                            detail::p24d_ldmatrix_x4(a10, a11, a12, a13, &smA_c[r1 * 8 + (ac ^ (r1 & 7))]);
+                        }
+                    }
+                    if constexpr (M_SUB >= 3) {
+                        if (FULL || m_sub_act >= 3) {
+                            const int r2 = wm + 32 + a_lane_r;
+                            detail::p24d_ldmatrix_x4(a20, a21, a22, a23, &smA_c[r2 * 8 + (ac ^ (r2 & 7))]);
+                        }
                     }
                     #pragma unroll
                     for (int ni = 0; ni < 4; ++ni) {
@@ -1402,45 +1404,54 @@ void rt_prefill_moe_w1w3_p24d_384t_kernel(
                         uint32_t b0, b1;
                         detail::p24d_load_expand_b(smB1_c, col, kb_in, t, b0, b1);
                         ds41::prefill_moe_tma::p18c_mma_m16n8k32_e4m3_e2m1_bid<kb_in>(g0[0][ni], g1[0][ni], g2[0][ni], g3[0][ni], a00, a01, a02, a03, b0, b1, sfa0, sfb1_pk[ni]);
-                        if constexpr (M_SUB >= 2) if (m_sub_act >= 2) ds41::prefill_moe_tma::p18c_mma_m16n8k32_e4m3_e2m1_bid<kb_in>(g0[1][ni], g1[1][ni], g2[1][ni], g3[1][ni], a10, a11, a12, a13, b0, b1, sfa1, sfb1_pk[ni]);
+                        if constexpr (M_SUB >= 2) {
+                            if (FULL || m_sub_act >= 2) ds41::prefill_moe_tma::p18c_mma_m16n8k32_e4m3_e2m1_bid<kb_in>(g0[1][ni], g1[1][ni], g2[1][ni], g3[1][ni], a10, a11, a12, a13, b0, b1, sfa1, sfb1_pk[ni]);
+                        }
+                        if constexpr (M_SUB >= 3) {
+                            if (FULL || m_sub_act >= 3) ds41::prefill_moe_tma::p18c_mma_m16n8k32_e4m3_e2m1_bid<kb_in>(g0[2][ni], g1[2][ni], g2[2][ni], g3[2][ni], a20, a21, a22, a23, b0, b1, sfa2, sfb1_pk[ni]);
+                        }
                         detail::p24d_load_expand_b(smB3_c, col, kb_in, t, b0, b1);
                         ds41::prefill_moe_tma::p18c_mma_m16n8k32_e4m3_e2m1_bid<kb_in>(u0[0][ni], u1[0][ni], u2[0][ni], u3[0][ni], a00, a01, a02, a03, b0, b1, sfa0, sfb3_pk[ni]);
-                        if constexpr (M_SUB >= 2) if (m_sub_act >= 2) ds41::prefill_moe_tma::p18c_mma_m16n8k32_e4m3_e2m1_bid<kb_in>(u0[1][ni], u1[1][ni], u2[1][ni], u3[1][ni], a10, a11, a12, a13, b0, b1, sfa1, sfb3_pk[ni]);
+                        if constexpr (M_SUB >= 2) {
+                            if (FULL || m_sub_act >= 2) ds41::prefill_moe_tma::p18c_mma_m16n8k32_e4m3_e2m1_bid<kb_in>(u0[1][ni], u1[1][ni], u2[1][ni], u3[1][ni], a10, a11, a12, a13, b0, b1, sfa1, sfb3_pk[ni]);
+                        }
+                        if constexpr (M_SUB >= 3) {
+                            if (FULL || m_sub_act >= 3) ds41::prefill_moe_tma::p18c_mma_m16n8k32_e4m3_e2m1_bid<kb_in>(u0[2][ni], u1[2][ni], u2[2][ni], u3[2][ni], a20, a21, a22, a23, b0, b1, sfa2, sfb3_pk[ni]);
+                        }
+                    }
+                };
+                compute_kb(std::integral_constant<int, 0>{});
+                compute_kb(std::integral_constant<int, 1>{});
+                compute_kb(std::integral_constant<int, 2>{});
+                compute_kb(std::integral_constant<int, 3>{});
+            };
+            issue_stage(std::integral_constant<int, 0>{}, 0);
+            ds41::prefill_moe_tma::p18c_cp_async_wait0();
+            ds41::prefill_tma::tma_mbar_wait(&sm.mbar[0], ph0);
+            ph0 ^= 1u;
+            __syncthreads();
+            #pragma unroll 1
+            for (int ks = 0; ks < k_steps; ks += 2) {
+                if (ks + 1 < k_steps) issue_stage(std::integral_constant<int, 1>{}, ks + 1);
+                compute_st(std::integral_constant<int, 0>{});
+                if (ks + 1 < k_steps) {
+                    ds41::prefill_moe_tma::p18c_cp_async_wait0();
+                    ds41::prefill_tma::tma_mbar_wait(&sm.mbar[1], ph1);
+                    ph1 ^= 1u;
+                    __syncthreads();
+                    if (ks + 2 < k_steps) issue_stage(std::integral_constant<int, 0>{}, ks + 2);
+                    compute_st(std::integral_constant<int, 1>{});
+                    if (ks + 2 < k_steps) {
+                        ds41::prefill_moe_tma::p18c_cp_async_wait0();
+                        ds41::prefill_tma::tma_mbar_wait(&sm.mbar[0], ph0);
+                        ph0 ^= 1u;
+                        __syncthreads();
                     }
                 }
-            };
-            compute_kb(std::integral_constant<int, 0>{});
-            compute_kb(std::integral_constant<int, 1>{});
-            compute_kb(std::integral_constant<int, 2>{});
-            compute_kb(std::integral_constant<int, 3>{});
-        };
-
-        issue_stage(std::integral_constant<int, 0>{}, 0);
-        ds41::prefill_moe_tma::p18c_cp_async_wait0();
-        ds41::prefill_tma::tma_mbar_wait(&sm.mbar[0], ph0);
-        ph0 ^= 1u;
-        __syncthreads();
-        #pragma unroll 1
-        for (int ks = 0; ks < k_steps; ks += 2) {
-            if (ks + 1 < k_steps) issue_stage(std::integral_constant<int, 1>{}, ks + 1);
-            compute_st(std::integral_constant<int, 0>{});
-            if (ks + 1 < k_steps) {
-                ds41::prefill_moe_tma::p18c_cp_async_wait0();
-                ds41::prefill_tma::tma_mbar_wait(&sm.mbar[1], ph1);
-                ph1 ^= 1u;
-                ds41::prefill_tma::tma_fence_proxy_async_shared();
-                __syncthreads();
-                if (ks + 2 < k_steps) issue_stage(std::integral_constant<int, 0>{}, ks + 2);
-                compute_st(std::integral_constant<int, 1>{});
-                if (ks + 2 < k_steps) {
-                    ds41::prefill_moe_tma::p18c_cp_async_wait0();
-                    ds41::prefill_tma::tma_mbar_wait(&sm.mbar[0], ph0);
-                    ph0 ^= 1u;
-                    ds41::prefill_tma::tma_fence_proxy_async_shared();
-                    __syncthreads();
-                }
             }
-        }
+        };
+        if (full_tile) run_k_loop(std::true_type{});
+        else           run_k_loop(std::false_type{});
 
         const int pair_base = e_start + m_off;
         const int sc_col    = (n0 + wn) >> 5;
@@ -1586,7 +1597,8 @@ inline void launch_prefill_moe_w1w3_p24d(
     bool           prime_tma = false,
     bool           request_p43a = env_w1w3_p43a(),
     int            wave_blocks = 0,
-    const ds41::tp2_prefill_tma::JoinedRows* joined = nullptr
+    const ds41::tp2_prefill_tma::JoinedRows* joined = nullptr,
+    bool           whole_small_only = false
 ) noexcept {
     const int n_tiles = compute_n_tiles_192(I_rank);
     const int group = env_w1w3_p24d_grp();
@@ -1598,14 +1610,14 @@ inline void launch_prefill_moe_w1w3_p24d(
                                   : compute_max_work_items(M, I_rank, ds41::kNumRoutedExperts, group);
     const int limit = wave_blocks > 0 && wave_blocks < chunk_limit ? wave_blocks : chunk_limit;
     const int max_work = !sized ? (limit < work_cap ? limit : work_cap)
-                         : p43a ? p43a_sized_blocks(M, n_tiles, limit)
-                                : p41h::sized_main_blocks(M, n_tiles, limit);
+                         : (p43a || whole_small_only) ? p43a_sized_blocks(M, n_tiles, limit)
+                                                      : p41h::sized_main_blocks(M, n_tiles, limit);
     auto* witems = static_cast<P24dWorkItem*>(d_work_items_buf);
     if (!work_ready) {
         ds41::prefill_moe::with_tile_width_all(I_rank, [&](auto w) {
             rt_p24d_build_work_96_kernel<decltype(w)::value><<<1, ds41::kNumRoutedExperts, 0, stream>>>(
                 expert_offs, d_num_active, n_tiles, sized ? work_cap : max_work, reuse, witems, d_num_work,
-                sized, sparse_cutoff, nullptr, nullptr, nullptr, group, p43a);
+                sized, sparse_cutoff, nullptr, nullptr, nullptr, group, p43a, whole_small_only);
         });
     }
 

@@ -15,11 +15,12 @@
 #   --glp-alpha FLOAT     Optional GLP alpha override in [0.0, 8.0] (requires --glp; 0.0 is 0-ULP no-op).
 #   --glp-dual-model      Serve both stock (deepseek-v4.1-flash-1214) and Weightless GLP models at once (requires --glp).
 #   --glp-model-name NAME Model ID for the Weightless GLP model (implies --glp-dual-model, requires --glp; default: deepseek-v4.1-flash-1214-weightless).
-#   --max-slots N         Maximum concurrent request slots 1..64 (default: 64, TP=1 and 2: 16).
+#   --max-slots N         Maximum resident slots 1..128 (default: 128, TP=3: 64, TP=1 and 2: 16; active cap follows unless DS41_MAX_ACTIVE_REQUESTS is set).
 #   --port PORT           Rank-0 loopback HTTP port strictly bound to 127.0.0.1 (default: 8199).
 #   --vision              Enable native 1214 Vision on all ranks (zero-copy from rank0.ds41; default ON).
 #   --no-vision           Disable native 1214 Vision on all ranks (text-only; saves 211.3 MiB with 3 and 4 nodes).
 #   --vision-pack FILE    Optional external vision_1214.ds41 override on rank 0 (requires vision enabled).
+#   --check-fw            Read-only pre-flight parity check across all nodes (driver, CUDA, ConnectX-7 fw/link, binary SHA-256, kernel/OS) and exit.
 #   --dry-run             Validate settings and print the exact remote commands without running SSH.
 #   -h, --help            Show this help text.
 #
@@ -31,7 +32,7 @@
 #                         (default: "198.51.100.11:29610,198.51.100.12:29610,198.51.100.13:29610,198.51.100.14:29610")
 #   DS41_PEERS_RAIL1      Legacy secondary list (unused by the engine)
 #                         (default: "192.0.2.1:29611,192.0.2.2:29611,192.0.2.3:29611,192.0.2.4:29611")
-#   DS41_VERBS            Two devices sharing the first GID index (default: "rocep1s0f0:3,roceP2p1s0f0:3").
+#   DS41_VERBS            Two <dev>:<gid> RDMA devices (each uses its own RoCEv2 GID index; default: "rocep1s0f0:3,roceP2p1s0f0:3").
 #                         TP=3 on direct cables: four, two for the next rank and two for the previous one
 #   DS41_TP3_SWITCHED     TP=3 behind a RoCE switch, one port per node (0|1; default: 0)
 #   DS41_SERVE_BIN        Path to ds41-serve on each node       (default: ~/ds41-run/ds41-serve)
@@ -44,12 +45,12 @@
 #   DS41_GLP_ALPHA        Optional GLP alpha override in [0.0, 8.0] (requires DS41_GLP_FILE)
 #   DS41_GLP_DUAL_MODEL   Serve both stock and Weightless GLP models simultaneously (0|1; default: 0, requires DS41_GLP_FILE)
 #   DS41_GLP_MODEL_NAME   Model ID for the GLP-steered model (implies DS41_GLP_DUAL_MODEL=1, requires DS41_GLP_FILE)
-#   DS41_MAX_SLOTS        Concurrent request slots 1..64        (default: 64, TP=1 and 2: 16)
+#   DS41_MAX_SLOTS        Concurrent+parked slots 1..128      (default: 128, TP=3: 64, TP=1 and 2: 16; active cap follows unless DS41_MAX_ACTIVE_REQUESTS is set)
 #   DS41_KV_TOKENS        Aggregate KV tokens per rank, 1024..33554432 (default: 20971520, TP=3: 8388608, TP=1 and 2: 4194304)
 #   DS41_MAX_MODEL_LEN    Per-request context, 1024..1048576 and <= KV tokens (default: 1048576)
 #   DS41_PORT             Rank-0 loopback HTTP port on 127.0.0.1 (default: 8199)
 #   DS41_MIN_FREE_MIB     MemAvailable floor in MiB (>= 3072, default 3072): preflight refuses to start below it and the
-#                         watchdog stops a server that stays below it. With 1 to 3 nodes the engine keeps 512 MiB more.
+#                         watchdog stops a server that stays below it. The engine keeps 512 MiB more.
 #   DS41_ENGRAM_SAFETY_FLOOR_MIB  Post-runtime Engram reserve (>= 3072, default 4096, TP=1 and 2: 3072)
 #   DS41_VISION           Enable native 1214 Vision on all ranks (0|1; default: 1)
 #   DS41_VISION_PACK      Optional external vision_1214.ds41 override on rank 0 (requires DS41_VISION=1)
@@ -60,7 +61,7 @@
 #                         so only the first start and changed files are read in full
 #   DS41_CUDA_LIB_DIR     CUDA shared library dir               (default: /usr/local/cuda/lib64)
 #   DS41_RUN_DIR          Private remote dir (mode 700)         (default: ~/.cache/ds41-fast-cluster)
-#   DS41_HEALTH_TIMEOUT   Readiness deadline in seconds         (default: 180)
+#   DS41_HEALTH_TIMEOUT   Readiness deadline in seconds         (default: 300)
 #   DS41_STOP_TIMEOUT     Rollback SIGTERM->SIGKILL grace sec   (default: 10)
 #   DS41_SSH              SSH command (default: "ssh -o BatchMode=yes -o ConnectTimeout=10")
 #   DS41_EXTRA_ARGS       Bash array (--config only) of extra ds41-serve flags for all ranks
@@ -77,7 +78,7 @@
 
 set -euo pipefail
 
-VERSION="v0.20.2"
+VERSION="v0.22.1"
 SCRIPT_NAME="$(basename "$0")"
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd -P)"
 HTTP_BIND_HOST="127.0.0.1"
@@ -91,6 +92,7 @@ source "$SCRIPT_DIR/cluster_common.sh"
 CONFIG_FILE=""
 WORLD_SIZE=""
 DRY_RUN=0
+CHECK_FW=0
 CLI_TOKENIZER=""
 CLI_GLP_FILE=""
 CLI_GLP_ALPHA=""
@@ -175,6 +177,7 @@ while [[ $# -gt 0 ]]; do
       val="${1#*=}"
       [[ -n "$val" && "$val" != --* ]] || die "--vision-pack requires a non-empty file path"
       SEEN_CLI_VISION_PACK=1; CLI_VISION_PACK="$val"; shift ;;
+    --check-fw)    CHECK_FW=1; shift ;;
     --dry-run)     DRY_RUN=1; shift ;;
     -h|--help)     usage; exit 0 ;;
     *)             die "unknown option: '$1' (use --help)" ;;
@@ -193,7 +196,7 @@ nvme_offload_world() { [[ "$WORLD_SIZE" == 1 || "$WORLD_SIZE" == 2 ]]; }
 DEF_PEERS="198.51.100.11:29610,198.51.100.12:29610,198.51.100.13:29610,198.51.100.14:29610"
 DEF_PEERS_RAIL1="192.0.2.1:29611,192.0.2.2:29611,192.0.2.3:29611,192.0.2.4:29611"
 DEF_VERBS="rocep1s0f0:3,roceP2p1s0f0:3"
-DEF_MAX_SLOTS=64
+DEF_MAX_SLOTS=128
 DEF_KV_TOKENS=20971520
 DEF_MAX_MODEL_LEN=1048576
 DEF_ENGRAM_CACHE_MIB=8192
@@ -206,6 +209,7 @@ if [[ "$WORLD_SIZE" == 3 ]]; then
   DEF_PEERS="${DEF_PEERS%,*}"
   DEF_PEERS_RAIL1="${DEF_PEERS_RAIL1%,*}"
   [[ "$DS41_TP3_SWITCHED" == 1 ]] || DEF_VERBS="${DEF_VERBS},rocep1s0f1:3,roceP2p1s0f1:3"
+  DEF_MAX_SLOTS=64
   DEF_KV_TOKENS=8388608
   DEF_ENGRAM_CACHE_MIB=2048
 elif nvme_offload_world; then
@@ -269,16 +273,15 @@ if [[ "$DS41_VISION" == 0 && -n "$DS41_VISION_PACK" ]]; then
 fi
 
 DS41_MIN_FREE_MIB="${DS41_MIN_FREE_MIB:-3072}"
-# One to three nodes run close to the floor. There the engine stops growing KV before the watchdog has to act.
-ENGINE_FLOOR_MARGIN_MIB=0
-if (( WORLD_SIZE < 4 )); then ENGINE_FLOOR_MARGIN_MIB=512; fi
+# The engine stops growing KV before the watchdog has to act.
+ENGINE_FLOOR_MARGIN_MIB=512
 DS41_PREBOOT_COMPACT="${DS41_PREBOOT_COMPACT:-1}"
 DS41_VERIFY_ENGRAM="${DS41_VERIFY_ENGRAM:-1}"
 DS41_CUDA_LIB_DIR_EXPLICIT=0
 [[ -n "${DS41_CUDA_LIB_DIR:-}" ]] && DS41_CUDA_LIB_DIR_EXPLICIT=1
 DS41_CUDA_LIB_DIR="${DS41_CUDA_LIB_DIR:-/usr/local/cuda/lib64}"
 DS41_RUN_DIR="${DS41_RUN_DIR:-~/.cache/ds41-fast-cluster}"
-DS41_HEALTH_TIMEOUT="${DS41_HEALTH_TIMEOUT:-180}"
+DS41_HEALTH_TIMEOUT="${DS41_HEALTH_TIMEOUT:-300}"
 DS41_STOP_TIMEOUT="${DS41_STOP_TIMEOUT:-10}"
 
 load_hosts_and_ssh
@@ -393,8 +396,8 @@ validate_config() {
   for n in DS41_MAX_SLOTS DS41_KV_TOKENS DS41_MAX_MODEL_LEN DS41_MIN_FREE_MIB DS41_HEALTH_TIMEOUT DS41_STOP_TIMEOUT; do
     valid_uint "${!n}" || die "$n must be a non-negative decimal integer (got '${!n}')"
   done
-  (( DS41_MAX_SLOTS >= 1 && DS41_MAX_SLOTS <= 64 )) \
-    || die "DS41_MAX_SLOTS must be 1..64 (got $DS41_MAX_SLOTS)"
+  (( DS41_MAX_SLOTS >= 1 && DS41_MAX_SLOTS <= 128 )) \
+    || die "DS41_MAX_SLOTS must be 1..128 (got $DS41_MAX_SLOTS)"
   (( DS41_KV_TOKENS >= 1024 && DS41_KV_TOKENS <= 33554432 )) \
     || die "DS41_KV_TOKENS must be 1024..33554432"
   (( DS41_MAX_MODEL_LEN >= 1024 && DS41_MAX_MODEL_LEN <= 1048576 )) \
@@ -466,7 +469,7 @@ validate_config() {
       DS41_TP2_AVG_CAP=*) # the engine reads any other text as its own fixed default
         [[ "${p#*=}" == auto ]] || { valid_uint "${p#*=}" && (( ${p#*=} >= 1 && ${p#*=} <= 384 )); } \
           || die "DS41_TP2_AVG_CAP must be auto or 1..384" ;;
-      DS41_KV_PACKED_ONLY=*|DS41_BATCH_INVARIANT_EXACT=*|DS41_CDFP16_RS=*|DS41_W2_DIRECT_MR_CDFP16=*|DS41_SPEC_MEM=*|DS41_WPR_NO_STALE_PROMO=*|DS41_C1_DUAL_CONF_CUTOFF=*|DS41_C1_C2T_CALIB=*|DS41_DSPARK_GUMBEL_1AG=*|DS41_DSPARK_K7_PROTECT_MASK=*|DS41_DSPARK_BLK_BY_CHATS=*|DS41_DSPARK_C8_ADAPT_BLK=*|DS41_DSPARK_C2_ADAPT_K7=*|DS41_C1_OPT_TREE=*|DS41_W4_PRUNE_STATS=*|DS41_PREFILL_SWA_BOUNDARY_AG=*|DS41_KV_VMM=*|DS41_CONC_UNIFY=*|DS41_PREFILL_SLICE_ADAPTIVE=*|DS41_C1_TREE_COST_V2=*|DS41_GRAPH_NODE_PRIO=*|DS41_LMHEAD_G16=*|DS41_L2PF_W1_WQB_TAIL=*|DS41_RING_WAIT_L2PF_AFTER_R1=*|DS41_RING4_SPARSE_SWA=*|DS41_PREFILL_W1W3_PIPE=*|DS41_PREFILL_W1W3_PIPE_SINGLE=*|DS41_DSPARK_PREP_FAST=*|DS41_DSPARK_HEAD_G16=*|DS41_Z2B_MXFP8=*)
+      DS41_KV_PACKED_ONLY=*|DS41_BATCH_INVARIANT_EXACT=*|DS41_CDFP16_RS=*|DS41_W2_DIRECT_MR_CDFP16=*|DS41_SPEC_MEM=*|DS41_WPR_NO_STALE_PROMO=*|DS41_C1_DUAL_CONF_CUTOFF=*|DS41_C1_C2T_CALIB=*|DS41_DSPARK_K7_PROTECT_MASK=*|DS41_DSPARK_BLK_BY_CHATS=*|DS41_DSPARK_C8_ADAPT_BLK=*|DS41_DSPARK_C2_ADAPT_K7=*|DS41_C1_OPT_TREE=*|DS41_W4_PRUNE_STATS=*|DS41_PREFILL_SWA_BOUNDARY_AG=*|DS41_KV_VMM=*|DS41_CONC_UNIFY=*|DS41_PREFILL_SLICE_ADAPTIVE=*|DS41_C1_TREE_COST_V2=*|DS41_GRAPH_NODE_PRIO=*|DS41_LMHEAD_G16=*|DS41_L2PF_W1_WQB_TAIL=*|DS41_RING_WAIT_L2PF_AFTER_R1=*|DS41_RING4_SPARSE_SWA=*|DS41_PREFILL_W1W3_PIPE=*|DS41_PREFILL_W1W3_PIPE_SINGLE=*|DS41_DSPARK_PREP_FAST=*|DS41_DSPARK_HEAD_G16=*|DS41_Z2B_MXFP8=*)
         [[ "${p#*=}" =~ ^[01]$ ]] || die "${p%%=*} must be 0 or 1" ;;
       DS41_RING4_BF16_AG_MIN_BYTES=*)
         valid_uint "${p#*=}" && (( ${p#*=} <= 16777216 )) \
@@ -582,9 +585,9 @@ warn_legacy_config() {
   local old_bins=() p base check_base
   for p in "$DS41_LIB" "$DS41_SERVE_BIN"; do
     base="$(basename "$p")"
-    # Strip transport tags like -sparknet-v080 so they do not trip the ds41-fast v0.6..v0.20.1 check.
+    # Strip transport tags like -sparknet-v080 so they do not trip the ds41-fast v0.6..v0.22.0 check.
     check_base="$(printf '%s' "$base" | sed -E 's/sparknet[-_]v[0-9]+(\.[0-9]+)*//g')"
-    if [[ "$check_base" =~ (v0\.[6-9]|v0\.1[0-9]|v0\.20\.[01]|v0[6-9]0|v01[0-9]|v020[01]) ]]; then
+    if [[ "$check_base" =~ (v0\.[6-9]|v0\.1[0-9]|v0\.20\.[0-4]|v0\.21\.0|v0\.22\.0|v0[6-9]0|v01[0-9]|v020[0-4]|v0210|v0220) ]]; then
       old_bins+=("$base")
     fi
   done
@@ -599,7 +602,7 @@ warn_legacy_config() {
     case "$entry" in
       DS41_SPEC_K=0|DS41_KV_VMM=0|DS41_CONC_UNIFY=0|DS41_PREFILL_SLICE_ADAPTIVE=0|DS41_C1_TREE_COST_V2=0|DS41_C1_DUAL_CONF_CUTOFF=0|DS41_C1_ADAPT_DEPTH=0|DS41_C1_PLD=0|DS41_LMHEAD_PDL=0|DS41_KV_BATCH_SNAPSHOT=0|DS41_GRAPH_NODE_PRIO=1|\
       DS41_PREFILL_SRTF=0|DS41_C64_K0_MIN_SLOTS=48|DS41_C64_COPY_ONLY=0|DS41_DECODE_MAX_M=96|DS41_PREFIX_INFLIGHT_SHARE=0|DS41_PREFIX_CLASS_MIN_M=0|DS41_PREFIX_CLASS_MIN_M=4096|\
-      DS41_PREFIX_MICRO_CONT=0|DS41_CSA2_SHARED_BIGM=0|DS41_DECODE_M32_FAST=0|DS41_PREFILL_INDEXER_Q8=0|DS41_H16_HOIST_SHARED_W2_A=1|\
+      DS41_PREFIX_MICRO_CONT=0|DS41_CSA2_SHARED_BIGM=0|DS41_DECODE_M32_FAST=0|DS41_PREFILL_INDEXER_Q8=0|\
       DS41_C1_OPT_TREE=0|DS41_DSPARK_C8_ADAPT_BLK=0|DS41_DSPARK_C2_ADAPT_K7=0|DS41_DSPARK_K7_PROTECT_MASK=0|DS41_LMHEAD_G16=0|\
       DS41_L2PF_W1_WQB_TAIL=0|DS41_PREFILL_W1W3_PIPE=0|DS41_LMHEAD_G16_MAX_M=0|DS41_LMHEAD_G16_MAX_M=16|DS41_DECODE_M64_FAST=0|\
       DS41_FORCE_PREFILL_FAST=0|DS41_DSPARK_PREP_FAST=0|DS41_PREFILL_W1W3_PIPE_SINGLE=0|DS41_DECODE_M192_FAST=0)
@@ -615,6 +618,57 @@ warn_legacy_config() {
   fi
 }
 warn_legacy_config
+
+# ---------------------------------------------------------------------------------------------------------
+# Read-only pre-flight firmware, driver, RDMA link & binary parity check (--check-fw)
+# ---------------------------------------------------------------------------------------------------------
+if [[ "$CHECK_FW" == 1 ]]; then
+  command -v python3 >/dev/null 2>&1 || die "--check-fw requires python3"
+  [[ -r "$SCRIPT_DIR/check_fw.py" ]] || die "missing helper script: $SCRIPT_DIR/check_fw.py"
+  check_fw_ring4=0
+  check_fw_sparknet_map="${DS41_SPARKNET_MAP:-}"
+  [[ "${DS41_TRANSPORT:-}" == sparknet || -n "$check_fw_sparknet_map" ]] && check_fw_ring4=1
+  for entry in ${ENV_WORDS[@]+"${ENV_WORDS[@]}"}; do
+    case "$entry" in
+      DS41_SPARKNET_MAP=?*)
+        check_fw_ring4=1
+        check_fw_sparknet_map="${entry#DS41_SPARKNET_MAP=}" ;;
+      DS41_TRANSPORT=sparknet)
+        check_fw_ring4=1 ;;
+    esac
+  done
+  if [[ "$DRY_RUN" == 1 ]]; then
+    ring4_note=""
+    [[ "$check_fw_ring4" == 1 ]] && ring4_note=" ring4=1"
+    echo "check-fw dry-run: world_size=${WORLD_SIZE} hosts=(${HOSTS[*]}) verbs=${DS41_VERBS:-none}${ring4_note}"
+    for idx in $RANKS; do
+      echo "  $(rank_label "$idx"): read-only probe of driver, CUDA, libcublasLt, ConnectX-7 fw/link, ${DS41_SERVE_BIN}, ${DS41_LIB}, kernel/OS"
+    done
+    exit 0
+  fi
+  CHECK_FW_PROBE="$(python3 -B "$SCRIPT_DIR/check_fw.py" --print-probe)" || die "failed to load check_fw probe"
+  check_fw_rank() {
+    remote "${HOSTS[$1]}" "$CHECK_FW_PROBE" "$DS41_SERVE_BIN" "$DS41_LIB" "$DS41_CUDA_LIB_DIR" "$DS41_CUDA_LIB_DIR_EXPLICIT"
+  }
+  echo "checking firmware, driver, RDMA link, and binary parity on ${WORLD_SIZE} node(s) ..."
+  fanout check_fw_rank
+  fw_args=(--world-size "$WORLD_SIZE")
+  if [[ "$WORLD_SIZE" != 1 && -n "$DS41_VERBS" ]]; then
+    fw_args+=(--verbs "$DS41_VERBS")
+  fi
+  if [[ "$check_fw_ring4" == 1 ]]; then
+    fw_args+=(--ring4)
+    [[ -n "$check_fw_sparknet_map" ]] && fw_args+=(--sparknet-map "$check_fw_sparknet_map")
+  fi
+  if [[ "$DS41_CUDA_LIB_DIR_EXPLICIT" == 1 ]]; then
+    fw_args+=(--require-cublaslt)
+  fi
+  for idx in $RANKS; do
+    fw_args+=(--node "${idx}:${HOSTS[$idx]}:${FAN_RC[$idx]}:${WORK}/check_fw_rank.${idx}")
+  done
+  python3 -B "$SCRIPT_DIR/check_fw.py" "${fw_args[@]}"
+  exit $?
+fi
 
 # ---------------------------------------------------------------------------------------------------------
 # Dry-run preview
@@ -903,8 +957,9 @@ A="$(avail_mib)"
 if [ "$WORLD_SIZE" -ge 3 ]; then # the whole pack goes into memory. Too little would only show when the watchdog ends the server while it loads.
   PACK_BYTES="$(stat -L -c %s "$PACK_DIR/rank$RANK.ds41")" || fail "cannot stat $PACK_DIR/rank$RANK.ds41"
   PACK_MIB=$((PACK_BYTES / 1048576))
-  # REST_MIB is a careful minimum for the rest of the start (default settings take 10.5 and 6.3 GiB). On three nodes the engine keeps 512 MiB more free than the watchdog.
-  if [ "$WORLD_SIZE" = 3 ]; then REST_MIB=6000; KEEP_MIB=$((MIN_FREE_MIB + 512)); else REST_MIB=3000; KEEP_MIB=$MIN_FREE_MIB; fi
+  # REST_MIB is a careful minimum for the rest of the start (default settings take ~11.1 and 6.3 GiB). The engine keeps 512 MiB more free than the watchdog.
+  if [ "$WORLD_SIZE" = 3 ]; then REST_MIB=6640; else REST_MIB=3000; fi
+  KEEP_MIB=$((MIN_FREE_MIB + 512))
   [ "$A" -ge $((PACK_MIB + REST_MIB + KEEP_MIB)) ] \
     || fail "MemAvailable $A MiB is too little: the pack takes $PACK_MIB MiB, the rest of the start $REST_MIB MiB, and $KEEP_MIB MiB stay free (DS41_MIN_FREE_MIB=$MIN_FREE_MIB)"
 fi

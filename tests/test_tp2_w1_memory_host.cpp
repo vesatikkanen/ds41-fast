@@ -884,6 +884,152 @@ void test_vision_nvme_offload() {
         W1_CHECK(std::memcmp(v.data, odd_vis.data(), odd_vis.size()) == 0);
     }
 
+    // 3E. Coalesced multi-window double-buffered streaming + parallel SHA-256 + spanning >8 MiB tensor
+    //     + >256 KiB gap + 0-byte tensor + fail-closed tamper on both coalesced and spanning tensors!
+    {
+        TempFileGuard coal_pack{make_temp_path("pack_vis_coalesce")};
+        TempFileGuard coal_vis1{make_temp_path("vis1_coalesce")};
+        using namespace ds41::pack;
+
+        std::vector<std::string> names;
+        std::vector<std::vector<uint8_t>> payloads;
+        // 12 small contiguous tensors (triggers parallel SHA-256 path >= 8 complete tensors in window 0)
+        for (int i = 0; i < 12; ++i) {
+            names.push_back("vision.small." + std::to_string(i) + ".bias");
+            std::vector<uint8_t> buf(4096u + static_cast<size_t>(i) * 256u);
+            for (size_t j = 0u; j < buf.size(); ++j) {
+                buf[j] = static_cast<uint8_t>((j * 31u + static_cast<size_t>(i) * 17u + 3u) & 0xFFu);
+            }
+            payloads.push_back(std::move(buf));
+        }
+        // 1 large tensor (9.5 MiB) that spans across the 8 MiB half-window boundary (multi-window partial_sha!)
+        names.push_back("vision.span.big.weight");
+        {
+            std::vector<uint8_t> big(9ULL * 1024ULL * 1024ULL + 512ULL * 1024ULL);
+            for (size_t j = 0u; j < big.size(); j += 257u) {
+                big[j] = static_cast<uint8_t>((j * 13u + 0x5Au) & 0xFFu);
+            }
+            payloads.push_back(std::move(big));
+        }
+        // 1 tensor placed after a 512 KiB gap (> kMaxCoalesceGapBytes = 256 KiB -> forces separate window!)
+        names.push_back("vision.after_gap.weight");
+        {
+            std::vector<uint8_t> tail(8192u);
+            for (size_t j = 0u; j < tail.size(); ++j) tail[j] = static_cast<uint8_t>((j * 7u + 0xC3u) & 0xFFu);
+            payloads.push_back(std::move(tail));
+        }
+
+        // Write pack with intentional 512 KiB gap before the last tensor and reversed table order.
+        const uint64_t data_off = kPackAlign;
+        uint64_t cur = data_off;
+        std::vector<uint64_t> offs(names.size(), 0ULL);
+        for (size_t i = 0u; i < names.size(); ++i) {
+            if (i + 1u == names.size()) cur += 512ULL * 1024ULL;
+            offs[i] = cur;
+            cur += payloads[i].size();
+        }
+        const uint64_t total_sz = cur;
+
+        PackHeader ph{};
+        std::memcpy(ph.magic, kPackMagic, 8u);
+        ph.version = kPackVersion;
+        ph.rank = 0u;
+        ph.world_size = 1u;
+        ph.num_tensors = static_cast<uint32_t>(names.size());
+        ph.table_offset = sizeof(PackHeader);
+        ph.data_offset = data_off;
+        ph.total_file_bytes = total_sz;
+        std::memcpy(ph.checkpoint_sha256, ckpt_sha, 32u);
+
+        std::vector<TensorEntry> entries(names.size());
+        for (size_t i = 0u; i < names.size(); ++i) {
+            auto& te = entries[names.size() - 1u - i]; // reverse order in table to test sorting!
+            std::strncpy(te.name, names[i].c_str(), sizeof(te.name) - 1u);
+            te.dtype = DTYPE_BF16;
+            te.section = SEC_VISION_VIT;
+            te.ndim = 1u;
+            te.shape[0] = payloads[i].size() / 2u;
+            te.data_offset = offs[i];
+            te.data_nbytes = payloads[i].size();
+            te.logical_nbytes = payloads[i].size();
+            compute_sha256(payloads[i].data(), payloads[i].size(), te.sha256);
+        }
+
+        int fd = ::open(coal_pack.path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
+        W1_CHECK(fd >= 0);
+        W1_CHECK(::ftruncate(fd, static_cast<off_t>(total_sz)) == 0);
+        W1_CHECK(::pwrite(fd, &ph, sizeof(ph), 0) == static_cast<ssize_t>(sizeof(ph)));
+        W1_CHECK(::pwrite(fd, entries.data(), entries.size() * sizeof(TensorEntry), static_cast<off_t>(ph.table_offset)) ==
+                 static_cast<ssize_t>(entries.size() * sizeof(TensorEntry)));
+        for (size_t i = 0u; i < names.size(); ++i) {
+            W1_CHECK(::pwrite(fd, payloads[i].data(), payloads[i].size(), static_cast<off_t>(offs[i])) ==
+                     static_cast<ssize_t>(payloads[i].size()));
+        }
+        ::close(fd);
+
+        struct CollectCtx {
+            std::unordered_map<std::string, std::vector<uint8_t>> got;
+            size_t calls = 0u;
+        };
+        auto sink = [](void* raw_ctx, const Ds41Vis1TensorDesc& desc, uint64_t off,
+                       const uint8_t* ptr, size_t n, std::string*) noexcept -> bool {
+            auto* c = static_cast<CollectCtx*>(raw_ctx);
+            std::string nm(desc.name, ::strnlen(desc.name, sizeof(desc.name)));
+            auto& dst = c->got[nm];
+            if (dst.size() < static_cast<size_t>(desc.nbytes)) dst.resize(static_cast<size_t>(desc.nbytes));
+            std::memcpy(dst.data() + off, ptr, n);
+            ++c->calls;
+            return true;
+        };
+
+        VisionNvmeOffloadManager cmgr;
+        W1_CHECK(cmgr.init_from_pack_slices(coal_pack.path, ckpt_sha, 60u, false, &err));
+        CollectCtx ctx;
+        uint64_t streamed = 0ULL;
+        uint64_t expected_bytes = 0ULL;
+        for (const auto& p : payloads) expected_bytes += p.size();
+        W1_CHECK(cmgr.stream_verified_slices(&streamed, sink, &ctx, VisionNvmeOffloadManager::Clock::now(), &err));
+        W1_CHECK(streamed == expected_bytes);
+        for (size_t i = 0u; i < names.size(); ++i) {
+            W1_CHECK(ctx.got[names[i]] == payloads[i]);
+        }
+
+        // Also verify DS41VIS1 multi-window streaming (> 8 MiB double-buffered payload SHA + coalesced slices)!
+        std::vector<VisionSourceTensor> vsrcs;
+        for (size_t i = 0u; i < names.size(); ++i) {
+            vsrcs.push_back(VisionSourceTensor{names[i], DTYPE_BF16, 1u, {payloads[i].size() / 2u, 0, 0, 0},
+                                               payloads[i].data(), payloads[i].size()});
+        }
+        W1_CHECK(write_vis1_spill_file(coal_vis1.path, 0u, 1u, 0u, ckpt_sha, vsrcs, &err));
+        VisionNvmeOffloadManager vmgr;
+        W1_CHECK(vmgr.init_from_vis1(coal_vis1.path, ckpt_sha, 60u, false, &err));
+        CollectCtx vctx;
+        W1_CHECK(vmgr.stream_verified_slices(&streamed, sink, &vctx, VisionNvmeOffloadManager::Clock::now(), &err));
+        W1_CHECK(streamed == expected_bytes);
+        for (size_t i = 0u; i < names.size(); ++i) {
+            W1_CHECK(vctx.got[names[i]] == payloads[i]);
+        }
+
+        // Tamper 1 byte in (a) a small coalesced tensor and (b) the 2nd 8 MiB half of the spanning tensor -> both MUST fail closed!
+        const uint64_t tamper_offs[2] = {offs[7] + 123u, offs[12] + 8ULL * 1024ULL * 1024ULL + 777u};
+        for (uint64_t toff : tamper_offs) {
+            int tfd = ::open(coal_pack.path.c_str(), O_RDWR);
+            W1_CHECK(tfd >= 0);
+            uint8_t b = 0u;
+            W1_CHECK(::pread(tfd, &b, 1, static_cast<off_t>(toff)) == 1);
+            b ^= 0x80u;
+            W1_CHECK(::pwrite(tfd, &b, 1, static_cast<off_t>(toff)) == 1);
+            ::close(tfd);
+            CollectCtx bad;
+            W1_CHECK(!cmgr.stream_verified_slices(&streamed, sink, &bad, VisionNvmeOffloadManager::Clock::now(), &err));
+            tfd = ::open(coal_pack.path.c_str(), O_RDWR);
+            W1_CHECK(tfd >= 0);
+            b ^= 0x80u;
+            W1_CHECK(::pwrite(tfd, &b, 1, static_cast<off_t>(toff)) == 1);
+            ::close(tfd);
+        }
+    }
+
     std::printf("[PASS] Suite 3: Vision NVMe Offload (DS41VIS1 + pack slices, 0B text, 60s idle unload, SHA-256 fail-closed)\n");
 }
 

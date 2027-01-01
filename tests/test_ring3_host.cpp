@@ -143,14 +143,16 @@ void check_alltoall(Cluster3& c, size_t rows, uint32_t row_bytes, uint64_t seed)
     });
 }
 
-void check_bcast(Cluster3& c, size_t bytes, uint64_t seed) {
+void check_bcast(Cluster3& c, size_t bytes, uint64_t seed, int root = 0) {
+    const auto op = ring_bcast_root_op(root);
     on_ranks([&](int r) {
-        const Held held = run_op(c, r, GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP, bytes, 1, [&](uint8_t* tx) {
-            for (size_t i = 0; r == 0 && i < bytes; ++i) tx[i] = byte_value(seed, 0, 3, i);
+        const Held held = run_op(c, r, op, bytes, 1, [&](uint8_t* tx) {
+            for (size_t i = 0; r == root && i < bytes; ++i) tx[i] = byte_value(seed + uint64_t(root), root, 3, i);
         });
-        if (r == 0) return;
-        const uint8_t* rx = held.slot.rx_buf[ring_peer_index(r, 0, 3)];
-        for (size_t i = 0; i < bytes; ++i) CHECK(rx[i] == byte_value(seed, 0, 3, i), "bcast rank %d i %zu", r, i);
+        if (r == root) return;
+        const uint8_t* rx = held.slot.rx_buf[ring_peer_index(r, root, 3)];
+        for (size_t i = 0; i < bytes; ++i)
+            CHECK(rx[i] == byte_value(seed + uint64_t(root), root, 3, i), "bcast root %d rank %d i %zu", root, r, i);
     });
 }
 
@@ -189,10 +191,16 @@ void test_routing() {
           !ring_world_supported(1) && !ring_world_supported(5),
           "worlds");
     // One-to-all ops: who sends, and which world has them. The first part in rank 2's send slot is for rank 0.
-    for (uint32_t op = 0; op <= 15; ++op) {
+    for (uint32_t op = 0; op <= 18; ++op) {
         const auto o = static_cast<GpuDirectRingOp>(op);
-        const bool bcast = o == GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP, qtail = o == GpuDirectRingOp::QTAIL_ROOT2_BF16;
-        CHECK(ring_op_root(o) == (bcast ? 0 : qtail ? 2 : -1), "root of op %u", op);
+        const bool qtail = o == GpuDirectRingOp::QTAIL_ROOT2_BF16;
+        const int want_root =
+            o == GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP ? 0 :
+            o == GpuDirectRingOp::BCAST_ROOT1_BYTES_1HOP ? 1 :
+            o == GpuDirectRingOp::BCAST_ROOT2_BYTES_1HOP ? 2 :
+            o == GpuDirectRingOp::BCAST_ROOT3_BYTES_1HOP ? 3 :
+            qtail ? 2 : -1;
+        CHECK(ring_op_root(o) == want_root, "root of op %u", op);
         const bool two_wave = o == GpuDirectRingOp::MESH3_2WAVE_F32_1HOP;
         CHECK(ring_op_needs_three_ranks(o) == (qtail || two_wave) && !(ring_op_needs_three_ranks(o) && ring_op_needs_four_ranks(o)), "world of op %u", op);
     }
@@ -454,7 +462,9 @@ void test_wire_volume() {
     CHECK(sent([&] { check_allreduce_f32(c, n, 1); }) == 2u * n * 4u, "one-hop volume");
     // Round 1 sends two FP32 thirds, round 2 sends the own BF16 third twice.
     CHECK(sent([&] { check_rsag(c, n, 2); }) == 2u * (n / 3u) * 4u + 2u * (n / 3u) * 2u, "rsag volume");
-    CHECK(sent([&] { check_bcast(c, 90000, 3); }) == 2u * 90000u / 3u, "bcast volume");
+    for (int root : {0, 1, 2}) {
+        CHECK(sent([&] { check_bcast(c, 90000, 3, root); }) == 2u * 90000u / 3u, "bcast volume root %d", root);
+    }
     CHECK(sent([&] { check_qtail(c, 6 * 512 * 6, 4); }) == 2u * (6u * 512u * 6u) * 2u / 3u, "qtail volume");
     std::printf("[PASS] test_wire_volume\n");
 }
@@ -703,6 +713,14 @@ void test_rounds_ahead() {
     std::printf("[PASS] test_rounds_ahead\n");
 }
 
+// The op that must stop has a short limit. It starts when all three ranks have the ops before it: a rank that gives up
+// stops its proxy too, and on a busy machine the others would miss an op that must arrive.
+void meet(std::atomic<int>& here) {
+    ++here;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(10); // a rank may have stopped too early
+    while (here < 3 && std::chrono::steady_clock::now() < end) std::this_thread::yield();
+}
+
 // The four ops of a decode layer with DS41_TP3_QTAIL_HEADS on three slots, in the order of the GPU: each op is
 // read before the next is submitted, and only the wait for op s + 1 releases op s. Rank 2 reads nothing of the
 // query heads, so its producer releases the QKV slot. Without that release the ring has to stop at the MoE
@@ -716,16 +734,18 @@ void test_qtail_layers() {
         const uint64_t ops = release ? 4 * 40 : 4;
         Cluster3 c(true, 1u << 18, 1u << 18, 1u << 17);
         std::array<uint64_t, 3> done{};
+        std::atomic<int> before_last{0};
         on_ranks([&](int r) {
             GpuDirectRingControl* ctrl = c.ctrl(r);
             for (uint64_t s = 1; s <= ops; ++s) {
+                if (!release && s == ops) meet(before_last);
                 const PipeOp& o = layer[(s - 1) % 4];
                 const bool root = o.op == GpuDirectRingOp::QTAIL_ROOT2_BF16 && r == 2;
                 if (!release && !ring_host_wait_send_credit(ctrl, s, 200u)) return;
                 pipe_submit(c, r, o, s);
                 if (!root || release) ring_host_release_slot(ctrl, s - 1);
                 if (root) { ++done[size_t(r)]; continue; } // the GPU does not wait for its own sends here
-                if (!ring_host_wait_slot(ctrl, s, release ? 60000u : 200u)) return;
+                if (!ring_host_wait_slot(ctrl, s, release ? 60000u : s < ops ? 1500u : 200u)) return;
                 const size_t bad = pipe_errors(o, s, r, ctrl->slots[ring_slot_index(s, 0)]);
                 CHECK(bad == 0, "%s: rank %d op %d: %zu wrong values", o.name, r, int(s), bad);
                 ++done[size_t(r)];
@@ -750,18 +770,19 @@ void test_prefill_rs_in_a_row() {
         const uint64_t ops = release ? 48 : 4;
         Cluster3 c(true, 1u << 18, 1u << 18, 1u << 17);
         std::atomic<uint64_t> read{0};
-        std::atomic<int> stopped{0};
+        std::atomic<int> stopped{0}, before_last{0};
         on_ranks([&](int r) {
             GpuDirectRingControl* ctrl = c.ctrl(r);
             const auto consume = [&](uint64_t s) {
                 if (release) ring_host_release_slot(ctrl, s - 1);
-                if (!ring_host_wait_slot(ctrl, s, release ? 60000u : 200u)) return false;
+                if (!ring_host_wait_slot(ctrl, s, release ? 60000u : 1500u)) return false;
                 const size_t bad = pipe_errors(o, s, r, ctrl->slots[ring_slot_index(s, 0)]);
                 CHECK(bad == 0, "rank %d op %d: %zu wrong values", r, int(s), bad);
                 ++read;
                 return true;
             };
             for (uint64_t s = 1; s <= ops; ++s) {
+                if (!release && s == ops) meet(before_last);
                 if (!release && !ring_host_wait_send_credit(ctrl, s, 200)) { ++stopped; return; }
                 pipe_submit(c, r, o, s);
                 if (s > 1 && !consume(s - 1)) { ++stopped; return; }

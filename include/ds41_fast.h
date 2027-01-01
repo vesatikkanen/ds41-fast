@@ -14,25 +14,30 @@ extern "C" {
 // library of different releases refuse each other instead of running with features missing.
 // 4 (v0.20.0): up to 128 images and 26,214 image tokens per request, DS41_IMAGE_SKIPPED also if other images are missing,
 // ds41_engine_set_tokenizer, grammars without the request flag and the capability bit of v0.19.0, min_p of a request.
-// 5 (qspark fork): ds41_metrics_t gained prefill_tokens_total and cached_tokens_total. Upstream v0.20.0
-// also calls its layout 4, so the fork's larger struct needs its own number.
-#define DS41_ABI_VERSION 5u
+// 5 (v0.20.4): up to 1,024 images per request. The old limits, 128 images and 26,214 image tokens, count only behind the reused
+// prefix, and more of them there give DS41_ERR_IMAGE_DATA. New in ds41_submit_opts_t: vision_host_mib, in bytes that had to be 0.
+// 6: ds41_engine_set_request_grammar_v2, for hooks that begin later or end earlier (a budget for the thinking). A number of its
+// own, because there is a library with 5 without this function.
+// 7 (qspark fork): ds41_metrics_t gained prefill_tokens_total and cached_tokens_total. Upstream v0.22.1 calls its own layout 6,
+// so the fork's larger struct needs its own number.
+#define DS41_ABI_VERSION 7u
 
 // Capability bits negotiated at startup
 #define DS41_CAP_LOSSLESS_0ULP     (1ULL << 0)
 #define DS41_CAP_REUSE_EXACT       (1ULL << 1)
 #define DS41_CAP_DSPARK_NATIVE     (1ULL << 2)
-#define DS41_CAP_SKELETON_SAM      (1ULL << 3)
+#define DS41_CAP_SKELETON_SAM      (1ULL << 3)  // not set any more; v0.20.4 was the last to set it
 #define DS41_CAP_CONF_ROW_ALLOC    (1ULL << 4)
 #define DS41_CAP_SHORT_PF_INTERLV  (1ULL << 5)
 #define DS41_CAP_ENGRAM_DRAFT_PF   (1ULL << 6)
 #define DS41_CAP_VISION_PACK_1214  (1ULL << 7)
 #define DS41_CAP_WEIGHTLESS_GLP    (1ULL << 8)
 #define DS41_CAP_GRAMMAR_MASK      (1ULL << 9)  // ds41_engine_set_request_grammar takes hooks
-#define DS41_CAP_VISION_ASYNC      (1ULL << 10) // DS41_VISION_ASYNC=1 on rank 0: ds41_engine_vision_begin works
+#define DS41_CAP_VISION_ASYNC      (1ULL << 10) // rank 0 encodes images in slices: ds41_engine_vision_begin works
 #define DS41_CAP_PER_REQ_GLP       (1ULL << 11) // per-request GLP enable/disable via ds41_submit_opts_t::flags
 // 1ULL << 12 and the request flag 1u << 2: v0.19.0 only, "a grammar follows this submit". Do not use them again.
 #define DS41_CAP_TOKEN_FILTER      (1ULL << 13) // top_p < 1, top_k > 0 and min_p > 0 also at temperature > 0
+#define DS41_CAP_VISION_DP_AUTO    (1ULL << 14) // idle-cluster multi-image Vision DP coexists with DS41_CAP_VISION_ASYNC
 
 // Weightless GLP hook points reported in ds41_engine_info_t::glp_hook_point
 #define DS41_GLP_HOOK_NONE                0u
@@ -60,10 +65,10 @@ typedef struct ds41_init_cfg_t {
     uint32_t    world_size;          // offset  8 (4 B) - 4 for TP4 (1 allowed in mock/unit mode; 3 is refused until the TP3 kernels land)
     uint32_t    max_model_len;       // offset 12 (4 B) - up to 1,048,576
     uint32_t    kv_pool_tokens;      // offset 16 (4 B)
-    uint32_t    max_slots;           // offset 20 (4 B) - 1..64
+    uint32_t    max_slots;           // offset 20 (4 B) - 1..128 (running and parked conversations together; at most 64 run at once)
     uint32_t    min_free_ram_mib;    // offset 24 (4 B) - hard floor (default 8192 MiB)
     uint8_t     reuse_exact;         // offset 28 (1 B) - default 1 (lossless KV 2:1 boundary replay)
-    uint8_t     enable_skeleton_sam; // offset 29 (1 B) - default 1
+    uint8_t     enable_skeleton_sam; // offset 29 (1 B) - without effect
     uint8_t     enable_conf_alloc;   // offset 30 (1 B) - default 1
     uint8_t     enable_prefill_repl; // offset 31 (1 B) - auto-gated by worst-rank MemAvailable
     const char* pack_path;           // offset 32 (8 B) - rank{r}.ds41 (nullable in mock)
@@ -93,7 +98,7 @@ typedef struct ds41_engine_info_t {
     uint8_t  glp_hook_point;            // offset 52 (1 B) - DS41_GLP_HOOK_*
     uint8_t  vision_active;             // offset 53 (1 B) - 1 if opt-in native 1214 vision active & ready
     uint8_t  vision_weights_zero_copy;  // offset 54 (1 B) - 1 if rank 0 bound vision weights zero-copy from rank0.ds41
-    uint8_t  info_reserved;             // offset 55 (1 B) - 0
+    uint8_t  vision_row_limit_units;    // offset 55 (1 B) - rows of new images, all requests together, in 64 MiB. 0: 256 MiB
     char     engine_name[64];           // offset 56 (64 B)
 } ds41_engine_info_t;
 
@@ -139,7 +144,7 @@ static_assert(offsetof(ds41_engine_info_t, glp_active) == 51, "info glp_active o
 static_assert(offsetof(ds41_engine_info_t, glp_hook_point) == 52, "info glp_hook_point offset");
 static_assert(offsetof(ds41_engine_info_t, vision_active) == 53, "info vision_active offset");
 static_assert(offsetof(ds41_engine_info_t, vision_weights_zero_copy) == 54, "info vision_weights_zero_copy offset");
-static_assert(offsetof(ds41_engine_info_t, info_reserved) == 55, "info info_reserved offset");
+static_assert(offsetof(ds41_engine_info_t, vision_row_limit_units) == 55, "info vision_row_limit_units offset");
 static_assert(offsetof(ds41_engine_info_t, engine_name) == 56, "info engine_name offset");
 #endif
 
@@ -159,7 +164,7 @@ typedef struct ds41_step_token_t {
     int32_t  token_id;
     uint8_t  is_finished;
     uint8_t  finish_reason;       // 0=none, 1=eos or grammar completion (retain token_id whenever token_id != EOS), 2=length, 3=cancelled, 4=fault (numerical or grammar)
-    uint8_t  from_sam;            // 1 if drafted by Skeleton SAM
+    uint8_t  from_sam;            // 1 if it was a draft copied from earlier text, 0 if the draft model or the target gave it
     uint8_t  reserved;            // finish_reason 4: 1=NaN/Inf, 2=uncertified sample, 3=grammar callback/mask failure; else 0
 } ds41_step_token_t;
 
@@ -214,7 +219,7 @@ typedef struct ds41_submit_opts_t {
     uint64_t cache_salt_hash;     // 0 = engine default namespace; non-zero = isolated prefix-cache namespace ID
     uint8_t  ignore_eos;          // 1 = do not stop on kEosTokenId; generate until max_tokens
     uint8_t  flags;               // DS41_REQ_FLAG_* bitmask (0 = legacy engine default)
-    uint8_t  reserved[2];         // must be 0
+    uint16_t vision_host_mib;     // MiB of pixels that the caller brings for one request at most, up to 1024. 0 = 256
     float    min_p;               // 0 = off, up to 1. Above 0 only with DS41_CAP_TOKEN_FILTER
 } ds41_submit_opts_t;
 
@@ -296,6 +301,8 @@ ds41_status_t ds41_engine_submit_vl(
 //   - neither: allowed if the image lies entirely inside the reused prefix. Otherwise the submit
 //     fails with DS41_ERR_IMAGE_DATA and result = DS41_IMAGE_NEEDED for every missing image,
 //     DS41_IMAGE_SKIPPED for every image inside the reused prefix (the next submit can leave out its pixels).
+// Up to 128 images may be not SKIPPED, with 26,214 tokens together. With more the submit fails with DS41_ERR_IMAGE_DATA, too,
+// whatever data they have: add up their span_len. The same request fits only if more of it is in the prefix cache.
 // `source_id` identifies the pixels exactly: SHA-256 over the source bytes and the preprocessing
 // identity. It is compared, with position, length and grid, before a cached prefix is reused.
 // All-zero = unknown: the image never matches a cached one.
@@ -339,7 +346,7 @@ ds41_status_t ds41_engine_submit_images_ex(
     uint32_t* out_cached_tokens
 );
 
-// Sliced image encoding (DS41_VISION_ASYNC=1, rank 0; optional symbols, resolve with dlsym). Instead of
+// Sliced image encoding (DS41_CAP_VISION_ASYNC, rank 0; optional symbols, resolve with dlsym). Instead of
 // running the ViT inside a submit, a job runs it in short slices between decode steps:
 //   1. ds41_engine_submit_images without pixel data. If the image lies in the reused prefix, that is all.
 //   2. Otherwise (DS41_IMAGE_NEEDED) ds41_engine_vision_begin, then ds41_engine_step as usual, also while
@@ -538,6 +545,18 @@ ds41_status_t ds41_engine_set_request_grammar(
     const ds41_grammar_hooks_t* hooks
 );
 
+// The same for hooks that allow everything for the first `first_checked` tokens, and again behind `last_token` (-1: they never
+// do). Up to there the request runs like one without hooks, with every fast path of its own and of the requests next to it.
+// `advance_committed` gets these tokens, too. Once `last_token` is committed, the engine destroys the hooks.
+// Other arguments need another name: a caller that finds this symbol knows how to call it.
+ds41_status_t ds41_engine_set_request_grammar_v2(
+    ds41_engine_t*              engine,
+    uint64_t                    request_id,
+    const ds41_grammar_hooks_t* hooks,
+    uint32_t                    first_checked,
+    int32_t                     last_token
+);
+
 #ifdef __cplusplus
 static_assert(sizeof(ds41_metrics_t) == 88, "ds41_metrics_t ABI size mismatch");
 static_assert(sizeof(ds41_prefix_info_t) == 16, "ds41_prefix_info_t size");
@@ -550,7 +569,7 @@ static_assert(alignof(ds41_submit_opts_t) == 8, "ds41_submit_opts_t alignment");
 static_assert(offsetof(ds41_submit_opts_t, cache_salt_hash) == 0, "submit_opts cache_salt_hash offset");
 static_assert(offsetof(ds41_submit_opts_t, ignore_eos) == 8, "submit_opts ignore_eos offset");
 static_assert(offsetof(ds41_submit_opts_t, flags) == 9, "submit_opts flags offset");
-static_assert(offsetof(ds41_submit_opts_t, reserved) == 10, "submit_opts reserved offset");
+static_assert(offsetof(ds41_submit_opts_t, vision_host_mib) == 10, "submit_opts vision_host_mib offset");
 static_assert(offsetof(ds41_submit_opts_t, min_p) == 12, "submit_opts min_p offset");
 static_assert(sizeof(ds41_grammar_hooks_t) == 32, "ds41_grammar_hooks_t size");
 static_assert(sizeof(ds41_tokenizer_t) == 24, "ds41_tokenizer_t size");

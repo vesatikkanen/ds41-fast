@@ -32,6 +32,7 @@ from unittest.mock import patch
 
 TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 BENCH_SCRIPT = os.path.join(TOOLS_DIR, "bench_full_suite.py")
+PD_RETENTION_SCRIPT = os.path.join(TOOLS_DIR, "bench_pd_retention.py")
 CAL_SCRIPT = os.path.join(TOOLS_DIR, "calibrate_dspark_proposal.py")
 SCAN_SCRIPT = os.path.join(TOOLS_DIR, "scan_sm121_binary.py")
 PARITY_SCRIPT = os.path.join(TOOLS_DIR, "check_prefix_parity.py")
@@ -1139,6 +1140,416 @@ def test_scan_sm121_and_csuf_pack_sha(tmpdir: str) -> None:
     print("[PASS] test_scan_sm121_and_csuf_pack_sha (sm_121a/SASS/PTX guard + Pass 28B --pack-rank0 + tokenizers<1)")
 
 
+def test_bench_pd_retention(tmpdir: str) -> None:
+    """Offline math + mock HTTP SSE end-to-end tests for tools/bench_pd_retention.py."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("bench_pd_retention", PD_RETENTION_SCRIPT)
+    assert spec and spec.loader
+    pd_mod = importlib.util.module_from_spec(spec)
+    sys.modules["bench_pd_retention"] = pd_mod
+    spec.loader.exec_module(pd_mod)
+
+    # 1. Exact half-open window [w_start, w_end), crossing-gap, and 50% retention arithmetic
+    def mk_rec(label: str, send_s: float, events_s: List[float], prompt: int, comp: int,
+               cached: int = 0, text: str = "same") -> Any:
+        ev_ns = tuple(int(round(t * 1e9)) for t in events_s)
+        return pd_mod.StreamRecord(
+            label=label,
+            send_ns=int(round(send_s * 1e9)),
+            event_ns=ev_ns,
+            first_text_ns=ev_ns[0],
+            last_text_ns=ev_ns[-1],
+            end_ns=ev_ns[-1] + 1_000_000,
+            prompt_tokens=prompt,
+            completion_tokens=comp,
+            cached_tokens=cached,
+            finish_reason="length",
+            text=text,
+            digest=hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        )
+
+    # Pure P: 4096 tokens in 1.0 s (4096 tok/s). Mixed P: 4096 tokens in 2.0 s (2048 tok/s) -> 50.0%.
+    pure_p = mk_rec("pure_p", 0.0, [1.0, 1.05], prompt=4096, comp=2, text="REF-1")
+    mixed_p = mk_rec("mixed_p", 1.0, [3.0, 3.05], prompt=4096, comp=2, text="REF-1")
+    # Pure D: events every 0.05 s (20 events/s) over [0.10, 2.10) = 2.0 s -> 40 events in window.
+    pure_d = [mk_rec("pure_d_0", 0.0, [0.05 * i for i in range(1, 43)], prompt=64, comp=42, text="RES-0")]
+    # Mixed D: starts at 0.05 s, emits 20 events inside [1.0, 3.0) (half-open excludes exact 3.0),
+    # and continues past 3.0 s -> 10 events/s -> 50.0% event retention.
+    mixed_events = [0.05, 0.50] + [1.0 + 0.1 * i for i in range(20)] + [3.0, 3.25]
+    mixed_d = [mk_rec("mixed_d_0", 0.0, mixed_events, prompt=64, comp=len(mixed_events), text="RES-0")]
+
+    rep_with_trace = pd_mod.compute_pd_retention(
+        pure_p, pure_d, mixed_p, mixed_d,
+        ready_events=2, min_overlap_s=0.5,
+        pure_trace_tokens=80, mixed_trace_tokens=40,
+    )
+    assert rep_with_trace["pure_p"]["prompt_tok_s"] == 4096.0, rep_with_trace
+    assert rep_with_trace["mixed_p"]["prompt_tok_s"] == 2048.0, rep_with_trace
+    assert rep_with_trace["retention_pct"]["p_prompt_tok_s"] == 50.0, rep_with_trace
+    assert rep_with_trace["retention_pct"]["d_event_rate"] == 50.0, rep_with_trace
+    assert rep_with_trace["retention_pct"]["d_tok_exact_rate"] == 50.0, rep_with_trace
+
+    rep_no_trace = pd_mod.compute_pd_retention(
+        pure_p, pure_d, mixed_p, mixed_d, ready_events=2, min_overlap_s=0.5,
+    )
+    assert rep_no_trace["pure_d"]["d_tok_exact_rate"] is None
+    assert rep_no_trace["mixed_d"]["d_tok_exact_rate"] is None
+    assert rep_no_trace["retention_pct"]["d_tok_exact_rate"] is None
+
+    # Crossing gap & zero-progress stall inside [1.0, 3.0): events at 0.5 and 3.5 -> 1 crossing gap of 3000 ms, 0 events/s.
+    stalled_d = [mk_rec("stalled", 0.0, [0.05, 0.5, 3.5, 3.6], prompt=64, comp=44, text="RES-0")]
+    rep_stall = pd_mod.compute_pd_retention(pure_p, pure_d, mixed_p, stalled_d, ready_events=2, min_overlap_s=0.5)
+    assert rep_stall["mixed_d"]["events_in_window"] == 0
+    assert rep_stall["mixed_d"]["d_event_rate"] == 0.0
+    assert rep_stall["retention_pct"]["d_event_rate"] == 0.0
+    assert rep_stall["mixed_d"]["itl_ms"]["count"] == 1
+    assert rep_stall["mixed_d"]["itl_ms"]["max_ms"] == 3000.0
+
+    # Truncated resident (last event <= shock first_text) must be rejected.
+    trunc_d = [mk_rec("trunc", 0.0, [0.05, 1.5, 2.5, 3.0], prompt=64, comp=44, text="RES-0")]
+    try:
+        pd_mod.compute_pd_retention(pure_p, pure_d, mixed_p, trunc_d, ready_events=2, min_overlap_s=0.5)
+        raise AssertionError("expected BenchmarkError on truncated resident overlap")
+    except pd_mod.BenchmarkError as exc:
+        assert "truncated" in str(exc), str(exc)
+
+    # Direct deterministic unit tests for compute_issue90_trial with hand-made timestamps.
+    solo_l = mk_rec("sl", 0.0, [2.0, 2.1], prompt=4096, comp=2, text="LONG")
+    solo_s = mk_rec("ss", 0.0, [0.2, 0.25], prompt=128, comp=2, text="SHORT")
+    paired_l = mk_rec("pl", 10.0, [12.4, 12.5], prompt=4096, comp=2, text="LONG")
+    paired_s_before = mk_rec("ps1", 10.5, [10.9, 10.95], prompt=128, comp=2, text="SHORT")
+    i90_ok = pd_mod.compute_issue90_trial(0.25, solo_l, solo_s, paired_l, paired_s_before)
+    assert i90_ok["injected_before_long_first_text"] is True
+    assert i90_ok["short_answered_before_long"] is True
+    assert i90_ok["short_ttft_ratio"] == 2.0 and i90_ok["long_ttft_ratio"] == 1.2
+    assert i90_ok["actual_offset_frac"] == 0.25 and i90_ok["send_drift_ms"] == 0
+    late = mk_rec("late", 11.7, [12.1, 12.15], prompt=128, comp=2, text="SHORT")
+    measured = pd_mod.compute_issue90_trial(0.25, solo_l, solo_s, paired_l, late)
+    assert measured["offset_frac"] == 0.25 and measured["actual_offset_frac"] == 0.85
+    assert measured["send_delay_ms"] == 1700 and measured["send_drift_ms"] == 1200
+    pd_mod.check_send_drift([measured], None)
+    pd_mod.check_send_drift([measured], 1200)
+    for drift in (-1200, 1200):
+        try:
+            pd_mod.check_send_drift([dict(measured, send_drift_ms=drift)], 1199)
+            raise AssertionError("accepted excessive injection drift")
+        except pd_mod.BenchmarkError as exc:
+            assert "drift" in str(exc)
+    paired_s_after = mk_rec("ps2", 12.4, [12.6, 12.65], prompt=128, comp=2, text="SHORT")
+    try:
+        pd_mod.compute_issue90_trial(0.95, solo_l, solo_s, paired_l, paired_s_after)
+        raise AssertionError("expected BenchmarkError when short arrives at/after long first_text")
+    except pd_mod.BenchmarkError as exc:
+        assert "Issue #90" in str(exc), str(exc)
+
+    # 2. Dedicated mock HTTP SSE server for end-to-end CLI testing (supports socketpair fallback).
+    class MockPDState:
+        def __init__(
+            self,
+            *,
+            force_cached: int = 0,
+            omit_cached_field: bool = False,
+            force_nondet: bool = False,
+            instant_paired_long: bool = False,
+        ) -> None:
+            self.lock = threading.Lock()
+            self.force_cached = force_cached
+            self.omit_cached_field = omit_cached_field
+            self.force_nondet = force_nondet
+            self.instant_paired_long = instant_paired_long
+            self.req_num = 0
+            self.long_num = 0
+            self.active_slots = 0
+            self.emitted_tokens_total = 0
+
+    def make_pd_handler(st: MockPDState):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def _send(self, code: int, ctype: str, data: bytes) -> None:
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(data)
+                self.wfile.flush()
+
+            def do_GET(self) -> None:
+                if self.path == "/v1/models":
+                    self._send(200, "application/json", json.dumps({"object": "list", "data": [{"id": MODEL_ID}]}).encode())
+                elif self.path == "/metrics":
+                    with st.lock:
+                        txt = (
+                            f"ds41_active_slots {st.active_slots}\n"
+                            "ds41_queue_depth 0\n"
+                            "ds41_slots_total 16\n"
+                            "ds41_numerical_faults_total 0\n"
+                            f"ds41_emitted_tokens_total {st.emitted_tokens_total}\n"
+                        )
+                    self._send(200, "text/plain", txt.encode())
+                else:
+                    self._send(404, "text/plain", b"not found")
+
+            def do_POST(self) -> None:
+                if self.path != "/v1/chat/completions":
+                    self._send(404, "text/plain", b"not found")
+                    return
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                prompt = "".join(m.get("content", "") for m in req.get("messages", []))
+                max_tokens = int(req.get("max_tokens", 16))
+                seed = int(req.get("seed", 0))
+                is_long = "cold fixture (long)" in prompt
+                is_short = "cold fixture (short)" in prompt
+                with st.lock:
+                    st.req_num += 1
+                    rid = st.req_num
+                    if is_long:
+                        st.long_num += 1
+                    long_idx = st.long_num
+                    st.active_slots += 1
+                try:
+                    if is_long and not (st.instant_paired_long and long_idx > 1):
+                        time.sleep(0.12)
+                    elif is_short:
+                        time.sleep(0.015)
+                    else:
+                        time.sleep(0.005)
+
+                    key = f"{prompt[:180]}|{seed}|{max_tokens}" + (f"|{rid}" if st.force_nondet else "")
+                    h = hashlib.sha256(key.encode("utf-8")).hexdigest()
+                    n_chunks = 24 if not (is_long or is_short) else 3
+                    pieces = [f"c{i}_{h[:6]} " for i in range(n_chunks)]
+                    sleep_s = 0.015 if not (is_long or is_short) else 0.003
+
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    for piece in pieces:
+                        ev = {"choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}]}
+                        self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                        time.sleep(sleep_s)
+                    usage: Dict[str, Any] = {
+                        "prompt_tokens": max(16, len(prompt.split()) * 2),
+                        "completion_tokens": max_tokens,
+                        "total_tokens": max(16, len(prompt.split()) * 2) + max_tokens,
+                    }
+                    if not st.omit_cached_field:
+                        usage["prompt_tokens_details"] = {"cached_tokens": st.force_cached}
+                    tail = (
+                        f"data: {json.dumps({'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'length'}]})}\n\n"
+                        f"data: {json.dumps({'choices': [], 'usage': usage})}\n\n"
+                        "data: [DONE]\n\n"
+                    )
+                    self.wfile.write(tail.encode("utf-8"))
+                    self.wfile.flush()
+                    with st.lock:
+                        st.emitted_tokens_total += max_tokens
+                finally:
+                    with st.lock:
+                        st.active_slots = max(0, st.active_slots - 1)
+
+        return Handler
+
+    class MockPDServerCtx:
+        def __init__(self, **kwargs: Any) -> None:
+            self.state = MockPDState(**kwargs)
+            handler = make_pd_handler(self.state)
+            try:
+                self.server = MockServer(("127.0.0.1", 0), handler)
+            except PermissionError:
+                self.server = MockServer(("127.0.0.1", 0), handler, bind_and_activate=False)
+                self._thread = None
+                self.url = "http://127.0.0.1:8198"
+            else:
+                self.url = f"http://127.0.0.1:{self.server.server_port}"
+                self._thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+        def __enter__(self) -> "MockPDServerCtx":
+            if self._thread:
+                self._thread.start()
+            return self
+
+        def __exit__(self, *_: Any) -> None:
+            if self._thread:
+                self.server.shutdown()
+                self._thread.join(timeout=5.0)
+            self.server.server_close()
+
+        def run(self, extra_args: List[str], expect_rc: int) -> subprocess.CompletedProcess:
+            cmd = [sys.executable, PD_RETENTION_SCRIPT, "--url", self.url] + extra_args
+            if self._thread:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+            else:
+                def connect(conn: http.client.HTTPConnection) -> None:
+                    conn.sock, peer = socket.socketpair()
+                    conn.sock.settimeout(conn.timeout)
+                    self.server.process_request(peer, ("127.0.0.1", 0))
+
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with patch.object(http.client.HTTPConnection, "connect", connect), \
+                        patch.object(sys, "argv", cmd[1:]), redirect_stdout(stdout), redirect_stderr(stderr):
+                    try:
+                        runpy.run_path(cmd[1], run_name="__main__")
+                    except SystemExit as exc:
+                        code = exc.code if isinstance(exc.code, int) else 1
+                    else:
+                        code = 0
+                proc = subprocess.CompletedProcess(cmd, code, stdout.getvalue(), stderr.getvalue())
+            assert proc.returncode == expect_rc, (
+                f"rc={proc.returncode} (expected {expect_rc})\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+            )
+            return proc
+
+    base_args = [
+        "--residents", "2",
+        "--decode-max-tokens", "64",
+        "--cold-lines", "40",
+        "--short-lines", "8",
+        "--ready-events", "4",
+        "--min-overlap-s", "0.02",
+        "--issue90-offsets", "0.25,0.50",
+    ]
+
+    # Happy path: --mode all
+    ok_json = os.path.join(tmpdir, "pd_ok.json")
+    with MockPDServerCtx() as srv:
+        proc = srv.run(base_args + ["--mode", "all", "--output-json", ok_json], expect_rc=0)
+        assert srv.state.active_slots == 0
+    receipt = json.load(open(ok_json, "r", encoding="utf-8"))
+    assert receipt["schema_version"] == "ds41_bench_pd_retention_v1"
+    assert receipt["valid"] is True and receipt["error"] is None
+    assert receipt["pd_retention"]["parity_ok"] is True
+    assert receipt["pd_retention"]["cold_cached_tokens"] == {"pure": 0, "mixed": 0}
+    assert receipt["pd_retention"]["retention_pct"]["d_tok_exact_rate"] is None
+    assert receipt["pd_retention"]["retention_pct"]["p_prompt_tok_s"] > 0.0
+    assert receipt["pd_retention"]["retention_pct"]["d_event_rate"] > 0.0
+    assert receipt["pd_retention"]["mixed_d"]["itl_ms"]["count"] > 0
+    assert len(receipt["issue90_no_writer"]["trials"]) == 2
+    assert all(t["injected_before_long_first_text"] and t["parity_ok"] for t in receipt["issue90_no_writer"]["trials"])
+    assert "P/D Coexistence Retention" in proc.stdout and "Issue #90 No-Writer" in proc.stdout
+
+    # Negative gate 1: non-zero cached_tokens rejected
+    bad_cache_json = os.path.join(tmpdir, "pd_bad_cache.json")
+    with MockPDServerCtx(force_cached=32) as srv:
+        srv.run(base_args + ["--mode", "pd", "--output-json", bad_cache_json], expect_rc=1)
+    bad_cache = json.load(open(bad_cache_json, "r", encoding="utf-8"))
+    assert bad_cache["valid"] is False and "contaminated" in bad_cache["error"]
+
+    # Negative gate 2: answer parity mismatch rejected
+    bad_par_json = os.path.join(tmpdir, "pd_bad_parity.json")
+    with MockPDServerCtx(force_nondet=True) as srv:
+        srv.run(base_args + ["--mode", "pd", "--output-json", bad_par_json], expect_rc=1)
+    bad_par = json.load(open(bad_par_json, "r", encoding="utf-8"))
+    assert bad_par["valid"] is False and "parity mismatch" in bad_par["error"]
+
+    # Negative gate 3: missing cached_tokens field rejected (never defaulted to 0)
+    bad_omit_json = os.path.join(tmpdir, "pd_bad_omit.json")
+    with MockPDServerCtx(omit_cached_field=True) as srv:
+        srv.run(base_args + ["--mode", "pd", "--output-json", bad_omit_json], expect_rc=1)
+    bad_omit = json.load(open(bad_omit_json, "r", encoding="utf-8"))
+    assert bad_omit["valid"] is False and "cached_tokens" in bad_omit["error"]
+
+    # Negative gate 4: Issue #90 short arrives after paired long finished (deterministic missed overlap) rejected
+    bad_i90_json = os.path.join(tmpdir, "pd_bad_i90.json")
+    with MockPDServerCtx(instant_paired_long=True) as srv:
+        srv.run(base_args + ["--mode", "issue90", "--issue90-offsets", "0.95", "--output-json", bad_i90_json], expect_rc=1)
+    bad_i90 = json.load(open(bad_i90_json, "r", encoding="utf-8"))
+    assert bad_i90["valid"] is False and "Issue #90" in bad_i90["error"]
+    assert bad_i90["issue90_no_writer"]["solo_long"] is not None
+
+    # Negative gate 5: failed resident connection in run_pure_d & run_mixed_pd aborts barrier immediately
+    # and reports ConnectionRefusedError (never empty string or BrokenBarrierError).
+    with MockPDServerCtx() as srv:
+        parsed_url = pd_mod.urllib.parse.urlsplit(srv.url)
+        for arm_name in ("pure_d", "mixed_pd"):
+            conn_lock = threading.Lock()
+            conn_n = {"n": 0}
+            orig_connect = http.client.HTTPConnection.connect
+
+            def connect_with_refusal(conn: http.client.HTTPConnection, _srv: Any = srv) -> None:
+                if _srv._thread is None:
+                    conn.sock, peer = socket.socketpair()
+                    conn.sock.settimeout(conn.timeout)
+                    _srv.server.process_request(peer, ("127.0.0.1", 0))
+                    return
+                orig_connect(conn)
+
+            def refuse_second_post(
+                conn: http.client.HTTPConnection,
+                _srv: Any = srv,
+                _c: Any = conn_n,
+                _lk: threading.Lock = conn_lock,
+            ) -> None:
+                with _lk:
+                    _c["n"] += 1
+                    n_cur = _c["n"]
+                # Call #1 is preflight GET /metrics; calls #2 and #3 are the two resident POST connects.
+                if n_cur == 3:
+                    raise ConnectionRefusedError("mock refused resident #2")
+                connect_with_refusal(conn, _srv)
+
+            t0 = time.monotonic()
+            with patch.object(http.client.HTTPConnection, "connect", refuse_second_post):
+                try:
+                    if arm_name == "pure_d":
+                        pd_mod.run_pure_d(parsed_url, MODEL_ID, ["r0", "r1"], 32, 42, 4, 15.0, False)
+                    else:
+                        pd_mod.run_mixed_pd(parsed_url, MODEL_ID, ["r0", "r1"], "cold", 32, 8, 42, 4, 15.0, False)
+                    raise AssertionError(f"expected ConnectionRefusedError in {arm_name}")
+                except ConnectionRefusedError as exc:
+                    assert "mock refused resident #2" in str(exc), str(exc)
+            assert time.monotonic() - t0 < 3.0, f"{arm_name} waited on barrier instead of aborting promptly"
+
+        # Failed long_job connect in run_issue90_arm surfaces immediately (never 10s send-signal timeout).
+        solo_l_rec = mk_rec("sl", 0.0, [0.12, 0.14], prompt=64, comp=2, text="L")
+        i90_n = {"n": 0}
+
+        def refuse_paired_long(conn: http.client.HTTPConnection, _srv: Any = srv, _c: Any = i90_n) -> None:
+            _c["n"] += 1
+            # 1: preflight metrics, 2: solo_short POST, 3: post-short metrics, 4: pre-trial metrics, 5: paired_long POST
+            if _c["n"] == 5:
+                raise ConnectionRefusedError("mock refused paired long")
+            if _srv._thread is None:
+                conn.sock, peer = socket.socketpair()
+                conn.sock.settimeout(conn.timeout)
+                _srv.server.process_request(peer, ("127.0.0.1", 0))
+            else:
+                orig_connect(conn)
+
+        t0 = time.monotonic()
+        with patch.object(http.client.HTTPConnection, "connect", refuse_paired_long):
+            try:
+                pd_mod.run_issue90_arm(parsed_url, MODEL_ID, "long", "short", 8, 8, 42, [0.5], 15.0, solo_long=solo_l_rec)
+                raise AssertionError("expected ConnectionRefusedError in run_issue90_arm")
+            except ConnectionRefusedError as exc:
+                assert "mock refused paired long" in str(exc), str(exc)
+        assert time.monotonic() - t0 < 3.0, "run_issue90_arm waited on send signal instead of surfacing long_job error"
+
+    # Negative gate 6: bad --output-json path fails fast before running arms with clear error & rc=1;
+    # scheme-less --url fails cleanly with rc=2 (argparse error).
+    bad_out = os.path.join(tmpdir, "no_such_dir", "receipt.json")
+    with MockPDServerCtx() as srv:
+        proc_bad_out = srv.run(base_args + ["--mode", "pd", "--output-json", bad_out], expect_rc=1)
+        assert srv.state.req_num == 0, f"expected fail-fast before requests, saw req_num={srv.state.req_num}"
+        assert "does not exist" in proc_bad_out.stderr and "ERROR:" in proc_bad_out.stdout
+    rc_bad_url = subprocess.run(
+        [sys.executable, PD_RETENTION_SCRIPT, "--url", "127.0.0.1:8199"],
+        capture_output=True, text=True, check=False,
+    )
+    assert rc_bad_url.returncode == 2 and "invalid --url" in rc_bad_url.stderr
+
+    print("[PASS] test_bench_pd_retention (math oracle + mock HTTP SSE P/D & Issue #90 + 6 negative gates)")
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="ds41_tools_test_") as tmpdir:
         with MockServerContext(force_nondet=False) as srv:
@@ -1151,8 +1562,9 @@ def main() -> int:
             assert srv.state.active_slots == 0, f"Leaked active_slots={srv.state.active_slots}"
         test_bench_qualify_catches_nondeterminism(tmpdir)
         test_scan_sm121_and_csuf_pack_sha(tmpdir)
+        test_bench_pd_retention(tmpdir)
 
-    print("\nALL OFFLINE TOOL TESTS PASSED (8/8 suites, 0 leaked slots)!")
+    print("\nALL OFFLINE TOOL TESTS PASSED (9/9 suites, 0 leaked slots)!")
     return 0
 
 

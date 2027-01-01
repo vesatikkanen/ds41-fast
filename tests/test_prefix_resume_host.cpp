@@ -322,6 +322,40 @@ static void test_env() {
 }
 
 static void test_cost_model() {
+    unsetenv("DS41_PREFIX_SCAN_SKIP");
+    REQUIRE(!pr::scan_skip_from_env());
+    setenv("DS41_PREFIX_SCAN_SKIP", "1", 1);
+    REQUIRE(pr::scan_skip_from_env());
+    unsetenv("DS41_PREFIX_SCAN_SKIP");
+    std::vector<int> images;
+    std::vector<std::vector<int>> slots(8);
+    constexpr int s = 98304, P = s + pr::kMinReplay;
+    const auto skip = [&](int hit) { return pr::skip_parked_scan(P, hit, images, slots); };
+    REQUIRE(!skip(0) && !skip(P + 1) && skip(s) && skip(P - 300));
+    slots.back().push_back(1);
+    REQUIRE(!skip(s));
+    slots.back().swap(images);
+    REQUIRE(!skip(s));
+    images.clear();
+    const pr::Inputs in{P - 1, P, 131072, 16384, cold_prov(131072, 16384)};
+    const auto cone = pr::plan_best(2, in);
+    REQUIRE(cone.found && cone.replay_start == s);
+    REQUIRE(!pr::resume_beats_checkpoint(cone, true, s, false));
+    // A one-row wider cutoff would hide a winning donor.
+    REQUIRE(pr::resume_beats_checkpoint(cone, true, s - 1, false) && !skip(s - 1));
+    for (int n = 1; n <= 262144; ++n)
+        REQUIRE(pr::prefill_cost_rows(n) > pr::prefill_cost_rows(n - 1));
+    for (int level : {1, 2}) {
+        for (int tail = 1; tail <= 5101; ++tail) {
+            auto probe = in;
+            probe.prompt_len = s + tail;
+            probe.lcp = probe.prompt_len - 1;
+            const auto plan = pr::plan_best(level, probe);
+            if (pr::skip_parked_scan(probe.prompt_len, s, images, slots))
+                REQUIRE(!pr::resume_beats_checkpoint(plan, true, s, false));
+        }
+    }
+
     REQUIRE(pr::prefill_cost_rows(0) == 0);
     REQUIRE(pr::prefill_cost_rows(1) == 40);
     REQUIRE(pr::prefill_cost_rows(100000) == 20LL * 100000 + 26690); // 20*128 + 127*190

@@ -178,6 +178,37 @@ inline SpecVerifyPolicy parse_spec_verify_policy_env() noexcept {
     return parse_spec_verify_policy(std::getenv("DS41_SPEC_VERIFY_MODE"));
 }
 
+// Settings that a sampled check other than gumbel cannot keep its promise with. The start is refused with this text.
+struct VerifySettings {
+    int  world_size        = 1;
+    bool batch_invariant   = true;  // DS41_BATCH_INVARIANT_EXACT
+    bool propcal_5x4       = true;  // DS41_PROPCAL_5X4
+    bool propcal_online    = true;  // DS41_PROPCAL_ONLINE, after settle_online()
+    bool qmix_all_depths   = true;  // DS41_QMIX_ALL_DEPTHS
+    bool calibrate         = false; // DS41_PROPOSAL_CALIBRATE
+    int  copy_draft_chats  = 0;     // DS41_COPY_DRAFT_CHATS
+    bool copy_draft        = true;  // DS41_COPY_DRAFT
+};
+inline const char* refused_verify_settings(SpecVerifyPolicy policy, const VerifySettings& s) noexcept {
+    if (policy == SpecVerifyPolicy::Gumbel) return nullptr;
+    // What a rank sends depends on memory that only this rank may be short of, and what it learns on the number of chats.
+    if (policy != SpecVerifyPolicy::Token && s.world_size > 1 && s.propcal_5x4 && s.propcal_online) {
+        return "DS41_SPEC_VERIFY_MODE=block and c1_block on several Sparks do not work with DS41_PROPCAL_ONLINE=1: the Sparks could "
+               "wait for each other for good, and the text of a seed could depend on other chats. Leave out DS41_PROPCAL_ONLINE";
+    }
+    // The check would use draft probabilities of an earlier step.
+    if (s.calibrate && !s.propcal_5x4 && s.qmix_all_depths) {
+        return "DS41_SPEC_VERIFY_MODE=token, block and c1_block do not work with DS41_PROPOSAL_CALIBRATE=1 and DS41_PROPCAL_5X4=0: "
+               "tokens would come with wrong probabilities. Leave out one of the two";
+    }
+    // c1_block uses its own check only for a chat that writes alone, and the number of chats is then always one.
+    if (policy != SpecVerifyPolicy::C1Block && s.batch_invariant && s.copy_draft && s.copy_draft_chats > 0) {
+        return "DS41_SPEC_VERIFY_MODE=token and block do not work with DS41_COPY_DRAFT_CHATS: the text of a seed would depend on the "
+               "number of chats. Leave it out, or set DS41_BATCH_INVARIANT_EXACT=0";
+    }
+    return nullptr;
+}
+
 inline SpecVerifyMode resolve_step_verify_mode(
     SpecVerifyPolicy policy,
     int32_t active_reqs

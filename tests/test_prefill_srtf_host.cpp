@@ -613,8 +613,8 @@ static void test_start_memory() {
     constexpr int32_t C = 16384;
     for (const int world : {1, 2, 3, 4}) CHECK(ds41::chunk_start_mib(world, C) >= ds41::chunk_start_mib(world, 8192) + 1700);
     CHECK(ds41::chunk_start_mib(1, C) == 4651 && ds41::chunk_start_mib(2, C) == 3586); // as before: the rest is checked elsewhere
-    // Three and four nodes: at least the sum of the known buffers.
-    CHECK(ds41::chunk_start_mib(3, C) >= 5710 && ds41::chunk_start_mib(4, C) >= 5377);
+    // Three and four nodes: at least the sum of the known buffers (W=3 includes +640 MiB L20/wide/4K-tap reservations).
+    CHECK(ds41::chunk_start_mib(3, C) >= 6350 && ds41::chunk_start_mib(4, C) >= 5377);
 }
 
 // Longer chunks need the shipped value of the settings that they rest on.

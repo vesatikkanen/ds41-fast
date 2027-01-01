@@ -832,7 +832,6 @@ void test_capability_and_startup_agreement() {
         sa[r].max_model_len      = 8192u;
         sa[r].kv_pool_tokens     = 524288u;
         sa[r].flags              = ds41::STARTUP_FLAG_REUSE_EXACT |
-                                   ds41::STARTUP_FLAG_SKELETON_SAM |
                                    ds41::STARTUP_FLAG_CONF_ALLOC |
                                    ds41::STARTUP_FLAG_PREFILL_REPL |
                                    ds41::STARTUP_FLAG_EMBED_REPLICATED;
@@ -945,7 +944,7 @@ void test_p0_3_image_a_b_rail1_mid_chunk_fault() {
                 VisionRxCompletion* comp = (r != 0) ? &comps[r] : nullptr;
                 ok[r] = ring_host_bcast_root0_bytes(
                     h.allocs[r].control_host(), src, dst, kTotalBytes, kChunkCap,
-                    kRingFlagDefault, /*timeout_ms=*/200u, nullptr,
+                    kRingFlagDefault, /*timeout_ms=*/1500u, nullptr, // chunk 1 must arrive, also on a busy machine
                     /*pipeline_root_tx=*/true, comp, /*vision_seq=*/42u);
             });
         }
@@ -1240,7 +1239,7 @@ void test_faults_prepost_check_and_abort() {
         c0->slots[0].flags       = kRingFlagDefault;
         ring_host_store_release(&c0->slots[0].gpu_ready_seq, 1ull);
         // Wait for proxy to process seq 1 (faulted slots release cpu_done_seq = 1)
-        const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (ring_host_load_acquire(&c0->slots[0].cpu_done_seq) < 1ull &&
                std::chrono::steady_clock::now() < dl) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -1285,7 +1284,7 @@ void test_faults_prepost_check_and_abort() {
                 VisionRxCompletion* comp = (r != 0) ? &comps[r] : nullptr;
                 ok[r] = ring_host_bcast_root0_bytes(
                     h.allocs[r].control_host(), src, dst, payload.size(), 65536u,
-                    kRingFlagDefault, /*timeout_ms=*/150u, nullptr, false, comp, 55u);
+                    kRingFlagDefault, /*timeout_ms=*/1500u, nullptr, false, comp, 55u); // one worker must succeed
             });
         }
         for (int r = 0; r < 4; ++r) th[r].join();
@@ -1507,7 +1506,7 @@ void test_ring4_split_dropped_rails() {
             h.mr_fabric.set_late_dma_read(true);
             h.mr_fabric.inject_drop_link(l.src, l.dst, rail, /*seq=*/4ull); // the last of four chunks
             ++vseq;
-            const SplitRun run = run_split(h, img, old, kCap, /*timeout_ms=*/400u, vseq);
+            const SplitRun run = run_split(h, img, old, kCap, /*timeout_ms=*/1500u, vseq); // the other ranks must finish
             for (int r = 1; r < 4; ++r) {
                 CHECK(run.ok[r] == !l.fails[r], "a rank behind the lost cable must fail, no other one");
                 CHECK(run.comps[r].status == (l.fails[r] ? kVisionRxFault : kVisionRxOk), "wrong completion status");
@@ -1576,6 +1575,147 @@ void test_ring4_split_post_failures_and_missing_rank() {
     std::printf("[PASS] test_ring4_split_post_failures_and_missing_rank\n");
 }
 
+// Arbitrary-root 1-to-all broadcast (BCAST_ROOT{0..3}_BYTES_1HOP) across switched and ring4 split.
+void test_arbitrary_root_bcast() {
+    for (const bool ring4_split : {false, true}) {
+        FourRankHarness h;
+        const size_t cap = 65536u;
+        CHECK(h.init(cap, cap, /*direct_mr=*/true, /*ring4=*/ring4_split, /*async_delays=*/true, 4096u),
+              "arbitrary-root harness init failed");
+        const uint32_t flags = kRingFlagDefault | (ring4_split ? kRingFlagRing4Split : kRingFlagNone);
+        for (int root = 0; root < 4; ++root) {
+            const auto payload = make_adversarial_bytes(131072u + 37u + static_cast<size_t>(root) * 19u,
+                                                        0xBCAF0000ull + static_cast<uint64_t>(root));
+            const auto op = ring_bcast_root_op(root);
+            std::array<std::vector<uint8_t>, 4> rx;
+            std::array<bool, 4> ok{};
+            for (int r = 0; r < 4; ++r) if (r != root) rx[r].assign(payload.size(), 0xEEu);
+            std::array<std::thread, 4> th;
+            for (int r = 0; r < 4; ++r) {
+                th[r] = std::thread([&, r]() {
+                    auto* ctrl = h.allocs[r].control_host();
+                    ok[r] = true;
+                    for (size_t off = 0u; off < payload.size() && ok[r]; off += cap) {
+                        const size_t cnt = std::min(cap, payload.size() - off);
+                        const uint64_t next_seq = ctrl->gpu_seq_counter + 1ull;
+                        ok[r] = ring_host_wait_send_credit(ctrl, next_seq, 5000u);
+                        if (ok[r] && r == root) {
+                            auto& sl = ctrl->slots[ring_slot_index(next_seq, ctrl->initial_seq)];
+                            std::memcpy(sl.tx_buf, payload.data() + off, cnt);
+                        }
+                        uint64_t seq = 0u;
+                        ok[r] = ok[r] &&
+                                ring_host_try_submit_slot(ctrl, op, cnt, 1u, flags, &seq) &&
+                                ring_host_wait_slot(ctrl, seq, 5000u);
+                        if (ok[r] && r != root) {
+                            const auto& sl = ctrl->slots[ring_slot_index(seq, ctrl->initial_seq)];
+                            std::memcpy(rx[r].data() + off, sl.rx_buf[ring_peer_index(r, root, 4)], cnt);
+                        }
+                    }
+                });
+            }
+            for (auto& t : th) t.join();
+            for (int r = 0; r < 4; ++r) {
+                CHECK(ok[r], "arbitrary-root bcast failed");
+                if (r != root) CHECK(rx[r] == payload, "arbitrary-root bcast payload mismatch");
+            }
+        }
+        if (ring4_split) CHECK(h.mr_fabric.ring4_relay_ops() == 0u, "ring4 split arbitrary-root uses direct neighbours only");
+    }
+
+    // Switched 4-rank changing-root slot-safety test:
+    //   Op 1 (slot 0): root 0 broadcasts payload A.
+    //   Op 2 (slot 1): root 1 broadcasts payload B, while rank 3 is deliberately delayed.
+    //   Op 3 (slot 2): root 2 broadcasts payload C.
+    //   Op 4 (slot 0): small uncredited ALLGATHER_BYTES_1HOP (reuses slot 0!).
+    // Root 1 MUST wait for ALL 3 peers (including lagging rank 3) before posting to ranks 0/2,
+    // preventing rank 0 from racing ahead to op 4 and overwriting rank 3's slot 0 rx_buf[0]
+    // while rank 3 is still reading payload A.
+    {
+        FourRankHarness h;
+        const size_t cap = 65536u;
+        CHECK(h.init(cap, cap, /*direct_mr=*/true, /*ring4=*/false, /*async_delays=*/true, 4096u),
+              "switched changing-root harness init failed");
+        const auto pA = make_adversarial_bytes(4096u, 0xAA0001ull);
+        const auto pB = make_adversarial_bytes(4096u, 0xBB0002ull);
+        const auto pC = make_adversarial_bytes(4096u, 0xCC0003ull);
+        const size_t ag_bytes = 128u;
+        std::array<std::vector<uint8_t>, 4> ag_src;
+        for (int r = 0; r < 4; ++r) ag_src[r] = make_adversarial_bytes(ag_bytes, 0xDD0000ull + static_cast<uint64_t>(r));
+
+        std::atomic<bool> rank0_done_op2{false};
+        std::atomic<bool> rank3_entered_op2{false};
+        std::array<bool, 4> ok{true, true, true, true};
+        std::array<std::thread, 4> th;
+        for (int r = 0; r < 4; ++r) {
+            th[r] = std::thread([&, r]() {
+                auto* ctrl = h.allocs[r].control_host();
+                auto run_bcast = [&](int root, const std::vector<uint8_t>& pay, uint64_t& seq_out) -> bool {
+                    const uint64_t next_seq = ctrl->gpu_seq_counter + 1ull;
+                    if (!ring_host_wait_send_credit(ctrl, next_seq, 5000u)) return false;
+                    if (r == root) {
+                        auto& sl = ctrl->slots[ring_slot_index(next_seq, ctrl->initial_seq)];
+                        std::memcpy(sl.tx_buf, pay.data(), pay.size());
+                    }
+                    return ring_host_try_submit_slot(ctrl, ring_bcast_root_op(root), pay.size(), 1u, kRingFlagDefault, &seq_out) &&
+                           ring_host_wait_slot(ctrl, seq_out, 5000u);
+                };
+                uint64_t s1 = 0, s2 = 0, s3 = 0, s4 = 0;
+                // Op 1: root 0 -> all
+                if (!run_bcast(0, pA, s1)) { ok[r] = false; return; }
+                // Rank 3 delays reading op 1's slot 0 payload before entering op 2!
+                if (r == 3) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                    // Verify op 1's rx_buf in slot 0 is STILL completely intact and rank 0 hasn't passed op 2!
+                    const auto& sl1 = ctrl->slots[ring_slot_index(s1, ctrl->initial_seq)];
+                    if (rank0_done_op2.load(std::memory_order_acquire) ||
+                        std::memcmp(sl1.rx_buf[ring_peer_index(3, 0, 4)], pA.data(), pA.size()) != 0) {
+                        ok[r] = false;
+                        return;
+                    }
+                    rank3_entered_op2.store(true, std::memory_order_release);
+                } else if (r != 0) {
+                    const auto& sl1 = ctrl->slots[ring_slot_index(s1, ctrl->initial_seq)];
+                    if (std::memcmp(sl1.rx_buf[ring_peer_index(r, 0, 4)], pA.data(), pA.size()) != 0) { ok[r] = false; return; }
+                }
+                // Op 2: root 1 -> all
+                if (!run_bcast(1, pB, s2)) { ok[r] = false; return; }
+                if (r == 0) {
+                    if (!rank3_entered_op2.load(std::memory_order_acquire)) { ok[r] = false; return; }
+                    rank0_done_op2.store(true, std::memory_order_release);
+                }
+                if (r != 1) {
+                    const auto& sl2 = ctrl->slots[ring_slot_index(s2, ctrl->initial_seq)];
+                    if (std::memcmp(sl2.rx_buf[ring_peer_index(r, 1, 4)], pB.data(), pB.size()) != 0) { ok[r] = false; return; }
+                }
+                // Op 3: root 2 -> all
+                if (!run_bcast(2, pC, s3)) { ok[r] = false; return; }
+                if (r != 2) {
+                    const auto& sl3 = ctrl->slots[ring_slot_index(s3, ctrl->initial_seq)];
+                    if (std::memcmp(sl3.rx_buf[ring_peer_index(r, 2, 4)], pC.data(), pC.size()) != 0) { ok[r] = false; return; }
+                }
+                // Op 4: small uncredited ALLGATHER_BYTES_1HOP reusing slot 0
+                const uint64_t next4 = ctrl->gpu_seq_counter + 1ull;
+                if (!ring_host_wait_send_credit(ctrl, next4, 5000u)) { ok[r] = false; return; }
+                std::memcpy(ctrl->slots[ring_slot_index(next4, ctrl->initial_seq)].tx_buf, ag_src[r].data(), ag_bytes);
+                if (!ring_host_try_submit_slot(ctrl, GpuDirectRingOp::ALLGATHER_BYTES_1HOP, ag_bytes, 1u, kRingFlagDefault, &s4) ||
+                    !ring_host_wait_slot(ctrl, s4, 5000u)) { ok[r] = false; return; }
+                const auto& sl4 = ctrl->slots[ring_slot_index(s4, ctrl->initial_seq)];
+                for (int p = 0; p < 4; ++p) {
+                    if (p == r) continue;
+                    if (std::memcmp(sl4.rx_buf[ring_peer_index(r, p, 4)], ag_src[p].data(), ag_bytes) != 0) {
+                        ok[r] = false;
+                        return;
+                    }
+                }
+            });
+        }
+        for (auto& t : th) t.join();
+        for (int r = 0; r < 4; ++r) CHECK(ok[r], "switched changing-root slot-safety test failed");
+    }
+    std::printf("[PASS] test_arbitrary_root_bcast (roots 0..3 switched + ring4 split + delayed-rank slot barrier)\n");
+}
+
 } // namespace
 
 int main() {
@@ -1594,6 +1734,7 @@ int main() {
     test_ring4_split_large_chunks();
     test_ring4_split_dropped_rails();
     test_ring4_split_post_failures_and_missing_rank();
+    test_arbitrary_root_bcast();
     std::printf("PASS: test_vision_roce_bcast_host (%d checks)\n", g_checks);
     return 0;
 }

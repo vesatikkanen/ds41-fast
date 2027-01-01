@@ -1,7 +1,5 @@
 // Verifies the header-exposed C++ production defaults (when DS41_* env vars
-// are unset) against the release recipe, plus strict override handling. The
-// recipe matches the legacy 48-flag profile except DS41_C1_GPU_PIPELINE, which
-// is now opt-in.
+// are unset) against the release recipe, plus strict override handling.
 // (Runtime-TU-only flags such as DS41_BATCH_INVARIANT_EXACT, DS41_CDFP16_RS,
 // DS41_PP_FUSE_P43B, DS41_LONGCTX_CERT_PRUNE, DS41_PB_CERT_BV,
 // DS41_PREFILL_CHUNK, and DS41_PROFILE_* are compiled in src/runtime/ and
@@ -10,7 +8,6 @@
 #include "ds41_block_verify.hpp"
 #include "ds41_c1_adaptive_depth.hpp"
 #include "ds41_c1_decode.hpp"
-#include "ds41_c1_gpu_pipeline.cuh"
 #include "ds41_c1_opt_tree.hpp"
 #include "ds41_c1_routing_tree.hpp"
 #include "ds41_c1_tree_cost_v2.hpp"
@@ -76,7 +73,6 @@ int main() {
         "DS41_P41B_DENSE",
         "DS41_DSPARK_HEAD_PACKED5",
         "DS41_INLINE_W2_SCALES",
-        "DS41_C1_GPU_PIPELINE",
         "DS41_C1_ROUTING_TREE",
         "DS41_C1_TREE_COST_V2",
         "DS41_C1_TREE_MAX_FORKS",
@@ -85,7 +81,6 @@ int main() {
         "DS41_YTREE_FORK_CONT",
         "DS41_YTREE_FORK_MAX_LEN",
         "DS41_DSPARK_INGRAPH_YCONT",
-        "DS41_C1_P43D",
         "DS41_CED_P42D",
         "DS41_CED_P42D_FUSE_SHARED",
         "DS41_CED_W2_P24B_MIN_M",
@@ -128,6 +123,7 @@ int main() {
         "DS41_RING4_WORMHOLE_PAIRED_RS",
         "DS41_BUDGET_FINISH_WEIGHT",
         "DS41_C1_K8_UNLOCK_TP3",
+        "DS41_W4_K8_UNLOCK",
         "DS41_TP3_ROUTER_RANK2",
         "DS41_TP3_CYCLIC3_CED",
         "DS41_TP3_QTAIL_HEADS",
@@ -139,12 +135,11 @@ int main() {
         "DS41_PREFILL_W1W3_PIPE_SINGLE",
         "DS41_PREFILL_FA_FAST_START",
         "DS41_PREFILL_INDEXER_Q8",
-        "DS41_H16_HOIST_SHARED_W2_A",
         "DS41_MHC_BEHIND_AR",
         "DS41_MHC_SIDE_STREAM",
-        "DS41_MHC_SIDE_STREAM_PREFILL",
         "DS41_GRAPH_NODE_PRIO",
         "DS41_MHC_SHARDED",
+        "DS41_MHC_SHARDED_M9",
         "DS41_L2PF_WINDOWS",
         "DS41_L2PF_W1_WQB_TAIL",
         "DS41_L2PF_W1_TAIL_MIN_M",
@@ -171,6 +166,7 @@ int main() {
         "DS41_W4_PRUNE_STATS",
         "DS41_C1_ADAPT_DEPTH",
         "DS41_C1_ADAPT_MAX_K",
+        "DS41_LONGCTX_M9_CAP",
         "DS41_C1_PLD",
         "DS41_C1_PLD_STOCHASTIC",
         "DS41_C1_PLD_MIN_MATCH",
@@ -211,12 +207,14 @@ int main() {
     assert(ds41::decode_fused::dense_load_mode() == ds41::decode_fused::DenseLoad::Wide);
     assert(ds41::p37d::env_dspark_head_packed5() == true);
     assert(ds41::decode_moe_lpt::inline_w2_enabled() == true);
-    assert(ds41::c1_pipe::enabled() == false);
     assert(ds41::c1::default_on(std::getenv("DS41_C1_ROUTING_TREE")) == true);
     assert(ds41::c1::TreeCostV2Config::from_env().enabled == true);
     assert(ds41::c1::TreeCostV2Config::from_env().digest_u64() != 0ULL);
     assert(ds41::c1::TreeCostV2Config::from_env().plant_id == false);
-    assert(ds41::gumbel_top8::env_c1_tree_max_forks(true) == 1);
+    assert(ds41::gumbel_top8::env_c1_tree_max_forks(true) == 2);
+    assert(ds41::gumbel_top8::env_c1_tree_max_forks(true, ds41::gumbel_top8::kC1TreeMaxForksCap, 3) == 2);
+    assert(ds41::gumbel_top8::env_c1_tree_max_forks(true, ds41::gumbel_top8::kC1TreeMaxForksCap, 2) == 1);
+    assert(ds41::gumbel_top8::env_c1_tree_max_forks(true, ds41::gumbel_top8::kC1TreeMaxForksCap, 1) == 1);
     assert(ds41::routing::env_hurdle({}).emit_q24 ==
            ds41::top16_bayes::RenewalRate::from(90.f, 1000000).emit_q24);
     assert(ds41::ytree_p28a::YTreeForkContConfig::from_env().enabled == true);
@@ -225,7 +223,6 @@ int main() {
     assert(top8.bayes_top16 == true);
     assert(top8.hybrid_toprace == false);
     assert(top8.ingraph_ycont == 2);
-    assert(ds41::c1::default_on(std::getenv("DS41_C1_P43D")) == true);
     assert(ds41::ced_w2_p24b::env_p42d_fuse_shared() == true);
     assert(ds41::ced_w2_p24b::env_ced_w2_p24b_min_m() == 320);
     assert(ds41::ced_w2_p24b::env_m1_p24b() == false);
@@ -264,14 +261,13 @@ int main() {
     assert(ds41::engram_queue_lookahead::enabled(std::getenv("DS41_ENGRAM_QUEUE_LOOKAHEAD"), 3) == true);
     assert(ds41::engram_queue_lookahead::enabled(std::getenv("DS41_ENGRAM_QUEUE_LOOKAHEAD"), 2) == false);
     assert(ds41::prefill_run::enabled_from_env() == true);
-    assert(ds41::ring4_opt::from_env(true).wormhole_paired_rs == false);
+    assert(ds41::ring4_opt::from_env(true).wormhole_paired_rs_min_bytes == ds41::ring4_opt::kDefaultWormholePairedRsMinBytes);
     assert(ds41::p20bd::router_ldg256_enabled() == true);
     assert(ds41::decode_fused::router_sort4_enabled() == true);
     assert(ds41::decode_fused::parse_router_sort4("") == true);
     assert(ds41::decode_fused::parse_router_sort4("0") == false);
     assert(ds41::mhc_behind_ar::env_mhc_behind_ar() == true);
     assert(ds41::mhc_behind_ar::env_mhc_side_stream() == ds41::mhc_behind_ar::MhcSideStreamMode::kCoreAndFfn);
-    assert(ds41::mhc_behind_ar::parse_mhc_side_stream_prefill(std::getenv("DS41_MHC_SIDE_STREAM_PREFILL")) == false);
     assert(ds41::mhc_behind_ar::env_graph_node_prio() == false);
     assert(ds41::mhc_sharded::env_mhc_sharded() == true);
     // v0.7.9: L2 prefetch in all four decode wait windows (four-node A/B). v0.8.0: bit 16, post-arrival.
@@ -280,7 +276,8 @@ int main() {
     assert(ds41::p20bd::env_attn_l2pf_cap_bytes() == 2ull * 1024 * 1024);
     assert(ds41::p20bd::env_attn_l2pf_ctas() == 1);
     assert(ds41::p20bd::env_attn_l2pf_pace_ns() == 128u);
-    assert(ds41::p20bd::env_attn_l2pf_max_m() == 12);
+    assert(ds41::p20bd::env_attn_l2pf_max_m() == 16);
+    assert(ds41::p20bd::env_attn_l2pf_max_m(/*max_m16=*/false) == 12);
     assert(ds41::p20bd::env_attn_l2pf_cap_bytes(/*long_core=*/true) == 12ull * 1024 * 1024);
     assert(ds41::p20bd::env_attn_l2pf_ctas(/*long_core=*/true) == 4);
     assert(ds41::p20bd::env_attn_l2pf_late_join() == true);
@@ -301,6 +298,7 @@ int main() {
         const auto c1a = ds41::c1::C1AdaptConfig::from_env();
         assert(c1a.adapt_depth == true);
         assert(c1a.adapt_max_k == 8);
+        assert(c1a.longctx_m9_cap == true);
         assert(c1a.pld_enabled == true);
         assert(c1a.pld_stochastic == true);
         assert(c1a.pld_min_match == 6);
@@ -348,7 +346,6 @@ int main() {
     assert(ds41::prefill_w1w3_p24d::env_w1w3_pipe() == true);
     assert(ds41::prefill_w1w3_p24d::env_w1w3_pipe_single() == true); // since v0.15.0
     assert(ds41::csa2_prune::env_prefill_indexer_q8() == true);
-    assert(ds41::prefill_p16b::env_h16_hoist_shared_w2_a() == false);
     {
         const ds41::profiled_budget::CostTable cost;
         assert(cost.forward_ms(1, 4) == 21.2f && cost.forward_ms(64, 4) == 122.5f);
@@ -360,9 +357,13 @@ int main() {
     assert(ds41::profiled_budget::Config::from_env(0u, {}, 3).finish_weight == 1.5f);
     assert(ds41::csa2_prune::env_prefill_csa2_prune_mode(4) == -1);
     assert(ds41::csa2_prune::env_prefill_csa2_prune_mode(3) == 0);
-    assert(!ds41::c1::TreeCostV2Config::from_env({}, 4).k8_unlocked);
-    assert(ds41::c1::TreeCostV2Config::from_env({}, 4).digest_u64() == 0xa7e8257f75ec951fULL);
+    assert(ds41::c1::TreeCostV2Config::from_env({}, 4).k8_unlocked);
+    assert(ds41::c1::TreeCostV2Config::from_env({}, 4).digest_u64() == 0x8e1b992492841cc7ULL);
     assert(ds41::c1::TreeCostV2Config::from_env({}, 3).k8_unlocked);
+    assert(ds41::mhc_sharded::env_mhc_sharded_m9(4) && ds41::mhc_sharded::env_mhc_sharded_m9(2));
+    assert(!ds41::mhc_sharded::env_mhc_sharded_m9(3) && !ds41::mhc_sharded::env_mhc_sharded_m9(1));
+    assert(ds41::tp3_cost::w4_k8_unlock_from_env(4));
+    assert(!ds41::tp3_cost::w4_k8_unlock_from_env(3) && !ds41::tp3_cost::w4_k8_unlock_from_env(2) && !ds41::tp3_cost::w4_k8_unlock_from_env(1));
     // v0.13.0: joint C=1 depth and sibling plan, and draft depth from recent acceptance at C=2..16 with
     // protected slots in blocks above five, and the 4-bit LM head. The striped C=1 AllReduce stays opt-in.
     assert(ds41::c1::OptTreeConfig::from_env().enabled == true);
@@ -403,8 +404,6 @@ int main() {
     assert(ds41::p37d::env_dspark_head_packed5() == false);
     setenv("DS41_INLINE_W2_SCALES", "0", 1);
     assert(ds41::decode_moe_lpt::inline_w2_enabled() == false);
-    setenv("DS41_C1_GPU_PIPELINE", "1", 1);
-    assert(ds41::c1_pipe::enabled() == true);
     setenv("DS41_C1_TREE_MAX_FORKS", "2", 1);
     assert(ds41::gumbel_top8::env_c1_tree_max_forks(true) == 2);
     setenv("DS41_CED_P42D_FUSE_SHARED", "0", 1);
@@ -448,10 +447,10 @@ int main() {
     assert(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS")) == 9u);
     setenv("DS41_L2PF_WINDOWS", "on", 1);
     assert(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS")) == 0u);
-    // DS41_L2PF_W1_WQB_TAIL: for 4..8 rows, and needs mask bits 1 and 8.
-    for (int M = 1; M <= 16; ++M) {
+    // DS41_L2PF_W1_WQB_TAIL: for 4..16 rows, and needs mask bits 1 and 8.
+    for (int M = 1; M <= 20; ++M) {
         assert(!ds41::l2pf_windows::w1_tail_on(false, 31u, M));
-        assert(ds41::l2pf_windows::w1_tail_on(true, 31u, M) == (M >= 4 && M <= 8));
+        assert(ds41::l2pf_windows::w1_tail_on(true, 31u, M) == (M >= 4 && M <= 16));
         assert(!ds41::l2pf_windows::w1_tail_on(true, 31u & ~1u, M) && !ds41::l2pf_windows::w1_tail_on(true, 31u & ~8u, M));
     }
     // DS41_DECODE_M32_FAST: bit mask, default 14 since v0.13.0. 0 restores v0.12.0.
@@ -501,6 +500,7 @@ int main() {
     assert(ds41::prefill_w1w3_p24d::parse_w1w3_p43a("1junk") == false);
     // v0.11.0 explicit =0 rollback overrides:
     setenv("DS41_C1_ADAPT_DEPTH", "0", 1);
+    setenv("DS41_LONGCTX_M9_CAP", "0", 1);
     setenv("DS41_C1_PLD", "0", 1);
     setenv("DS41_C1_PLD_STOCHASTIC", "0", 1);
     setenv("DS41_LMHEAD_PDL", "0", 1);
@@ -508,6 +508,7 @@ int main() {
     {
         const auto c1a_off = ds41::c1::C1AdaptConfig::from_env();
         assert(c1a_off.adapt_depth == false);
+        assert(c1a_off.longctx_m9_cap == false);
         assert(c1a_off.pld_enabled == false);
         assert(c1a_off.pld_stochastic == false);
         assert(c1a_off.digest_u64() == 0ULL);
@@ -515,6 +516,7 @@ int main() {
         assert(ds41::multislot_sync::env_kv_batch_snapshot() == false);
     }
     unsetenv("DS41_C1_ADAPT_DEPTH");
+    unsetenv("DS41_LONGCTX_M9_CAP");
     unsetenv("DS41_C1_PLD");
     unsetenv("DS41_C1_PLD_STOCHASTIC");
     unsetenv("DS41_LMHEAD_PDL");
@@ -536,10 +538,6 @@ int main() {
     for (const auto& [text, want] : {std::pair<const char*, bool>{"1", true}, {"0", false}, {"", true}}) {
         setenv("DS41_PREFILL_INDEXER_Q8", text, 1);
         assert(ds41::csa2_prune::env_prefill_indexer_q8() == want);
-    }
-    for (const auto& [text, want] : {std::pair<const char*, bool>{"1", true}, {"0", false}, {"", false}}) {
-        setenv("DS41_H16_HOIST_SHARED_W2_A", text, 1);
-        assert(ds41::prefill_p16b::env_h16_hoist_shared_w2_a() == want);
     }
     for (const auto& [text, want] : {std::pair<const char*, bool>{"1", true}, {"0", false}, {"2", false}, {"", true}}) {
         setenv("DS41_C1_OPT_TREE", text, 1);

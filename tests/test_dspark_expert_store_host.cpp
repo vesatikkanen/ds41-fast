@@ -7,7 +7,10 @@
 //   4. A short read, a changed byte, a stop during a wait, a stop during a read, a GPU that gave up, a request that makes no
 //      sense: the waiter always comes back, with a fault, and no credit of the arbiter is lost.
 //   5. Reads of the main model go first, and one that never ends gives a fault instead of an endless wait.
-//   6. A drive that does not answer: the request, stop() and the store end in time, and the late bytes land in memory that
+//   6. The thread that serves asks the heap for nothing, neither with the reader of the engine nor for the message of a
+//      fault. If something throws all the same, that is a fault and not the end of the server. It picks the same slots and
+//      sends the same reads in the same order as sorted lists do.
+//   7. A drive that does not answer: the request, stop() and the store end in time, and the late bytes land in memory that
 //      still exists. After any fault the experts of all later calls are zeros.
 
 #include "ds41_dspark_expert_store.hpp"
@@ -20,6 +23,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <random>
 #include <string>
 #include <sys/stat.h>
@@ -27,7 +31,24 @@
 #include <unistd.h>
 #include <vector>
 
+// Counts what other threads than the one of the test ask for, the pretend drive apart.
+static std::atomic<bool> g_count_heap{false};
+static std::atomic<int>  g_heap_asked{0};
+static thread_local int  t_not_counted = 0;
+__attribute__((noinline)) void* operator new(std::size_t n) {
+    if (t_not_counted == 0 && g_count_heap.load(std::memory_order_relaxed)) ++g_heap_asked;
+    if (void* const p = std::malloc(n ? n : 1u)) return p;
+    throw std::bad_alloc();
+}
+__attribute__((noinline)) void operator delete(void* p) noexcept { std::free(p); }
+__attribute__((noinline)) void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+
 namespace {
+
+struct NotCounted {
+    NotCounted() { ++t_not_counted; }
+    ~NotCounted() { --t_not_counted; }
+};
 
 namespace dx = ds41::dspark_expert_cache;
 namespace eo = ds41::embed_offload;
@@ -148,7 +169,10 @@ public:
         int  hold_after = 1 << 30; // reads from this number on stay on their way until release()
         int  submitted = 0;
         bool refuse = false;       // submit() fails
+        int  throw_at = -1;        // the submit() with this number throws
         std::vector<std::function<void()>> late;
+        bool log = false;
+        std::vector<std::pair<uint64_t, const void*>> reads; // with `log`: offset in the file and address, in order
         void release() {
             std::lock_guard<std::mutex> lk(mu);
             for (auto& f : late) f();
@@ -167,9 +191,12 @@ public:
     uint64_t file_size() const override { return size_; }
     bool submit(int slot, uint64_t offset, void* dst, uint32_t bytes) override {
         CHECK(slot >= 0 && slot < kSlots && state_[slot] == nullptr);
+        const NotCounted quiet;
         CHECK(offset % 4096u == 0u && reinterpret_cast<uintptr_t>(dst) % 4096u == 0u && bytes % 4096u == 0u);
         std::lock_guard<std::mutex> lk(d_->mu);
         if (d_->refuse) return false;
+        if (d_->submitted == d_->throw_at) throw std::bad_alloc();
+        if (d_->log) d_->reads.emplace_back(offset, dst);
         auto st = std::make_shared<std::atomic<State>>(State::Pending);
         state_[slot] = st;
         const int fd = fd_;
@@ -180,6 +207,7 @@ public:
         return true;
     }
     State poll(int slot) override {
+        const NotCounted quiet;
         CHECK(state_[slot] != nullptr);
         const State st = *state_[slot];
         if (st != State::Pending) state_[slot] = nullptr;
@@ -407,6 +435,49 @@ void test_eviction(const std::string& path) {
     }
 }
 
+void test_no_heap_and_same_reads(const std::string& path) {
+    const NotCounted this_thread;
+    for (int slots : {dx::kMinSlots, 192, 381}) {
+        Rig r;
+        CHECK(r.load(path, slots, false) && r.store.open() && r.store.start(nullptr));
+        Gpu g(r.store);
+        std::mt19937 rng(static_cast<uint32_t>(slots) + 1u);
+        r.drive->log = true;
+        for (int step = 0; step < 120; ++step) {
+            const int l = step % dx::kLayers;
+            const auto active = pick(rng, step % 10 == 9 ? dx::kExperts : 1 + static_cast<int>(rng() % 40u));
+            // Which slots have to go: a list of all that this call does not use, oldest first, then the lower number.
+            const uint32_t call = static_cast<uint32_t>(g.calls + 1u);
+            std::vector<std::pair<uint32_t, int>> old;
+            for (int x = 0; x < dx::kAllExperts; ++x) {
+                const uint8_t* const p = g.weight[0][x / 128][x % 128];
+                if (!p || (x / 128 == l && std::binary_search(active.begin(), active.end(), x % 128))) continue;
+                old.emplace_back(call - g.page->last_call[x / 128][x % 128], static_cast<int>(static_cast<uint64_t>(p - g.pool) / kSmall.slot_bytes()));
+            }
+            std::sort(old.begin(), old.end(), [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
+            std::vector<std::pair<uint64_t, const void*>> want;
+            size_t n = 0u;
+            for (int x : active) {
+                if (g.weight[0][l][x]) continue;
+                for (int k = 0; k < dx::kParts; ++k) {
+                    const auto name = "mtp." + std::to_string(l) + ".ffn.experts." + std::to_string(x) + "." + kPartName[k] + ".weight";
+                    want.emplace_back(r.ldr.find(name.c_str())->data_offset / 4096u * 4096u,
+                                      g.pool + static_cast<uint64_t>(old.at(n).second) * kSmall.slot_bytes() + static_cast<uint64_t>(k) * kSmall.part_room());
+                }
+                ++n;
+            }
+            r.drive->reads.clear();
+            g_heap_asked = 0;
+            g_count_heap = true;
+            CHECK(g.use(l, active) == dx::kFaultNone);
+            g_count_heap = false;
+            CHECK(g_heap_asked.load() == 0);
+            CHECK(r.drive->reads == want);
+            for (int x : active) CHECK(g.right(l, x));
+        }
+    }
+}
+
 std::vector<int> missing(const Gpu& g, int layer) {
     std::vector<int> v;
     for (int x = 0; x < dx::kExperts; ++x) if (!g.weight[0][layer][x]) v.push_back(x);
@@ -576,6 +647,40 @@ void test_faults() {
         r.drive->refuse = true;
         CHECK(r.store.start(&arb) && g.use(0, {100}) == dx::kFaultRead);
     });
+    { // The reader throws while another read is on its way: a fault, the arbiter gets its room back, and that read still
+      // lands in memory that exists.
+        TempFile f;
+        write_pack(f.path, {});
+        ds41::tp2::NvmeArbiter arb;
+        auto r = std::make_unique<Rig>();
+        const auto drive = r->drive;
+        CHECK(r->load(f.path, 192, false) && r->store.open());
+        Gpu g(r->store);
+        drive->hold_after = 0;
+        drive->throw_at   = 1;
+        CHECK(r->store.start(&arb) && g.use(0, {100}) == dx::kFaultRead && drive->late.size() == 1u);
+        r->store.stop();
+        CHECK(arb.total_inflight_bytes() == 0u);
+        r.reset();
+        drive->release();
+    }
+    // The message of a fault needs no heap: a refused read, a changed tensor, a drive that does not answer, no such request.
+    for (int kind : {0, 1, 2, 3}) {
+        run([kind](Rig& r, Gpu& g, const std::string& path, auto& arb) {
+            const NotCounted this_thread;
+            r.drive->refuse = kind == 0;
+            if (kind == 1) patch(path, r.ldr.find("mtp.0.ffn.experts.100.w1.weight")->data_offset, 1u);
+            if (kind == 2) r.drive->hold_after = 0;
+            CHECK(r.store.start(&arb));
+            g_heap_asked = 0;
+            g_count_heap = true;
+            if (kind == 3) g.weight[0][0][0] = nullptr; // asks for an expert that is there
+            const uint32_t fault = g.use(0, {kind == 3 ? 0 : 100});
+            r.store.stop();
+            g_count_heap = false;
+            CHECK(fault == dx::kFaultRead && g_heap_asked.load() == 0);
+        }, 60u);
+    }
     // Never started, never opened, never filled.
     run([](Rig&, Gpu&, const std::string&, auto&) {});
     dx::DsparkExpertStore bare;
@@ -593,21 +698,56 @@ void test_uring(const std::string& path) {
         CHECK(probe.slots() == 0 && !probe.open());
         return;
     }
+    for (const char* pad : {"1", "auto"}) { // for the Engram reader only
+        setenv("DS41_ENGRAM_URING_PAD", pad, 1);
+        dx::UringExpertReads reads;
+        CHECK(reads.open(path) && !reads.pads());
+    }
+    unsetenv("DS41_ENGRAM_URING_PAD");
     dx::DsparkExpertStore store{kSmall};
     PackVmmLoader ldr;
     PackLoadOptions o{};
     o.external_sink = &store;
     ds41::tp2::NvmeArbiter arb;
     CHECK(store.configure(path, dx::kMinSlots, 3000u) && ldr.load_file(path, o) && store.open() && store.start(&arb));
+    const NotCounted this_thread;
     Gpu g(store);
     std::mt19937 rng(7);
+    g_heap_asked = 0;
+    g_count_heap = true; // also for the first reads
     for (int i = 0; i < 600; ++i) {
         const auto a = pick(rng, 1 + static_cast<int>(rng() % 60u));
         CHECK(g.use(i % 3, a) == dx::kFaultNone);
         for (int x : a) CHECK(g.right(i % 3, x));
     }
     store.stop();
+    g_count_heap = false;
+    CHECK(g_heap_asked.load() == 0);
     CHECK(store.fault() == dx::kFaultStopped && arb.total_inflight_bytes() == 0u);
+}
+
+// The reader alone, on any machine: tensors of the real size, four on their way, then a file that ends too early.
+void test_reader_needs_no_heap(const std::string& path) {
+    constexpr uint32_t kBytes = static_cast<uint32_t>(dx::Geometry{}.part_room());
+    using Reader = ds41::engram::RawUringEngramReader;
+    Reader reader;
+    ds41::engram::ReaderOptions opts{};
+    opts.slab_bytes    = 0u;
+    opts.pad_mod8_mode = ds41::engram::UringPadMode::Off;
+    std::vector<uint8_t> room(kBytes + 4096u);
+    void* const to = room.data() + (4096u - reinterpret_cast<uintptr_t>(room.data()) % 4096u);
+    CHECK(reader.open(path, opts) && reader.file_size() > kBytes);
+    reader.reserve_async();
+    g_heap_asked = 0;
+    g_count_heap = true;
+    for (const uint64_t from : {uint64_t{0}, reader.file_size() / 4096u * 4096u}) {
+        const ds41::engram::ReadRequest req{from, to, kBytes};
+        for (uint32_t s = 0; s < Reader::kMaxAsyncBatches; ++s) CHECK(reader.submit_async(s, &req, 1u));
+        for (uint32_t s = 0; s < Reader::kMaxAsyncBatches; ++s)
+            CHECK(reader.wait_async(s) == (from == 0u ? Reader::AsyncState::Done : Reader::AsyncState::Failed));
+    }
+    g_count_heap = false;
+    CHECK(g_heap_asked.load() == 0);
 }
 
 } // namespace
@@ -618,7 +758,9 @@ int main() {
     write_pack(f.path, {});
     test_sinks(f.path);
     test_eviction(f.path);
+    test_no_heap_and_same_reads(f.path);
     test_uring(f.path);
+    test_reader_needs_no_heap(f.path);
     test_faults();
     std::printf("PASS test_dspark_expert_store_host (%d checks)\n", g_checks.load());
     return 0;

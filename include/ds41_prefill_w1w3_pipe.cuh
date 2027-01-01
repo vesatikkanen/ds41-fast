@@ -25,7 +25,7 @@
 //   no sooner.
 //
 //   DS41_PREFILL_W1W3_PIPE_SINGLE (default 1) also runs it on one Mode 4 chunk
-//   of 14,336 to 16,384 rows. Coupled Mode 4 reserves band 0 on the comm stream
+//   of 10,240 to 16,384 rows. Coupled Mode 4 reserves band 0 on the comm stream
 //   right after W1/W3, so the caller makes the comm stream wait for the end of
 //   the pass and no high-priority kernel is ever queued behind it.
 //
@@ -71,11 +71,12 @@ inline bool env_w1w3_pipe_single() noexcept {
     return on;
 }
 
-// Silicon-verified crossover on GB10 across BOTH CUDA 13.5 and CUDA 13.0:
-// P24D is faster on prose through 12,288 rows under CUDA 13.5, while W1W3_PIPE
-// wins cleanly on both code and prose from 14,336 rows upward (15,463 and 16,384).
-// Measured at width 576. Width 768 uses the same limit until it has been timed.
-inline constexpr int kPipeSingleMinRows = 14336;
+// Silicon-verified crossover on GB10 under CUDA 13.5 after hoisting the
+// consumer K-loop: W1W3_PIPE beats P24D on both code and prose from 10,240
+// rows upward (-3.2..-14.3 ms/20L across 10,240..14,336), while P24D stays
+// faster at 8,208 and below. Measured at width 576 under CUDA 13.5; width 768
+// and CUDA 13.0 use the same limit until re-timed.
+inline constexpr int kPipeSingleMinRows = 10240;
 
 // One chunk: scanned = the packed A/B scan has already written the P43A queue.
 inline constexpr bool use_w1w3_pipe_single(bool enabled, int m, bool scanned, bool p43a, bool sized, bool ready,
@@ -88,17 +89,65 @@ inline ds41::paired_32k::AgSplit4 single_chunk_split(const uint8_t* a, const uin
     return {{a, b, b, b}, {ma, m, m}, stride};
 }
 
+// Pipeline geometry constants shared by the CUDA consumer loop and host schedule tests.
+inline constexpr int kPipeK        = 64;
+inline constexpr int kPipeSteps    = 5120 / kPipeK;              // 80 K64 steps per tile
+inline constexpr int kPipeStages   = 4;                          // 4-stage SMEM ring (NS)
+inline constexpr int kPipeRunSteps = 8;                          // one scale run = K512 (2 full NS cycles)
+inline constexpr int kPipeRunRing  = 4;                          // 4-entry scale-run ring
+inline constexpr int kPipeRuns     = kPipeSteps / kPipeRunSteps; // 10 K512 runs per tile
+
+static_assert(kPipeSteps % (2 * kPipeStages) == 0,
+              "kPipeSteps must preserve stage barrier phase parity across jobs");
+static_assert(kPipeRunSteps == 2 * kPipeStages,
+              "each K512 scale run must span exactly two stage ring cycles");
+static_assert(kPipeSteps % kPipeRunSteps == 0,
+              "kPipeSteps must be a whole multiple of kPipeRunSteps");
+static_assert((kPipeRunRing & (kPipeRunRing - 1)) == 0,
+              "kPipeRunRing must be a power of two");
+static_assert((kPipeStages & (kPipeStages - 1)) == 0,
+              "kPipeStages must be a power of two");
+
+#ifdef __CUDACC__
+#define DS41_PIPE_HD __host__ __device__ __forceinline__
+#else
+#define DS41_PIPE_HD inline
+#endif
+
+DS41_PIPE_HD constexpr uint32_t pipe_run_index(uint32_t job_idx, int run_in_job) noexcept {
+    return job_idx * static_cast<uint32_t>(kPipeRuns) + static_cast<uint32_t>(run_in_job);
+}
+
+DS41_PIPE_HD constexpr uint32_t pipe_run_ring_slot(uint32_t run_idx) noexcept {
+    return run_idx & static_cast<uint32_t>(kPipeRunRing - 1);
+}
+
+DS41_PIPE_HD constexpr uint32_t pipe_run_phase(uint32_t run_idx) noexcept {
+    return (run_idx / static_cast<uint32_t>(kPipeRunRing)) & 1u;
+}
+
+DS41_PIPE_HD constexpr uint32_t pipe_stage_slot(int step_in_run) noexcept {
+    return static_cast<uint32_t>(step_in_run) & static_cast<uint32_t>(kPipeStages - 1);
+}
+
+DS41_PIPE_HD constexpr uint32_t pipe_stage_phase(int step_in_run) noexcept {
+    return (static_cast<uint32_t>(step_in_run) / static_cast<uint32_t>(kPipeStages)) & 1u;
+}
+
+// Live m16 sub-tiles [0..3] for consumer warpgroup wm in {0, 48}.
+DS41_PIPE_HD constexpr int pipe_consumer_m_sub_act(int rows, int wm) noexcept {
+    const int rem = rows - wm;
+    if (rem <= 0) return 0;
+    const int subs = (rem + 15) >> 4;
+    return subs < 3 ? subs : 3;
+}
+
+#undef DS41_PIPE_HD
 } // namespace ds41::prefill_w1w3_p24d
 
 #ifdef __CUDACC__
 namespace ds41::prefill_w1w3_p24d {
 
-inline constexpr int kPipeK = 64;
-inline constexpr int kPipeSteps = 5120 / kPipeK;    // K64 steps per tile
-inline constexpr int kPipeStages = 4;
-inline constexpr int kPipeRunSteps = 8;             // one scale run = K512
-inline constexpr int kPipeRunRing = 4;
-inline constexpr int kPipeRuns = kPipeSteps / kPipeRunSteps;
 inline constexpr int kPipeLoaders = 3;
 inline constexpr int kPipeThreads = 512;
 // Registers per lane. A sub-core runs warps i, i + 4, ...: three consumers and
@@ -538,7 +587,6 @@ void rt_prefill_moe_w1w3_pipe_kernel(
     const uint32_t a_off0 = (wm + a_lane_r) * 64 + (((lane >> 4) ^ ((a_lane_r >> 1) & 3)) * 16);
     const uint32_t b_off0 = static_cast<uint32_t>(offsetof(SmemW1W3Pipe::Stage, b1)) + (wn + g) * 32 + ((g >> 2) & 1) * 16 + t * 2;
     const int sa = wm + g + ((t & 1) ? 8 : 0), sb = wn + g;
-    uint32_t step = 0u;
     #pragma unroll 1
     for (uint32_t jn = 0;; ++jn) {
         const int slot = jn & 1u;
@@ -555,116 +603,140 @@ void rt_prefill_moe_w1w3_pipe_kernel(
                 u0[mi][ni] = u1[mi][ni] = u2[mi][ni] = u3[mi][ni] = 0.0f;
             }
         }
-        #pragma unroll 1
-        for (int ks = 0; ks < kPipeSteps; ++ks, ++step) {
-            const uint32_t st = step % NS, run = step / kPipeRunSteps, q = run % kPipeRunRing;
-            if ((ks & (kPipeRunSteps - 1)) == 0) tma_mbar_wait(&sm.run_full[q], (run / kPipeRunRing) & 1u);
-            tma_mbar_wait(&sm.full[st], (step / NS) & 1u);
-            if (m_sub_act > 0) {
-                const uint8_t* stage = reinterpret_cast<const uint8_t*>(&sm.st[st]);
-                const uint16_t* xs = reinterpret_cast<const uint16_t*>(&sm.xsc[q][sa]) + (ks & (kPipeRunSteps - 1));
-                const uint32_t sfa[3] = {xs[0], xs[16 * 8], xs[32 * 8]};
-                uint32_t sfb1[4], sfb3[4];
+        auto compute_stage = [&](auto sub_tag, uint32_t st, const uint16_t* xs) {
+            constexpr int SUB = decltype(sub_tag)::value;
+            const uint8_t* stage = reinterpret_cast<const uint8_t*>(&sm.st[st]);
+            uint32_t sfa[SUB];
+            #pragma unroll
+            for (int mi = 0; mi < SUB; ++mi) sfa[mi] = xs[mi * 16 * 8];
+            uint32_t sfb1[4], sfb3[4];
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                sfb1[ni] = sm.sfb[st][sb + ni * 8];
+                sfb3[ni] = sfb1[ni] >> 16;
+            }
+            auto compute_kb = [&](auto kb_tag) {
+                constexpr int kb = decltype(kb_tag)::value;
+                const uint8_t* pa = stage + (a_off0 ^ (kb * 32u));
+                const uint8_t* pb = stage + (b_off0 ^ (kb * 16u));
+                uint32_t a[SUB][4];
+                #pragma unroll
+                for (int mi = 0; mi < SUB; ++mi)
+                    detail::p24d_ldmatrix_x4(a[mi][0], a[mi][1], a[mi][2], a[mi][3], pa + mi * 1024);
+                auto load_b = [&](int off, uint32_t& b0, uint32_t& b1) {
+                    const uint32_t lo = *reinterpret_cast<const uint16_t*>(pb + off);
+                    const uint32_t hi = *reinterpret_cast<const uint16_t*>(pb + off + 8);
+                    const uint32_t pk = __byte_perm(lo, hi, 0x5410u);
+                    ds41::prefill_moe_tma::p18c_expand_8fp4_to_mxf8f6f4_b(pk, b0, b1);
+                };
                 #pragma unroll
                 for (int ni = 0; ni < 4; ++ni) {
-                    sfb1[ni] = sm.sfb[st][sb + ni * 8];
-                    sfb3[ni] = sfb1[ni] >> 16;
-                }
-                auto compute_kb = [&](auto kb_tag, auto sub_tag) {
-                    constexpr int kb = decltype(kb_tag)::value, SUB = decltype(sub_tag)::value;
-                    const uint8_t* pa = stage + (a_off0 ^ (kb * 32u));
-                    const uint8_t* pb = stage + (b_off0 ^ (kb * 16u));
-                    uint32_t a[SUB][4];
+                    uint32_t b0, b1;
+                    load_b(ni * 256, b0, b1);
                     #pragma unroll
                     for (int mi = 0; mi < SUB; ++mi)
-                        detail::p24d_ldmatrix_x4(a[mi][0], a[mi][1], a[mi][2], a[mi][3], pa + mi * 1024);
-                    auto load_b = [&](int off, uint32_t& b0, uint32_t& b1) {
-                        const uint32_t lo = *reinterpret_cast<const uint16_t*>(pb + off);
-                        const uint32_t hi = *reinterpret_cast<const uint16_t*>(pb + off + 8);
-                        const uint32_t pk = __byte_perm(lo, hi, 0x5410u);
-                        ds41::prefill_moe_tma::p18c_expand_8fp4_to_mxf8f6f4_b(pk, b0, b1);
-                    };
+                        ds41::prefill_moe_tma::p18c_mma_m16n8k32_e4m3_e2m1_bid<kb>(
+                            g0[mi][ni], g1[mi][ni], g2[mi][ni], g3[mi][ni],
+                            a[mi][0], a[mi][1], a[mi][2], a[mi][3], b0, b1, sfa[mi], sfb1[ni]);
+                    load_b(ni * 256 + N_TILE * 32, b0, b1);
                     #pragma unroll
-                    for (int ni = 0; ni < 4; ++ni) {
-                        uint32_t b0, b1;
-                        load_b(ni * 256, b0, b1);
-                        #pragma unroll
-                        for (int mi = 0; mi < SUB; ++mi)
-                            ds41::prefill_moe_tma::p18c_mma_m16n8k32_e4m3_e2m1_bid<kb>(
-                                g0[mi][ni], g1[mi][ni], g2[mi][ni], g3[mi][ni],
-                                a[mi][0], a[mi][1], a[mi][2], a[mi][3], b0, b1, sfa[mi], sfb1[ni]);
-                        load_b(ni * 256 + N_TILE * 32, b0, b1);
-                        #pragma unroll
-                        for (int mi = 0; mi < SUB; ++mi)
-                            ds41::prefill_moe_tma::p18c_mma_m16n8k32_e4m3_e2m1_bid<kb>(
-                                u0[mi][ni], u1[mi][ni], u2[mi][ni], u3[mi][ni],
-                                a[mi][0], a[mi][1], a[mi][2], a[mi][3], b0, b1, sfa[mi], sfb3[ni]);
+                    for (int mi = 0; mi < SUB; ++mi)
+                        ds41::prefill_moe_tma::p18c_mma_m16n8k32_e4m3_e2m1_bid<kb>(
+                            u0[mi][ni], u1[mi][ni], u2[mi][ni], u3[mi][ni],
+                            a[mi][0], a[mi][1], a[mi][2], a[mi][3], b0, b1, sfa[mi], sfb3[ni]);
+                }
+            };
+            compute_kb(std::integral_constant<int, 0>{});
+            compute_kb(std::integral_constant<int, 1>{});
+        };
+        // Hoist per-job m_sub_act dispatch and K512 scale-run barrier handshakes
+        // outside the 80-stage K64 inner loop (0-ULP identical K32 MMA order).
+        auto run_k_loop = [&](auto sub_tag) {
+            constexpr int SUB = decltype(sub_tag)::value;
+            #pragma unroll 1
+            for (int r = 0; r < kPipeRuns; ++r) {
+                const uint32_t run = pipe_run_index(jn, r);
+                const uint32_t q = pipe_run_ring_slot(run);
+                tma_mbar_wait(&sm.run_full[q], pipe_run_phase(run));
+                if constexpr (SUB > 0) {
+                    const uint16_t* const xs_run = reinterpret_cast<const uint16_t*>(&sm.xsc[q][sa]);
+                    #pragma unroll 1
+                    for (int s_in_run = 0; s_in_run < kPipeRunSteps; ++s_in_run) {
+                        const uint32_t st = pipe_stage_slot(s_in_run);
+                        tma_mbar_wait(&sm.full[st], pipe_stage_phase(s_in_run));
+                        compute_stage(sub_tag, st, xs_run + s_in_run);
+                        detail::p24d_mbar_arrive(&sm.empty[st]);
                     }
-                };
-                auto run = [&](auto sub) {
-                    compute_kb(std::integral_constant<int, 0>{}, sub);
-                    compute_kb(std::integral_constant<int, 1>{}, sub);
-                };
-                if (m_sub_act == 3) run(std::integral_constant<int, 3>{});
-                else if (m_sub_act == 2) run(std::integral_constant<int, 2>{});
-                else run(std::integral_constant<int, 1>{});
+                } else {
+                    #pragma unroll 1
+                    for (int s_in_run = 0; s_in_run < kPipeRunSteps; ++s_in_run) {
+                        const uint32_t st = pipe_stage_slot(s_in_run);
+                        tma_mbar_wait(&sm.full[st], pipe_stage_phase(s_in_run));
+                        detail::p24d_mbar_arrive(&sm.empty[st]);
+                    }
+                }
+                detail::p24d_mbar_arrive(&sm.run_empty[q]);
             }
-            detail::p24d_mbar_arrive(&sm.empty[st]);
-            if ((ks & (kPipeRunSteps - 1)) == kPipeRunSteps - 1) detail::p24d_mbar_arrive(&sm.run_empty[q]);
-        }
+        };
+        if (m_sub_act == 3)      run_k_loop(std::integral_constant<int, 3>{});
+        else if (m_sub_act == 2) run_k_loop(std::integral_constant<int, 2>{});
+        else if (m_sub_act == 1) run_k_loop(std::integral_constant<int, 1>{});
+        else                     run_k_loop(std::integral_constant<int, 0>{});
 
         // Epilogue from registers; the slot is released once it is done.
-        const int rows = sm.job[slot].rows, pair0 = sm.job[slot].pair0, n0 = sm.job[slot].n0;
-        const uint64_t ef = detail::p24d_evict_first_pol();
-        #pragma unroll
-        for (int mi = 0; mi < 3; ++mi) if (mi < m_sub_act) {
-            uint32_t pk[2][2];
+        if (m_sub_act > 0) {
+            const int rows = sm.job[slot].rows, pair0 = sm.job[slot].pair0, n0 = sm.job[slot].n0;
+            const uint64_t ef = detail::p24d_evict_first_pol();
             #pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                const int r = wm + mi * 16 + g + h * 8;
-                const float rw = r < rows ? sm.rw[slot][r] : 0.0f;
-                const auto& ga = h ? g2 : g0; const auto& gb = h ? g3 : g1;
-                const auto& ua = h ? u2 : u0; const auto& ub = h ? u3 : u1;
-                float v[8], am = 0.0f;
+            for (int mi = 0; mi < 3; ++mi) if (mi < m_sub_act) {
+                uint32_t pk[2][2];
                 #pragma unroll
-                for (int ni = 0; ni < 4; ++ni) {
-                    v[ni * 2 + 0] = ds41::prefill_moe_tma::p18c_exact1214_swiglu_rw(ga[mi][ni], ua[mi][ni], rw);
-                    v[ni * 2 + 1] = ds41::prefill_moe_tma::p18c_exact1214_swiglu_rw(gb[mi][ni], ub[mi][ni], rw);
-                    am = fmaxf(am, fmaxf(fabsf(v[ni * 2 + 0]), fabsf(v[ni * 2 + 1])));
+                for (int h = 0; h < 2; ++h) {
+                    const int r = wm + mi * 16 + g + h * 8;
+                    const float rw = r < rows ? sm.rw[slot][r] : 0.0f;
+                    const auto& ga = h ? g2 : g0; const auto& gb = h ? g3 : g1;
+                    const auto& ua = h ? u2 : u0; const auto& ub = h ? u3 : u1;
+                    float v[8], am = 0.0f;
+                    #pragma unroll
+                    for (int ni = 0; ni < 4; ++ni) {
+                        v[ni * 2 + 0] = ds41::prefill_moe_tma::p18c_exact1214_swiglu_rw(ga[mi][ni], ua[mi][ni], rw);
+                        v[ni * 2 + 1] = ds41::prefill_moe_tma::p18c_exact1214_swiglu_rw(gb[mi][ni], ub[mi][ni], rw);
+                        am = fmaxf(am, fmaxf(fabsf(v[ni * 2 + 0]), fabsf(v[ni * 2 + 1])));
+                    }
+                    am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, 1));
+                    am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, 2));
+                    const uint8_t sc = detail::p24d_ue8m0_from_amax_fp8(am);
+                    const float inv  = detail::p24d_ue8m0_to_inv_float(sc);
+                    #pragma unroll
+                    for (int q = 0; q < 2; ++q)
+                        pk[h][q] = static_cast<uint32_t>(detail::p24d_pack_e4m3x2(v[q * 4 + 0] * inv, v[q * 4 + 1] * inv)) |
+                                   (static_cast<uint32_t>(detail::p24d_pack_e4m3x2(v[q * 4 + 2] * inv, v[q * 4 + 3] * inv)) << 16);
+                    if (t == 0 && r < rows)
+                        ds41::prefill_moe_tma::p18c_st_u8_pol(
+                            act_scale + static_cast<size_t>(pair0 + r) * static_cast<size_t>(I_dim >> 5) + ((n0 + wn) >> 5), sc, ef);
                 }
-                am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, 1));
-                am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, 2));
-                const uint8_t sc = detail::p24d_ue8m0_from_amax_fp8(am);
-                const float inv  = detail::p24d_ue8m0_to_inv_float(sc);
+                // pk[h][q]: row g + 8h, columns {16q + 2t, 16q + 8 + 2t}. Transpose
+                // inside the quad so lane t owns the 16-byte half (h, q) = (t>>1, t&1).
+                const uint32_t own[4] = {pk[0][0], pk[0][1], pk[1][0], pk[1][1]};
+                uint32_t col[4];
                 #pragma unroll
-                for (int q = 0; q < 2; ++q)
-                    pk[h][q] = static_cast<uint32_t>(detail::p24d_pack_e4m3x2(v[q * 4 + 0] * inv, v[q * 4 + 1] * inv)) |
-                               (static_cast<uint32_t>(detail::p24d_pack_e4m3x2(v[q * 4 + 2] * inv, v[q * 4 + 3] * inv)) << 16);
-                if (t == 0 && r < rows)
-                    ds41::prefill_moe_tma::p18c_st_u8_pol(
-                        act_scale + static_cast<size_t>(pair0 + r) * static_cast<size_t>(I_dim >> 5) + ((n0 + wn) >> 5), sc, ef);
-            }
-            // pk[h][q]: row g + 8h, columns {16q + 2t, 16q + 8 + 2t}. Transpose
-            // inside the quad so lane t owns the 16-byte half (h, q) = (t>>1, t&1).
-            const uint32_t own[4] = {pk[0][0], pk[0][1], pk[1][0], pk[1][1]};
-            uint32_t col[4];
-            #pragma unroll
-            for (int x = 0; x < 4; ++x) {
-                const int want = t ^ x;
-                const uint32_t send = (want & 2) ? ((want & 1) ? own[3] : own[2]) : ((want & 1) ? own[1] : own[0]);
-                col[x] = x ? __shfl_xor_sync(0xFFFFFFFFu, send, x) : send;
-            }
-            // col[x] came from lane t ^ x. Restore lane order.
-            const uint32_t c0 = (t & 2) ? ((t & 1) ? col[3] : col[2]) : ((t & 1) ? col[1] : col[0]);
-            const uint32_t c1 = (t & 2) ? ((t & 1) ? col[2] : col[3]) : ((t & 1) ? col[0] : col[1]);
-            const uint32_t c2 = (t & 2) ? ((t & 1) ? col[1] : col[0]) : ((t & 1) ? col[3] : col[2]);
-            const uint32_t c3 = (t & 2) ? ((t & 1) ? col[0] : col[1]) : ((t & 1) ? col[2] : col[3]);
-            const int r = wm + mi * 16 + g + (t >> 1) * 8;
-            if (r < rows) {
-                const uint4 o = make_uint4(__byte_perm(c0, c1, 0x5410u), __byte_perm(c2, c3, 0x5410u),
-                                           __byte_perm(c0, c1, 0x7632u), __byte_perm(c2, c3, 0x7632u));
-                detail::p24d_st_u4_pol(reinterpret_cast<uint4*>(
-                    act_fp8 + static_cast<size_t>(pair0 + r) * static_cast<size_t>(I_dim) + n0 + wn + (t & 1) * 16), o, ef);
+                for (int x = 0; x < 4; ++x) {
+                    const int want = t ^ x;
+                    const uint32_t send = (want & 2) ? ((want & 1) ? own[3] : own[2]) : ((want & 1) ? own[1] : own[0]);
+                    col[x] = x ? __shfl_xor_sync(0xFFFFFFFFu, send, x) : send;
+                }
+                // col[x] came from lane t ^ x. Restore lane order.
+                const uint32_t c0 = (t & 2) ? ((t & 1) ? col[3] : col[2]) : ((t & 1) ? col[1] : col[0]);
+                const uint32_t c1 = (t & 2) ? ((t & 1) ? col[2] : col[3]) : ((t & 1) ? col[0] : col[1]);
+                const uint32_t c2 = (t & 2) ? ((t & 1) ? col[1] : col[0]) : ((t & 1) ? col[3] : col[2]);
+                const uint32_t c3 = (t & 2) ? ((t & 1) ? col[0] : col[1]) : ((t & 1) ? col[2] : col[3]);
+                const int r = wm + mi * 16 + g + (t >> 1) * 8;
+                if (r < rows) {
+                    const uint4 o = make_uint4(__byte_perm(c0, c1, 0x5410u), __byte_perm(c2, c3, 0x5410u),
+                                               __byte_perm(c0, c1, 0x7632u), __byte_perm(c2, c3, 0x7632u));
+                    detail::p24d_st_u4_pol(reinterpret_cast<uint4*>(
+                        act_fp8 + static_cast<size_t>(pair0 + r) * static_cast<size_t>(I_dim) + n0 + wn + (t & 1) * 16), o, ef);
+                }
             }
         }
         detail::p24d_mbar_arrive(&sm.job_empty[slot]);

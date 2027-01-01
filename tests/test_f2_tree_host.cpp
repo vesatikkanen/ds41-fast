@@ -901,11 +901,14 @@ static void test_env_and_startup_digest_f2() {
     static_assert(sizeof(DsparkTop8Out) == 48, "DsparkTop8Out must be 48 bytes");
     static_assert(std::is_trivially_copyable<DsparkTop8Out>::value, "DsparkTop8Out must be POD");
 
-    // Verify env defaults (when unset)
+    // Verify env defaults (when unset): 2 on W in {3, 4}, 1 on W <= 2.
     unsetenv("DS41_C1_TREE_MAX_FORKS");
     unsetenv("DS41_C1_TREE_MIN_K");
-    CHECK(env_c1_tree_max_forks(true) == 1, "Default DS41_C1_TREE_MAX_FORKS when tree=1 must be 1");
-    CHECK(env_c1_tree_max_forks(false) == 1, "Default DS41_C1_TREE_MAX_FORKS when tree=0 must be 1");
+    CHECK(env_c1_tree_max_forks(true) == 2, "Default W=4 DS41_C1_TREE_MAX_FORKS when tree=1 must be 2");
+    CHECK(env_c1_tree_max_forks(false) == 2, "Default W=4 DS41_C1_TREE_MAX_FORKS when tree=0 must be 2");
+    CHECK(env_c1_tree_max_forks(true, kC1TreeMaxForksCap, 3) == 2, "Default W=3 DS41_C1_TREE_MAX_FORKS must be 2");
+    CHECK(env_c1_tree_max_forks(true, kC1TreeMaxForksCap, 2) == 1, "Default W=2 DS41_C1_TREE_MAX_FORKS must be 1");
+    CHECK(env_c1_tree_max_forks(true, kC1TreeMaxForksCap, 1) == 1, "Default W=1 DS41_C1_TREE_MAX_FORKS must be 1");
     CHECK(env_c1_tree_min_k() == 1, "Default DS41_C1_TREE_MIN_K must be 1");
 
     setenv("DS41_C1_TREE_MAX_FORKS", "1", 1);

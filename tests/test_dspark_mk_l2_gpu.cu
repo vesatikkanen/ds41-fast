@@ -137,7 +137,7 @@ struct Rollout {
             dspark_p17f::launch_dspark_asym_lse_final_pack_p17f(pj, tj, n, ctas, 0, k_local, g_s, in->seed, in->pos, in->temp, j, k_race);
             dspark_p17f::dspark_reduce_asym_top16_lse_pack_p17f_kernel<><<<n, 32, 0, g_s>>>(
                 tj, 1, in->seed, in->pos, in->temp, in->top_p, in->conf, cfg, j, out, j + 1 < K ? in->prev : nullptr, n,
-                j * sh.chats, nullptr, nullptr, nullptr, 0, nullptr, two ? K + j - 1 : -1);
+                j * sh.chats, nullptr, nullptr, nullptr, 0, two ? K + j - 1 : -1);
         }
         CUDA(cudaGetLastError());
     }

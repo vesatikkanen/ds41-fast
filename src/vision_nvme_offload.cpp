@@ -14,13 +14,16 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <unordered_map>
 
@@ -863,27 +866,133 @@ bool VisionNvmeOffloadManager::stream_verified_slices(
     }
 
     constexpr size_t kBounceBytes = 16ULL * 1024ULL * 1024ULL;
+    constexpr size_t kHalfBytes   = kBounceBytes / 2u; // 2 x 8 MiB (4 KiB-aligned O_DIRECT halves)
     ScopedAlignedBuf bounce;
     if (!bounce.alloc(static_cast<size_t>(kVis1Align), kBounceBytes)) {
         if (err_out) *err_out = "OOM allocating 16 MiB O_DIRECT vision bounce buffer";
         return false;
     }
 
-    // In DS41VIS1 mode, verify whole-payload SHA-256 over 16 MiB bursts BEFORE invoking sink!
+    // Persistent single-thread double-buffered O_DIRECT reader declared AFTER `fd` and `bounce`
+    // so C++ reverse destruction always joins the worker before freeing the bounce buffer or fd.
+    struct AsyncDirectReader {
+        int fd = -1;
+        uint8_t* halves[2] = {nullptr, nullptr};
+        std::mutex mu;
+        std::condition_variable cv;
+        std::thread worker;
+        bool has_job = false;
+        bool done = false;
+        bool stop = false;
+        bool in_flight = false;
+        bool ok = false;
+        bool serial = false;
+        int req_slot = 0;
+        size_t req_len = 0u;
+        size_t req_min = 0u;
+        uint64_t req_off = 0ULL;
+
+        AsyncDirectReader(int f, uint8_t* b, size_t half_bytes) noexcept
+            : fd(f), halves{b, b + half_bytes} {}
+        void stop_and_join() noexcept {
+            if (worker.joinable()) {
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    stop = true;
+                }
+                cv.notify_one();
+                worker.join();
+            }
+        }
+        ~AsyncDirectReader() { stop_and_join(); }
+        AsyncDirectReader(const AsyncDirectReader&) = delete;
+        AsyncDirectReader& operator=(const AsyncDirectReader&) = delete;
+
+        void worker_loop() {
+            std::unique_lock<std::mutex> lk(mu);
+            for (;;) {
+                cv.wait(lk, [this] { return stop || has_job; });
+                if (stop && !has_job) break;
+                const int slot = req_slot;
+                const size_t len = req_len;
+                const size_t min_len = req_min;
+                const uint64_t off = req_off;
+                has_job = false;
+                lk.unlock();
+                const bool res = pread_at_least(fd, halves[slot], len, min_len, off);
+                lk.lock();
+                ok = res;
+                done = true;
+                cv.notify_one();
+            }
+        }
+        bool ensure_worker() noexcept {
+            if (worker.joinable()) return true;
+            if (serial) return false;
+            try {
+                worker = std::thread([this] { worker_loop(); });
+                return true;
+            } catch (...) {
+                serial = true;
+                return false;
+            }
+        }
+        void prefetch(int slot, size_t len, size_t min_len, uint64_t off) noexcept {
+            if (serial || !ensure_worker()) return;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                req_slot = slot;
+                req_len = len;
+                req_min = min_len;
+                req_off = off;
+                has_job = true;
+                done = false;
+                in_flight = true;
+            }
+            cv.notify_one();
+        }
+        bool wait_or_read(int slot, size_t len, size_t min_len, uint64_t off) noexcept {
+            if (in_flight) {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [this] { return done; });
+                const bool res = ok;
+                in_flight = false;
+                return res;
+            }
+            return pread_at_least(fd, halves[slot], len, min_len, off);
+        }
+    };
+
+    AsyncDirectReader reader(fd.fd, bounce.ptr, kHalfBytes);
+
+    // In DS41VIS1 mode, verify whole-payload SHA-256 over double-buffered 8 MiB bursts BEFORE invoking sink!
     if (!from_pack_slices_) {
         ds41::sha256::Hasher payload_sha;
         uint64_t off = 0ULL;
+        int slot = 0;
         while (off < vis1_hdr_.payload_bytes) {
             const size_t to_read = static_cast<size_t>(
-                std::min<uint64_t>(kBounceBytes, vis1_hdr_.payload_bytes - off));
+                std::min<uint64_t>(kHalfBytes, vis1_hdr_.payload_bytes - off));
             const size_t req_aligned = static_cast<size_t>(align_up_u64(to_read, kVis1Align));
-            if (req_aligned > kBounceBytes ||
-                !pread_at_least(fd.fd, bounce.ptr, req_aligned, to_read, vis1_hdr_.data_offset + off)) {
+            if (req_aligned == 0u || req_aligned > kHalfBytes ||
+                !reader.wait_or_read(slot, req_aligned, to_read, vis1_hdr_.data_offset + off)) {
                 if (err_out) *err_out = "short O_DIRECT read verifying DS41VIS1 payload";
                 return false;
             }
-            payload_sha.update(bounce.ptr, to_read);
-            off += to_read;
+            const uint64_t next_off = off + to_read;
+            if (next_off < vis1_hdr_.payload_bytes) {
+                const size_t next_to_read = static_cast<size_t>(
+                    std::min<uint64_t>(kHalfBytes, vis1_hdr_.payload_bytes - next_off));
+                const size_t next_req = static_cast<size_t>(align_up_u64(next_to_read, kVis1Align));
+                if (next_req == 0u || next_req > kHalfBytes) {
+                    if (err_out) *err_out = "vision stream payload alignment overflow";
+                    return false;
+                }
+                reader.prefetch(slot ^ 1, next_req, next_to_read, vis1_hdr_.data_offset + next_off);
+            }
+            payload_sha.update(reader.halves[slot], to_read);
+            off = next_off;
+            slot ^= 1;
         }
         uint8_t digest[32];
         payload_sha.finish(digest);
@@ -893,48 +1002,26 @@ bool VisionNvmeOffloadManager::stream_verified_slices(
         }
     }
 
-    uint64_t total_streamed = 0ULL;
-    for (size_t i = 0u; i < descs_.size(); ++i) {
-        const auto& d = descs_[i];
-        const uint64_t foff = from_pack_slices_
-            ? pack_file_offsets_[i]
-            : (vis1_hdr_.data_offset + d.rel_offset);
-        ds41::sha256::Hasher tsha;
-        uint64_t rem = d.nbytes;
-        uint64_t cur_off = foff;
-        uint64_t tensor_byte_off = 0ULL;
-        while (rem > 0ULL) {
-            const uint64_t aligned_off = (cur_off / kVis1Align) * kVis1Align;
-            const uint64_t lead        = cur_off - aligned_off;
-            if (lead >= kBounceBytes) {
-                if (err_out) *err_out = "vision stream alignment lead overflow";
-                return false;
-            }
-            const uint64_t max_payload = static_cast<uint64_t>(kBounceBytes) - lead;
-            const uint64_t take        = std::min<uint64_t>(rem, max_payload);
-            const uint64_t read_len    = align_up_u64(lead + take, kVis1Align);
-            if (read_len == 0ULL || read_len > kBounceBytes) {
-                if (err_out) *err_out = "vision stream read_len overflow";
-                return false;
-            }
-            if (!pread_at_least(
-                    fd.fd, bounce.ptr, static_cast<size_t>(read_len),
-                    static_cast<size_t>(lead + take), aligned_off)) {
-                if (err_out) *err_out = "short O_DIRECT read streaming vision slice";
-                return false;
-            }
-            const uint8_t* chunk_ptr = bounce.ptr + lead;
-            tsha.update(chunk_ptr, static_cast<size_t>(take));
-            if (!sink(ctx, d, tensor_byte_off, chunk_ptr, static_cast<size_t>(take), err_out)) {
-                return false;
-            }
-            cur_off         += take;
-            tensor_byte_off += take;
-            rem             -= take;
-            total_streamed  += take;
-        }
+    // Coalesce sorted tensor slices into <= 8 MiB aligned O_DIRECT windows so 266 contiguous
+    // vision tensors issue ~116 pipelined 8 MiB reads instead of 266 small blocking syscalls.
+    auto file_off_of = [&](size_t i) noexcept -> uint64_t {
+        return from_pack_slices_ ? pack_file_offsets_[i] : (vis1_hdr_.data_offset + descs_[i].rel_offset);
+    };
+
+    std::vector<size_t> order(descs_.size());
+    for (size_t i = 0u; i < descs_.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) noexcept {
+        const uint64_t fa = file_off_of(a);
+        const uint64_t fb = file_off_of(b);
+        return fa != fb ? (fa < fb) : (a < b);
+    });
+
+    // Verify any zero-byte tensors fail-closed without issuing disk reads.
+    for (size_t idx : order) {
+        const auto& d = descs_[idx];
+        if (d.nbytes != 0ULL) continue;
         uint8_t digest[32];
-        tsha.finish(digest);
+        sha256_buf(nullptr, 0u, digest);
         if (std::memcmp(digest, d.sha256, 32u) != 0) {
             if (err_out) {
                 *err_out = std::string("vision slice SHA-256 mismatch on streaming reload (fail-closed): ") +
@@ -944,6 +1031,197 @@ bool VisionNvmeOffloadManager::stream_verified_slices(
         }
     }
 
+    struct SlicePiece {
+        size_t desc_idx = 0u;
+        uint64_t tensor_byte_off = 0ULL;
+        size_t buf_off = 0u;
+        size_t len = 0u;
+        bool is_first = false;
+        bool is_last = false;
+    };
+    struct ReadWin {
+        uint64_t aligned_off = 0ULL;
+        size_t req_bytes = 0u;
+        size_t min_bytes = 0u;
+        size_t piece_begin = 0u;
+        size_t piece_end = 0u;
+    };
+
+    constexpr uint64_t kMaxCoalesceGapBytes = 256ULL * 1024ULL;
+    std::vector<SlicePiece> pieces;
+    std::vector<ReadWin> windows;
+    pieces.reserve(descs_.size() + 32u);
+
+    bool has_win = false;
+    uint64_t win_aligned_off = 0ULL;
+    uint64_t win_end_raw = 0ULL;
+    size_t win_piece_begin = 0u;
+
+    auto flush_win = [&]() -> bool {
+        if (!has_win) return true;
+        const uint64_t raw_span = win_end_raw - win_aligned_off;
+        const uint64_t req_aligned = align_up_u64(raw_span, kVis1Align);
+        if (raw_span == 0ULL || req_aligned == 0ULL || req_aligned > kHalfBytes) {
+            if (err_out) *err_out = "vision stream read_len overflow";
+            return false;
+        }
+        windows.push_back(ReadWin{
+            win_aligned_off,
+            static_cast<size_t>(req_aligned),
+            static_cast<size_t>(raw_span),
+            win_piece_begin,
+            pieces.size(),
+        });
+        has_win = false;
+        return true;
+    };
+
+    for (size_t idx : order) {
+        const auto& d = descs_[idx];
+        if (d.nbytes == 0ULL) continue;
+        uint64_t rem = d.nbytes;
+        uint64_t cur_off = file_off_of(idx);
+        uint64_t tensor_byte_off = 0ULL;
+        while (rem > 0ULL) {
+            const bool fits_open =
+                has_win &&
+                cur_off >= win_aligned_off &&
+                (cur_off - win_aligned_off) < kHalfBytes &&
+                (cur_off <= win_end_raw || (cur_off - win_end_raw) <= kMaxCoalesceGapBytes);
+            if (!fits_open) {
+                if (!flush_win()) return false;
+                win_aligned_off = (cur_off / kVis1Align) * kVis1Align;
+                win_end_raw = cur_off;
+                win_piece_begin = pieces.size();
+                has_win = true;
+            }
+            const uint64_t buf_off = cur_off - win_aligned_off;
+            const uint64_t avail = static_cast<uint64_t>(kHalfBytes) - buf_off;
+            const uint64_t take = std::min<uint64_t>(rem, avail);
+            const bool is_first = (tensor_byte_off == 0ULL);
+            const bool is_last = (rem == take);
+            pieces.push_back(SlicePiece{
+                idx,
+                tensor_byte_off,
+                static_cast<size_t>(buf_off),
+                static_cast<size_t>(take),
+                is_first,
+                is_last,
+            });
+            if (cur_off + take > win_end_raw) win_end_raw = cur_off + take;
+            cur_off += take;
+            tensor_byte_off += take;
+            rem -= take;
+            if (rem > 0ULL) {
+                if (!flush_win()) return false;
+            }
+        }
+    }
+    if (!flush_win()) return false;
+
+    const unsigned hw = std::thread::hardware_concurrency();
+    const unsigned max_sha_threads = (hw > 1u) ? std::min<unsigned>(hw, 8u) : 1u;
+    std::unordered_map<size_t, ds41::sha256::Hasher> partial_sha;
+    uint64_t total_streamed = 0ULL;
+
+    for (size_t w = 0u; w < windows.size(); ++w) {
+        const auto& win = windows[w];
+        const int slot = static_cast<int>(w & 1u);
+        if (!reader.wait_or_read(slot, win.req_bytes, win.min_bytes, win.aligned_off)) {
+            if (err_out) *err_out = "short O_DIRECT read streaming vision slice";
+            return false;
+        }
+        if (w + 1u < windows.size()) {
+            const auto& nw = windows[w + 1u];
+            reader.prefetch(slot ^ 1, nw.req_bytes, nw.min_bytes, nw.aligned_off);
+        }
+        const uint8_t* const half_ptr = reader.halves[slot];
+
+        // 1) Verify all complete single-window tensors in this window in parallel (fail-closed).
+        std::vector<size_t> complete_pieces;
+        for (size_t pi = win.piece_begin; pi < win.piece_end; ++pi) {
+            if (pieces[pi].is_first && pieces[pi].is_last) complete_pieces.push_back(pi);
+        }
+        if (!complete_pieces.empty()) {
+            std::atomic<size_t> next_k{0u};
+            std::atomic<size_t> failed_desc{std::numeric_limits<size_t>::max()};
+            auto verify_fn = [&]() {
+                while (failed_desc.load(std::memory_order_relaxed) == std::numeric_limits<size_t>::max()) {
+                    const size_t k = next_k.fetch_add(1u, std::memory_order_relaxed);
+                    if (k >= complete_pieces.size()) break;
+                    const auto& pc = pieces[complete_pieces[k]];
+                    const auto& d = descs_[pc.desc_idx];
+                    uint8_t digest[32];
+                    sha256_buf(half_ptr + pc.buf_off, pc.len, digest);
+                    if (std::memcmp(digest, d.sha256, 32u) != 0) {
+                        size_t expected = std::numeric_limits<size_t>::max();
+                        (void)failed_desc.compare_exchange_strong(
+                            expected, pc.desc_idx, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+            };
+            if (max_sha_threads <= 1u || complete_pieces.size() < 8u) {
+                verify_fn();
+            } else {
+                const unsigned nt = std::min<unsigned>(
+                    max_sha_threads, static_cast<unsigned>(complete_pieces.size()));
+                std::vector<std::thread> pool;
+                pool.reserve(nt - 1u);
+                try {
+                    for (unsigned t = 1u; t < nt; ++t) pool.emplace_back(verify_fn);
+                } catch (...) {
+                    // Caller finishes remaining work even if thread creation fails.
+                }
+                verify_fn();
+                for (auto& th : pool) {
+                    if (th.joinable()) th.join();
+                }
+            }
+            const size_t bad = failed_desc.load(std::memory_order_relaxed);
+            if (bad != std::numeric_limits<size_t>::max()) {
+                if (err_out) {
+                    const auto& d = descs_[bad];
+                    *err_out = std::string("vision slice SHA-256 mismatch on streaming reload (fail-closed): ") +
+                               std::string(d.name, ::strnlen(d.name, sizeof(d.name)));
+                }
+                return false;
+            }
+        }
+
+        // 2) Update/finalize spanning tensors and stream every piece in this window to `sink`.
+        for (size_t pi = win.piece_begin; pi < win.piece_end; ++pi) {
+            const auto& pc = pieces[pi];
+            const auto& d = descs_[pc.desc_idx];
+            const uint8_t* chunk_ptr = half_ptr + pc.buf_off;
+            if (!(pc.is_first && pc.is_last)) {
+                auto& hasher = partial_sha[pc.desc_idx];
+                hasher.update(chunk_ptr, pc.len);
+                if (pc.is_last) {
+                    uint8_t digest[32];
+                    hasher.finish(digest);
+                    partial_sha.erase(pc.desc_idx);
+                    if (std::memcmp(digest, d.sha256, 32u) != 0) {
+                        if (err_out) {
+                            *err_out = std::string("vision slice SHA-256 mismatch on streaming reload (fail-closed): ") +
+                                       std::string(d.name, ::strnlen(d.name, sizeof(d.name)));
+                        }
+                        return false;
+                    }
+                }
+            }
+            if (!sink(ctx, d, pc.tensor_byte_off, chunk_ptr, pc.len, err_out)) {
+                return false;
+            }
+            total_streamed += static_cast<uint64_t>(pc.len);
+        }
+    }
+    if (!partial_sha.empty()) {
+        if (err_out) *err_out = "incomplete spanning vision tensor during streaming reload";
+        return false;
+    }
+
+    reader.stop_and_join();
 #if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
     (void)::posix_fadvise(fd.fd, 0, 0, POSIX_FADV_DONTNEED);
 #endif

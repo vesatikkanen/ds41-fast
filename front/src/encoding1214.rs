@@ -230,16 +230,36 @@ pub fn normalize_messages(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
             call_at = m.tool_call_ids.iter().cloned().zip(0..).filter(|(id, _)| !id.is_empty()).collect();
         } else if m.role == "user" && !call_at.is_empty() {
             // Stable; an unknown ID sorts as the first call, like the official encoder.
-            let at: Vec<usize> = (0..m.blocks.len())
-                .filter(|&i| matches!(m.blocks[i], ContentBlock::ToolResult { .. }))
-                .collect();
-            let mut results: Vec<ContentBlock> = at.iter().map(|&i| m.blocks[i].clone()).collect();
-            results.sort_by_key(|b| match b {
-                ContentBlock::ToolResult { id, .. } => call_at.get(id).copied().unwrap_or(0),
-                _ => 0,
-            });
-            for (i, b) in at.into_iter().zip(results) {
-                m.blocks[i] = b;
+            // Check monotonicity first so already-sorted tool results avoid all allocations/clones.
+            let mut prev_key: Option<usize> = None;
+            let mut sorted = true;
+            for b in &m.blocks {
+                if let ContentBlock::ToolResult { id, .. } = b {
+                    let key = call_at.get(id).copied().unwrap_or(0);
+                    if let Some(p) = prev_key {
+                        if key < p {
+                            sorted = false;
+                            break;
+                        }
+                    }
+                    prev_key = Some(key);
+                }
+            }
+            if !sorted {
+                let mut at: Vec<usize> = Vec::new();
+                let mut results: Vec<(usize, ContentBlock)> = Vec::new();
+                for (i, slot) in m.blocks.iter_mut().enumerate() {
+                    if let ContentBlock::ToolResult { id, .. } = slot {
+                        let key = call_at.get(id).copied().unwrap_or(0);
+                        let moved = std::mem::replace(slot, ContentBlock::Text(String::new()));
+                        at.push(i);
+                        results.push((key, moved));
+                    }
+                }
+                results.sort_by_key(|(key, _)| *key);
+                for (i, (_, b)) in at.into_iter().zip(results) {
+                    m.blocks[i] = b;
+                }
             }
         }
     }
@@ -336,6 +356,7 @@ pub fn encode_normalized(
     let mut open = false; // the prompt ends where the model continues
 
     for (idx, m) in messages.iter().enumerate() {
+        crate::limits::check_prompt(p.text.len())?;
         let role = m.role.as_str();
         if idx == 0 && (thinking_mode || role == "system") {
             p.push_special(SYSTEM_TOKEN);
@@ -413,6 +434,7 @@ pub fn encode_normalized(
         p.push_special(ASSISTANT_TOKEN);
         p.push_special(if thinking_mode { THINK_START } else { THINK_END });
     }
+    crate::limits::check_prompt(p.text.len())?;
     Ok(p)
 }
 
@@ -654,5 +676,121 @@ mod tests {
             user_msg(Vec::new()),
         ];
         assert_eq!(last_user_index(&empty_user), Some(2));
+    }
+
+    #[test]
+    fn normalize_messages_preserves_sorted_and_stably_permutes_unsorted_without_cloning() {
+        let make_asst = |ids: &[&str]| ChatMessage {
+            role: "assistant".to_string(),
+            tool_calls: ids.iter().map(|id| ToolCall { name: format!("call:{id}"), params: Vec::new() }).collect(),
+            tool_call_ids: ids.iter().map(|id| (*id).to_string()).collect(),
+            ..Default::default()
+        };
+        let make_tool = |id: &str, text: &str, img: Option<usize>| {
+            let mut blocks = vec![ContentBlock::Text(text.to_string())];
+            if let Some(i) = img {
+                blocks.push(ContentBlock::Image(i));
+            }
+            ChatMessage {
+                role: "tool".to_string(),
+                tool_call_id: id.to_string(),
+                blocks,
+                ..Default::default()
+            }
+        };
+
+        // 1. Already-sorted tool results: preserve exact String buffer pointers (zero clone/re-alloc).
+        let payload_a = "A".repeat(4096);
+        let payload_b = "B".repeat(4096);
+        let ptr_a = payload_a.as_ptr();
+        let ptr_b = payload_b.as_ptr();
+        let sorted_in = vec![
+            make_asst(&["c1", "c2"]),
+            ChatMessage {
+                role: "tool".to_string(),
+                tool_call_id: "c1".to_string(),
+                blocks: vec![ContentBlock::Text(payload_a), ContentBlock::Image(0)],
+                ..Default::default()
+            },
+            ChatMessage {
+                role: "tool".to_string(),
+                tool_call_id: "c2".to_string(),
+                blocks: vec![ContentBlock::Text(payload_b), ContentBlock::Image(1)],
+                ..Default::default()
+            },
+        ];
+        let sorted_out = normalize_messages(sorted_in);
+        assert_eq!(sorted_out.len(), 2);
+        assert_eq!(image_order(&sorted_out), vec![0, 1]);
+        match (&sorted_out[1].blocks[0], &sorted_out[1].blocks[1]) {
+            (
+                ContentBlock::ToolResult { id: id0, blocks: b0 },
+                ContentBlock::ToolResult { id: id1, blocks: b1 },
+            ) => {
+                assert_eq!(id0, "c1");
+                assert_eq!(id1, "c2");
+                let ContentBlock::Text(ref t0) = b0[0] else { panic!("expected text") };
+                let ContentBlock::Text(ref t1) = b1[0] else { panic!("expected text") };
+                assert_eq!(t0.as_ptr(), ptr_a, "already-sorted path must not clone payload");
+                assert_eq!(t1.as_ptr(), ptr_b, "already-sorted path must not clone payload");
+            }
+            _ => panic!("expected tool results"),
+        }
+
+        // 2. Unsorted tool results with unknown IDs, duplicate call IDs, and interleaved user text:
+        //    must stably reorder into call order without cloning strings and preserve image order.
+        let p0 = "third".repeat(512);
+        let p1 = "unknown_first".repeat(512);
+        let p2 = "first".repeat(512);
+        let p3 = "unknown_second".repeat(512);
+        let p4 = "second".repeat(512);
+        let ptrs = [p0.as_ptr(), p1.as_ptr(), p2.as_ptr(), p3.as_ptr(), p4.as_ptr()];
+        let unsorted_in = vec![
+            make_asst(&["c0", "c1", "c2"]),
+            ChatMessage {
+                role: "user".to_string(),
+                blocks: vec![
+                    ContentBlock::ToolResult { id: "c2".into(), blocks: vec![ContentBlock::Text(p0), ContentBlock::Image(10)] },
+                    ContentBlock::Text("interleaved note".into()),
+                    ContentBlock::ToolResult { id: "unknown_a".into(), blocks: vec![ContentBlock::Text(p1), ContentBlock::Image(11)] },
+                    ContentBlock::ToolResult { id: "c0".into(), blocks: vec![ContentBlock::Text(p2), ContentBlock::Image(12)] },
+                    ContentBlock::ToolResult { id: "unknown_b".into(), blocks: vec![ContentBlock::Text(p3), ContentBlock::Image(13)] },
+                    ContentBlock::ToolResult { id: "c1".into(), blocks: vec![ContentBlock::Text(p4), ContentBlock::Image(14)] },
+                ],
+                ..Default::default()
+            },
+        ];
+        let unsorted_out = normalize_messages(unsorted_in);
+        let blocks = &unsorted_out[1].blocks;
+        // Interleaved non-tool block stays in slot 1; tool results stably sort as:
+        // key 0: unknown_a (img 11, p1), c0 (img 12, p2), unknown_b (img 13, p3)
+        // key 1: c1 (img 14, p4)
+        // key 2: c2 (img 10, p0)
+        assert!(matches!(&blocks[1], ContentBlock::Text(s) if s == "interleaved note"));
+        assert_eq!(image_order(&unsorted_out), vec![11, 12, 13, 14, 10]);
+        let expected = [
+            (0usize, "unknown_a", ptrs[1]),
+            (2usize, "c0", ptrs[2]),
+            (3usize, "unknown_b", ptrs[3]),
+            (4usize, "c1", ptrs[4]),
+            (5usize, "c2", ptrs[0]),
+        ];
+        for (slot, want_id, want_ptr) in expected {
+            let ContentBlock::ToolResult { id, blocks: inner } = &blocks[slot] else {
+                panic!("expected tool result at {slot}");
+            };
+            assert_eq!(id, want_id);
+            let ContentBlock::Text(ref t) = inner[0] else { panic!("expected text") };
+            assert_eq!(t.as_ptr(), want_ptr, "unsorted permutation must move without cloning");
+        }
+
+        // 3. Repeated call ID uses last position (matches existing contract).
+        let rep = vec![
+            make_asst(&["dup", "mid", "dup"]),
+            make_tool("dup", "d", Some(0)),
+            make_tool("mid", "m", Some(1)),
+        ];
+        let rep_out = normalize_messages(rep);
+        assert_eq!(image_order(&rep_out), vec![1, 0]);
     }
 }

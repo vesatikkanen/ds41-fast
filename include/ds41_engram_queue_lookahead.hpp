@@ -24,7 +24,13 @@
 
 namespace ds41::engram_queue_lookahead {
 
-inline constexpr int32_t kMinRows = 128; // the store takes no smaller lookahead
+inline constexpr int32_t kMinRows = 128; // minimum rows for cross-prompt queue lookahead
+// Same-prompt continuation lookahead (`other_prompt == false`) admits any positive tail
+// (e.g. a 56-row tail after 4x32K pairs on a 131,128-token prompt), while cross-prompt queue
+// lookahead stays at `kMinRows` so short arrivals do not thrash decode hot-cache reads.
+inline constexpr int32_t next_chunk_lookahead_min_rows(bool other_prompt) noexcept {
+    return other_prompt ? kMinRows : 1;
+}
 // With streams decoding, the next decode step waits for reads that outlast the current chunk. Its last 25 layers take
 // several times as long as the reads for the same number of rows.
 inline constexpr int32_t kMaxRowsPerCurrentRow = 4;

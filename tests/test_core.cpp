@@ -148,6 +148,12 @@ static void test_skeleton_sam_baker_renaming() {
     auto ext_stop = sam2.extend_chain(q_unmapped, 4);
     REQUIRE(ext_stop.size() == 1 && ext_stop[0] == 12); // stopped right before unmapped 777!
 
+    // The same shape with three other names.
+    const std::vector<int32_t> shape = {500, 501, 500, 502, 501, 500, 501};
+    ds41::SkeletonSamIndex sam3;
+    sam3.append_tokens(shape.data(), shape.size());
+    REQUIRE(sam3.extend_chain({700, 701, 700, 702, 701}, 2) == std::vector<int32_t>({700, 701}));
+
     // Prose 2nd-branch SAM fork at first low-confidence depth (0 ms extra DSpark cost).
     std::vector<int32_t> committed = {14, 10, 11, 12, 999};
     std::vector<int32_t> dspark_toks = {11, 12, 888, 13, 14}; // depth 2 has wrong token 888 w/ low conf!

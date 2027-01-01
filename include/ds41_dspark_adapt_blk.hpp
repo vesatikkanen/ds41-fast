@@ -19,9 +19,13 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_dspark_tile.hpp"
+#include "ds41_plan_before_draft.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <vector>
 
 namespace ds41::adapt_blk {
 
@@ -32,7 +36,7 @@ inline constexpr int kMaxCopy  = 8;
 
 inline constexpr int kNarrowMinBatch = 2;
 inline constexpr int kWideMinBatch   = 8;
-// Above 16 requests the verify-row budget already holds the depth at 1 to 4.
+// C=8..16 uses the whole-batch 3/5/7 depth controller; B > 16 on TP4 uses plan_wide_physical_blocks().
 inline constexpr int kWideMaxBatch = 16;
 // The short QKV, output-projection and mHC paths of the draft body end at 128 rows.
 inline constexpr int kMaxBodyRows = 128;
@@ -171,6 +175,322 @@ inline float copy_survival(int depth, int match_len, double km, int history) noe
 inline constexpr float draft_cost_scale(int body_blk, bool adaptive) noexcept {
     if (body_blk <= 0 || body_blk == kMidBlk || (body_blk > kMidBlk && !adaptive)) return 1.0f;
     return static_cast<float>(body_blk) / static_cast<float>(kMidBlk);
+}
+
+// ============================================================================
+// Cost-Aware Physical DSpark Block Planner for Wide Ordinary TP4 Decode (B > 16)
+//
+// Evaluates within the existing <= 192 body-row/tile & M <= 512 envelope (0 B extra VRAM):
+//   - Incumbent b = 3 (<= 64 lanes/tile = <= 192 body rows)
+//   - Genuine physical b = 2 (<= 64 lanes/tile = <= 128 body rows -> restores P12/P17F + 1 Y-tile!)
+//   - Selective K = 5 on highest-survival subset (<= 32 lanes/tile = <= 160 body rows <= 192)
+//   - Selective K = 7 on highest-survival subset (<= 24 lanes/tile = <= 168 body rows <= 192)
+//   - Roots/copy-only N = 0
+// Preserves B <= 16, non-TP4, causal refiner, and explicit low depth caps 100% untouched.
+// ============================================================================
+
+inline constexpr int kWideSelectiveK5TileLanes = 32; // 32 * 5 = 160 <= 192 fast-body rows
+inline constexpr int kWideSelectiveK7TileLanes = 24; // 24 * 7 = 168 <= 192 fast-body rows
+
+struct WidePhysicalBlockLimits {
+    int   world_size         = ds41::kWorldSize;
+    int   batch              = 0;
+    int   depth_cap          = 0;   // min(DS41_SPEC_K, operator cap); < 5 => explicit low cap, leave untouched
+    int   max_depth          = kLongBlk;
+    int   configured_blk     = kShortBlk; // DS41_DSPARK_C16_BLK (0, 2, or 3)
+    int   verify_limit       = ds41::kMaxVerifyRows;
+    int   max_body_rows      = ds41::profiled_budget::kWideMaxRows;
+    bool  use_causal_refiner = false;
+    bool  wide_step_by_chats = false;
+    float mean_ctx           = 0.0f;
+    float switch_margin      = ds41::plan_before_draft::kDefaultSwitchMargin;
+    int   hysteresis_steps   = ds41::plan_before_draft::kDefaultHysteresis;
+};
+
+struct WidePhysicalBlockPlan {
+    bool             active                = false;
+    int              chosen_n              = 0;
+    int              chosen_blk            = 0;
+    int              actual_body_blk       = 0;
+    int              physical_blk_override = 0; // 2 => send kDraftFlagBodyBlk2, else 0
+    int              step_c16_blk          = 0;
+    int              chosen_m              = 0;
+    int              body_rows_d           = 0;
+    int              tile_cap              = ds41::kMaxActiveRequests;
+    int              max_tile_rows         = 0;
+    float            expected_tokens       = 0.0f;
+    float            step_ms               = 0.0f;
+    float            expected_tps          = 0.0f;
+    bool             switched_regime       = false;
+    std::vector<int> slot_k;
+};
+
+inline WidePhysicalBlockPlan plan_wide_physical_blocks(
+    const ds41::plan_before_draft::SlotInput* slots,
+    const WidePhysicalBlockLimits& lim,
+    const ds41::profiled_budget::CostTable& cost,
+    ds41::plan_before_draft::HysteresisState& hyst,
+    uint64_t epoch
+) {
+    namespace pbd = ds41::plan_before_draft;
+    WidePhysicalBlockPlan out{};
+    if (!slots || lim.world_size != ds41::kWorldSize ||
+        lim.batch <= kWideMaxBatch || lim.batch > ds41::kMaxSlots ||
+        lim.use_causal_refiner || lim.depth_cap < kMidBlk) {
+        return out;
+    }
+
+    const int n_b = lim.batch;
+    int num_elig = 0;
+    for (int i = 0; i < n_b; ++i) {
+        if (slots[i].allow_neural && slots[i].max_k > 0) ++num_elig;
+    }
+
+    const int cost_row_cap = cost.allow_wide_rows
+        ? ds41::profiled_budget::kWideMaxRows
+        : ds41::profiled_budget::kExtMaxRows;
+    const int verify_cap = std::max(n_b, std::min(lim.verify_limit, cost_row_cap));
+    const int max_k_allowed = std::min(lim.max_depth, pbd::kMaxDepth);
+    const int cfg_blk = (lim.configured_blk == 2 || lim.configured_blk == kShortBlk)
+        ? lim.configured_blk : kShortBlk;
+
+    pbd::PlanLimits pbd_lim{};
+    pbd_lim.max_verify_rows    = verify_cap;
+    pbd_lim.max_body_rows      = lim.max_body_rows;
+    pbd_lim.max_draft_k        = max_k_allowed;
+    pbd_lim.configured_c16_blk = lim.configured_blk;
+    pbd_lim.use_causal_refiner = false;
+    pbd_lim.wide_step_by_chats = lim.wide_step_by_chats;
+    pbd_lim.allow_b2           = true;
+    pbd_lim.allow_b3           = (lim.configured_blk != 2);
+    pbd_lim.allow_b5           = (max_k_allowed >= kMidBlk && lim.configured_blk != 2);
+    pbd_lim.allow_b7           = (max_k_allowed >= kLongBlk && lim.configured_blk != 2);
+    pbd_lim.mean_ctx           = lim.mean_ctx;
+    pbd_lim.switch_margin      = std::max(0.0f, lim.switch_margin);
+    pbd_lim.hysteresis_steps   = std::max(1, lim.hysteresis_steps);
+
+    struct Pair { int n; int blk; };
+    Pair cands[24];
+    int n_cands = 0;
+    auto push_pair = [&](int nv, int bv) {
+        if (nv < 0 || nv > num_elig) return;
+        if (nv == 0) bv = 0;
+        else if (bv <= 0 || bv > max_k_allowed) return;
+        for (int i = 0; i < n_cands; ++i) {
+            if (cands[i].n == nv && cands[i].blk == bv) return;
+        }
+        if (n_cands < 24) cands[n_cands++] = {nv, bv};
+    };
+
+    // 1. Roots/copy-only baseline.
+    push_pair(0, 0);
+    if (num_elig > 0) {
+        // 2. Incumbent b=3 (or configured b=2) & genuine physical b=2 (<= 128 body rows/tile).
+        if (pbd_lim.allow_b3) {
+            push_pair(num_elig, kShortBlk);
+            if (num_elig > ds41::kMaxActiveRequests) push_pair(ds41::kMaxActiveRequests, kShortBlk);
+        }
+        push_pair(num_elig, 2);
+        if (num_elig > ds41::kMaxActiveRequests) push_pair(ds41::kMaxActiveRequests, 2);
+
+        // 3. Selective K=5 subset (<= 32 lanes/tile = <= 160 body rows <= 192; 2 tiles if M<=512 fits).
+        if (pbd_lim.allow_b5) {
+            push_pair(std::min(num_elig, kWideSelectiveK5TileLanes), kMidBlk);
+            if (num_elig > kWideSelectiveK5TileLanes &&
+                verify_cap >= n_b + 2 * kWideSelectiveK5TileLanes * kMidBlk) {
+                push_pair(std::min(num_elig, 2 * kWideSelectiveK5TileLanes), kMidBlk);
+            }
+        }
+        // 4. Selective K=7 subset (<= 24 lanes/tile = <= 168 body rows <= 192; 2 tiles if M<=512 fits).
+        if (pbd_lim.allow_b7) {
+            push_pair(std::min(num_elig, kWideSelectiveK7TileLanes), kLongBlk);
+            if (num_elig > kWideSelectiveK7TileLanes &&
+                verify_cap >= n_b + 2 * kWideSelectiveK7TileLanes * kLongBlk) {
+                push_pair(std::min(num_elig, 2 * kWideSelectiveK7TileLanes), kLongBlk);
+            }
+        }
+    }
+
+    // Seed initial hysteresis incumbent to the shipped baseline (num_elig, cfg_blk) when
+    // multi-step hysteresis is requested so cold-start steps never chatter before evidence arrives.
+    if (hyst.last_b != n_b && pbd_lim.hysteresis_steps > 1 && num_elig > 0) {
+        hyst.last_b         = n_b;
+        hyst.last_n         = num_elig;
+        hyst.last_blk       = cfg_blk;
+        hyst.pending_n      = -1;
+        hyst.pending_blk    = 0;
+        hyst.pending_streak = 0;
+    }
+    if (hyst.last_b == n_b && hyst.last_n >= 0 && hyst.last_n <= num_elig) {
+        push_pair(hyst.last_n, hyst.last_blk);
+    }
+
+    pbd::detail::CandidateEval best{};
+    pbd::detail::CandidateEval incumbent{};
+    for (int ci = 0; ci < n_cands; ++ci) {
+        auto ev = pbd::detail::eval_candidate(slots, n_b, cands[ci].n, cands[ci].blk, pbd_lim, cost, epoch);
+        if (!ev.valid) continue;
+        if (hyst.last_b == n_b && hyst.last_n == cands[ci].n && hyst.last_blk == cands[ci].blk) {
+            incumbent = ev;
+        }
+        if (!best.valid ||
+            ev.rate_tok_per_ms > best.rate_tok_per_ms + 1e-7f ||
+            (std::fabs(ev.rate_tok_per_ms - best.rate_tok_per_ms) <= 1e-7f && ev.body_d < best.body_d)) {
+            best = std::move(ev);
+        }
+    }
+    if (!best.valid) return out;
+
+    pbd::detail::CandidateEval chosen = best;
+    const float margin   = pbd_lim.switch_margin;
+    const int   req_hyst = pbd_lim.hysteresis_steps;
+    if (incumbent.valid) {
+        const bool same_regime = (best.actual_n == incumbent.actual_n &&
+                                  best.actual_body_blk == incumbent.actual_body_blk);
+        if (same_regime) {
+            hyst.pending_n = -1;
+            hyst.pending_blk = 0;
+            hyst.pending_streak = 0;
+            chosen = best;
+        } else if (best.rate_tok_per_ms > incumbent.rate_tok_per_ms * (1.0f + margin)) {
+            if (hyst.pending_n == best.actual_n && hyst.pending_blk == best.blk) {
+                ++hyst.pending_streak;
+            } else {
+                hyst.pending_n = best.actual_n;
+                hyst.pending_blk = best.blk;
+                hyst.pending_streak = 1;
+            }
+            if (hyst.pending_streak >= req_hyst) {
+                chosen = best;
+                out.switched_regime = true;
+                hyst.last_n = chosen.actual_n;
+                hyst.last_blk = (chosen.actual_n > 0) ? chosen.blk : 0;
+                hyst.pending_n = -1;
+                hyst.pending_blk = 0;
+                hyst.pending_streak = 0;
+            } else {
+                chosen = incumbent;
+            }
+        } else {
+            hyst.pending_n = -1;
+            hyst.pending_blk = 0;
+            hyst.pending_streak = 0;
+            chosen = incumbent;
+        }
+    } else {
+        hyst.last_b = n_b;
+        hyst.last_n = chosen.actual_n;
+        hyst.last_blk = (chosen.actual_n > 0) ? chosen.blk : 0;
+        hyst.pending_n = -1;
+        hyst.pending_blk = 0;
+        hyst.pending_streak = 0;
+    }
+
+    int actual_n = 0;
+    int actual_max_k = 0;
+    for (int i = 0; i < n_b; ++i) {
+        if (chosen.slot_k[static_cast<size_t>(i)] > 0) {
+            ++actual_n;
+            actual_max_k = std::max(actual_max_k, chosen.slot_k[static_cast<size_t>(i)]);
+        }
+    }
+    hyst.last_b = n_b;
+    hyst.last_n = actual_n;
+    hyst.last_blk = (actual_n > 0) ? chosen.blk : 0;
+
+    if (actual_n > 0) {
+        hyst.zero_draft_streak = 0u;
+    } else {
+        const auto probe = pbd::detail::maybe_apply_zero_draft_probe(
+            slots, n_b, verify_cap, lim.max_body_rows, lim.max_depth,
+            /*use_causal_refiner=*/false, lim.configured_blk, lim.wide_step_by_chats,
+            lim.mean_ctx, cost, hyst);
+        if (probe.triggered) {
+            const int res_cfg_short = (lim.configured_blk == 2 || lim.configured_blk == kShortBlk)
+                ? lim.configured_blk : 0;
+            const bool res_wide_mark = ds41::predraft_p27d::wide_step_mark(
+                lim.wide_step_by_chats, n_b, probe.actual_n, probe.actual_max_k,
+                probe.step_c16_blk, /*binv_exact_bv_step=*/false);
+            const int probe_tile_cap = ds41::dspark_tile::resolve_dispatch_tile_cap(
+                probe.actual_n, probe.actual_max_k, /*use_causal_refiner=*/false, res_cfg_short,
+                lim.max_body_rows, /*binv_exact_bv_step=*/false, res_wide_mark, /*physical_blk_override=*/0);
+            int probe_max_tile = 0;
+            int rem = probe.actual_n;
+            while (rem > 0) {
+                const int tn = std::min(rem, probe_tile_cap);
+                const int tb = pbd::runtime_tile_dspark_body_blk(
+                    tn, probe.actual_max_k, /*use_causal_refiner=*/false, res_cfg_short,
+                    lim.max_body_rows, res_wide_mark, /*physical_blk_override=*/0);
+                probe_max_tile = std::max(probe_max_tile, tn * tb);
+                rem -= tn;
+            }
+            out.active                = true;
+            out.chosen_n              = probe.actual_n;
+            out.chosen_blk            = probe.actual_body_blk;
+            out.actual_body_blk       = probe.actual_body_blk;
+            out.physical_blk_override = 0;
+            out.step_c16_blk          = probe.step_c16_blk;
+            out.chosen_m              = probe.chosen_m;
+            out.body_rows_d           = probe.body_rows_d;
+            out.tile_cap              = probe_tile_cap;
+            out.max_tile_rows         = probe_max_tile;
+            out.expected_tokens       = probe.expected_tokens;
+            out.step_ms               = probe.step_ms;
+            out.expected_tps          = probe.expected_tps;
+            out.slot_k                = std::move(probe.slot_k);
+            return out;
+        }
+    }
+
+    const int res_cfg_short = (lim.configured_blk == 2 || lim.configured_blk == kShortBlk)
+        ? lim.configured_blk : 0;
+    const int res_override = (actual_n > 0 && actual_max_k > 0 && actual_max_k <= 2 &&
+                              chosen.physical_blk_override == 2)
+        ? 2 : 0;
+    const int res_step_short = (res_override == 2)
+        ? 2
+        : ((actual_n > 0 && res_cfg_short > 0 && actual_max_k <= res_cfg_short) ? res_cfg_short : 0);
+    const bool res_wide_mark = (actual_n > 0) && ds41::predraft_p27d::wide_step_mark(
+        lim.wide_step_by_chats, n_b, actual_n, actual_max_k, res_step_short, /*binv_exact_bv_step=*/false);
+    int res_primary_blk = 0;
+    const int res_body_d = (actual_n > 0)
+        ? pbd::tiled_dspark_body_rows(actual_n, actual_max_k, /*use_causal_refiner=*/false, res_cfg_short,
+                                      lim.max_body_rows, res_wide_mark, &res_primary_blk, res_override)
+        : 0;
+    const int res_tile_cap = (actual_n > 0)
+        ? ds41::dspark_tile::resolve_dispatch_tile_cap(
+              actual_n, actual_max_k, /*use_causal_refiner=*/false, res_cfg_short,
+              lim.max_body_rows, /*binv_exact_bv_step=*/false, res_wide_mark, res_override)
+        : ds41::kMaxActiveRequests;
+    int max_tile_rows = 0;
+    if (actual_n > 0) {
+        int rem = actual_n;
+        while (rem > 0) {
+            const int tn = std::min(rem, res_tile_cap);
+            const int tb = pbd::runtime_tile_dspark_body_blk(
+                tn, actual_max_k, /*use_causal_refiner=*/false, res_cfg_short,
+                lim.max_body_rows, res_wide_mark, res_override);
+            max_tile_rows = std::max(max_tile_rows, tn * tb);
+            rem -= tn;
+        }
+    }
+    const float res_step_ms = pbd::modeled_step_ms_for_body(res_body_d, chosen.m, n_b, lim.mean_ctx, cost);
+
+    out.active                = true;
+    out.chosen_n              = actual_n;
+    out.chosen_blk            = (actual_n > 0) ? chosen.blk : 0;
+    out.actual_body_blk       = (actual_n > 0) ? res_primary_blk : 0;
+    out.physical_blk_override = res_override;
+    out.step_c16_blk          = res_step_short;
+    out.chosen_m              = chosen.m;
+    out.body_rows_d           = res_body_d;
+    out.tile_cap              = res_tile_cap;
+    out.max_tile_rows         = max_tile_rows;
+    out.expected_tokens       = chosen.expected;
+    out.step_ms               = res_step_ms;
+    out.expected_tps          = (chosen.expected / res_step_ms) * 1000.0f;
+    out.slot_k                = std::move(chosen.slot_k);
+    return out;
 }
 
 } // namespace ds41::adapt_blk

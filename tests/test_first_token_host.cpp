@@ -2,6 +2,7 @@
 
 #include "ds41_first_token.hpp"
 #include "ds41_spec.hpp"
+#include "ds41_tp_policy.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -200,9 +201,24 @@ void test_engine_order() {
 
     // The prompt goes into the index before the first committed token does.
     const size_t hook = req.find("void on_committed_token(int32_t tok) {");
-    const size_t flush = req.find("sam_prompt.flush(sam, prompt);", hook);
-    const size_t append = req.find("sam.append_tokens(&tok, 1);", hook);
+    const size_t flush = req.find("sam_prompt.flush(*sam, prompt);", hook);
+    const size_t append = req.find("sam->append_tokens(&tok, 1);", hook);
     CHECK(hook != std::string::npos && flush < append && append != std::string::npos);
+
+    // SkeletonSamIndex is off across W in 1..4 (costs more CPU than it brings), and its single guard stays wired.
+    for (int world = 1; world <= 4; ++world) CHECK(!ds41::tp::tp_feature_policy(world).renamed_copies);
+    CHECK(count(req + step + api, "make_unique<ds41::SkeletonSamIndex>") == 1u && count(req + step + api, ".renamed_copies)") == 1u);
+    const size_t condition = api.find(".renamed_copies) {"), made = api.find("r.sam = std::make_unique<ds41::SkeletonSamIndex>();");
+    const size_t armed = api.find("r.sam_prompt.armed = true;"), at_once = api.find("if (!engine->first_token_first) r.sam_prompt.flush(*r.sam, r.prompt);");
+    const size_t enters = api.find("engine->reqs.emplace(params->request_id, std::move(r));");
+    CHECK(api.find("r.prompt.push_back(ds41::kBosTokenId);") < condition && condition < made && made < armed && armed < at_once && at_once < enters && enters != std::string::npos);
+    const size_t sam_guard1 = step.find("if (r.sam && tail_n < cc::kMaxCandidates) {");
+    const size_t sam_use1 = step.find("r.sam->");
+    const size_t sam_guard2 = step.find("if (r.sam && static_cast<int>(chain_toks.size()) < engine->copy_draft_min_len) {");
+    const size_t sam_use2 = (sam_use1 == std::string::npos) ? std::string::npos : step.find("r.sam->", sam_use1 + 1);
+    CHECK(count(step, "r.sam->") == 2u &&
+          sam_guard1 != std::string::npos && sam_use1 != std::string::npos && sam_guard1 < sam_use1 &&
+          sam_guard2 != std::string::npos && sam_use2 != std::string::npos && sam_guard2 < sam_use2);
 
     // Both ticks after a step obey the same decision.
     CHECK(api.find("if (!defer_maint && engine->nvme_kv && !nvme_kv_tick_locked(engine))") != std::string::npos);

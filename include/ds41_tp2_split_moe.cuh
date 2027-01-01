@@ -198,6 +198,33 @@ static_assert(kTp2SlotStrideBytes == ds41::tp2::kTp2AbiSlotStrideBytes);
 // Device counters of the promotion kernel: [0] CTAs done, [1 + i] wide-row pool bytes reserved by promotion i.
 inline constexpr uint32_t kTp2PromoCtrWords = 1u + ds41::tp2::kTp2DoorbellMaxPromotions;
 
+// DS41_TP1_ROTATE_IDLE. Only the common complete prefix may give its cells back.
+struct IdleMoves {
+    static constexpr uint32_t kBlocks = 32u;
+    Tp2PromotionRecord jobs[ds41::tp2::kTp2IdleSlots];
+    uint32_t n, old, progress[kBlocks]; // each block owns the same stripe on every launch
+    uint64_t carried, drained;
+
+#ifdef __CUDACC__
+    __host__ __device__
+#endif
+    uint32_t complete(uint32_t bytes) const {
+        uint32_t end = progress[0];
+        for (uint32_t p : progress) if (p < end) end = p;
+        return end / bytes;
+    }
+
+#ifdef __CUDACC__
+    __host__ __device__
+#endif
+    void retire(uint32_t done, uint32_t bytes) {
+        n -= done;
+        if (done) for (uint32_t i = 0; i < n; ++i) jobs[i] = jobs[done + i];
+        for (auto& p : progress) p -= done * bytes;
+        old = n;
+    }
+};
+
 // What the two copy kernels of a layer take from the proxy, in device memory. The words lie in host memory, which serves
 // loads of one word by many blocks one after the other, 0.2 us each. So the wait kernels in front of the copies, one block
 // each, read them for all: that of W13 for the early copy, that of W2 for the last one.
@@ -207,7 +234,10 @@ struct PromoOrders {
     bool     faulted;
     bool     w13_written; // the early kernel writes the first half
     bool     held;        // DS41_TP2_PROMO_IN_WAIT: the last half is still to do, by rt_tp2_promote_held_kernel
-    Tp2PromotionRecord records[ds41::tp2::kTp2DoorbellMaxPromotions];
+    uint64_t moved;       // DS41_TP1_ROTATE_SLOTS: the last request whose movers are copied, by rt_tp2_copy_movers_kernel
+    uint32_t mover_ctas;  // ... and how many of its blocks are done
+    alignas(16) Tp2PromotionRecord records[ds41::tp2::kTp2DoorbellMaxPromotions];
+    IdleMoves idle;
 };
 static_assert(offsetof(PromoOrders, records) % 16u == 0u && offsetof(ds41::tp2::Tp2DoorbellAbi, out_promotions) % 16u == 0u);
 
@@ -319,7 +349,7 @@ inline constexpr Tp2PromoteLaunchConfig plan_tp2_promote_launch(
 ) noexcept {
     Tp2PromoteLaunchConfig cfg{};
     cfg.is_mode_a      = is_mode_a;
-    cfg.grid_ctas      = is_mode_a ? 32 : 1; // 48 are slower beside other work
+    cfg.grid_ctas      = is_mode_a ? static_cast<int>(IdleMoves::kBlocks) : 1; // 48 are slower beside other work
     cfg.overlap_on_aux = is_mode_a && has_aux_stream && has_sync_events;
     return cfg;
 }
@@ -418,7 +448,7 @@ inline Tp2SplitScheduleHost split_hot_cold_schedule_host(
             }
             first_row[static_cast<size_t>(ei)] = first;
             const int e = active_exp[ei];
-            if (first > 0 && first < cold_shield->rows && e >= 0 && e < kTp2NumExperts && !hot_resident[e]) ++new_cold[first];
+            if (first >= 0 && first < cold_shield->rows && e >= 0 && e < kTp2NumExperts && !hot_resident[e]) ++new_cold[first];
         }
         cold_shield->live = ds41::cold_shield::live_prefix(
             cold_shield->live, cold_shield->surv, new_cold, cold_shield_tau);
@@ -731,18 +761,56 @@ inline constexpr Tp2PrefillW2TilePlan plan_tp2_prefill_w2_tiles(
 
 // Mirrors device-side monotonic `d_step_id_dev` progression in `rt_tp2_split_hot_cold_csr_kernel`
 // (ensures CUDA Graph replay emits strictly monotonic `step_id` across steps while keeping all
-// layers of a single step on the same `step_id`).
+// layers of a single step on the same `step_id`, even when layer 0 is permanently full and skips
+// the offload split kernel).
 inline constexpr uint64_t tp2_advance_dev_step_id(
     uint64_t& cur_dev_step_id,
     uint32_t layer,
-    uint64_t arg_step_id
+    uint64_t arg_step_id,
+    uint32_t first_offload_layer = 0u
 ) noexcept {
-    if (layer == 0u || cur_dev_step_id == 0ull) {
+    if (layer == first_offload_layer || cur_dev_step_id == 0ull) {
         cur_dev_step_id = (cur_dev_step_id == 0ull && arg_step_id > 0ull)
             ? arg_step_id
             : (cur_dev_step_id + 1ull);
     }
     return cur_dev_step_id;
+}
+
+// Host reference mirroring `rt_tp2_perm_full_prep_kernel` (W2-7 zero-offload bypass for permanently
+// 384/384 resident layers): preserves exact canonical ascending `ei` order, populates `hot_active_ptrs`
+// without ringing the doorbell or touching LRU, and fails closed if any active expert pointer is null.
+struct Tp2PermFullPrepResultHost {
+    int32_t              num_hot = 0;
+    std::vector<int32_t> hot_ei_map;
+    std::array<const uint8_t*, kTp2NumExperts> hot_active_ptrs{};
+    uint32_t             fault   = kTp2FaultNone;
+};
+
+inline Tp2PermFullPrepResultHost tp2_perm_full_prep_host(
+    const int32_t* active_exp,
+    int raw_num_active,
+    const uint8_t* const* hot_w2_ptrs
+) {
+    Tp2PermFullPrepResultHost out{};
+    const int n_act = (raw_num_active < 0) ? 0
+                    : (raw_num_active > kTp2NumExperts ? kTp2NumExperts : raw_num_active);
+    out.num_hot = n_act;
+    out.hot_ei_map.resize(static_cast<size_t>(n_act));
+    for (int ei = 0; ei < n_act; ++ei) {
+        out.hot_ei_map[static_cast<size_t>(ei)] = ei;
+        const int e = active_exp[ei];
+        if (e < 0 || e >= kTp2NumExperts) {
+            out.fault |= kTp2FaultIoError;
+            continue;
+        }
+        const uint8_t* ptr = (hot_w2_ptrs != nullptr) ? hot_w2_ptrs[e] : nullptr;
+        if (ptr == nullptr) {
+            out.fault |= kTp2FaultIoError;
+        }
+        out.hot_active_ptrs[static_cast<size_t>(e)] = ptr;
+    }
+    return out;
 }
 
 // Host reference mirroring the fused CSR + 4-slot ring doorbell state transition inside
@@ -1285,15 +1353,17 @@ __device__ __forceinline__ bool write_resident_slot_strided(
 
 // Fills `*d_orders` for request `target`, by the 32 threads of a wait kernel behind its wait. `announced`: the word that
 // says the records are complete, W13 or both halves. `ok`: no fault. Only lane 0 needs to know `target` and `ok`.
-// `skip_if_complete`: no early copy if W2 is there too.
+// `skip_if_complete`: no early copy if W2 is there too. `may_leave`: the proxy can say that nothing is to be copied yet.
 __device__ __forceinline__ void put_promo_orders(
     const Tp2DoorbellAbi* doorbell, const uint64_t* announced, uint64_t target, bool ok, bool early, PromoOrders* d_orders,
-    bool skip_if_complete = false
+    bool skip_if_complete = false, bool may_leave = false
 ) {
     uint32_t n = 0u;
     if (threadIdx.x == 0u) {
         const bool known = ok && ds41::tp2::abi_dev_ld_acquire_sys_u64(announced) == target;
-        if (known) n = ds41::tp2::abi_dev_ld_acquire_sys_u32(&doorbell->out_num_promotions);
+        if (known && !(may_leave && ds41::tp2::abi_dev_ld_acquire_sys_u32(&doorbell->out_movers_behind) != 0u)) {
+            n = ds41::tp2::abi_dev_ld_acquire_sys_u32(&doorbell->out_num_promotions);
+        }
         if (n > ds41::tp2::kTp2DoorbellMaxPromotions) n = ds41::tp2::kTp2DoorbellMaxPromotions;
         d_orders->w13_written = early ? known && !(skip_if_complete && ds41::tp2::abi_dev_ld_acquire_sys_u64(&doorbell->done_seq) >= target)
                                       : d_orders->target == target && d_orders->w13_written;
@@ -1320,15 +1390,29 @@ __device__ __forceinline__ bool promo_orders_current(
     return false;
 }
 
-// This thread's share of `part` of the first `n_promos` promotions of `layer`. `d_pool_used`: one counter per promotion
-// (nullable). Returns false if the scales of one did not fit.
+// DS41_TP1_ROTATE_SLOTS: a record can stand for a mover, an expert that is resident already and only gets another slot. Its bytes
+// do not come from the drive, so a kernel in front of the waits copies it. The kernels behind the waits ask here, and nowhere
+// else, what is left for them: everything, if that kernel has not run for this request.
+enum class PromoPick : uint8_t { kAll, kMovers, kOthers };
+__device__ __forceinline__ PromoPick promos_left(const PromoOrders* d_orders) {
+    return d_orders->moved == d_orders->target ? PromoPick::kOthers : PromoPick::kAll;
+}
+
+// This thread's share of `part` of those of the first `n_promos` promotions of `layer` that `pick` names. `d_pool_used`: one
+// counter per promotion (nullable). Returns false if the scales of one did not fit.
+template <bool IDLE = false> // DS41_TP1_ROTATE_IDLE
 __device__ __forceinline__ bool write_promotions_strided(
     const Tp2PromotionRecord* records, uint32_t n_promos, uint32_t layer, size_t blob_bytes, uint32_t* d_pool_used,
-    size_t global_tid, size_t global_stride, ds41::tp2::SlotPart part
+    size_t global_tid, size_t global_stride, ds41::tp2::SlotPart part, PromoPick pick
 ) {
     bool fits = true;
     for (uint32_t i = 0u; i < n_promos; ++i) {
         const Tp2PromotionRecord& pr = records[i];
+        if constexpr (IDLE) {
+            if (pr.staging_slot == ds41::tp2::kTp2ParkedResident && pick != PromoPick::kAll) continue;
+        }
+        const bool mover = pr.staging_slot == ds41::tp2::kTp2PromotionOfResident;
+        if (pick != PromoPick::kAll && mover != (pick == PromoPick::kMovers)) continue;
         if (pr.layer != layer || pr.expert_id >= kTp2NumExperts ||
             pr.src_staging_ptr == nullptr || pr.dst_resident_ptr == nullptr) {
             continue;
@@ -1366,6 +1450,7 @@ __device__ __forceinline__ bool promo_last_block(uint32_t* d_barrier_ctr) {
 // Last block only. Resets the pool counters of the wide rows, all of them: a CTA that saw a fault earlier may have used
 // fewer. Then publishes the promotions, unless there is a fault by now. Both fault words are sticky, so this block sees
 // all of them. `hot_slot_ptrs`, `hot_slot_ids`: of `layer`, nullable. Returns whether it has published.
+template <bool IDLE = false> // DS41_TP1_ROTATE_IDLE
 __device__ __forceinline__ bool publish_promotions(
     const Tp2DoorbellAbi* doorbell, const uint32_t* d_fault_out, const PromoOrders* d_orders, uint32_t n_promos, uint32_t layer,
     uint32_t* d_barrier_ctr, const uint8_t** hot_slot_ptrs, int32_t* hot_slot_ids
@@ -1383,6 +1468,9 @@ __device__ __forceinline__ bool publish_promotions(
     if (!publish || hot_slot_ptrs == nullptr) return publish;
     for (uint32_t i = static_cast<uint32_t>(threadIdx.x); i < n_promos; i += static_cast<uint32_t>(blockDim.x)) {
         const Tp2PromotionRecord& pr = d_orders->records[i];
+        if constexpr (IDLE) {
+            if (pr.staging_slot == ds41::tp2::kTp2ParkedResident && d_orders->moved == d_orders->target) continue;
+        }
         if (pr.layer == layer && pr.expert_id < kTp2NumExperts && pr.dst_resident_ptr != nullptr) {
             if (hot_slot_ids != nullptr) hot_slot_ids[pr.expert_id] = pr.resident_slot_id;
             ds41::tp2::abi_dev_st_release_sys_ptr(hot_slot_ptrs + pr.expert_id, pr.dst_resident_ptr);
@@ -1434,6 +1522,46 @@ __device__ __forceinline__ void fence_acq_rel_sys() {
 
 __device__ __forceinline__ uint32_t atomic_or_sys_u32(uint32_t* addr, uint32_t mask) {
     return ds41::tp2::abi_dev_atomic_or_sys_u32(addr, mask);
+}
+
+// Blocks stop independently when W13 lands. Resume each stripe where its block stopped.
+__device__ __forceinline__ void copy_idle_moves(IdleMoves& q, uint32_t bytes, const uint64_t* ready, uint64_t target) {
+    constexpr uint32_t tile = 1u << 20;
+    const uint32_t stride = gridDim.x * blockDim.x;
+    const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t at = q.progress[blockIdx.x];
+    __syncthreads();
+    while (at < q.n * bytes) {
+        if (ready && __syncthreads_or(threadIdx.x == 0u && ld_acquire_sys_u64(ready) >= target)) break;
+        const auto& pr = q.jobs[at / bytes];
+        const uint32_t off = at % bytes;
+        const uint32_t n = min(bytes - off, tile);
+        copy_from_staging_strided(ds41::tp2::slot_ref_address(pr.dst_resident_ptr) + off,
+                                  ds41::tp2::slot_ref_address(pr.src_staging_ptr) + off, n, tid, stride);
+        at += n;
+    }
+    if (threadIdx.x == 0u) q.progress[blockIdx.x] = at;
+}
+
+// Lane zero after all blocks, behind both the read and the directory commit.
+__device__ __forceinline__ void retire_idle_moves(IdleMoves& q, uint32_t bytes, Tp2DoorbellAbi* db,
+                                                const uint8_t** ptrs, int32_t* ids, bool drain) {
+    const uint32_t done = q.complete(bytes);
+    for (uint32_t i = 0; i < done; ++i) {
+        const auto& pr = q.jobs[i];
+        const uint32_t at = pr.layer * kTp2NumExperts + pr.expert_id;
+        ids[at] = pr.resident_slot_id;
+        st_release_sys_ptr(ptrs + at, pr.dst_resident_ptr);
+    }
+    if (drain) {
+        q.drained += done;
+        st_release_sys_u64(&db->idle_drained, q.drained);
+    } else if (q.n > max(q.old, done)) {
+        q.carried += q.n - max(q.old, done);
+        st_release_sys_u64(&db->idle_carried, q.carried);
+    }
+    q.retire(done, bytes);
+    st_release_sys_u64(&db->idle_pending, q.n);
 }
 
 __device__ __forceinline__ void discard_l2_128b(void* ptr) {
@@ -1535,6 +1663,7 @@ struct Tp2PhysicalSlotTmaBank {
 //      worth their new cold experts, and leaves the experts that only cut rows use out of both sides. At most 256
 //      active experts then.
 // ============================================================================
+template <bool IDLE = false> // DS41_TP1_ROTATE_IDLE
 static __global__ void rt_tp2_split_hot_cold_csr_kernel(
     const int32_t* __restrict__ active_exp,          // [n_act]
     const int32_t* __restrict__ expert_offs,         // [n_act + 1]
@@ -1567,7 +1696,9 @@ static __global__ void rt_tp2_split_hot_cold_csr_kernel(
     uint64_t* __restrict__ d_step_id_dev = nullptr,           // [1] cudaMalloc monotonic step_id (CUDA Graph safe)
     ds41::cold_shield::Rows* __restrict__ cold_shield = nullptr, // [1] (nullable)
     float cold_shield_tau = 0.0f,                             // threshold of this layer
-    uint32_t* __restrict__ d_strip_ctrs = nullptr             // [split_strips::kCounterWords] (nullable)
+    uint32_t* __restrict__ d_strip_ctrs = nullptr,            // [split_strips::kCounterWords] (nullable)
+    const int32_t* d_idle_slots = nullptr,
+    uint32_t step_advance_layer = 0u                          // first non-perm-full layer that advances d_step_id_dev
 ) {
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -1623,7 +1754,7 @@ static __global__ void rt_tp2_split_hot_cold_csr_kernel(
                 if (r < first) first = r;
             }
             const int e = active_exp[tid];
-            if (first > 0 && first < rows && e >= 0 && e < kTp2NumExperts &&
+            if (first >= 0 && first < rows && e >= 0 && e < kTp2NumExperts &&
                 (hot_w2_ptrs == nullptr || detail::ld_acquire_sys_ptr(hot_w2_ptrs + e) == nullptr)) {
                 atomicAdd(&sm_new_cold[first], 1u);
             }
@@ -1760,7 +1891,7 @@ static __global__ void rt_tp2_split_hot_cold_csr_kernel(
         uint64_t eff_step_id = step_id;
         if (d_step_id_dev != nullptr) {
             uint64_t cur = *d_step_id_dev;
-            if (layer == 0u || cur == 0ull) {
+            if (layer == step_advance_layer || cur == 0ull) {
                 cur = (cur == 0ull && step_id > 0ull) ? step_id : (cur + 1ull);
                 *d_step_id_dev = cur;
             }
@@ -1827,9 +1958,15 @@ static __global__ void rt_tp2_split_hot_cold_csr_kernel(
                 Tp2DoorbellSlot& slot = doorbell->slots[next_seq & ds41::tp2::kTp2DoorbellRingMask];
                 slot.step_id         = eff_step_id;
                 slot.layer           = layer;
-                slot.flags           = (nc == 0)
+                uint32_t flags       = (nc == 0)
                     ? (doorbell_flags | ds41::tp2::kTp2DoorbellFlagLruOnly)
                     : doorbell_flags;
+                if constexpr (IDLE) {
+                    bool solo = nc > 0;
+                    for (int i = 1; i < M; ++i) solo &= d_idle_slots[i] == d_idle_slots[0];
+                    if (solo) flags |= static_cast<uint32_t>(M) << ds41::tp2::kTp2IdleRowsShift;
+                }
+                slot.flags           = flags;
                 slot.phase_kind      = static_cast<uint16_t>(phase_kind);
                 slot.bank_half       = static_cast<uint16_t>(bank_half);
                 slot.num_hot         = static_cast<uint16_t>(nh);
@@ -1871,6 +2008,58 @@ static __global__ void rt_tp2_split_hot_cold_csr_kernel(
                 }
             }
         }
+    }
+}
+
+// ============================================================================
+// 7B. Zero-Offload Prep Kernel for Permanently Full (384/384) Layers (W2-7)
+//     Zeroes work/strip counters, preserves canonical ascending `ei` order,
+//     populates device-side `d_hot_active_ptrs[e]`, and skips doorbell/LRU.
+// ============================================================================
+static __global__ void rt_tp2_perm_full_prep_kernel(
+    const int32_t* __restrict__ active_exp,          // [n_act]
+    const int32_t* __restrict__ d_num_active,        // [1]
+    const uint8_t* const* __restrict__ hot_w2_ptrs,  // [384], immutable non-null verified at startup
+    int32_t* __restrict__ d_hot_ei_map,              // [384]
+    int32_t* __restrict__ d_num_hot,                 // [1]
+    uint32_t* __restrict__ d_work_ctrs,              // [4] (nullable)
+    const uint8_t** __restrict__ d_hot_active_ptrs,  // [384]
+    uint32_t* __restrict__ d_strip_ctrs,             // [split_strips::kCounterWords] (nullable)
+    uint32_t* __restrict__ d_fault_out               // [1] (nullable, latched fail-closed)
+) {
+    const int tid = static_cast<int>(threadIdx.x);
+    if (d_work_ctrs != nullptr && tid < 4) {
+        d_work_ctrs[tid] = 0u;
+    }
+    if (d_strip_ctrs != nullptr) {
+        for (int i = tid; i < ds41::split_strips::kMaxGroups; i += 256) d_strip_ctrs[i] = 0u;
+    }
+    const int raw_n_act = *d_num_active;
+    const int n_act = (raw_n_act < 0) ? 0 : (raw_n_act > kTp2NumExperts ? kTp2NumExperts : raw_n_act);
+    if (tid == 0) {
+        *d_num_hot = n_act;
+    }
+    bool bad = false;
+    for (int ei = tid; ei < n_act; ei += 256) {
+        d_hot_ei_map[ei] = ei;
+        const int e = active_exp[ei];
+        if (e < 0 || e >= kTp2NumExperts) {
+            bad = true;
+            continue;
+        }
+        const uint8_t* hptr = (hot_w2_ptrs != nullptr)
+            ? detail::ld_acquire_sys_ptr(hot_w2_ptrs + e)
+            : nullptr;
+        if (hptr == nullptr) {
+            bad = true;
+        }
+        if (d_hot_active_ptrs != nullptr) {
+            d_hot_active_ptrs[e] = hptr;
+        }
+    }
+    if (bad && d_fault_out != nullptr) {
+        detail::atomic_or_sys_u32(d_fault_out, kTp2FaultIoError);
+        detail::fence_acq_rel_sys();
     }
 }
 
@@ -3439,9 +3628,10 @@ static __global__ void rt_tp2_combine_tx_begin_kernel(const uint32_t* d_fault_ou
         const uint64_t seq = tx.ds->gpu_seq_counter + 1ull;
         slot = ds41::comm::ring_slot_index(seq, tx.ds->initial_seq);
         ok = ds41::comm::ds41_ring_wait_send_credit_warp_device(tx.ctrl, &tx.ctrl->slots[slot], tx.ds, seq);
+        // Behind the __syncwarp of the wait: every lane has read the flag. One that was set stays as it is.
+        if (threadIdx.x == 0 && !ok) tx.ds->fault_cached = 1u;
     }
     if (threadIdx.x != 0) return;
-    if (!ok) tx.ds->fault_cached = 1u;
     state->fault   = detail::ld_acquire_sys_u32(d_fault_out);
     state->arrived = 0u;
     state->tx      = ok ? reinterpret_cast<float*>(tx.ds->tx_buf[slot]) : nullptr;
@@ -3472,7 +3662,9 @@ __global__ void rt_tp2_canonical_combine_f32_kernel(
     const ds41::cold_shield::Rows* __restrict__ cold_shield = nullptr, // [1] (nullable)
     bool fault_is_snapshot = false,         // d_fault_out is the copy of rt_tp2_fault_snapshot_kernel
     Tp2CombineState* tx_state = nullptr,
-    Tp2CombineTx tx = {}
+    Tp2CombineTx tx = {},
+    ds41::ptx_l2::AlignedDiscardRange discard_act = {},
+    ds41::ptx_l2::AlignedDiscardRange discard_sc = {}
 ) {
     using namespace ds41::decode_moe_opt::detail;
     if constexpr (TX) {
@@ -3556,6 +3748,19 @@ __global__ void rt_tp2_canonical_combine_f32_kernel(
             for (int s = 0; s < kTp2TopK; ++s) {
                 detail::discard_l2_128b(d_partials + (pbase + static_cast<size_t>(s)) * H + col);
             }
+        }
+    }
+    // Optional dead-scratch L2 discard for permanently full layers that skip `promote_staging_to_resident`.
+    // Runs strictly AFTER `tp2_combine_tx_arrive` so RoCE signaling is never delayed.
+    if (discard_act.num_lines > 0u || discard_sc.num_lines > 0u) {
+        const size_t tid_global = (static_cast<size_t>(blockIdx.y) * static_cast<size_t>(gridDim.x) +
+                                   static_cast<size_t>(blockIdx.x)) * 32u + static_cast<size_t>(lane);
+        const size_t stride = static_cast<size_t>(gridDim.y) * static_cast<size_t>(gridDim.x) * 32u;
+        for (size_t i = tid_global; i < discard_act.num_lines; i += stride) {
+            detail::discard_l2_128b(reinterpret_cast<void*>(discard_act.begin_addr + i * ds41::ptx_l2::kL2CacheLineBytes));
+        }
+        for (size_t i = tid_global; i < discard_sc.num_lines; i += stride) {
+            detail::discard_l2_128b(reinterpret_cast<void*>(discard_sc.begin_addr + i * ds41::ptx_l2::kL2CacheLineBytes));
         }
     }
 }
@@ -3667,6 +3872,7 @@ static __global__ void rt_tp2_stash_cold_w2_tail_kernel(
 //          3. Executes `fence.acq_rel.sys` + publishes `doorbell->promo_done_seq = target`
 //             so the CPU proxy never wraps staging slots over live GPU reads!
 // ============================================================================
+template <bool IDLE = false> // DS41_TP1_ROTATE_IDLE
 static __global__ void rt_tp2_promote_staging_to_resident_kernel(
     Tp2DoorbellAbi* __restrict__ doorbell,
     const uint64_t* __restrict__ d_req_seq_state,
@@ -3721,9 +3927,9 @@ static __global__ void rt_tp2_promote_staging_to_resident_kernel(
     const uint32_t n_promos = faulted || hold ? 0u : d_orders->n;
     const auto     part     = early_w13 && d_orders->w13_written ? ds41::tp2::SlotPart::kW2 : ds41::tp2::SlotPart::kAll;
 
-    const bool scales_fit = detail::write_promotions_strided(
+    const bool scales_fit = detail::write_promotions_strided<IDLE>(
         d_orders->records, n_promos, layer, copy_bytes, d_barrier_ctr != nullptr ? d_barrier_ctr + 1u : nullptr,
-        global_tid, global_stride, part);
+        global_tid, global_stride, part, detail::promos_left(d_orders));
     if (!scales_fit) {
         // Boot checked every expert of the file, so these bytes are not what the file held then.
         detail::atomic_or_sys_u32(&doorbell->fault, kTp2FaultInvalid);
@@ -3739,8 +3945,14 @@ static __global__ void rt_tp2_promote_staging_to_resident_kernel(
     if (hold) {
         if (threadIdx.x == 0u) d_orders->held = !faulted;
     } else {
-        published = detail::publish_promotions(doorbell, d_fault_out, d_orders, n_promos, layer, d_barrier_ctr,
-                                               hot_slot_ptrs, hot_slot_ids);
+        published = detail::publish_promotions<IDLE>(doorbell, d_fault_out, d_orders, n_promos, layer, d_barrier_ctr,
+                                                     hot_slot_ptrs, hot_slot_ids);
+        if constexpr (IDLE) {
+            if (published && threadIdx.x == 0u && hot_slot_ids && d_orders->idle.n) {
+                const size_t base = static_cast<size_t>(layer) * kTp2NumExperts;
+                detail::retire_idle_moves(d_orders->idle, copy_bytes, doorbell, hot_slot_ptrs - base, hot_slot_ids - base, false);
+            }
+        }
     }
 
     // Clear transient `cold_staging_ptrs` for this layer so recycled staging slots
@@ -3792,7 +4004,7 @@ static __global__ void rt_tp2_promote_held_kernel(
     if (!detail::write_promotions_strided(
             d_orders->records, n, layer, copy_bytes, d_barrier_ctr + 1u,
             static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x, static_cast<size_t>(gridDim.x) * blockDim.x,
-            d_orders->w13_written ? ds41::tp2::SlotPart::kW2 : ds41::tp2::SlotPart::kAll)) {
+            d_orders->w13_written ? ds41::tp2::SlotPart::kW2 : ds41::tp2::SlotPart::kAll, detail::promos_left(d_orders))) {
         detail::atomic_or_sys_u32(&doorbell->fault, kTp2FaultInvalid);
     }
     if (!detail::promo_last_block(d_barrier_ctr)) return;
@@ -3811,6 +4023,7 @@ static __global__ void rt_tp2_promote_held_kernel(
 //      since before the read began, and no expert of this step is a victim, so nobody reads the slots it writes.
 //      `rt_tp2_promote_staging_to_resident_kernel` writes the rest, publishes and releases.
 // ============================================================================
+template <bool IDLE = false> // DS41_TP1_ROTATE_IDLE
 static __global__ void rt_tp2_promote_w13_early_kernel(
     Tp2DoorbellAbi* __restrict__ doorbell,
     const uint64_t* __restrict__ d_req_seq_state,
@@ -3822,11 +4035,99 @@ static __global__ void rt_tp2_promote_w13_early_kernel(
 ) {
     if (*d_wait_required == 0u || !detail::promo_orders_current(doorbell, d_req_seq_state, d_orders)) return;
     if (!d_orders->w13_written) return; // not this time, all of it comes later
-    if (!detail::write_promotions_strided(
+    if (!detail::write_promotions_strided<IDLE>(
             d_orders->records, d_orders->n, layer, copy_bytes, d_barrier_ctr + 1u,
             static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x, static_cast<size_t>(gridDim.x) * blockDim.x,
-            ds41::tp2::SlotPart::kW13)) {
+            ds41::tp2::SlotPart::kW13, detail::promos_left(d_orders))) {
         detail::atomic_or_sys_u32(&doorbell->fault, kTp2FaultInvalid);
+    }
+}
+
+// ============================================================================
+// 11B". Movers (DS41_TP1_ROTATE_SLOTS)
+//      A miss can stay where it was read if a resident expert gives up its drive-writable slot and moves to that of the
+//      victim. The proxy knows the movers before it reads, so they are copied while the drive works and the GPU waits.
+//      The first kernel, one block, fetches the records. The second one copies the movers, both halves, and publishes
+//      nothing: until rt_tp2_promote_staging_to_resident_kernel has done that, everybody reads a mover at its old place,
+//      which stays whole. If the records do not come, or the proxy says that the drive will be faster (out_movers_behind),
+//      the kernels behind the waits copy the movers with the rest.
+//      A fault or a timeout is left to the waits for the drive behind these two.
+// ============================================================================
+template <bool IDLE = false> // DS41_TP1_ROTATE_IDLE
+static __global__ void rt_tp2_wait_movers_kernel(
+    Tp2DoorbellAbi* __restrict__ doorbell,
+    const uint64_t* __restrict__ d_req_seq_state,
+    const uint32_t* __restrict__ d_wait_required,
+    const uint32_t* __restrict__ d_fault_out,
+    uint32_t max_spins,
+    PromoOrders* __restrict__ d_orders
+) {
+    if (*d_wait_required == 0u) return;
+    const uint64_t target = *d_req_seq_state;
+    bool ok = true; // of lane 0
+    if (threadIdx.x == 0u) {
+        const auto faulted = [&] {
+            return detail::ld_acquire_sys_u32(&doorbell->fault) != kTp2FaultNone || detail::ld_acquire_sys_u32(d_fault_out) != kTp2FaultNone;
+        };
+        ok = !faulted();
+        for (uint32_t spins = 0u; ok && detail::ld_acquire_sys_u64(&doorbell->early_promo_seq) < target &&
+                                  detail::ld_acquire_sys_u64(&doorbell->done_seq) < target; ++spins) {
+            ok = spins < max_spins;
+            __nanosleep(64u);
+        }
+        ok = ok && !faulted();
+    }
+    detail::put_promo_orders(doorbell, &doorbell->early_promo_seq, target, ok, /*early=*/false, d_orders, /*skip_if_complete=*/false, /*may_leave=*/true);
+    if constexpr (IDLE) {
+        __syncwarp();
+        if (threadIdx.x != 0u) return;
+        auto& q = d_orders->idle;
+        for (uint32_t i = 0; i < d_orders->n; ++i) {
+            const auto& pr = d_orders->records[i];
+            if (pr.staging_slot != ds41::tp2::kTp2ParkedResident) continue;
+            if (q.n == ds41::tp2::kTp2IdleSlots) {
+                detail::atomic_or_sys_u32(&doorbell->fault, kTp2FaultInvalid);
+                return;
+            }
+            q.jobs[q.n++] = pr;
+        }
+    }
+}
+
+template <bool IDLE = false> // DS41_TP1_ROTATE_IDLE
+static __global__ void rt_tp2_copy_movers_kernel(
+    Tp2DoorbellAbi* __restrict__ doorbell,
+    const uint64_t* __restrict__ d_req_seq_state,
+    const uint32_t* __restrict__ d_wait_required,
+    PromoOrders* __restrict__ d_orders, // written by rt_tp2_wait_movers_kernel for this request
+    uint32_t layer,
+    size_t copy_bytes
+) {
+    if (*d_wait_required == 0u || !detail::promo_orders_current(doorbell, d_req_seq_state, d_orders) ||
+        (d_orders->n == 0u && (!IDLE || !d_orders->idle.n))) return;
+    if (!detail::write_promotions_strided(
+            d_orders->records, d_orders->n, layer, copy_bytes, /*d_pool_used=*/nullptr,
+            static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x, static_cast<size_t>(gridDim.x) * blockDim.x,
+            ds41::tp2::SlotPart::kAll, detail::PromoPick::kMovers)) {
+        detail::atomic_or_sys_u32(&doorbell->fault, kTp2FaultInvalid);
+    }
+    if constexpr (IDLE) {
+        if (d_orders->idle.n) detail::copy_idle_moves(d_orders->idle, copy_bytes, &doorbell->w13_done_seq, d_orders->target);
+    }
+    if (detail::promo_last_block(&d_orders->mover_ctas) && threadIdx.x == 0u && (!IDLE || d_orders->n)) d_orders->moved = d_orders->target;
+}
+
+static __global__ void rt_tp2_drain_idle_kernel(Tp2DoorbellAbi* db, const uint32_t* fault, PromoOrders* orders,
+                                               size_t bytes, const uint8_t** ptrs, int32_t* ids) {
+    if (!orders->idle.n) return;
+    if (orders->idle.n != orders->idle.old) { // interrupted before the request committed
+        if (!blockIdx.x && !threadIdx.x) detail::atomic_or_sys_u32(&db->fault, kTp2FaultInvalid);
+        return;
+    }
+    detail::copy_idle_moves(orders->idle, bytes, nullptr, 0);
+    if (detail::promo_last_block(&orders->mover_ctas) && threadIdx.x == 0u &&
+        !detail::ld_acquire_sys_u32(&db->fault) && !detail::ld_acquire_sys_u32(fault)) {
+        detail::retire_idle_moves(orders->idle, bytes, db, ptrs, ids, true);
     }
 }
 
@@ -3952,6 +4253,13 @@ static __global__ void rt_tp2_prefill_patch_expert_tables_kernel(
 // ============================================================================
 // 13. Clean Drop-In Launchers
 // ============================================================================
+// The kernels of DS41_TP1_ROTATE_IDLE are others than the usual ones, which stay as they are.
+template <class F>
+inline void with_idle(bool on, F&& launch) {
+    if (on) launch(std::true_type{});
+    else launch(std::false_type{});
+}
+
 inline cudaError_t launch_tp2_split_hot_cold_csr(
     const int32_t* d_active_exp,
     const int32_t* d_expert_offs,
@@ -3985,18 +4293,41 @@ inline cudaError_t launch_tp2_split_hot_cold_csr(
     uint64_t* d_step_id_dev = nullptr,
     ds41::cold_shield::Rows* d_cold_shield = nullptr,
     float cold_shield_tau = 0.0f,
-    uint32_t* d_strip_ctrs = nullptr
+    uint32_t* d_strip_ctrs = nullptr,
+    const int32_t* d_idle_slots = nullptr,
+    uint32_t step_advance_layer = 0u
 ) noexcept {
     if (d_cold_shield != nullptr && M > ds41::cold_shield::kMaxPassRows) return cudaErrorInvalidValue;
-    rt_tp2_split_hot_cold_csr_kernel<<<1, 256, 0, stream>>>(
-        d_active_exp, d_expert_offs, d_expert_rows, d_pair_slot, d_num_active,
-        d_hot_w2_ptrs, d_cold_slot_ptrs,
-        d_hot_ei_map, d_cold_ei_map, d_cold_eids,
-        d_num_hot, d_num_cold, d_num_nvme_misses, d_wait_required,
-        d_tok_cold_mask, d_work_ctrs, doorbell, d_req_seq_state,
-        M, layer, phase_kind, bank_half, step_id, always_notify_lru,
-        d_fault_out, doorbell_flags, max_backpressure_spins,
-        d_hot_active_ptrs, d_step_id_dev, d_cold_shield, cold_shield_tau, d_strip_ctrs);
+    with_idle(d_idle_slots != nullptr, [&](auto on) {
+        rt_tp2_split_hot_cold_csr_kernel<decltype(on)::value><<<1, 256, 0, stream>>>(
+            d_active_exp, d_expert_offs, d_expert_rows, d_pair_slot, d_num_active,
+            d_hot_w2_ptrs, d_cold_slot_ptrs,
+            d_hot_ei_map, d_cold_ei_map, d_cold_eids,
+            d_num_hot, d_num_cold, d_num_nvme_misses, d_wait_required,
+            d_tok_cold_mask, d_work_ctrs, doorbell, d_req_seq_state,
+            M, layer, phase_kind, bank_half, step_id, always_notify_lru,
+            d_fault_out, doorbell_flags, max_backpressure_spins,
+            d_hot_active_ptrs, d_step_id_dev, d_cold_shield, cold_shield_tau, d_strip_ctrs, d_idle_slots,
+            step_advance_layer);
+    });
+    return cudaPeekAtLastError();
+}
+
+inline cudaError_t launch_tp2_perm_full_prep(
+    const int32_t* d_active_exp,
+    const int32_t* d_num_active,
+    const uint8_t* const* d_hot_w2_ptrs,
+    int32_t* d_hot_ei_map,
+    int32_t* d_num_hot,
+    uint32_t* d_work_ctrs,
+    const uint8_t** d_hot_active_ptrs,
+    uint32_t* d_strip_ctrs,
+    cudaStream_t stream,
+    uint32_t* d_fault_out = nullptr
+) noexcept {
+    rt_tp2_perm_full_prep_kernel<<<1, 256, 0, stream>>>(
+        d_active_exp, d_num_active, d_hot_w2_ptrs, d_hot_ei_map, d_num_hot,
+        d_work_ctrs, d_hot_active_ptrs, d_strip_ctrs, d_fault_out);
     return cudaPeekAtLastError();
 }
 
@@ -4505,6 +4836,8 @@ struct Tp2EarlyPromote {
     int          grid_ctas     = 0;
     PromoOrders* d_orders      = nullptr; // [1], also for the promotion kernel behind phase B
     bool         skip_if_complete = false; // DS41_TP2_PROMO_IN_WAIT=2
+    bool         movers           = false; // DS41_TP1_ROTATE_SLOTS
+    bool         idle             = false;
 };
 
 // Stage B W2: Role-Major W13 -> W2 Pipelined Phase B launcher (`-33%` cold-miss stall, 0-ULP bit-identical!):
@@ -4558,6 +4891,16 @@ inline cudaError_t launch_tp2_decode_phase_b_cold_pipelined(
         ? static_cast<const uint8_t* const*>(d_cold_active_ptrs)
         : d_cold_slot_ptrs;
 
+    if (early.movers && early.grid_ctas > 0) {
+        with_idle(early.idle, [&](auto on) {
+            rt_tp2_wait_movers_kernel<decltype(on)::value><<<1, 32, 0, stream>>>(
+                doorbell, d_req_seq_state, d_wait_required, d_fault_out, max_spins, early.d_orders);
+        });
+        with_idle(early.idle, [&](auto on) {
+            rt_tp2_copy_movers_kernel<decltype(on)::value><<<early.grid_ctas, 256, 0, stream>>>(
+                doorbell, d_req_seq_state, d_wait_required, early.d_orders, early.layer, early.copy_bytes);
+        });
+    }
     cudaError_t err = launch_tp2_wait_cold_w13(
         doorbell, d_req_seq_state, d_wait_required, d_num_cold, d_fault_out, stream, max_spins, d_ring_fault,
         use_dev_tbl ? d_cold_slot_ptrs : nullptr, d_cold_eids, d_cold_active_ptrs,
@@ -4607,8 +4950,10 @@ inline cudaError_t launch_tp2_decode_phase_b_cold_pipelined(
     if (err != cudaSuccess) return err;
 
     if (early.grid_ctas > 0) {
-        rt_tp2_promote_w13_early_kernel<<<early.grid_ctas, 256, 0, stream>>>(
-            doorbell, d_req_seq_state, d_wait_required, early.d_orders, early.d_barrier_ctr, early.layer, early.copy_bytes);
+        with_idle(early.idle, [&](auto on) {
+            rt_tp2_promote_w13_early_kernel<decltype(on)::value><<<early.grid_ctas, 256, 0, stream>>>(
+                doorbell, d_req_seq_state, d_wait_required, early.d_orders, early.d_barrier_ctr, early.layer, early.copy_bytes);
+        });
         err = cudaPeekAtLastError();
         if (err != cudaSuccess) return err;
     }
@@ -4672,7 +5017,11 @@ inline cudaError_t launch_tp2_canonical_combine_f32(
     int col0 = 0,
     const ds41::cold_shield::Rows* d_cold_shield = nullptr,
     Tp2CombineState* d_state = nullptr, // [1] on the device, of this stream only, null: every block asks the host
-    const Tp2CombineTx& tx = {}         // on(): the sum goes into the send buffer, d_moe_out stays as it is
+    const Tp2CombineTx& tx = {},        // on(): the sum goes into the send buffer, d_moe_out stays as it is
+    void* discard_act_ptr = nullptr,
+    size_t discard_act_bytes = 0u,
+    void* discard_sc_ptr = nullptr,
+    size_t discard_sc_bytes = 0u
 ) noexcept {
     if (M <= 0 || H <= 0) return cudaSuccess;
     const bool snapshot = d_fault_out != nullptr && d_state != nullptr;
@@ -4687,6 +5036,17 @@ inline cudaError_t launch_tp2_canonical_combine_f32(
     }
     const bool can_discard = discard_partials_l2 &&
         ((reinterpret_cast<uintptr_t>(d_partials) & 127u) == 0u) && ((H & 31) == 0);
+    ds41::ptx_l2::AlignedDiscardRange act_r{}, sc_r{};
+    if (ds41::ptx_l2::env_l2_discard_enabled()) {
+        if (discard_act_ptr != nullptr && discard_act_bytes >= ds41::ptx_l2::kL2CacheLineBytes) {
+            act_r = ds41::ptx_l2::compute_interior_l2_discard_range(
+                reinterpret_cast<uintptr_t>(discard_act_ptr), discard_act_bytes);
+        }
+        if (discard_sc_ptr != nullptr && discard_sc_bytes >= ds41::ptx_l2::kL2CacheLineBytes) {
+            sc_r = ds41::ptx_l2::compute_interior_l2_discard_range(
+                reinterpret_cast<uintptr_t>(discard_sc_ptr), discard_sc_bytes);
+        }
+    }
     for (int m0 = 0; m0 < M; m0 += kMaxGridY) {
         const int chunk_m = (M - m0 < kMaxGridY) ? (M - m0) : kMaxGridY;
         const dim3 grid(static_cast<unsigned int>((H + 127) / 128), static_cast<unsigned int>(chunk_m));
@@ -4697,12 +5057,16 @@ inline cudaError_t launch_tp2_canonical_combine_f32(
         float* out_ptr  = d_moe_out + static_cast<size_t>(m0) * static_cast<size_t>(eff_stride);
         const uint32_t* const fault = snapshot ? &d_state->fault : d_fault_out;
         const auto* const shield = m0 == 0 ? d_cold_shield : nullptr;
+        const ds41::ptx_l2::AlignedDiscardRange chunk_act = (m0 == 0) ? act_r : ds41::ptx_l2::AlignedDiscardRange{};
+        const ds41::ptx_l2::AlignedDiscardRange chunk_sc  = (m0 == 0) ? sc_r  : ds41::ptx_l2::AlignedDiscardRange{};
         if (tx.on()) {
             rt_tp2_canonical_combine_f32_kernel<true><<<grid, 32, 0, stream>>>(
-                sh_ptr, part_ptr, out_ptr, chunk_m, H, can_discard, fault, eff_stride, col0, shield, snapshot, d_state, tx);
+                sh_ptr, part_ptr, out_ptr, chunk_m, H, can_discard, fault, eff_stride, col0, shield, snapshot, d_state, tx,
+                chunk_act, chunk_sc);
         } else {
             rt_tp2_canonical_combine_f32_kernel<false><<<grid, 32, 0, stream>>>(
-                sh_ptr, part_ptr, out_ptr, chunk_m, H, can_discard, fault, eff_stride, col0, shield, snapshot);
+                sh_ptr, part_ptr, out_ptr, chunk_m, H, can_discard, fault, eff_stride, col0, shield, snapshot,
+                nullptr, Tp2CombineTx{}, chunk_act, chunk_sc);
         }
         const cudaError_t err = cudaPeekAtLastError();
         if (err != cudaSuccess) return err;
@@ -4732,7 +5096,8 @@ inline cudaError_t launch_tp2_promote_staging_to_resident(
     size_t discard_sc_bytes = 0u,
     bool early_w13 = false,
     PromoOrders* d_orders = nullptr,
-    bool hold = false
+    bool hold = false,
+    bool idle = false
 ) noexcept {
     if (doorbell != nullptr && (d_req_seq_state == nullptr || d_orders == nullptr)) return cudaErrorInvalidValue;
     ds41::ptx_l2::AlignedDiscardRange act_r{};
@@ -4748,13 +5113,15 @@ inline cudaError_t launch_tp2_promote_staging_to_resident(
         }
     }
     const int eff_grid = (d_barrier_ctr == nullptr || grid_ctas <= 1) ? 1 : grid_ctas;
-    rt_tp2_promote_staging_to_resident_kernel<<<eff_grid, 256, 0, stream>>>(
-        doorbell, d_req_seq_state, d_wait_required, d_fault_out,
-        hot_slot_ptrs, cold_staging_ptrs, d_barrier_ctr,
-        layer, copy_bytes, hot_slot_ids, cold_staging_slots,
-        d_cold_eids, d_num_cold,
-        act_r.begin_addr, act_r.num_lines,
-        sc_r.begin_addr, sc_r.num_lines, early_w13, d_orders, hold);
+    with_idle(idle, [&](auto on) {
+        rt_tp2_promote_staging_to_resident_kernel<decltype(on)::value><<<eff_grid, 256, 0, stream>>>(
+            doorbell, d_req_seq_state, d_wait_required, d_fault_out,
+            hot_slot_ptrs, cold_staging_ptrs, d_barrier_ctr,
+            layer, copy_bytes, hot_slot_ids, cold_staging_slots,
+            d_cold_eids, d_num_cold,
+            act_r.begin_addr, act_r.num_lines,
+            sc_r.begin_addr, sc_r.num_lines, early_w13, d_orders, hold);
+    });
     return cudaPeekAtLastError();
 }
 

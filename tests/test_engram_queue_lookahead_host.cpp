@@ -196,6 +196,8 @@ static void test_wire() {
         // The workers refuse it behind a 32K pair, so the engine only sends it with a single chunk.
         CHECK(!ok(5, kChunk, 0, true, 2u, world) && !ok(5, kChunk, 0, true, 4u, world));
     }
+    CHECK(qla::next_chunk_lookahead_min_rows(/*other_prompt=*/false) == 1);
+    CHECK(qla::next_chunk_lookahead_min_rows(/*other_prompt=*/true) == qla::kMinRows);
 }
 
 int main() {

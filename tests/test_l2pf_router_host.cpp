@@ -85,9 +85,16 @@ static bool test_pass20b_env_and_spans() {
             std::fprintf(stderr, "FAIL: DS41_ATTN_WINDOW_L2PF should default ON (v0.7.9)\n");
             return false;
         }
-        if (env_attn_l2pf_max_m() != 12) {
-            std::fprintf(stderr, "FAIL: DS41_ATTN_L2PF_MAX_M default != 12\n");
+        if (env_attn_l2pf_max_m() != 16 || env_attn_l2pf_max_m(true) != 16 || env_attn_l2pf_max_m(false) != 12) {
+            std::fprintf(stderr, "FAIL: DS41_ATTN_L2PF_MAX_M default != 16 (W=4) / 12 (W!=4)\n");
             return false;
+        }
+        for (int nodes = 1; nodes <= 4; ++nodes) {
+            const bool m16 = ds41::tp::tp_feature_policy(nodes).attn_l2pf_max_m16;
+            if (m16 != (nodes == 4) || env_attn_l2pf_max_m(m16) != (nodes == 4 ? 16 : 12)) {
+                std::fprintf(stderr, "FAIL: unexpected attn_l2pf_max_m for %d nodes\n", nodes);
+                return false;
+            }
         }
         if (env_attn_l2pf_cap_bytes() != 2ULL * 1024ULL * 1024ULL) {
             std::fprintf(stderr, "FAIL: DS41_ATTN_L2PF_MB default != 2 MiB\n");
@@ -97,12 +104,12 @@ static bool test_pass20b_env_and_spans() {
             std::fprintf(stderr, "FAIL: unexpected default CTAS/PACE_NS\n");
             return false;
         }
-        // Two nodes have their own budget, which the 48 us limit must not trim. One, three and four keep the one above.
+        // Multi-rank ring clusters (W in {2, 3, 4}) use 12 MiB / 4 CTAs; single-node (W=1) keeps 2 MiB / 1 CTA.
         for (int nodes = 1; nodes <= 4; ++nodes) {
-            const bool two = ds41::tp::tp_feature_policy(nodes).long_core_l2pf;
-            const size_t cap = env_attn_l2pf_cap_bytes(two);
-            if (two != (nodes == 2) || cap != (two ? 12ULL : 2ULL) * 1024ULL * 1024ULL || env_attn_l2pf_ctas(two) != (two ? 4 : 1) ||
-                !env_attn_l2pf_late_join() || clamp_attn_l2pf_cap_bytes(cap, env_attn_l2pf_ctas(two), 128u) != cap) {
+            const bool big = ds41::tp::tp_feature_policy(nodes).long_core_l2pf;
+            const size_t cap = env_attn_l2pf_cap_bytes(big);
+            if (big != (nodes >= 2) || cap != (big ? 12ULL : 2ULL) * 1024ULL * 1024ULL || env_attn_l2pf_ctas(big) != (big ? 4 : 1) ||
+                !env_attn_l2pf_late_join() || clamp_attn_l2pf_cap_bytes(cap, env_attn_l2pf_ctas(big), 128u) != cap) {
                 std::fprintf(stderr, "FAIL: unexpected default budget with %d nodes\n", nodes);
                 return false;
             }
@@ -181,14 +188,15 @@ static bool test_pass20b_env_and_spans() {
     const auto p4 = plan_attn_window_l2pf_spans(&dummy_woa, woa_z2b, true, &dummy_wob, wob_z2b, true, 0u);
     if (p4.valid() || p4.total_bytes() != 0u) return false;
 
-    // Launch policy gates (M=1..12 enabled, M=0 or M=13 disabled, prefill/SP disabled)
-    for (int m = 1; m <= 12; ++m) {
-        if (!should_launch_attn_window_l2pf(true, false, false, false, true, m, 12, true, cap9)) {
+    // Launch policy gates (M=1..16 default enabled, M=0 or M=17 disabled, prefill/SP disabled)
+    for (int m = 1; m <= 16; ++m) {
+        if (!should_launch_attn_window_l2pf(true, false, false, false, true, m, 16, true, cap9)) {
             std::fprintf(stderr, "FAIL: should_launch false for valid decode M=%d\n", m);
             return false;
         }
     }
-    if (should_launch_attn_window_l2pf(true, false, false, false, true, 0, 12, true, cap9))  return false;
+    if (should_launch_attn_window_l2pf(true, false, false, false, true, 0, 16, true, cap9))  return false;
+    if (should_launch_attn_window_l2pf(true, false, false, false, true, 17, 16, true, cap9)) return false;
     if (should_launch_attn_window_l2pf(true, false, false, false, true, 13, 12, true, cap9)) return false;
     if (should_launch_attn_window_l2pf(false, false, false, false, true, 1, 12, true, cap9)) return false;
     if (should_launch_attn_window_l2pf(true, true, false, false, true, 1, 12, true, cap9))   return false;

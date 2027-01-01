@@ -6,9 +6,7 @@
 //   3. For every block and per-request depth, the visible keys of each query are right.
 //   4. A reference attention that walks keys like the kernel gives slots 0..4 of a K=6..8 block the
 //      bits of a K=5 block, and leaves slots 5..7 unchanged.
-//   5. The C1 pipeline seed writes the same word and nothing else depends on the flag.
-//   6. The startup agreement changes only when the flag is on.
-#include "ds41_c1_gpu_pipeline.cuh"
+//   5. The startup agreement changes only when the flag is on.
 #include "ds41_predraft_compact.hpp"
 
 #include <algorithm>
@@ -139,29 +137,6 @@ void test_attention() {
     CHECK(moved == 600);
 }
 
-void test_c1_pipeline_seed() {
-    using namespace ds41::c1_pipe;
-    for (int blk = 5; blk <= kMaxK; ++blk) {
-        for (int valid : {1, 40, 127, 128}) {
-            Plan p{};
-            p.slot = 3;
-            p.valid_window = valid;
-            Packet r{};
-            r.emitted = 1;
-            r.tokens[0] = 77;
-            r.kv_len = 1000;
-            Slab off{}, on{};
-            seed(p, r, blk, ds41::kDsparkNoiseTokenId, off);
-            seed(p, r, blk, ds41::kDsparkNoiseTokenId, on, true);
-            const int count = std::min(ds41::kSwaWindow, valid + 1);
-            CHECK(off.win_count[0] == count);
-            CHECK(on.win_count[0] == pack_dspark_window(count, blk, 0, true));
-            on.win_count[0] = off.win_count[0];
-            CHECK(std::memcmp(&on, &off, sizeof(Slab)) == 0); // nothing else depends on the flag
-        }
-    }
-}
-
 void test_startup_agreement() {
     const uint64_t d = 0x123456789ABCDEFULL;
     CHECK(fold_dspark_k7_protect_agreement(d, false) == d);
@@ -175,7 +150,6 @@ int main() {
     test_flag();
     test_word();
     test_attention();
-    test_c1_pipeline_seed();
     test_startup_agreement();
     std::printf("[PASS] test_dspark_k7_protect_host\n");
     return 0;

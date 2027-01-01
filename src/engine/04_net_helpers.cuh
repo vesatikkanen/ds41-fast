@@ -42,41 +42,48 @@ constexpr bool control_ports_fit(int base_port, int world_size) noexcept {
     return base_port > 0 && base_port <= 65535 - 100 - (world_size - 1);
 }
 
-void parse_verbs_csv(const char* verbs_str, std::string& rail0_dev, std::string& rail1_dev, int& gid_idx) {
-    rail0_dev = "rocep1s0f0";
-    rail1_dev = "roceP2p1s0f0";
-    gid_idx = 3;
-    if (!verbs_str || verbs_str[0] == '\0') return;
-
-    std::string s(verbs_str);
-    size_t comma = s.find(',');
-    std::string first = (comma == std::string::npos) ? s : s.substr(0, comma);
-    std::string second = (comma == std::string::npos) ? std::string() : s.substr(comma + 1);
-
-    auto parse_one = [](const std::string& item, std::string& dev_out, int& gid_out) {
-        size_t colon = item.find(':');
-        if (colon == std::string::npos) {
-            if (!item.empty()) dev_out = item;
-        } else {
-            if (colon > 0) dev_out = item.substr(0, colon);
-            if (colon + 1 < item.size()) gid_out = std::atoi(item.substr(colon + 1).c_str());
-        }
-    };
-    int gid0 = 3;
-    int gid1 = 3;
-    parse_one(first, rail0_dev, gid0);
-    if (!second.empty()) {
-        parse_one(second, rail1_dev, gid1);
-    } else {
-        rail1_dev = rail0_dev;
+bool parse_verbs_csv(
+    const char* verbs_str,
+    std::string& rail0_dev,
+    std::string& rail1_dev,
+    int& rail0_gid,
+    int& rail1_gid,
+    bool* rail0_explicit_out = nullptr,
+    bool* rail1_explicit_out = nullptr,
+    std::string* err_out = nullptr
+) {
+    const ds41::comm::ParsedVerbsDualRail parsed = ds41::comm::parse_roce_verbs_csv(verbs_str);
+    if (!parsed.ok) {
+        if (err_out) *err_out = parsed.error;
+        return false;
     }
-    gid_idx = gid0;
-    (void)gid1;
+    rail0_dev = parsed.rail0_dev;
+    rail1_dev = parsed.rail1_dev;
+    rail0_gid = parsed.rail0_gid;
+    rail1_gid = parsed.rail1_gid;
+    if (rail0_explicit_out) *rail0_explicit_out = parsed.rail0_explicit;
+    if (rail1_explicit_out) *rail1_explicit_out = parsed.rail1_explicit;
+    if (err_out) err_out->clear();
+    return true;
 }
 
 bool set_tcp_nodelay(int fd) noexcept {
     int one = 1;
     return setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) == 0;
+}
+
+inline bool control_keepalive(int fd) noexcept {
+    const int idle = 180, interval = 15, probes = 6, one = 1;
+#ifdef __APPLE__
+    constexpr int idle_opt = TCP_KEEPALIVE;
+#else
+    constexpr int idle_opt = TCP_KEEPIDLE;
+#endif
+    // Enable last, so a failed option cannot leave a shorter system default armed.
+    return ::setsockopt(fd, IPPROTO_TCP, idle_opt, &idle, sizeof(idle)) == 0 &&
+           ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval)) == 0 &&
+           ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &probes, sizeof(probes)) == 0 &&
+           ::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one)) == 0;
 }
 
 bool send_all(int fd, const void* buf, size_t len) noexcept {

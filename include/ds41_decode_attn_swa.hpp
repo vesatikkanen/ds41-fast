@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -221,10 +222,14 @@ struct alignas(64) DecodeMetaForkPod {
 };
 static_assert(sizeof(DecodeMetaForkPod) == 64u, "DecodeMetaForkPod must be 64 bytes");
 
-struct alignas(64) DecodeMetaSlab {
-    static constexpr int kMaxM = ds41::runtime::kDecodeGraphMaxM;
+template <int MaxM, int MaxLctxTiles>
+struct alignas(64) DecodeMetaSlabT {
+    static constexpr int kMaxM        = MaxM;
+    static constexpr int kMaxLctxTile = MaxLctxTiles;
     static_assert((kMaxM * static_cast<int>(sizeof(int32_t))) % 64 == 0,
                   "kMaxM * 4 must be 64-byte aligned");
+    static_assert(kMaxLctxTile >= kMaxM / 16,
+                  "kMaxLctxTile must cover 16-row radix tiles for kMaxM");
 
     int32_t           slot_ids[kMaxM];
     int32_t           positions[kMaxM];
@@ -236,11 +241,14 @@ struct alignas(64) DecodeMetaSlab {
     uint64_t          sample_seeds[kMaxM];
     uint64_t          sample_pos[kMaxM];
     float             sample_temps[kMaxM];
-    ds41::runtime::LctxQueryGroups csa2_groups[ds41::runtime::kLctxMaxTiles]; // DS41_CSA2_SHARED_BIGM
+    ds41::runtime::LctxQueryGroups csa2_groups[kMaxLctxTile]; // DS41_CSA2_SHARED_BIGM
     uint64_t          run_key; // DS41_OFFLOAD_ROUTER_PRED_LEARN: router_pred::RunKey of this pass, 0 = no correction
     alignas(64) ds41::cold_shield::Rows cold_shield; // DS41_TP2_COLD_SHIELD; the GPU lowers `live` during the pass
     alignas(64) int32_t batch_win_prev[kMaxM * ds41::kSwaWindow];
 };
+
+using DecodeMetaSlab    = DecodeMetaSlabT<ds41::runtime::kDecodeGraphMaxM, ds41::runtime::kLctxMaxTiles>;
+using DecodeMetaSlab512 = DecodeMetaSlabT<ds41::runtime::kActiveGraphMaxM, ds41::runtime::kActiveGraphLctxMaxTiles>;
 
 static_assert(offsetof(DecodeMetaSlab, slot_ids)       % 64u == 0u, "slot_ids 64B align");
 static_assert(offsetof(DecodeMetaSlab, positions)      % 64u == 0u, "positions 64B align");
@@ -256,13 +264,253 @@ static_assert(offsetof(DecodeMetaSlab, csa2_groups)    % 64u == 0u, "csa2_groups
 static_assert(offsetof(DecodeMetaSlab, cold_shield)    % 64u == 0u, "cold_shield 64B align");
 static_assert(offsetof(DecodeMetaSlab, batch_win_prev) % 64u == 0u, "batch_win_prev 64B align");
 
-inline constexpr size_t decode_meta_slab_copy_bytes(int M, bool include_win_prev = true) noexcept {
+static_assert(offsetof(DecodeMetaSlab512, slot_ids)       % 64u == 0u, "slab512 slot_ids 64B align");
+static_assert(offsetof(DecodeMetaSlab512, positions)      % 64u == 0u, "slab512 positions 64B align");
+static_assert(offsetof(DecodeMetaSlab512, token_ids)      % 64u == 0u, "slab512 token_ids 64B align");
+static_assert(offsetof(DecodeMetaSlab512, tap_slot_dst)   % 64u == 0u, "slab512 tap_slot_dst 64B align");
+static_assert(offsetof(DecodeMetaSlab512, comp_pair_even) % 64u == 0u, "slab512 comp_pair_even 64B align");
+static_assert(offsetof(DecodeMetaSlab512, comp_save_even) % 64u == 0u, "slab512 comp_save_even 64B align");
+static_assert(offsetof(DecodeMetaSlab512, fork_meta)      % 64u == 0u, "slab512 fork_meta 64B align");
+static_assert(offsetof(DecodeMetaSlab512, sample_seeds)   % 64u == 0u, "slab512 sample_seeds 64B align");
+static_assert(offsetof(DecodeMetaSlab512, sample_pos)     % 64u == 0u, "slab512 sample_pos 64B align");
+static_assert(offsetof(DecodeMetaSlab512, sample_temps)   % 64u == 0u, "slab512 sample_temps 64B align");
+static_assert(offsetof(DecodeMetaSlab512, csa2_groups)    % 64u == 0u, "slab512 csa2_groups 64B align");
+static_assert(offsetof(DecodeMetaSlab512, cold_shield)    % 64u == 0u, "slab512 cold_shield 64B align");
+static_assert(offsetof(DecodeMetaSlab512, batch_win_prev) % 64u == 0u, "slab512 batch_win_prev 64B align");
+static_assert(sizeof(DecodeMetaSlab512) >= sizeof(DecodeMetaSlab),
+              "DecodeMetaSlab512 backing must cover DecodeMetaSlab");
+
+template <typename SlabT>
+inline constexpr size_t decode_meta_slab_copy_bytes_t(int M, bool include_win_prev = true) noexcept {
     if (!include_win_prev || M <= 0) {
-        return offsetof(DecodeMetaSlab, batch_win_prev);
+        return offsetof(SlabT, batch_win_prev);
     }
-    const int clamped_m = (M > DecodeMetaSlab::kMaxM) ? DecodeMetaSlab::kMaxM : M;
-    return offsetof(DecodeMetaSlab, batch_win_prev) +
+    const int clamped_m = (M > SlabT::kMaxM) ? SlabT::kMaxM : M;
+    return offsetof(SlabT, batch_win_prev) +
            static_cast<size_t>(clamped_m) * static_cast<size_t>(ds41::kSwaWindow) * sizeof(int32_t);
+}
+
+inline constexpr size_t decode_meta_slab_copy_bytes(int M, bool include_win_prev = true) noexcept {
+    return decode_meta_slab_copy_bytes_t<DecodeMetaSlab>(M, include_win_prev);
+}
+
+// ============================================================================
+// Part 3b: O(M * W) Run-Sorted Decode Metadata Validator & Builder (M <= 512)
+//
+// Active-128 ordinary linear decode waves emit contiguous runs per slot with
+// strictly ascending unit-step positions (`positions[m] == positions[m-1] + 1`).
+// Declines interleaved slots, position gaps, negative/out-of-range slots, or
+// overflow before extended graph prestaging, and fills `batch_win_prev`,
+// `tap_slot_dst`, `comp_pair_even`, and `comp_save_even` in O(M * kSwaWindow)
+// without quadratic O(M^2) scans (byte-for-byte identical to the general builder).
+// ============================================================================
+
+inline bool is_sorted_slot_runs_ascending(
+    const int32_t* slot_ids,
+    const int32_t* positions,
+    int M,
+    int max_slots = ds41::kMaxSlots
+) noexcept {
+    if (!slot_ids || !positions || M <= 0 || max_slots <= 0 || max_slots > ds41::kMaxSlots) {
+        return false;
+    }
+    uint64_t seen[2] = {0ULL, 0ULL}; // covers up to kMaxSlots == 128
+    static_assert(ds41::kMaxSlots <= 128, "seen bitset assumes kMaxSlots <= 128");
+    int32_t cur_slot = -1;
+    int32_t prev_pos = -1;
+    for (int m = 0; m < M; ++m) {
+        const int32_t s = slot_ids[m];
+        const int32_t p = positions[m];
+        if (s < 0 || s >= max_slots || p < 0) return false;
+        if (m == 0 || s != cur_slot) {
+            const uint64_t bit = 1ULL << (s & 63);
+            uint64_t& word = seen[s >> 6];
+            if ((word & bit) != 0ULL) return false; // interleaved / repeated slot run
+            word |= bit;
+            cur_slot = s;
+            prev_pos = p;
+        } else {
+            if (prev_pos == INT32_MAX || p != prev_pos + 1) return false; // gap or non-ascending
+            prev_pos = p;
+        }
+    }
+    return true;
+}
+
+inline void fill_sorted_runs_decode_meta(
+    int32_t* batch_win_prev,
+    int32_t* tap_slot_dst,
+    int32_t* comp_pair_even,
+    int32_t* comp_save_even,
+    const int32_t* slot_ids,
+    const int32_t* positions,
+    int M,
+    bool fill_comp_pairs
+) noexcept {
+    if (M <= 0 || !slot_ids || !positions) return;
+    if (tap_slot_dst) {
+        std::memset(tap_slot_dst, 0xFF, static_cast<size_t>(M) * sizeof(int32_t));
+    }
+    if (batch_win_prev) {
+        std::memset(batch_win_prev, 0xFF,
+                    static_cast<size_t>(M) * static_cast<size_t>(ds41::kSwaWindow) * sizeof(int32_t));
+    }
+    for (int run_start = 0; run_start < M;) {
+        const int32_t s = slot_ids[run_start];
+        int run_end = run_start + 1;
+        while (run_end < M && slot_ids[run_end] == s) ++run_end;
+        const int32_t p0 = positions[run_start];
+        if (tap_slot_dst) {
+            tap_slot_dst[run_end - 1] = s;
+        }
+        if (fill_comp_pairs && comp_pair_even && comp_save_even) {
+            for (int m = run_start; m < run_end; ++m) {
+                const int32_t pm = positions[m];
+                if ((pm & 1) == 0) {
+                    comp_pair_even[m] = -1;
+                    comp_save_even[m] = 1;
+                } else {
+                    comp_save_even[m] = 0;
+                    if (m > run_start) {
+                        comp_pair_even[m] = m - 1;
+                        comp_save_even[m - 1] = 0;
+                    } else {
+                        comp_pair_even[m] = -1;
+                    }
+                }
+            }
+        }
+        if (batch_win_prev) {
+            for (int m = run_start; m < run_end; ++m) {
+                const int32_t pm = positions[m];
+                const int32_t win_start = (pm >= ds41::kSwaWindow - 1) ? (pm - ds41::kSwaWindow + 1) : 0;
+                const int32_t first_pos = (p0 > win_start) ? p0 : win_start;
+                int32_t* dst_row = batch_win_prev + static_cast<size_t>(m) * static_cast<size_t>(ds41::kSwaWindow);
+                for (int32_t pos = first_pos; pos <= pm; ++pos) {
+                    dst_row[pos - win_start] = run_start + (pos - p0);
+                }
+            }
+        }
+        run_start = run_end;
+    }
+}
+
+// ============================================================================
+// Part 4: B=1 No-Fork Contiguous Metadata Slab Fast-Path (M <= 16)
+//
+// For single-slot, contiguous (`positions[m] == pos0 + m`), no-fork, no-COW
+// decode batches (`1 <= M <= 16`), directly computes every live field of
+// `DecodeMetaSlab` in O(M) with zero `kMaxSlots` (128-entry) or O(M^2) nested
+// scans while producing byte-for-byte identical live fields to the general
+// builder (including SWA wrap at 127/128/129, 2:1 compression parity
+// boundaries, tap destination, sampling parameters, and `fork_meta.num_forks`).
+// ============================================================================
+
+inline constexpr int kB1ContiguousFastMaxM = 16;
+static_assert(kB1ContiguousFastMaxM <= DecodeMetaSlab::kMaxM,
+              "kB1ContiguousFastMaxM must fit inside DecodeMetaSlab");
+
+struct SampleSeedTemp {
+    uint64_t seed        = 0ULL;
+    float    temperature = 0.0f;
+};
+
+struct B1ContiguousMetaInput {
+    int32_t                 slot_id            = 0;
+    int32_t                 pos0               = 0;
+    int                     M                  = 0;
+    const int32_t*          token_ids          = nullptr; // optional
+    bool                    fill_comp_pairs    = false;   // want_prestage_decode
+    bool                    fill_sample_params = false;   // want_prestage_decode && do_head && !skip_target_sample
+    uint64_t                run_key            = 0ULL;
+    ds41::cold_shield::Rows cold_shield        {};
+};
+
+inline bool is_b1_contiguous_decode_meta_eligible(
+    const int32_t* slot_ids,
+    const int32_t* positions,
+    int M,
+    bool has_active_fork,
+    bool has_cow_shared = false
+) noexcept {
+    if (has_active_fork || has_cow_shared || M < 1 || M > kB1ContiguousFastMaxM ||
+        !slot_ids || !positions) {
+        return false;
+    }
+    const int32_t s0 = slot_ids[0];
+    const int32_t p0 = positions[0];
+    if (s0 < 0 || p0 < 0) return false;
+    if (p0 > INT32_MAX - (M - 1)) return false;
+    for (int m = 1; m < M; ++m) {
+        if (slot_ids[m] != s0 || positions[m] != p0 + m) {
+            return false;
+        }
+    }
+    return true;
+}
+
+template <typename SampleParamsT = SampleSeedTemp>
+inline bool build_b1_contiguous_decode_meta(
+    DecodeMetaSlab* h_slab,
+    const B1ContiguousMetaInput& in,
+    const SampleParamsT* sample_params = nullptr
+) noexcept {
+    if (!h_slab || in.M < 1 || in.M > kB1ContiguousFastMaxM ||
+        in.slot_id < 0 || in.pos0 < 0 || in.pos0 > INT32_MAX - (in.M - 1)) {
+        return false;
+    }
+
+    const int32_t s0 = in.slot_id;
+    const int32_t p0 = in.pos0;
+    const int M = in.M;
+    const int last_m = M - 1;
+
+    for (int m = 0; m < M; ++m) {
+        h_slab->slot_ids[m]     = s0;
+        h_slab->positions[m]    = p0 + m;
+        h_slab->tap_slot_dst[m] = (m == last_m) ? s0 : -1;
+    }
+    if (in.token_ids) {
+        for (int m = 0; m < M; ++m) {
+            h_slab->token_ids[m] = in.token_ids[m];
+        }
+    }
+
+    h_slab->cold_shield = in.cold_shield;
+    h_slab->run_key     = in.run_key;
+
+    if (in.fill_comp_pairs) {
+        for (int m = 0; m < M; ++m) {
+            const int32_t pm = p0 + m;
+            const bool is_odd = (pm & 1) != 0;
+            h_slab->comp_pair_even[m] = (is_odd && m > 0) ? (m - 1) : -1;
+            h_slab->comp_save_even[m] = (!is_odd && m == last_m) ? 1 : 0;
+        }
+        if (in.fill_sample_params) {
+            for (int m = 0; m < M; ++m) {
+                h_slab->sample_pos[m]   = static_cast<uint64_t>(p0 + m);
+                h_slab->sample_seeds[m] = sample_params ? sample_params[m].seed : 0ULL;
+                h_slab->sample_temps[m] = sample_params ? sample_params[m].temperature : 0.0f;
+            }
+        }
+    }
+
+    h_slab->fork_meta.num_forks = 0;
+
+    // Exact active prefix of `batch_win_prev[0 .. M * kSwaWindow - 1]`.
+    const size_t win_elems = static_cast<size_t>(M) * static_cast<size_t>(ds41::kSwaWindow);
+    std::memset(h_slab->batch_win_prev, 0xFF, win_elems * sizeof(int32_t));
+    for (int m = 0; m < M; ++m) {
+        const int32_t pm = p0 + m;
+        const int32_t win_start = (pm >= ds41::kSwaWindow - 1) ? (pm - (ds41::kSwaWindow - 1)) : 0;
+        const int32_t win_len = pm - win_start + 1;
+        const int32_t first_in_batch = (p0 > win_start) ? (p0 - win_start) : 0;
+        int32_t* dst_row = h_slab->batch_win_prev + static_cast<size_t>(m) * ds41::kSwaWindow;
+        for (int32_t w = first_in_batch; w < win_len; ++w) {
+            dst_row[w] = (win_start + w) - p0;
+        }
+    }
+    return true;
 }
 
 } // namespace ds41::p17g

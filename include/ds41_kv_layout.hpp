@@ -71,9 +71,11 @@ inline constexpr int   kMaxForkBranches        = c1::TreeBudget::max_forks;
 inline constexpr int   kKvPageTokens           = 64;
 inline constexpr int   kMaxSpecK               = 8;    // Max draft tokens K per decode step (DS41_SPEC_K in 1..8)
 inline constexpr int   kMaxCopyK               = 15;   // The same for a copy, which needs no drafter (DS41_EDIT_COPY)
+inline constexpr int   kMaxForkBranchLen       = kMaxCopyK; // Max rows on fork branch 0 (<= 2*kMaxSpecEvenSlots - 1)
 inline constexpr int   kMaxSpecSnapRing        = kMaxCopyK + 1; // ring slots snapshotted per slot before verify
 inline constexpr int   kMaxSpecEvenSlots       = (kMaxCopyK + 1) / 2; // even positions recorded per verify pass
 static_assert(kMaxCopyK % 2 == 1 && kMaxCopyK >= kMaxSpecK);
+static_assert(kMaxForkBranchLen <= 2 * kMaxSpecEvenSlots - 1);
 
 DS41_KV_INLINE void store_index_lane(longctx::PackedIndexPage& page, int row, int d,
                                      uint32_t nib, uint32_t odd, uint8_t sc) {
@@ -164,6 +166,29 @@ constexpr KvForkPages kv_fork_pages(int base, int end, int ratio, int available)
             (base / ratio) % kKvPageTokens != 0 && shared < available && shared < pages};
 }
 
+// The page table of a fork: `plan.shared` pages of the source, then own ones from `pop`. `shared` is set first. If `pop` has
+// no page left, kv_release_fork_table() then gives back the own ones and leaves those of the source alone.
+template<class Pop>
+bool kv_build_fork_table(std::vector<int32_t>& dst, const std::vector<int32_t>& src, const KvForkPages& plan, int& shared, Pop pop) {
+    shared = plan.shared;
+    dst.clear();
+    for (int p = 0; p < plan.shared; ++p) dst.push_back(src[static_cast<size_t>(p)]);
+    for (int p = plan.shared; p < plan.needed; ++p) {
+        const int32_t page = pop();
+        if (page < 0) return false;
+        dst.push_back(page);
+    }
+    return true;
+}
+
+template<class Push>
+void kv_release_fork_table(std::vector<int32_t>& table, int shared, Push push) {
+    for (int p = static_cast<int>(table.size()) - 1; p >= shared; --p) {
+        if (table[static_cast<size_t>(p)] >= 0) push(table[static_cast<size_t>(p)]);
+    }
+    table.clear();
+}
+
 // Rollback never rewrites the surviving partial page. The next append
 // replaces its rejected rows, and only whole pages return to the free list.
 inline void kv_release_tail(std::vector<int32_t>& table, std::vector<int32_t>& free_pages,
@@ -208,7 +233,7 @@ constexpr KvPoolLayout kv_pool_layout(size_t slots, size_t tokens, size_t layers
 }
 
 // Check effective (default-resolved) config before int conversion and CUDA
-// allocation. At most 2^31 physical entries, 64 slots, 40 layers and 1M
+// allocation. At most 2^31 physical entries, 128 slots, 40 layers and 1M
 // context keep even the sum of all BF16 shadow allocations below 2^43 bytes.
 [[nodiscard]] constexpr bool kv_pool_layout_checked(
     uint64_t slots, uint64_t tokens, uint64_t layers, uint64_t max_len,

@@ -12,7 +12,9 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_force_prefill_fast.hpp"
 #include "ds41_prefill_superbatch.cuh"
+#include "ds41_prefix_resume.hpp"
 #include "ds41_tp_layout.hpp"
 
 #include <algorithm>
@@ -24,6 +26,7 @@
 #if defined(__CUDACC__)
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include "ds41_router_guard.cuh"
 #endif
 
 namespace ds41::cyclic4_ced {
@@ -95,6 +98,37 @@ inline constexpr int ced_compute_tail(int layer_id) noexcept {
     if (layer_id < 20 || layer_id >= ds41::kNumLayers) return 0;
     if (layer_id == ds41::kNumLayers - 1) return 1;
     return ced_win_tail(layer_id + 1);
+}
+
+// DS41_SHORT_PREFILL (four ranks, default 0): the chunk that ends one text prompt, 256 to 2,560 rows.
+//   1  256 to 639 rows are split over the ranks, as chunks from kSpMinRows rows on are. Unlike bit 16 of
+//      DS41_FORCE_PREFILL_FAST it leaves chunks with images and the reads of the Engram store as they are.
+//   2  layers 20 to 36 keep their queries and their top-k on the rank that owns the rows, until the first
+//      row is trimmed. Three ranks always do that for the attention.
+//   4  640 to 2,560 rows take the paired W2 tiles and the sized W1/W3 queues of the cyclic tail in every layer.
+// No bit changes the output. The ranks agree on the mask in prewarm_prefill_cluster_agreed().
+enum ShortPrefill { kSplit256 = 1, kBlockDecoder = 2, kBlockExperts = 4 };
+inline constexpr int kShortMaxRows = 2560;
+
+inline int short_mask(int world) noexcept {
+    const char* v = std::getenv("DS41_SHORT_PREFILL");
+    if (world != ds41::kWorldSize || !v || *v < '1' || *v > '7' || v[1]) return 0;
+    return *v - '0';
+}
+
+inline constexpr int short_pass(int mask, int m, bool text, bool final, bool single) noexcept {
+    if (!text || !final || !single || m < force_prefill_fast::kSp256MinRows || m > kShortMaxRows) return 0;
+    return mask & (m < prefix_resume::kSpMinRows ? kSplit256 | kBlockDecoder : kBlockDecoder | kBlockExperts);
+}
+
+// Do layers source to source + 3 all find the top-k of their queries on the rank that searched it? The queries of the
+// last one decide: a trim there moves the rows to other ranks even while its input window is still whole.
+template<class Ready>
+inline bool block_index_local(int source, int m, Ready ready) noexcept {
+    if (source < 20 || source > 32 || source % 4 || m > ced_compute_tail(source + 3)) return false;
+    for (int l = source; l <= source + 3; ++l)
+        if (!ready(l)) return false;
+    return true;
 }
 
 // Per-(src, dst) metadata for a single 1-shot Block-SP -> Cyclic-4 SP All-to-All transition.
@@ -589,15 +623,8 @@ __global__ void rt_cyclic4_unpack_moe_ag_kernel(
         } else if (col < 330u) {
             sc_4[g * 10u + (col - 320u)] = v;
         } else {
-            uint32_t* ep = reinterpret_cast<uint32_t*>(eids_full + g * 6u);
-            uint32_t* rp = reinterpret_cast<uint32_t*>(rw_full + g * 6u);
-            if (col == 330u) {
-                ep[0] = v.x; ep[1] = v.y; ep[2] = v.z; ep[3] = v.w;
-            } else if (col == 331u) {
-                ep[4] = v.x; ep[5] = v.y; rp[0] = v.z; rp[1] = v.w;
-            } else {
-                rp[2] = v.x; rp[3] = v.y; rp[4] = v.z; rp[5] = v.w;
-            }
+            ds41::router_guard::ring_row_unpack(
+                src_4 + src_row * kC4MoeAgRowU4 + 330u, static_cast<int>(col) - 330, static_cast<int>(g), eids_full + g * 6u, rw_full + g * 6u);
         }
     }
 }

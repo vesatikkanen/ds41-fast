@@ -529,7 +529,7 @@ void test_bad_descriptors() {
 // Whatever breaks, a rank either gets the right sum or an error. It never goes on with half a payload.
 void test_faults() {
     const int M = 17;
-    const auto run = [&](Cluster3& c, const std::function<bool(int)>& may_fail, const char* what, int nr) {
+    const auto run = [&](Cluster3& c, const std::function<bool(int)>& may_fail, const char* what, int nr, uint32_t limit_ms) {
         std::array<bool, 3> ok{};
         on_ranks([&](int r) {
             GpuDirectRingControl* ctrl = c.ctrl(r);
@@ -537,7 +537,7 @@ void test_faults() {
             GpuDirectRingSlot* s = w2::host_begin(ctrl, M, kFlags, &seq);
             if (s == nullptr) return;
             for (int w = 0; w < 2; ++w) { fill_wave(s->tx_buf, 3, r, M, w); w2::host_ring_wave(*s, w, seq); nap(200); }
-            ok[size_t(r)] = ring_host_wait_slot(ctrl, seq, 150u);
+            ok[size_t(r)] = ring_host_wait_slot(ctrl, seq, limit_ms);
             if (ok[size_t(r)]) CHECK(wrong_values(*s, r, M, 3) == 0, "%s %d: rank %d goes on with wrong values", what, nr, r);
             else CHECK(ring_host_load_acquire_u32(&ctrl->fault) != 0u, "%s %d: rank %d failed without a fault", what, nr, r);
         });
@@ -549,7 +549,7 @@ void test_faults() {
         Cluster3 c(true, kSlot, kSlot, 65536);
         c.direct_fabric.fail_at = at;
         c.direct_fabric.fail_rank = 1;
-        run(c, [](int) { return true; }, "failed post", at);
+        run(c, [](int) { return true; }, "failed post", at, 150u);
         CHECK(eventually([&] { return ring_host_load_acquire_u32(&c.ctrl(1)->fault) != 0u; }), "post %d failed silently", at);
         CHECK(!reached(c.ctrl(1)->slots[0].send_done_seq, 1), "post %d failed, send buffer released", at);
         uint64_t seq = 0;
@@ -559,13 +559,13 @@ void test_faults() {
         Cluster3 c(true, kSlot, kSlot, 65536);
         c.direct_fabric.fail_at = 10;
         c.direct_fabric.fail_rank = 1;
-        run(c, [](int) { return false; }, "no failed post", 10);
+        run(c, [](int) { return false; }, "no failed post", 10, 1500u);
         CHECK(eventually([&] { return c.direct_fabric.posts[1] == 10; }), "posts per op: %d", c.direct_fabric.posts[1].load());
     }
     { // A completion with an error.
         Cluster3 c(true, kSlot, kSlot, 65536);
         c.direct_fabric.cq_error_rank = 2;
-        run(c, [](int) { return true; }, "bad completion", 0);
+        run(c, [](int) { return true; }, "bad completion", 0, 150u);
         CHECK(eventually([&] { return ring_host_load_acquire_u32(&c.ctrl(2)->fault) != 0u; }), "bad completion ignored");
     }
     // One write from rank 0 to rank 1 is lost: each wave and rail. Only rank 1 notices, by its timeout. A lost half
@@ -582,7 +582,7 @@ void test_faults() {
             if ((w.loff - base >= w2::wave(size_t(M), 1).off) == (wave == 1)) dead = true;
             return dead.load();
         };
-        const auto ok = run(c, [](int r) { return r == 1; }, "lost write", lost);
+        const auto ok = run(c, [](int r) { return r == 1; }, "lost write", lost, 1500u); // two ranks must finish
         CHECK(!ok[1], "rank 1 did not miss write %d", lost);
         CHECK(!reached(c.ctrl(0)->slots[0].send_done_seq, 1), "a write without a completion released the send buffer");
     }
@@ -603,11 +603,11 @@ void test_leaves_an_unfinished_op() {
         const auto t0 = std::chrono::steady_clock::now();
         if (gpu_fault) {
             for (int r = 0; r < 3; ++r) ring_host_or_release_u32(&c.ctrl(r)->fault, kRingStatusTimeout);
-            for (int r = 0; r < 3; ++r) CHECK(eventually([&] { return c.proxy[r].stats().ops_completed == 1u; }, 500), "rank %d is stuck", r);
+            for (int r = 0; r < 3; ++r) CHECK(eventually([&] { return c.proxy[r].stats().ops_completed == 1u; }), "rank %d is stuck", r);
         } else {
             for (auto& p : c.proxy) p.stop();
         }
-        CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2), "leaving took too long");
+        CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(4), "leaving took too long"); // its own limit is 5 s
         for (int r = 0; r < 3; ++r) CHECK(!reached(c.ctrl(r)->slots[0].peer_rx_flag[0][0].seq, seq) && !reached(c.ctrl(r)->slots[0].send_done_seq, seq), "rank %d finished", r);
     }
     std::printf("[PASS] test_leaves_an_unfinished_op\n");

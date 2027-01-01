@@ -28,7 +28,7 @@ Measured directly on real `DeepSeek-V4.1-Flash-1214` tensors:
 
 ## 3. Active Engine Mechanisms
 
-- **Dinkelbach Adaptive-K & Routing-Aware Speculation Tree (`F ≤ 4`, default `1`):** Uses calibrated `mtp_2_confidence_head` and routing-aware marginal cost (`DS41_C1_ROUTING_TREE=1`, `DS41_C1_TREE_MAX_FORKS=1`, `DS41_DSPARK_INGRAPH_YCONT=1`), with `K=0` skip on high-entropy roots and SAM super-block drafting on structured/code workloads.
+- **Dinkelbach Adaptive-K & Routing-Aware Speculation Tree (`F ≤ 4`, default `2` on three and four nodes, `1` on one and two):** Uses calibrated `mtp_2_confidence_head` and routing-aware marginal cost (`DS41_C1_ROUTING_TREE=1`, `DS41_C1_TREE_MAX_FORKS=2` on three and four nodes, `DS41_DSPARK_INGRAPH_YCONT=1`), with `K=0` skip on high-entropy roots and EditCopy/PLD drafting on structured/code workloads.
 - **Native Blackwell `sm_121a` Block-Scaled MMA:** Uses warp-level `mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32` for exact `MXFP8 × MXFP4` MoE and `MXFP8 × MXFP8` dense projections, matching official `DeepSeek-V4.1-Flash-1214` `act_quant(32, ue8m0) + fp4_gemm`.
 - **Per-Row INT8 Certified Target LM Head:** Exact Cauchy-Schwarz certified pruning over BF16 target vocabulary rows (`0-ULP` exact at both `T=0` and `T>0` Philox4x32 Gumbel-Max). The Rank-256 INT8 SVD screen for the drafter (`DS41_DSPARK_SVD_HEAD=1`) is off by default. On recorded answers it misses most of the drafts that the model accepts ([benchmarks.md](benchmarks.md)).
 - **Hardware L2 Eviction Hints (`L2::evict_first` / `L2::evict_last`):** Streams routed MoE weights with `evict_first` while retaining the shared expert and router gate with `evict_last` inside GB10's 24 MB L2 cache (`0-ULP` cache hint).
@@ -60,7 +60,7 @@ The following approaches were evaluated via GB10 hardware benchmarks, real `1214
 
 Anthropic clients mark cache breakpoints with `cache_control: {"type": "ephemeral"}`. The server finds shared prefixes by comparing tokens and ignores the markers. The question was whether `ds41-serve` could pass their token offsets to the engine as an optional hint, so that a conversation branching at a marker continues from a checkpoint there instead of replaying about 5,100 rows (`DS41_PREFIX_RESUME`).
 
-**The C API is not the obstacle.** A new optional symbol, resolved with `dlsym` like `ds41_engine_set_request_grammar`, needs no new ABI number. The `reserved` bytes of `ds41_submit_opts_t` cannot carry the hint: released libraries refuse a non-zero value.
+**The C API is not the obstacle.** A new optional symbol, resolved with `dlsym` like `ds41_engine_set_request_grammar`, needs no new ABI number. The two spare bytes of `ds41_submit_opts_t` cannot carry the hint: released libraries refused a non-zero value, and since v0.20.4 they are `vision_host_mib`.
 
 **The engine is.** A hint alone would change nothing, because no usable state exists at a marker inside a prompt:
 

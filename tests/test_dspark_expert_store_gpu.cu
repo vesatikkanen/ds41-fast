@@ -34,8 +34,6 @@
 #include "ds41_router_l2_prefetch_cuda.cuh"
 #include "ds41_pdl_fused_epilogue.cuh"
 #include "ds41_dspark_fast_body.cuh"
-#include "ds41_dspark_gumbel_1ag.cuh"
-#include "ds41_c1_gpu_pipeline.cuh"
 #include "ds41_predraft_compact.hpp"
 #include "ds41_hybrid_toprace.hpp"
 #include "ds41_prefill_attn_opt.cuh"
@@ -233,7 +231,7 @@ struct Fixture {
                 x[l], fp8, sc, gate[l], bias[l], pack::DTYPE_F32, w1.weight, w1.scale, w3.weight, w3.scale, w2.weight, w2.scale,
                 e1, es[0], nullptr, e3, es[1], nullptr, e2, es[2], nullptr, raw, eids, rw, o.active, o.offs, o.rows, pair_rw, pairs,
                 slot, o.n_act, ctr, ticket, gu, arrive, o.sh_act, sh_sc, sh_out, o.act, o.sc, o.out,
-                true, M, E, I, I, H, sms, s, aux, in, done, {}, {}, w));
+                true, M, E, I, I, H, sms, s, aux, in, done, {}, w));
             return;
         }
         if (p == M3) {

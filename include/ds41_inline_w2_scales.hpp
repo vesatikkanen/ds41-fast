@@ -81,6 +81,157 @@ DS41_W2_HD inline bool decode(uint32_t word, uint8_t* row,
 } // namespace ds41::inline_w2
 
 // ============================================================================
+// 32-bit biased-base inline W2 scale descriptor for TP=3 (I_rank=768 -> 24
+// scales). Packs all 24 1-bit deltas + 7-bit biased base (base - 96) + 1-bit
+// fallback into one uint32_t (0 B extra RAM vs TP=4 W2Table!).
+//
+// Bit layout (kScales = 24):
+//   [0..23]  : 24 little-endian 1-bit deltas (0 or 1 above base)
+//   [24..30] : 7-bit biased base = base - 96 in [0..127] (base in [96..223],
+//              covering UE8M0 scales 2^-31 .. 2^+96 with zero uint8 overflow)
+//   [31]     : kFallback (0 = inline 1-bit row; 1 = 31-bit byte offset into
+//              hybrid scale blob for mode-0, mode-2, or base outside [96..223])
+// ============================================================================
+namespace ds41::inline_w2_tp3 {
+
+#ifdef __CUDACC__
+#define DS41_W2_TP3_HD __host__ __device__
+#else
+#define DS41_W2_TP3_HD
+#endif
+
+inline constexpr unsigned kScales    = 24u;
+inline constexpr uint32_t kMask      = (1u << kScales) - 1u;
+inline constexpr unsigned kBaseShift = 24u;
+inline constexpr uint32_t kBaseMask  = 0x7Fu;
+inline constexpr uint8_t  kBaseBias  = 96u;
+inline constexpr uint8_t  kBaseMin   = kBaseBias;
+inline constexpr uint8_t  kBaseMax   = static_cast<uint8_t>(kBaseBias + kBaseMask); // 223
+inline constexpr uint32_t kFallback  = 1u << 31;
+
+static_assert(kBaseMin == 96u && kBaseMax == 223u, "7-bit biased base spans [96..223]");
+static_assert(static_cast<unsigned>(kBaseMax) + 1u <= 255u, "inline base + 1 never overflows uint8_t");
+
+DS41_W2_TP3_HD inline constexpr bool is_inline(uint32_t word) noexcept {
+    return (word & kFallback) == 0u;
+}
+
+DS41_W2_TP3_HD inline constexpr bool base_in_range(uint8_t base) noexcept {
+    return base >= kBaseMin && base <= kBaseMax;
+}
+
+DS41_W2_TP3_HD inline constexpr uint8_t inline_base(uint32_t word) noexcept {
+    return static_cast<uint8_t>(((word >> kBaseShift) & kBaseMask) + kBaseBias);
+}
+
+DS41_W2_TP3_HD inline bool pack(uint8_t base, uint32_t deltas, uint32_t& word) noexcept {
+    if (deltas > kMask || !base_in_range(base)) return false;
+    word = (static_cast<uint32_t>(base - kBaseBias) << kBaseShift) | deltas;
+    return true;
+}
+
+inline bool encode(const uint8_t* row, size_t offset, uint32_t& word) noexcept {
+    if (!row) return false;
+    uint8_t base = row[0];
+    for (unsigned i = 1u; i < kScales; ++i) {
+        if (row[i] < base) base = row[i];
+    }
+    uint32_t deltas = 0u;
+    bool can_inline = base_in_range(base);
+    for (unsigned i = 0u; i < kScales; ++i) {
+        const unsigned delta = static_cast<unsigned>(row[i] - base);
+        if (delta > 1u) {
+            can_inline = false;
+            break;
+        }
+        deltas |= delta << i;
+    }
+    if (can_inline) return pack(base, deltas, word);
+    if (offset >= kFallback) return false;
+    word = kFallback | static_cast<uint32_t>(offset);
+    return true;
+}
+
+DS41_W2_TP3_HD inline bool encode_from_hybrid(const uint8_t* blob, size_t offset, size_t blob_bytes,
+                                              uint32_t& word) noexcept {
+    if (!blob || offset >= blob_bytes || offset >= kFallback) return false;
+    const uint8_t* p = blob + offset;
+    const unsigned mode = p[0];
+    if (mode == 0u) {
+        if (blob_bytes - offset < 1u + kScales) return false;
+        word = kFallback | static_cast<uint32_t>(offset);
+        return true;
+    }
+    if (mode == 1u) {
+        constexpr unsigned kBit1Bytes = (kScales + 7u) / 8u; // 3 bytes
+        if (blob_bytes - offset < 2u + kBit1Bytes) return false;
+        const uint32_t deltas = static_cast<uint32_t>(p[2])
+                              | (static_cast<uint32_t>(p[3]) << 8)
+                              | (static_cast<uint32_t>(p[4]) << 16);
+        if (p[1] == 255u && deltas != 0u) return false;
+        if (pack(p[1], deltas, word)) return true;
+        word = kFallback | static_cast<uint32_t>(offset);
+        return true;
+    }
+    if (mode == 2u) {
+        constexpr unsigned kBit2Bytes = (kScales * 2u + 7u) / 8u; // 6 bytes
+        if (blob_bytes - offset < 2u + kBit2Bytes) return false;
+        const unsigned base_val = p[1];
+        if (base_val > 252u) {
+            for (unsigned i = 0u; i < kScales; ++i) {
+                const unsigned bit = i * 2u;
+                const unsigned delta = (p[2u + bit / 8u] >> (bit % 8u)) & 3u;
+                if (base_val + delta > 255u) return false;
+            }
+        }
+        word = kFallback | static_cast<uint32_t>(offset);
+        return true;
+    }
+    return false;
+}
+
+DS41_W2_TP3_HD inline bool decode(uint32_t word, uint8_t* row,
+                                  const uint8_t* hybrid = nullptr, size_t bytes = 0) noexcept {
+    if (!row) return false;
+    if (is_inline(word)) {
+        const uint8_t base = inline_base(word);
+        for (unsigned i = 0u; i < kScales; ++i) {
+            row[i] = static_cast<uint8_t>(base + ((word >> i) & 1u));
+        }
+        return true;
+    }
+    const size_t off = word & ~kFallback;
+    if (!hybrid || off >= bytes) return false;
+    const uint8_t* p = hybrid + off;
+    const unsigned mode = p[0];
+    if (mode == 0u) {
+        if (bytes - off < 1u + kScales) return false;
+        for (unsigned i = 0u; i < kScales; ++i) row[i] = p[1u + i];
+        return true;
+    }
+    if (mode > 2u || bytes - off < 2u + (kScales * mode + 7u) / 8u) return false;
+    for (unsigned i = 0u; i < kScales; ++i) {
+        const unsigned bit = i * mode;
+        const unsigned delta = (p[2u + bit / 8u] >> (bit % 8u)) & ((1u << mode) - 1u);
+        if (static_cast<unsigned>(p[1]) + delta > 255u) return false;
+        row[i] = static_cast<uint8_t>(p[1] + delta);
+    }
+    return true;
+}
+
+// Fast 6-word (24-scale) unpack for inline TP=3 descriptors.
+DS41_W2_TP3_HD inline constexpr void unpack_6_words(uint32_t word, uint32_t (&out)[6]) noexcept {
+    const uint32_t base4 = static_cast<uint32_t>(inline_base(word)) * 0x01010101u;
+    for (unsigned i = 0u; i < 6u; ++i) {
+        const uint32_t nb4 = (word >> (i * 4u)) & 0x0Fu;
+        out[i] = base4 + ((nb4 * 0x00204081u) & 0x01010101u);
+    }
+}
+
+#undef DS41_W2_TP3_HD
+} // namespace ds41::inline_w2_tp3
+
+// ============================================================================
 // Canonical 64-bit inline W2 scale descriptor for kScales > 23 (e.g. TP=2:
 // I_rank=1152 -> 36 scales). 36 1-bit deltas + 8-bit base + 1-bit fallback =
 // 45 bits (> 32, fits in uint64_t).

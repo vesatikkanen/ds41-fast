@@ -14,8 +14,8 @@
     __shared__ __align__(16) uint4 smB[2][3][8][8];
 
     const int sk = Shape::split_begin(rank) + local_sk;
-    float s0 = 0.0f, s1 = 0.0f;
-    dev_mhc_split40_single_f32_m8(h4, hc_fn_f32, M, H, n8_id, sk, smA, smB, s0, s1);
+    float s0 = 0.0f, s1 = 0.0f, s2, s3;
+    dev_mhc_split40_single_f32_m8<kM9Tile>(h4, hc_fn_f32, M, H, n8_id, sk, smA, smB, s0, s1, s2, s3);
 
     const int tid  = static_cast<int>(threadIdx.x);
     const int mw   = tid >> 5;
@@ -29,6 +29,13 @@
         if (row < M) {
             __stcg(stage_splits + sh::local_stage_index<Shape::kSplitsLocal>(row, c0 + 0, local_sk), s0);
             __stcg(stage_splits + sh::local_stage_index<Shape::kSplitsLocal>(row, c0 + 1, local_sk), s1);
+        }
+        if constexpr (kM9Tile) {
+            const int row1 = row + 8;
+            if (row1 < M) {
+                __stcg(stage_splits + sh::local_stage_index<Shape::kSplitsLocal>(row1, c0 + 0, local_sk), s2);
+                __stcg(stage_splits + sh::local_stage_index<Shape::kSplitsLocal>(row1, c0 + 1, local_sk), s3);
+            }
         }
         __threadfence();
         __syncwarp();
@@ -50,7 +57,7 @@
                 const uint32_t sidx = ds41::comm::ring_slot_index(next_seq, dmr_ds->initial_seq);
                 float* dst = reinterpret_cast<float*>(dmr_ds->tx_buf[sidx] + byte_off);
                 const int local_beg = Shape::group_begin(rank, grp);
-                dev_mhc_reduce_and_store_group_warp0<Shape>(
+                dev_mhc_reduce_and_store_group_warp0<Shape, kM9Tile>(
                     stage_splits, dst, M, n8_id, grp, local_beg, grp_cnt, lane);
                 __threadfence_system();
             }

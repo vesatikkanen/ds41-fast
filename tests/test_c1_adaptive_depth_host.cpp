@@ -1,5 +1,6 @@
 #include "ds41_c1_adaptive_depth.hpp"
 #include "ds41_c1_opt_tree.hpp"
+#include "ds41_request_spec_state.hpp"
 #include "ds41_startup_agree.hpp"
 
 #include <cassert>
@@ -7,7 +8,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <memory>
 #include <random>
+#include <sstream>
+#include <string>
 #include <vector>
 
 namespace {
@@ -27,6 +32,7 @@ void clear_adapt_env() noexcept {
     const char* keys[] = {
         "DS41_C1_ADAPT_DEPTH",
         "DS41_C1_ADAPT_MAX_K",
+        "DS41_LONGCTX_M9_CAP",
         "DS41_C1_PLD",
         "DS41_C1_PLD_STOCHASTIC",
         "DS41_C1_PLD_MIN_MATCH",
@@ -42,6 +48,7 @@ void test_defaults_and_startup_digest() {
     const C1AdaptConfig def = C1AdaptConfig::from_env();
     assert(def.adapt_depth);
     assert(def.adapt_max_k == 8);
+    assert(def.longctx_m9_cap);
     assert(def.pld_enabled);
     assert(def.pld_stochastic);
     assert(def.pld_min_match == 6);
@@ -95,6 +102,13 @@ void test_defaults_and_startup_digest() {
     // Changing any policy knob changes the digest.
     setenv("DS41_C1_ADAPT_MAX_K", "7", 1);
     assert(C1AdaptConfig::from_env().digest_u64() != d_ad);
+    unsetenv("DS41_C1_ADAPT_MAX_K");
+
+    setenv("DS41_LONGCTX_M9_CAP", "0", 1);
+    const C1AdaptConfig c_nocap = C1AdaptConfig::from_env();
+    assert(!c_nocap.longctx_m9_cap);
+    assert(c_nocap.digest_u64() != d_ad);
+    unsetenv("DS41_LONGCTX_M9_CAP");
 
     clear_adapt_env();
     setenv("DS41_C1_ADAPT_DEPTH", "0", 1);
@@ -150,7 +164,6 @@ void test_eligibility_and_concurrency_bypass() {
     ok.use_spec_dspark         = true;
     ok.use_spec_eagle3         = false;
     ok.spec_verify_policy      = SpecVerifyPolicy::Gumbel;
-    ok.c1_gpu_pipeline_enabled = false;
     assert(ds41::c1::is_c1_controller_eligible(ok));
 
     // Singleton produced by draining a concurrent batch MUST bypass!
@@ -171,9 +184,6 @@ void test_eligibility_and_concurrency_bypass() {
 
     auto no_ds = ok; no_ds.use_spec_dspark = false;
     assert(!ds41::c1::is_c1_controller_eligible(no_ds));
-
-    auto pipe = ok; pipe.c1_gpu_pipeline_enabled = true;
-    assert(!ds41::c1::is_c1_controller_eligible(pipe));
 
     auto tok_v = ok; tok_v.spec_verify_policy = SpecVerifyPolicy::Token;
     assert(!ds41::c1::is_c1_controller_eligible(tok_v));
@@ -254,11 +264,23 @@ void test_stage_a_escalation_fallback_cooldown_and_m9() {
     // Enable adapt_max_k=8:
     cfg.adapt_max_k = 8;
     st.observe_neural_step(7, 7, 8, 34.87, 5, cfg);
-    // Conservative M=9=38.50 ms at short context (+10.4% cost vs ~10% extra emit) MUST reject K=8!
+    // With a recent 3/5 miss still inside the 6-step window (blended s8=0.667), short-context
+    // 38.50 ms stays conservative at K=7, while long context (+50 ms KV delta) or fast M=9 (36.00 ms)
+    // promotes immediately to K=8!
     assert(st.select_neural_width(cfg, cost_default, 5, 8, /*kv_delta_ms=*/0.0) == 7);
-    // Long context (+50 ms KV delta) amortizes M=9 cleanly -> promotes to K=8!
     assert(st.select_neural_width(cfg, cost_default, 5, 8, /*kv_delta_ms=*/50.0) == 8);
-    // Calibrated fast M=9 (36.00 ms) at short context -> passes 5% promotion gate -> K=8!
+    // Once a sustained clean K=7 streak clears the earlier miss, two-stage K=8 option pricing
+    // breaks the old 1.167 > 1.125 deadlock even at short context under default 38.50 ms,
+    // while still rejecting expensive M=9 overrides (e.g. 9:41.50)!
+    {
+        C1AdaptiveDepthState clean = st;
+        for (int i = 0; i < 16; ++i) clean.observe_neural_step(7, 7, 8, 34.87, 5, cfg);
+        assert(clean.select_neural_width(cfg, cost_default, 5, 8, /*kv_delta_ms=*/0.0) == 8);
+        TreeCostV2Config cost_expensive_m9 = cost_default;
+        assert(cost_expensive_m9.apply_step_ms_spec("9:41.50"));
+        assert(clean.select_neural_width(cfg, cost_expensive_m9, 5, 8, /*kv_delta_ms=*/0.0) == 7);
+    }
+    // Calibrated fast M=9 (36.00 ms) at short context -> K=8!
     TreeCostV2Config cost_fast_m9 = cost_default;
     assert(cost_fast_m9.apply_step_ms_spec("9:36.00"));
     assert(st.select_neural_width(cfg, cost_fast_m9, 5, 8, 0.0) == 8);
@@ -290,12 +312,18 @@ void test_stage_b_verify_k_and_linear_k8() {
     assert(cost_fast_m9.apply_step_ms_spec("9:36.00"));
 
     // All-1.0 confidence chain of length 8:
-    // E(7)=8 / 34.87 = 0.22942; E(8)=9 / 38.50 = 0.23377 (+1.9% < 5% untested gate -> keeps 7!)
-    // Under calibrated 36.00 ms: E(8)=9 / 36.00 = 0.25000 (+9.0% > 5% gate -> chooses 8!)
+    // Stage B prices only incremental verify delta dV_9 (draft cost already sunk in Stage A),
+    // breaking the old 1.167 > 1.125 barrier for perfect/high-survival chains while still
+    // rejecting expensive M=9 overrides and marginal prose streams!
     const float perfect8[8] = {1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f};
-    assert(ds41::c1::select_verify_k_linear(8, perfect8, cost_default, 0.0, nullptr, /*m9_tested=*/false) == 7);
+    const float prose8[8]   = {0.90f, 0.90f, 0.90f, 0.90f, 0.90f, 0.90f, 0.90f, 0.90f};
+    TreeCostV2Config cost_expensive = cost_default;
+    assert(cost_expensive.apply_step_ms_spec("9:41.50"));
+    assert(ds41::c1::select_verify_k_linear(8, perfect8, cost_default, 0.0, nullptr, /*m9_tested=*/false) == 8);
     assert(ds41::c1::select_verify_k_linear(8, perfect8, cost_default, 0.0, nullptr, /*m9_tested=*/true) == 8);
     assert(ds41::c1::select_verify_k_linear(8, perfect8, cost_fast_m9, 0.0, nullptr, /*m9_tested=*/false) == 8);
+    assert(ds41::c1::select_verify_k_linear(8, perfect8, cost_expensive, 0.0, nullptr, /*m9_tested=*/false) == 7);
+    assert(ds41::c1::select_verify_k_linear(8, prose8, cost_default, 0.0, nullptr, /*m9_tested=*/false) == 7);
 
     // Invalid (NaN / negative) confidences are safely clamped to 0.0 (never pick garbage tail).
     const float bad_conf[8] = {0.95f, 0.95f, std::nanf(""), -1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
@@ -310,13 +338,12 @@ void test_stage_b_verify_k_and_linear_k8() {
 
     // T>0 linear K=8 vs M<=8 routing tree comparison:
     const double high_p1[8] = {0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99};
-    // Incumbent M=8 tree has emit=7.75, ms=34.87 (rate = 0.22225).
-    // Linear K=8 has emit ~ 8.65:
-    //   at M=9=38.50: rate = 0.2247 (+1.1% < 5% untested gate -> false; tested -> true!)
-    //   at M=9=36.00: rate = 0.2403 (+8.1% > 5% untested gate -> true!)
-    assert(!ds41::c1::should_choose_linear_k8(high_p1, 8, 7.75, 34.87, cost_default, 0.0, nullptr, false));
+    const double mid_p1[8]  = {0.90, 0.90, 0.90, 0.90, 0.90, 0.90, 0.90, 0.90};
+    assert(ds41::c1::should_choose_linear_k8(high_p1, 8, 7.75, 34.87, cost_default, 0.0, nullptr, false));
     assert(ds41::c1::should_choose_linear_k8(high_p1, 8, 7.75, 34.87, cost_default, 0.0, nullptr, true));
     assert(ds41::c1::should_choose_linear_k8(high_p1, 8, 7.75, 34.87, cost_fast_m9, 0.0, nullptr, false));
+    assert(!ds41::c1::should_choose_linear_k8(high_p1, 8, 7.75, 34.87, cost_expensive, 0.0, nullptr, false));
+    assert(!ds41::c1::should_choose_linear_k8(mid_p1, 8, 5.695, 34.87, cost_default, 0.0, nullptr, false));
     // Exact tie retains incumbent (returns false).
     double e8 = 0.0, t8 = 0.0;
     assert(ds41::c1::should_choose_linear_k8(high_p1, 8, 7.0, 34.87, cost_fast_m9, 0.0, nullptr, true, &e8, &t8));
@@ -378,47 +405,93 @@ LadderRun run_ladder(double conf, const TreeCostV2Config& cost) {
     return run;
 }
 
-// The trial that K=8 waited for never came: it needed a 5% lead that the built-in M=9 price rules out.
-void test_k8_reachable_at_three_ranks_only() {
+// Two-stage K=8 option pricing + default-ON K=8 unlock at W=4 (DS41_W4_K8_UNLOCK=1) and
+// W=2..3 (DS41_C1_K8_UNLOCK_TP3=1), while rejecting prose/marginal streams.
+void test_k8_reachable_option_and_unlock() {
     const TreeCostV2Config four = prices(4), three = prices(3), three_off = prices(3, "0");
-    assert(!four.k8_unlocked && three.k8_unlocked && !three_off.k8_unlocked);
-    assert(!prices(4, "1").k8_unlocked); // the switch cannot reach four ranks
+    assert(four.k8_unlocked && three.k8_unlocked && !three_off.k8_unlocked);
 
-    // Every draft accepted: today the stream stays at K=7 for good.
-    const LadderRun old = run_ladder(1.0, TreeCostV2Config{});
-    assert(old.k8 == 0 && old.verified.back() == 7);
-    assert(run_ladder(1.0, four).verified == old.verified);
-    assert(run_ladder(1.0, prices(4, "1")).verified == old.verified);
-    assert(run_ladder(1.0, three_off).verified == old.verified);
+    // DS41_W4_K8_UNLOCK defaults ON at W=4 (36.10 ms, no untested margin); =0 restores 38.50 ms + 0.065 margin.
+    auto prices_w4 = [](const char* w4_unlock) {
+        ::unsetenv("DS41_W4_K8_UNLOCK");
+        ::unsetenv("DS41_C1_K8_UNLOCK_TP3");
+        if (w4_unlock) ::setenv("DS41_W4_K8_UNLOCK", w4_unlock, 1);
+        const TreeCostV2Config cfg = TreeCostV2Config::from_env({}, 4);
+        ::unsetenv("DS41_W4_K8_UNLOCK");
+        return cfg;
+    };
+    const TreeCostV2Config four_off = prices_w4("0");
+    const TreeCostV2Config four_on  = prices_w4("1");
+    assert(!four_off.k8_unlocked && four_off.step_ms[9] == 38.50);
+    assert(four_on.k8_unlocked && std::fabs(four_on.step_ms[9] - 36.10) < 1e-6);
+    assert(four.k8_unlocked && std::fabs(four.step_ms[9] - 36.10) < 1e-6);
+    // DS41_C1_K8_UNLOCK_TP3=0 cannot disable W=4 (DS41_W4_K8_UNLOCK owns W=4).
+    assert(prices(4, "0").k8_unlocked);
+
+    // Every draft accepted: two-stage K=8 option pricing promotes on both locked W=4 (four_off)
+    // and default unlocked W=4 (four / four_on)!
+    const LadderRun w4_opt = run_ladder(1.0, TreeCostV2Config{});
+    assert(w4_opt.k8 > 380 && w4_opt.first_k8 < 10);
+    assert(run_ladder(1.0, four_off).verified == w4_opt.verified);
+    assert(run_ladder(1.0, three_off).k8 > 380);
+    const LadderRun w4_now = run_ladder(1.0, four_on);
+    assert(run_ladder(1.0, four).verified == w4_now.verified);
+    assert(w4_now.k8 > 380 && w4_now.first_k8 < 10);
+    assert(run_ladder(0.98, four_on).k8 > 100);
+    for (double conf : {0.50, 0.60, 0.70, 0.80}) {
+        assert(run_ladder(conf, four_on).verified == run_ladder(conf, four_off).verified);
+    }
+    // Explicit DS41_C1_TREE_COST_V2_MS override still controls W=4 M=9 profitability.
+    {
+        TreeCostV2Config dear_w4 = four_on;
+        assert(dear_w4.apply_step_ms_spec("9:41.50"));
+        assert(run_ladder(1.0, dear_w4).k8 == 0);
+    }
     const LadderRun now = run_ladder(1.0, three);
-    std::printf("  perfect stream, 400 steps: K=8 on %d of them at four ranks, on %d at three (first at step %d)\n",
-                old.k8, now.k8, now.first_k8);
+    std::printf("  perfect stream, 400 steps: K=8 on %d of them at four ranks (option-priced, first at step %d), %d with DS41_W4_K8_UNLOCK=1 (first at step %d), %d at three (first at step %d)\n",
+                w4_opt.k8, w4_opt.first_k8, w4_now.k8, w4_now.first_k8, now.k8, now.first_k8);
     assert(now.k8 > 380 && now.first_k8 < 10);
 
-    // Confident drafts get there too. Ordinary ones never do: the switch alone leaves them where they were, step for step
-    // (two nodes without offload have the table of four), and with the step times of three nodes at most one row less is verified on average, never more.
+    // Confident drafts get there too. Constant-confidence streams up to 0.95 (and prose <= 0.90) stay at 0/400 on W=4.
     assert(run_ladder(0.98, three).k8 > 100);
+    assert(run_ladder(0.99, four).k8 > 200);
     const auto mean = [](const LadderRun& r) { double s = 0.0; for (int k : r.verified) s += k; return s / double(r.verified.size()); };
     for (double conf : {0.50, 0.60, 0.70, 0.80}) {
         const LadderRun at_four = run_ladder(conf, four), at_three = run_ladder(conf, three);
         assert(run_ladder(conf, prices(2)).verified == at_four.verified);
         assert(at_three.k8 == 0 && mean(at_three) <= mean(at_four) && mean(at_three) >= mean(at_four) - 1.01);
     }
-    for (double conf : {0.50, 0.70, 0.80, 0.90, 0.95, 0.98, 0.99}) {
-        assert(run_ladder(conf, four).k8 == 0 && run_ladder(conf, three_off).k8 == 0);
+    for (double conf : {0.50, 0.70, 0.80, 0.90, 0.95}) {
+        assert(run_ladder(conf, four_off).k8 == 0);
+    }
+    for (double conf : {0.50, 0.70, 0.80, 0.90}) {
+        assert(run_ladder(conf, three_off).k8 == 0);
+    }
+    for (double conf : {0.50, 0.70, 0.80}) {
+        assert(run_ladder(conf, four).k8 == 0);
     }
 }
 
 // Each of the three gates by itself, before any K=8 step has run.
 void test_k8_gates_at_three_ranks() {
+    ::setenv("DS41_W4_K8_UNLOCK", "0", 1);
+    const TreeCostV2Config four_off = TreeCostV2Config::from_env({}, 4);
+    ::unsetenv("DS41_W4_K8_UNLOCK");
     const TreeCostV2Config four = prices(4), three = prices(3);
     const float  sure[8] = {.99f, .99f, .99f, .99f, .99f, .99f, .99f, .99f};
     const double p1[8]   = {.99, .99, .99, .99, .99, .99, .99, .99};
     const float  tail[8] = {.99f, .99f, .99f, .99f, .99f, .99f, .99f, .10f};
-    assert(ds41::c1::select_verify_k_linear(8, sure, four) == 7);
+    const float  prose[8]= {.90f, .90f, .90f, .90f, .90f, .90f, .90f, .90f};
+    const float  prose70[8]= {.70f, .70f, .70f, .70f, .70f, .70f, .70f, .70f};
+    assert(ds41::c1::select_verify_k_linear(8, sure, four_off) == 8);
+    assert(ds41::c1::select_verify_k_linear(8, prose, four_off) == 7);
+    assert(ds41::c1::select_verify_k_linear(8, sure, four) == 8);
+    assert(ds41::c1::select_verify_k_linear(8, prose70, four) < 8);
     assert(ds41::c1::select_verify_k_linear(8, sure, three) == 8);
     assert(ds41::c1::select_verify_k_linear(8, tail, three) == 7); // the eighth token has to be good itself
-    assert(!ds41::c1::should_choose_linear_k8(p1, 8, 7.75, 34.87, four));
+    assert(ds41::c1::select_verify_k_linear(8, tail, four) == 7);
+    assert(ds41::c1::should_choose_linear_k8(p1, 8, 7.75, 34.87, four_off));
+    assert(ds41::c1::should_choose_linear_k8(p1, 8, 7.75, four.step_ms[8], four));
     assert(ds41::c1::should_choose_linear_k8(p1, 8, 7.75, three.step_ms[8], three));
     assert(!ds41::c1::should_choose_linear_k8(p1, 7, 7.75, three.step_ms[8], three));
 
@@ -427,21 +500,44 @@ void test_k8_gates_at_three_ranks() {
     const C1AdaptConfig cfg{};
     for (int i = 0; i < 16; ++i) st.observe_neural_step(7, 7, 8, 34.87, 5, cfg);
     assert(!st.m9_tested && st.current_k == 8);
-    assert(!st.m9_passes_profitability_gate(four) && st.m9_passes_profitability_gate(three));
+    assert(st.m9_passes_profitability_gate(four_off) && st.m9_passes_profitability_gate(four) && st.m9_passes_profitability_gate(three));
+
+    // Two-stage option pricing audit (against locked 38.50 ms W=4 table `four_off`):
+    //  1) No double-counting of 0.25 ms: delta_d_ms + delta_v9_ms == raw_dt (3.63 ms) when !m9_sharded,
+    //     and raw_dt - 0.251 ms (3.379 ms) when DS41_MHC_SHARDED_M9=1.
+    //  2) Paired M9 sharding separates marginal p=0.960 (unsharded stays K=7, sharded unlocks K=8!).
+    //  3) Negative dE_{1:7} degradation cleanly vetoes K=8!
+    {
+        const auto ev_un = st.evaluate_k8_option_stage_a(four_off, 0.0, 0.25, /*m9_sharded=*/false);
+        const auto ev_sh = st.evaluate_k8_option_stage_a(four_off, 0.0, 0.25, /*m9_sharded=*/true);
+        assert(std::fabs((ev_un.delta_d_ms + ev_un.delta_v9_ms) - (38.50 - 34.87)) < 1e-9);
+        assert(std::fabs((ev_sh.delta_d_ms + ev_sh.delta_v9_ms) - ((38.50 - 34.87) - TreeCostV2Config::kM9ShardedSavingMs)) < 1e-9);
+        assert(ev_sh.option_surplus > ev_un.option_surplus + 0.04);
+
+        // Marginal p=0.960: Stage B verify-only with m9_sharded=true beats unsharded by 251 us!
+        const float p960[8] = {.960f, .960f, .960f, .960f, .960f, .960f, .960f, .960f};
+        assert(ds41::c1::select_verify_k_linear(8, p960, four_off, 0.0, nullptr, false, 8, /*m9_sharded=*/false) == 7);
+        assert(ds41::c1::select_verify_k_linear(8, p960, four_off, 0.0, nullptr, false, 8, /*m9_sharded=*/true) == 8);
+
+        // Negative delta_e_1_7 (bidirectional draft degradation on prefix 1..7) cleanly blocks K=8.
+        const auto ev_deg = st.evaluate_k8_option_stage_a(four_off, 0.0, 0.25, false, nullptr, /*delta_e_1_7=*/-0.25);
+        assert(!ev_deg.buy_k8 && ev_deg.option_surplus < 0.0);
+    }
     // The limits hold as before: DS41_C1_ADAPT_MAX_K=7, and three tokens left to generate.
     C1AdaptConfig seven{};
     seven.adapt_max_k = 7;
     assert(st.select_neural_width(cfg, three, 5, 8) == 8);
     assert(st.select_neural_width(seven, three, 5, 8) == 7);
     assert(st.select_neural_width(cfg, three, 5, 3) == 3);
-    // An expensive measured ninth row keeps K=8 away, also without the 5%.
+    // An expensive measured ninth row keeps K=8 away, also without the margin.
     TreeCostV2Config dear = three;
     assert(dear.apply_step_ms_spec("9:55.50"));
     assert(!st.m9_passes_profitability_gate(dear) && ds41::c1::select_verify_k_linear(8, sure, dear) == 7);
 }
 
-// The 5% itself. With the same M=9 price a predicted gain of about 4% is refused until K=8 has run once, by
-// all three gates, unless K=8 is unlocked.
+// The untested option margin itself (`kUntestedOptionMarginTokens = 0.065`). With the same M=9 price,
+// a marginal positive option surplus (0 < surplus <= 0.065) is refused until K=8 has run once, by all
+// three gates, unless K=8 is unlocked.
 void test_k8_unlock_drops_the_margin() {
     const TreeCostV2Config open = prices(3);
     TreeCostV2Config shut = open;
@@ -449,7 +545,7 @@ void test_k8_unlock_drops_the_margin() {
 
     C1AdaptiveDepthState st{};
     st.reset(5);
-    for (int i = 0; i < 16; ++i) st.neural_surv.observe(7, i < 11 ? 7 : 6);
+    for (int i = 0; i < 16; ++i) st.neural_surv.observe(7, i < 9 ? 7 : 6);
     assert(!st.m9_passes_profitability_gate(shut) && st.m9_passes_profitability_gate(open));
     st.m9_tested = true;
     assert(st.m9_passes_profitability_gate(shut) && st.m9_passes_profitability_gate(open));
@@ -596,6 +692,105 @@ void test_long_copy_target() {
     assert(!st.last_pld_full);
 }
 
+void test_longctx_m9_cap_and_kv_floor_lambda() {
+    clear_adapt_env();
+    const C1AdaptConfig def = C1AdaptConfig::from_env();
+    assert(def.longctx_m9_cap);
+    assert(def.adapt_max_k == 8);
+
+    // 1. Short-context (< 16384) K=8 behavior is completely untouched.
+    for (int32_t pos : {0, 1024, 8192, 16383}) {
+        assert(def.effective_max_k(pos) == 8);
+    }
+    // 2. Long-context (>= 16384) caps C=1 neural K <= 7 (M <= 8) by default.
+    for (int32_t pos : {16384, 32768, 65536, 131072}) {
+        assert(def.effective_max_k(pos) == 7);
+    }
+
+    // Opt-out via DS41_LONGCTX_M9_CAP=0 restores K=8 at long context for A/B ablation
+    // and changes the startup agreement digest so all ranks must agree.
+    setenv("DS41_LONGCTX_M9_CAP", "0", 1);
+    const C1AdaptConfig uncapped = C1AdaptConfig::from_env();
+    assert(!uncapped.longctx_m9_cap);
+    assert(uncapped.digest_u64() != def.digest_u64());
+    for (int32_t pos : {0, 16384, 32768, 131072}) {
+        assert(uncapped.effective_max_k(pos) == 8);
+    }
+    clear_adapt_env();
+
+    // 3. Stage A, post-verify escalation, Stage B linear/tree, and extend_full_draft
+    //    never cross M=8 -> M=9 at long context (>= 16K) while short context stays at K=8.
+    const TreeCostV2Config four = prices(4);
+    const ds41::StaticSpecCostTable st_cost{};
+    const double kv_32k_ms  = static_cast<double>(st_cost.floor_us(32768)  - st_cost.floor_us(0)) * 0.001;
+    const double kv_128k_ms = static_cast<double>(st_cost.floor_us(131072) - st_cost.floor_us(0)) * 0.001;
+    assert(std::fabs(kv_32k_ms - 1.5) < 1e-9);
+    assert(std::fabs(kv_128k_ms - 7.5) < 1e-9);
+
+    auto st = std::make_unique<C1AdaptiveDepthState>();
+    st->reset(5);
+    for (int i = 0; i < 8; ++i) st->neural_surv.observe(7, 7);
+    st->current_k = 8;
+
+    // Short context (< 16384): Stage A selects K=8 cleanly.
+    assert(st->select_neural_width(def, four, 5, 8, 0.0, 0.25, true, nullptr, 0) == 8);
+    assert(st->select_neural_width(def, four, 5, 8, 0.0, 0.25, true, nullptr, 16383) == 8);
+    // Long context (>= 16384): Stage A caps at K=7 (M=8) with default cap, K=8 when opted out.
+    assert(st->select_neural_width(def, four, 5, 8, kv_32k_ms, 0.25, true, nullptr, 16384) == 7);
+    assert(st->select_neural_width(def, four, 5, 8, kv_32k_ms, 0.25, true, nullptr, 32768) == 7);
+    assert(st->select_neural_width(def, four, 5, 8, kv_128k_ms, 0.25, true, nullptr, 131072) == 7);
+    assert(st->select_neural_width(uncapped, four, 5, 8, kv_128k_ms, 0.25, true, nullptr, 131072) == 8);
+
+    // Post-verify observe_neural_step does not escalate current_k past 7 at long context.
+    C1AdaptiveDepthState st_lctx{};
+    st_lctx.reset(5);
+    st_lctx.observe_neural_step(5, 5, 6, 33.0, 5, def, 32768);
+    assert(st_lctx.current_k == 7);
+    st_lctx.observe_neural_step(7, 7, 8, 36.0, 5, def, 32768);
+    st_lctx.observe_neural_step(7, 7, 8, 36.0, 5, def, 32768);
+    assert(st_lctx.current_k == 7);
+
+    // Stage B select_verify_k_linear & extend_full_draft stay at K <= 7 when given effective_max_k(131072).
+    const float sure[8] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    assert(ds41::c1::select_verify_k_linear(8, sure, four, 0.0, nullptr, false,
+                                            def.effective_max_k(16383), true) == 8);
+    assert(ds41::c1::select_verify_k_linear(8, sure, four, kv_128k_ms, nullptr, false,
+                                            def.effective_max_k(131072), true) == 7);
+    const auto ext_short = ds41::c1::extend_full_draft(
+        5, def.effective_max_k(8192), 8, sure, 1.0, 100.0, four);
+    const auto ext_long = ds41::c1::extend_full_draft(
+        5, def.effective_max_k(131072), 8, sure, 1.0, 100.0, four);
+    assert(5 + ext_short.add == 8);
+    assert(5 + ext_long.add == 7);
+
+    // 4. Recalibrated StaticSpecCostTable::long_floor_us keeps lambda and TreeRenewalState
+    //    hurdle sane at 32K and 128K (not collapsed 4x by the legacy +93 ms curve).
+    const auto ev_short = st->evaluate_k8_option_stage_a(four, 0.0, 0.25, true);
+    const auto ev_32k   = st->evaluate_k8_option_stage_a(four, kv_32k_ms, 0.25, true);
+    const auto ev_128k  = st->evaluate_k8_option_stage_a(four, kv_128k_ms, 0.25, true);
+    assert(ev_32k.lambda > 0.90 * ev_short.lambda && ev_32k.lambda < ev_short.lambda);
+    assert(ev_128k.lambda > 0.78 * ev_short.lambda && ev_128k.lambda < ev_32k.lambda);
+
+    ds41::c1::TreeRenewalState ren{};
+    ren.reset(four);
+    for (int i = 0; i < 64; ++i) {
+        const double t_128k_ms = static_cast<double>(
+            four.step_us(5, 0, 0, st_cost.floor_us(131072) - st_cost.floor_us(0))) * 0.001;
+        ren.observe_step(four, 4, 4.0, t_128k_ms, true);
+    }
+    const double hurdle_128k = ren.current_hurdle_tps(four);
+    assert(hurdle_128k > 95.0 && hurdle_128k < 120.0);
+
+    // 5. Engine wiring guard: every C=1 K=8 / long-draft site in 12_step_tp4.cuh uses effective_max_k.
+    std::ifstream step_f("src/engine/12_step_tp4.cuh");
+    assert(step_f.good());
+    std::ostringstream ss;
+    ss << step_f.rdbuf();
+    const std::string step_src = ss.str();
+    assert(step_src.find("c1_adapt_cfg.adapt_max_k") == std::string::npos);
+    assert(step_src.find("c1_adapt_cfg.effective_max_k(") != std::string::npos);
+}
+
 void test_spec_stats_accounting() {
     C1SpecStats stats{};
     ds41::c1::PldSelection s_full{}; s_full.kind = PldDecisionKind::FullHit; s_full.use_pld = true;
@@ -628,11 +823,12 @@ int main() {
     test_censored_survival();
     test_stage_a_escalation_fallback_cooldown_and_m9();
     test_stage_b_verify_k_and_linear_k8();
-    test_k8_reachable_at_three_ranks_only();
+    test_k8_reachable_option_and_unlock();
     test_k8_gates_at_three_ranks();
     test_k8_unlock_drops_the_margin();
     test_pld_selection_economics_and_cooldown();
     test_long_copy_target();
+    test_longctx_m9_cap_and_kv_floor_lambda();
     test_spec_stats_accounting();
     std::puts("test_c1_adaptive_depth_host: ALL PASSED");
     return 0;

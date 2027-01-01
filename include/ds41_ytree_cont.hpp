@@ -54,6 +54,12 @@ inline constexpr bool can_reuse_base_logits(bool sam_prior_active, bool hfd_acti
     return !sam_prior_active && !hfd_active;
 }
 
+// Sampled B=1 trees (T > 0) always consume in-graph paired Y-tree continuation rows.
+// Greedy B=1 trees (T == 0) consume them only when allow_greedy is true (W <= 2 via TpFeaturePolicy).
+inline bool ingraph_ycont_needed_for_temp(float temperature, bool allow_greedy = true) noexcept {
+    return std::isfinite(temperature) && (allow_greedy ? (temperature >= 0.0f) : (temperature > 0.0f));
+}
+
 static constexpr int32_t kMaxForkLen                 = 3;     // alt_0 + up to 2 continuation tokens
 static constexpr int32_t kMaxContSteps               = 2;     // L_cont = L_fork - 1 in [0..2]
 static constexpr int32_t kMaxTreeBranches            = c1::TreeBudget::max_forks;

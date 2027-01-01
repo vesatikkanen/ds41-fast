@@ -58,8 +58,34 @@ namespace ds41::mhc_behind_ar {
 // the split40 launcher walks M in chunks of kMhcSplitScratchMaxM rows on one stream, and
 // its kernel resets the arrive counter before it ends, so one scratch serves any M.
 inline constexpr int    kMhcBehindArMaxM      = ds41::kMaxVerifyRows;
+// Wide sequential-chunk ceiling reusing the single 512 KiB 128-row split scratch (4 x 128 = 512).
+inline constexpr int    kMhcBehindArWideMaxM  = 512;
 // Rows per split40 launch, and the row capacity of the split scratch.
 inline constexpr int    kMhcSplitScratchMaxM  = 128;
+inline constexpr int    kMhcMaxWideChunks     = kMhcBehindArWideMaxM / kMhcSplitScratchMaxM; // 4
+static_assert(kMhcBehindArWideMaxM == kMhcMaxWideChunks * kMhcSplitScratchMaxM,
+              "Wide mHC ceiling must divide evenly into 128-row sequential scratch chunks");
+
+struct MhcChunkPlan {
+    int num_chunks = 0;
+    int chunk_m0[kMhcMaxWideChunks]{};
+    int chunk_mc[kMhcMaxWideChunks]{};
+};
+
+// Partition M in [1, kMhcBehindArWideMaxM] into <= 4 sequential chunks of <= 128 rows
+// reusing the single 512 KiB d_mhc_split_scratch_ and self-resetting d_mhc_arrive_ctr_.
+inline constexpr MhcChunkPlan plan_mhc_split40_chunks(int M) noexcept {
+    MhcChunkPlan plan{};
+    if (M <= 0 || M > kMhcBehindArWideMaxM) return plan;
+    for (int m0 = 0; m0 < M && plan.num_chunks < kMhcMaxWideChunks; m0 += kMhcSplitScratchMaxM) {
+        const int rem = M - m0;
+        const int mc  = (rem < kMhcSplitScratchMaxM) ? rem : kMhcSplitScratchMaxM;
+        plan.chunk_m0[plan.num_chunks] = m0;
+        plan.chunk_mc[plan.num_chunks] = mc;
+        ++plan.num_chunks;
+    }
+    return plan;
+}
 inline constexpr int    kMhcSplitScratchCols  = 24;
 inline constexpr int    kMhcSplitScratchK     = 40;
 inline constexpr size_t kMhcSplitScratchElems =
@@ -169,11 +195,7 @@ inline constexpr bool one_node_side_stream(bool enabled, bool decode_segment, Mh
 
 // The side stream is used only inside decode graph segments (captured or
 // eager). Prefill and every other caller keep the single-stream order, which
-// left TTFT +7-10 ms on short prompts (M 77-117, eager) in the first TP4 A/B.
-// DS41_MHC_SIDE_STREAM_PREFILL=1 (diagnostic only) also allows it there.
-inline bool parse_mhc_side_stream_prefill(const char* v) noexcept {
-    return v != nullptr && v[0] == '1' && v[1] == '\0';
-}
+// avoids the TTFT regression observed on short TP4 prompts.
 
 // DS41_MHC_SIDE_STREAM_PRIO=low creates the side stream at the least priority;
 // anything else (default) at the greatest. With DS41_GRAPH_NODE_PRIO=1 (opt-in),
@@ -339,12 +361,16 @@ struct MhcBehindArPolicyInput {
     bool norm_is_bf16          = false;
     bool has_dedicated_scratch = false;
     bool one_node_side         = false; // see one_node_side_stream(), for the sublayer in question
+    int  max_m_override        = 0;     // 0 -> kMhcBehindArMaxM (192); opt-in up to kMhcBehindArWideMaxM (512)
 };
 
 inline bool can_defer_mhc_behind_ar(const MhcBehindArPolicyInput& in) noexcept {
     if (!in.env_enabled) return false;
     if (in.force_prefill_kernels || in.sp_active) return false;
-    if (in.M <= 0 || in.M > kMhcBehindArMaxM || in.M_q != in.M) return false;
+    const int eff_max_m = (in.max_m_override > 0)
+        ? ((in.max_m_override < kMhcBehindArWideMaxM) ? in.max_m_override : kMhcBehindArWideMaxM)
+        : kMhcBehindArMaxM;
+    if (in.M <= 0 || in.M > eff_max_m || in.M_q != in.M) return false;
     if ((in.H & 63) != 0 || in.H < 2560) return false;
     const auto policy = ds41::tp::tp_feature_policy(in.world_size);
     if (policy.uses_rdma ? !(policy.mhc_behind_ar && in.ar_overlap_supported) : !in.one_node_side) return false;
@@ -535,6 +561,88 @@ private:
     const SetterFn* setter_;
     bool armed_;
 };
+
+// ============================================================================
+// Fused DSpark 4-Stream mHC Mean Tap Capture (0-ULP Bit-Exact)
+//
+// Fuses L37/L38/L39 DSpark tap capture (`0.25f * (((s0 + s1) + s2) + s3)`) from
+// the already-rounded BF16 `h4_out` registers directly inside the preceding
+// layer's fused Ring-mHC epilogue, eliminating 3 separate kernel launches and
+// 3 full H4 reads (122.9 KB/row) per decode step.
+// ============================================================================
+struct FusedMhcTapTarget {
+    const int32_t* slot_dst     = nullptr; // [M]: >= 0 => also write slot_taps[dst]
+    void*          batch_taps   = nullptr; // __nv_bfloat16* [max_tap_rows, num_taps, H] (nullable)
+    void*          slot_taps    = nullptr; // __nv_bfloat16* [max_slots, num_taps, H] (nullable)
+    int            max_tap_rows = 0;
+    int            num_taps     = 0;
+    int            tap_idx      = -1;
+    bool*          consumed_out = nullptr; // set true ONLY when fused epilogue launched cleanly
+
+    constexpr bool active() const noexcept {
+        return tap_idx >= 0 && num_taps > 0 && (batch_taps != nullptr || slot_taps != nullptr);
+    }
+};
+
+// RAII scope guard guaranteeing one-shot tap capture state is always cleared on
+// exit (even on error or fallback to standalone `rt_capture_mhc_mean_tap_kernel`).
+class FusedMhcTapArmGuard {
+public:
+    FusedMhcTapArmGuard(
+        const std::function<void(FusedMhcTapTarget)>* setter,
+        FusedMhcTapTarget target
+    ) noexcept
+        : setter_(setter), armed_(false) {
+        if (setter_ && *setter_ && target.active()) {
+            (*setter_)(target);
+            armed_ = true;
+        }
+    }
+
+    ~FusedMhcTapArmGuard() noexcept {
+        if (armed_ && setter_ && *setter_) {
+            (*setter_)(FusedMhcTapTarget{});
+        }
+    }
+
+    FusedMhcTapArmGuard(const FusedMhcTapArmGuard&) = delete;
+    FusedMhcTapArmGuard& operator=(const FusedMhcTapArmGuard&) = delete;
+
+private:
+    const std::function<void(FusedMhcTapTarget)>* setter_;
+    bool armed_;
+};
+
+// Pure host reference matching `rt_capture_mhc_mean_tap_kernel` and fused
+// `mhc_mean4_bf16_pair` bit-for-bit (0-ULP, IEEE-754 RNE).
+inline uint16_t bf16_rne_from_f32_bits(float v) noexcept {
+    uint32_t u = 0u;
+    std::memcpy(&u, &v, sizeof(u));
+    if ((u & 0x7F800000u) == 0x7F800000u) {
+        // Inf or NaN: preserve sign/exp; quietize NaN payload if non-zero.
+        if ((u & 0x007FFFFFu) != 0u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+        return static_cast<uint16_t>(u >> 16);
+    }
+    const uint32_t lsb = (u >> 16) & 1u;
+    const uint32_t rounded = u + 0x7FFFu + lsb;
+    return static_cast<uint16_t>(rounded >> 16);
+}
+
+inline float f32_from_bf16_bits(uint16_t b) noexcept {
+    const uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+inline uint16_t mhc_mean4_bf16_bits(uint16_t b0, uint16_t b1, uint16_t b2, uint16_t b3) noexcept {
+    const float s0 = f32_from_bf16_bits(b0);
+    const float s1 = f32_from_bf16_bits(b1);
+    const float s2 = f32_from_bf16_bits(b2);
+    const float s3 = f32_from_bf16_bits(b3);
+    const float avg = 0.25f * (((s0 + s1) + s2) + s3);
+    return bf16_rne_from_f32_bits(avg);
+}
 
 } // namespace ds41::mhc_behind_ar
 

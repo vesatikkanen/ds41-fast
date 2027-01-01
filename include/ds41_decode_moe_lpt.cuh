@@ -83,9 +83,23 @@ inline constexpr int kLptMaxM          = 96;
 struct W2Rows {
     const uint32_t* const* table;
     bool descriptors;
-    constexpr W2Rows(const uint32_t* const* p, bool encoded = false)
+    constexpr W2Rows(const uint32_t* const* p = nullptr, bool encoded = false)
         : table(p), descriptors(encoded) {}
 };
+static_assert(sizeof(W2Rows) == 16u, "W2Rows must stay 16 bytes so TP4/TP1 kernel ABIs are unchanged");
+
+inline constexpr bool inline_w2_supported_width(int intermediate) noexcept {
+    return intermediate == 576 || intermediate == 768 || intermediate == 1152;
+}
+inline constexpr bool inline_w2_uses_u64(int intermediate) noexcept {
+    return intermediate == 1152;
+}
+inline constexpr uint64_t inline_w2_table_bytes(int intermediate) noexcept {
+    if (!inline_w2_supported_width(intermediate)) return 0ULL;
+    const uint64_t word_b = inline_w2_uses_u64(intermediate) ? sizeof(uint64_t) : sizeof(uint32_t);
+    return static_cast<uint64_t>(kNumRoutedExperts) * (sizeof(void*) + static_cast<uint64_t>(kHiddenSize) * word_b) +
+           sizeof(uint32_t);
+}
 
 inline bool inline_w2_enabled() noexcept {
     return c1::default_on(std::getenv("DS41_INLINE_W2_SCALES"));
@@ -110,6 +124,36 @@ DS41_LPT_HD bool w2_descriptor(const uint8_t* blob, uint32_t offset, uint32_t& w
     return true;
 }
 
+// TP=3 (I=768, 24 scales): 32-bit biased-base descriptor; base outside [96..223],
+// mode-0, and mode-2 rows fall back to `kFallback | offset`.
+DS41_LPT_HD bool w2_descriptor_24(const uint8_t* blob, uint32_t offset, uint32_t& word) {
+    if (!blob || offset >= inline_w2_tp3::kFallback) return false;
+    const auto* p = blob + offset;
+    if (*p == pack::kScaleRow1Bit) {
+        const uint32_t bits = uint32_t(p[2]) | (uint32_t(p[3]) << 8) | (uint32_t(p[4]) << 16);
+        if (inline_w2_tp3::pack(p[1], bits, word)) return true;
+    }
+    word = inline_w2_tp3::kFallback | offset;
+    return true;
+}
+
+// TP=2 (I=1152, 36 scales): 64-bit descriptor via InlineW2Scale64<36>; mode-0, mode-2,
+// and corrupt base==255 with non-zero deltas fall back to `kFallback | offset`.
+DS41_LPT_HD bool w2_descriptor_36(const uint8_t* blob, uint32_t offset, uint64_t& word) {
+    if (!blob || static_cast<uint64_t>(offset) >= inline_w2_u64::kFallback) return false;
+    const auto* p = blob + offset;
+    if (*p == pack::kScaleRow1Bit) {
+        const uint64_t bits = uint64_t(p[2])
+                            | (uint64_t(p[3]) << 8)
+                            | (uint64_t(p[4]) << 16)
+                            | (uint64_t(p[5]) << 24)
+                            | (uint64_t(p[6] & 0x0Fu) << 32);
+        if (inline_w2_u64::pack(p[1], bits, word)) return true;
+    }
+    word = inline_w2_u64::kFallback | static_cast<uint64_t>(offset);
+    return true;
+}
+
 DS41_LPT_HD uint32_t unpack_4sc_mode1(uint32_t base4, uint32_t nb4) {
     return base4 + (((nb4 & 0x0Fu) * 0x00204081u) & 0x01010101u);
 }
@@ -122,6 +166,147 @@ DS41_LPT_HD void unpack_w2_descriptor(uint32_t word, uint32_t& w0, uint32_t& w1,
     w2 = unpack_4sc_mode1(base4, word >> 8);
     w3 = unpack_4sc_mode1(base4, word >> 12);
     w4 = 0x7f7f0000u | (unpack_4sc_mode1(base4, (word >> 16) & 3u) & 0xffffu);
+}
+
+DS41_LPT_HD void unpack_w2_descriptor_24(uint32_t word, uint32_t (&w)[6]) {
+    inline_w2_tp3::unpack_6_words(word, w);
+}
+
+DS41_LPT_HD void unpack_w2_descriptor_36_chunk(uint64_t word, int kc, uint32_t& w0, uint32_t& w1,
+                                               uint32_t& w2, uint32_t& w3, uint32_t& w4) {
+    inline_w2_u64::unpack_chunk_18(word, kc, w0, w1, w2, w3, w4);
+}
+
+template <class T>
+DS41_LPT_HD T lpt_ldg(const T* p) {
+#if defined(__CUDA_ARCH__)
+    return __ldg(p);
+#else
+    return *p;
+#endif
+}
+
+DS41_LPT_HD uint32_t lpt_load_u32_unaligned(const uint8_t* p) {
+    return static_cast<uint32_t>(lpt_ldg(p + 0))
+         | (static_cast<uint32_t>(lpt_ldg(p + 1)) << 8)
+         | (static_cast<uint32_t>(lpt_ldg(p + 2)) << 16)
+         | (static_cast<uint32_t>(lpt_ldg(p + 3)) << 24);
+}
+
+DS41_LPT_HD uint32_t unpack_4sc_mode2_hd(uint32_t base4, uint32_t byte) {
+    return base4 + ((byte & 0x03u)
+                  | ((byte & 0x0Cu) << 6)
+                  | ((byte & 0x30u) << 12)
+                  | ((byte & 0xC0u) << 18));
+}
+
+// TP=3 (I_rank = 768, 24 scale blocks): inline 32-bit biased-base fast path with
+// exact hybrid fallback for mode-0, mode-2, and out-of-range base rows.
+// Host-callable for direct 0-ULP unit/sanitizer verification on CPU.
+DS41_LPT_HD void decode_row_scales_24_fast(
+    const uint8_t* s2_e, const uint32_t* o2_e, bool descriptors, int gn, int N, uint32_t (&w)[6]
+) {
+    if (gn >= N) {
+        for (int i = 0; i < 6; ++i) w[i] = 0x7F7F7F7Fu;
+        return;
+    }
+    if (o2_e == nullptr) {
+        const uint8_t* p = s2_e + static_cast<size_t>(gn) * 24u;
+        if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
+            const uint32_t* p32 = reinterpret_cast<const uint32_t*>(p);
+            for (int i = 0; i < 6; ++i) w[i] = lpt_ldg(p32 + i);
+            return;
+        }
+        for (int i = 0; i < 6; ++i) w[i] = lpt_load_u32_unaligned(p + i * 4);
+        return;
+    }
+    uint32_t offset = lpt_ldg(o2_e + gn);
+    if (descriptors) {
+        if (inline_w2_tp3::is_inline(offset)) {
+            unpack_w2_descriptor_24(offset, w);
+            return;
+        }
+        offset &= ~inline_w2_tp3::kFallback;
+    }
+    const uint8_t* sp = s2_e + offset;
+    const uint8_t mode = lpt_ldg(sp);
+    if (mode == 1u) {
+        const uint32_t base4 = static_cast<uint32_t>(lpt_ldg(sp + 1)) * 0x01010101u;
+        const uint32_t b0 = lpt_ldg(sp + 2), b1 = lpt_ldg(sp + 3), b2 = lpt_ldg(sp + 4);
+        w[0] = unpack_4sc_mode1(base4, b0);
+        w[1] = unpack_4sc_mode1(base4, b0 >> 4);
+        w[2] = unpack_4sc_mode1(base4, b1);
+        w[3] = unpack_4sc_mode1(base4, b1 >> 4);
+        w[4] = unpack_4sc_mode1(base4, b2);
+        w[5] = unpack_4sc_mode1(base4, b2 >> 4);
+    } else if (mode == 2u) {
+        const uint32_t base4 = static_cast<uint32_t>(lpt_ldg(sp + 1)) * 0x01010101u;
+        for (int i = 0; i < 6; ++i) w[i] = unpack_4sc_mode2_hd(base4, lpt_ldg(sp + 2 + i));
+    } else {
+        const uint8_t* p = sp + 1;
+        for (int i = 0; i < 6; ++i) w[i] = lpt_load_u32_unaligned(p + i * 4);
+    }
+}
+
+// TP=2 (I_rank = 1152, 36 scale blocks): decode one 18-block chunk (`kc in {0, 1}`)
+// from a pre-loaded 64-bit InlineW2Scale64<36> descriptor (zero global loads when inline;
+// direct offset fallback into `s2_e` when `kFallback` is set).
+// Host-callable for direct 0-ULP unit/sanitizer verification on CPU.
+DS41_LPT_HD void decode_row_scales_36_chunk_from_desc(
+    const uint8_t* s2_e, uint64_t desc, int gn, int N, int kc,
+    uint32_t& w0, uint32_t& w1, uint32_t& w2, uint32_t& w3, uint32_t& w4
+) {
+    w0 = w1 = w2 = w3 = w4 = 0x7F7F7F7Fu;
+    if (gn >= N) return;
+    if (inline_w2_u64::is_inline(desc)) {
+        unpack_w2_descriptor_36_chunk(desc, kc, w0, w1, w2, w3, w4);
+        return;
+    }
+    const size_t offset = static_cast<size_t>(desc & ~inline_w2_u64::kFallback);
+    const uint8_t* sp = s2_e + offset;
+    const uint8_t mode = lpt_ldg(sp);
+    const int blk_off = kc * 18;
+    if (mode == 1u) {
+        const uint32_t base = lpt_ldg(sp + 1);
+        const uint32_t base4 = base * 0x01010101u;
+        const int byte_idx  = blk_off >> 3;
+        const int bit_shift = blk_off & 7;
+        const uint32_t raw24 = static_cast<uint32_t>(lpt_ldg(sp + 2 + byte_idx))
+                             | (static_cast<uint32_t>(lpt_ldg(sp + 3 + byte_idx)) << 8)
+                             | (static_cast<uint32_t>(lpt_ldg(sp + 4 + byte_idx)) << 16);
+        const uint32_t cb = (raw24 >> bit_shift) & 0x3FFFFu;
+        w0 = unpack_4sc_mode1(base4, cb);
+        w1 = unpack_4sc_mode1(base4, cb >> 4);
+        w2 = unpack_4sc_mode1(base4, cb >> 8);
+        w3 = unpack_4sc_mode1(base4, cb >> 12);
+        w4 = (base + ((cb >> 16) & 1u)) | ((base + ((cb >> 17) & 1u)) << 8) | 0x7F7F0000u;
+    } else if (mode == 2u) {
+        const uint32_t base = lpt_ldg(sp + 1);
+        const uint32_t base4 = base * 0x01010101u;
+        const int byte_idx  = (kc * 9) >> 1;
+        const int bit_shift = (kc & 1) * 4;
+        const uint8_t* bp   = sp + 2 + byte_idx;
+        const uint64_t raw40 = static_cast<uint64_t>(lpt_ldg(bp + 0))
+                             | (static_cast<uint64_t>(lpt_ldg(bp + 1)) << 8)
+                             | (static_cast<uint64_t>(lpt_ldg(bp + 2)) << 16)
+                             | (static_cast<uint64_t>(lpt_ldg(bp + 3)) << 24)
+                             | (static_cast<uint64_t>(lpt_ldg(bp + 4)) << 32);
+        const uint64_t cb = raw40 >> bit_shift;
+        w0 = unpack_4sc_mode2_hd(base4, static_cast<uint32_t>(cb >> 0));
+        w1 = unpack_4sc_mode2_hd(base4, static_cast<uint32_t>(cb >> 8));
+        w2 = unpack_4sc_mode2_hd(base4, static_cast<uint32_t>(cb >> 16));
+        w3 = unpack_4sc_mode2_hd(base4, static_cast<uint32_t>(cb >> 24));
+        w4 = (base + static_cast<uint32_t>((cb >> 32) & 3u))
+           | ((base + static_cast<uint32_t>((cb >> 34) & 3u)) << 8)
+           | 0x7F7F0000u;
+    } else {
+        const uint8_t* p = sp + 1 + blk_off;
+        w0 = lpt_load_u32_unaligned(p + 0);
+        w1 = lpt_load_u32_unaligned(p + 4);
+        w2 = lpt_load_u32_unaligned(p + 8);
+        w3 = lpt_load_u32_unaligned(p + 12);
+        w4 = static_cast<uint32_t>(lpt_ldg(p + 16)) | (static_cast<uint32_t>(lpt_ldg(p + 17)) << 8) | 0x7F7F0000u;
+    }
 }
 #undef DS41_LPT_HD
 
@@ -1839,7 +2024,23 @@ __device__ __forceinline__ void run_w2_tile_lockfree(
 
     const uint8_t*  w2_e = w2_ptrs[e];
     const uint8_t*  s2_e = s2_ptrs[e];
-    const uint32_t* o2_e = s2_offs.table ? s2_offs.table[e] : nullptr;
+    const uint32_t* o2_e = nullptr;
+    const uint64_t* o2_e64 = nullptr;
+    uint64_t        w2_desc64 = 0ULL;
+    if constexpr (K_BLKS == 36) {
+        if (s2_offs.descriptors) {
+            o2_e64 = s2_offs.table
+                ? reinterpret_cast<const uint64_t* const*>(s2_offs.table)[e]
+                : nullptr;
+            if (o2_e64 != nullptr && tid < N_CTA && n_cta_base + tid < N) {
+                w2_desc64 = __ldg(o2_e64 + (n_cta_base + tid));
+            }
+        } else {
+            o2_e = s2_offs.table ? s2_offs.table[e] : nullptr;
+        }
+    } else {
+        o2_e = s2_offs.table ? s2_offs.table[e] : nullptr;
+    }
 
     const int num_nl = min(N_LOOPS, (N - n_cta_base + 31) >> 5);
 
@@ -1961,8 +2162,18 @@ __device__ __forceinline__ void run_w2_tile_lockfree(
 
                 if (tid < N_CTA) {
                     uint32_t w0, w1, w2, w3, w4;
-                    ds41::decode_moe_opt::detail::decode_row_scales_chunk<K_BLKS>(
-                        s2_e, o2_e, n_cta_base + tid, N, kc, w0, w1, w2, w3, w4);
+                    if constexpr (K_BLKS == 36) {
+                        if (o2_e64 != nullptr) {
+                            decode_row_scales_36_chunk_from_desc(
+                                s2_e, w2_desc64, n_cta_base + tid, N, kc, w0, w1, w2, w3, w4);
+                        } else {
+                            ds41::decode_moe_opt::detail::decode_row_scales_chunk<K_BLKS>(
+                                s2_e, o2_e, n_cta_base + tid, N, kc, w0, w1, w2, w3, w4);
+                        }
+                    } else {
+                        ds41::decode_moe_opt::detail::decode_row_scales_chunk<K_BLKS>(
+                            s2_e, o2_e, n_cta_base + tid, N, kc, w0, w1, w2, w3, w4);
+                    }
                     sm.w2.smSFB[tid][0] = w0; sm.w2.smSFB[tid][1] = w1;
                     sm.w2.smSFB[tid][2] = w2; sm.w2.smSFB[tid][3] = w3; sm.w2.smSFB[tid][4] = w4;
                 }
@@ -2140,7 +2351,7 @@ __device__ __forceinline__ void run_w2_tile_lockfree(
         if (m_off == 0 && tid < N_CTA) {
             if constexpr (K_BLKS == 24) {
                 uint32_t w[6];
-                ds41::decode_moe_opt::detail::decode_row_scales_24(s2_e, o2_e, n_cta_base + tid, N, w);
+                decode_row_scales_24_fast(s2_e, o2_e, s2_offs.descriptors, n_cta_base + tid, N, w);
                 #pragma unroll
                 for (int i = 0; i < 6; ++i) sm.w2.smSFB[tid][i] = w[i];
             } else {
@@ -2570,7 +2781,23 @@ __device__ __forceinline__ void run_w2_tile_inplace_ticket(
 
     const uint8_t*  w2_e = w2_ptrs[e];
     const uint8_t*  s2_e = s2_ptrs[e];
-    const uint32_t* o2_e = s2_offs.table ? s2_offs.table[e] : nullptr;
+    const uint32_t* o2_e = nullptr;
+    const uint64_t* o2_e64 = nullptr;
+    uint64_t        w2_desc64 = 0ULL;
+    if constexpr (K_BLKS == 36) {
+        if (s2_offs.descriptors) {
+            o2_e64 = s2_offs.table
+                ? reinterpret_cast<const uint64_t* const*>(s2_offs.table)[e]
+                : nullptr;
+            if (o2_e64 != nullptr && tid < N_CTA && n_cta_base + tid < N) {
+                w2_desc64 = __ldg(o2_e64 + (n_cta_base + tid));
+            }
+        } else {
+            o2_e = s2_offs.table ? s2_offs.table[e] : nullptr;
+        }
+    } else {
+        o2_e = s2_offs.table ? s2_offs.table[e] : nullptr;
+    }
 
     const int num_nl = min(N_LOOPS, (N - n_cta_base + 31) >> 5);
 
@@ -2640,8 +2867,18 @@ __device__ __forceinline__ void run_w2_tile_inplace_ticket(
 
                 if (tid < N_CTA) {
                     uint32_t w0, w1, w2, w3, w4;
-                    ds41::decode_moe_opt::detail::decode_row_scales_chunk<K_BLKS>(
-                        s2_e, o2_e, n_cta_base + tid, N, kc, w0, w1, w2, w3, w4);
+                    if constexpr (K_BLKS == 36) {
+                        if (o2_e64 != nullptr) {
+                            decode_row_scales_36_chunk_from_desc(
+                                s2_e, w2_desc64, n_cta_base + tid, N, kc, w0, w1, w2, w3, w4);
+                        } else {
+                            ds41::decode_moe_opt::detail::decode_row_scales_chunk<K_BLKS>(
+                                s2_e, o2_e, n_cta_base + tid, N, kc, w0, w1, w2, w3, w4);
+                        }
+                    } else {
+                        ds41::decode_moe_opt::detail::decode_row_scales_chunk<K_BLKS>(
+                            s2_e, o2_e, n_cta_base + tid, N, kc, w0, w1, w2, w3, w4);
+                    }
                     sm.w2.smSFB[tid][0] = w0; sm.w2.smSFB[tid][1] = w1;
                     sm.w2.smSFB[tid][2] = w2; sm.w2.smSFB[tid][3] = w3; sm.w2.smSFB[tid][4] = w4;
                 }
@@ -2873,7 +3110,7 @@ __device__ __forceinline__ void run_w2_tile_inplace_ticket(
         if (m_off == 0 && tid < N_CTA) {
             if constexpr (K_BLKS == 24) {
                 uint32_t w[6];
-                ds41::decode_moe_opt::detail::decode_row_scales_24(s2_e, o2_e, n_cta_base + tid, N, w);
+                decode_row_scales_24_fast(s2_e, o2_e, s2_offs.descriptors, n_cta_base + tid, N, w);
                 #pragma unroll
                 for (int i = 0; i < 6; ++i) sm.w2.smSFB[tid][i] = w[i];
             } else {
@@ -3929,10 +4166,19 @@ void rt_moe_decode_w2_lpt_redasync_kernel(
     bool shared_ready   = true;
     int last_ready_ei   = -1;
 
+    int first_iter = 1;
     while (!cta_faulted && tot_tasks > 0) {
-        if (tid == 0) meta.sm_task = static_cast<int>(atomicAdd(w2_ctr, 1u));
-        __syncthreads();
-        const int task = meta.sm_task;
+        int task;
+        if (first_iter) {
+            task = static_cast<int>(blockIdx.x);
+            first_iter = 0;
+        } else {
+            if (tid == 0) {
+                meta.sm_task = static_cast<int>(gridDim.x) + static_cast<int>(atomicAdd(w2_ctr, 1u));
+            }
+            __syncthreads();
+            task = meta.sm_task;
+        }
         if (task >= tot_tasks) break;
 
         LptW2Task tile{task / ntiles, 0, 0, 0};
@@ -4684,22 +4930,57 @@ inline cudaError_t launch_decode_w1w3_lpt(
 
 namespace detail {
 
-// One allocation per immutable TP4 layer. The offsets and scale pointer
-// tables are fully populated at model bind, before the first decode.
+// One allocation per immutable layer (TP=4: 18 scales in u32, TP=3: 24 scales
+// with 7-bit biased base in u32, TP=2: 36 scales in u64). The offsets and scale
+// pointer tables are fully populated at model bind, before the first decode.
 struct W2Table {
     const uint32_t* rows[kNumRoutedExperts];
     uint32_t words[kNumRoutedExperts][kHiddenSize];
+    uint32_t bad_rows;
+};
+
+struct W2Table64 {
+    const uint64_t* rows[kNumRoutedExperts];
+    uint64_t words[kNumRoutedExperts][kHiddenSize];
+    uint32_t bad_rows;
 };
 
 static __global__ void build_w2_table(W2Table* dst, const uint8_t* const* scales,
                                       const uint32_t* const* offsets) {
     const int e = blockIdx.y, row = blockIdx.x * blockDim.x + threadIdx.x;
     const auto* off = offsets[e];
-    if (row == 0) dst->rows[e] = off ? dst->words[e] : nullptr;
-    if (off && row < kHiddenSize) {
+    const auto* sc  = scales[e];
+    if (row == 0) dst->rows[e] = (off && sc) ? dst->words[e] : nullptr;
+    if (off && sc && row < kHiddenSize) {
         // A validated 5120-row blob occupies at most 5120 * 19 bytes.
         uint32_t word = 0;
-        w2_descriptor(scales[e], off[row], word);
+        if (!w2_descriptor(sc, off[row], word)) atomicAdd(&dst->bad_rows, 1u);
+        dst->words[e][row] = word;
+    }
+}
+
+static __global__ void build_w2_table_24(W2Table* dst, const uint8_t* const* scales,
+                                         const uint32_t* const* offsets) {
+    const int e = blockIdx.y, row = blockIdx.x * blockDim.x + threadIdx.x;
+    const auto* off = offsets[e];
+    const auto* sc  = scales[e];
+    if (row == 0) dst->rows[e] = (off && sc) ? dst->words[e] : nullptr;
+    if (off && sc && row < kHiddenSize) {
+        uint32_t word = 0;
+        if (!w2_descriptor_24(sc, off[row], word)) atomicAdd(&dst->bad_rows, 1u);
+        dst->words[e][row] = word;
+    }
+}
+
+static __global__ void build_w2_table_36(W2Table64* dst, const uint8_t* const* scales,
+                                         const uint32_t* const* offsets) {
+    const int e = blockIdx.y, row = blockIdx.x * blockDim.x + threadIdx.x;
+    const auto* off = offsets[e];
+    const auto* sc  = scales[e];
+    if (row == 0) dst->rows[e] = (off && sc) ? dst->words[e] : nullptr;
+    if (off && sc && row < kHiddenSize) {
+        uint64_t word = 0ULL;
+        if (!w2_descriptor_36(sc, off[row], word)) atomicAdd(&dst->bad_rows, 1u);
         dst->words[e][row] = word;
     }
 }
@@ -4731,7 +5012,9 @@ struct W2CacheEntry {
     unsigned long long scale_id, offset_id;
     const void* scales_ptr;
     const void* offsets_ptr;
+    int intermediate;
     W2Table* table;
+    W2Table64* table64;
 };
 
 struct W2CacheStore {
@@ -4749,7 +5032,7 @@ inline W2CacheStore& w2_cache_store() {
 // outside CUDA Graph capture — never cudaMalloc inside a capturing thread!).
 inline bool prepare_w2_rows(const uint8_t* const* scales, const uint32_t* const* offsets,
                             int hidden, int intermediate) {
-    if (!offsets || !scales || intermediate != 576 || hidden != kHiddenSize ||
+    if (!offsets || !scales || !inline_w2_supported_width(intermediate) || hidden != kHiddenSize ||
         !inline_w2_enabled()) return false;
 #if CUDART_VERSION >= 12050
     unsigned long long sid{}, oid{};
@@ -4764,7 +5047,8 @@ inline bool prepare_w2_rows(const uint8_t* const* scales, const uint32_t* const*
             ++layers;
             if (item.second.scale_id == sid && item.second.offset_id == oid &&
                 item.second.scales_ptr == static_cast<const void*>(scales) &&
-                item.second.offsets_ptr == static_cast<const void*>(offsets))
+                item.second.offsets_ptr == static_cast<const void*>(offsets) &&
+                item.second.intermediate == intermediate)
                 return true;
         }
         return false;
@@ -4781,18 +5065,60 @@ inline bool prepare_w2_rows(const uint8_t* const* scales, const uint32_t* const*
         return false;
     }
     W2Table* table = nullptr;
-    cudaError_t status = cudaMalloc(reinterpret_cast<void**>(&table), sizeof(W2Table));
-    if (status == cudaSuccess) {
-        build_w2_table<<<dim3((kHiddenSize + 255) / 256, kNumRoutedExperts), 256, 0, init>>>(
-            table, scales, offsets);
-        status = cudaPeekAtLastError();
-        if (status == cudaSuccess) status = cudaStreamSynchronize(init);
-        if (status != cudaSuccess) {
+    W2Table64* table64 = nullptr;
+    uint32_t bad_rows = 0u;
+    cudaError_t status = cudaSuccess;
+    const dim3 grid((kHiddenSize + 255) / 256, kNumRoutedExperts);
+    if (inline_w2_uses_u64(intermediate)) {
+        status = cudaMalloc(reinterpret_cast<void**>(&table64), sizeof(W2Table64));
+        if (status == cudaSuccess) {
+            status = cudaMemsetAsync(&table64->bad_rows, 0, sizeof(table64->bad_rows), init);
+            if (status == cudaSuccess) {
+                build_w2_table_36<<<grid, 256, 0, init>>>(table64, scales, offsets);
+                status = cudaPeekAtLastError();
+            }
+            if (status == cudaSuccess) {
+                status = cudaMemcpyAsync(&bad_rows, &table64->bad_rows, sizeof(bad_rows),
+                                         cudaMemcpyDeviceToHost, init);
+            }
+            const cudaError_t sync_status = cudaStreamSynchronize(init);
+            if (status == cudaSuccess) status = sync_status;
+            if (status != cudaSuccess || bad_rows != 0u) {
+                (void)cudaGetLastError();
+                cudaFree(table64);
+                table64 = nullptr;
+                if (status == cudaSuccess) status = cudaErrorInvalidValue;
+            }
+        } else {
             (void)cudaGetLastError();
-            cudaFree(table);
         }
     } else {
-        (void)cudaGetLastError();
+        status = cudaMalloc(reinterpret_cast<void**>(&table), sizeof(W2Table));
+        if (status == cudaSuccess) {
+            status = cudaMemsetAsync(&table->bad_rows, 0, sizeof(table->bad_rows), init);
+            if (status == cudaSuccess) {
+                if (intermediate == 768) {
+                    build_w2_table_24<<<grid, 256, 0, init>>>(table, scales, offsets);
+                } else {
+                    build_w2_table<<<grid, 256, 0, init>>>(table, scales, offsets);
+                }
+                status = cudaPeekAtLastError();
+            }
+            if (status == cudaSuccess) {
+                status = cudaMemcpyAsync(&bad_rows, &table->bad_rows, sizeof(bad_rows),
+                                         cudaMemcpyDeviceToHost, init);
+            }
+            const cudaError_t sync_status = cudaStreamSynchronize(init);
+            if (status == cudaSuccess) status = sync_status;
+            if (status != cudaSuccess || bad_rows != 0u) {
+                (void)cudaGetLastError();
+                cudaFree(table);
+                table = nullptr;
+                if (status == cudaSuccess) status = cudaErrorInvalidValue;
+            }
+        } else {
+            (void)cudaGetLastError();
+        }
     }
     cudaStreamDestroy(init);
     if (status != cudaSuccess) {
@@ -4804,11 +5130,12 @@ inline bool prepare_w2_rows(const uint8_t* const* scales, const uint32_t* const*
         std::lock_guard<std::mutex> guard(store.lock);
         present = present_locked(layers);
         if (!present && layers < kNumLayers) {
-            store.entries.push_back({device, {sid, oid, scales, offsets, table}});
+            store.entries.push_back({device, {sid, oid, scales, offsets, intermediate, table, table64}});
             return true;
         }
     }
-    cudaFree(table);
+    if (table) cudaFree(table);
+    if (table64) cudaFree(table64);
     return present;
 #else
     return false;
@@ -4818,7 +5145,7 @@ inline bool prepare_w2_rows(const uint8_t* const* scales, const uint32_t* const*
 // Pure lookup during decode/capture: NEVER allocates or synchronizes!
 inline W2Rows w2_rows(const uint8_t* const* scales, const uint32_t* const* offsets,
                       int hidden, int intermediate) {
-    if (!offsets || !scales || intermediate != 576 || hidden != kHiddenSize ||
+    if (!offsets || !scales || !inline_w2_supported_width(intermediate) || hidden != kHiddenSize ||
         !inline_w2_enabled()) return offsets;
 #if CUDART_VERSION >= 12050
     unsigned long long sid{}, oid{};
@@ -4831,8 +5158,15 @@ inline W2Rows w2_rows(const uint8_t* const* scales, const uint32_t* const* offse
         if (item.first != device) continue;
         if (item.second.scale_id == sid && item.second.offset_id == oid &&
             item.second.scales_ptr == static_cast<const void*>(scales) &&
-            item.second.offsets_ptr == static_cast<const void*>(offsets))
-            return {item.second.table->rows, true};
+            item.second.offsets_ptr == static_cast<const void*>(offsets) &&
+            item.second.intermediate == intermediate) {
+            if (inline_w2_uses_u64(intermediate)) {
+                return item.second.table64
+                    ? W2Rows(reinterpret_cast<const uint32_t* const*>(item.second.table64->rows), true)
+                    : W2Rows(offsets);
+            }
+            return item.second.table ? W2Rows(item.second.table->rows, true) : W2Rows(offsets);
+        }
     }
     return offsets;
 #else
@@ -4852,10 +5186,13 @@ inline cudaError_t launch_decode_w2_lpt_lockfree(
     cudaStream_t stream,
     int pdl_override = -1,
     uint32_t* d_shared_done_flag = kLptSharedDoneFlag,
-    uint32_t* d_w2_arrive_ctr    = nullptr
+    uint32_t* d_w2_arrive_ctr    = nullptr,
+    W2Rows prebound_w2_rows      = {}
 ) {
     if (!ds41::moe_w2::lpt_width(K) && K != ds41::moe_w2::kTp2InterPerRank && K != ds41::moe_w2::kTp1InterPerRank) return cudaErrorInvalidValue;
-    const W2Rows rows = detail::w2_rows(d_s2_ptrs, d_s2_offs, N, K);
+    const W2Rows rows = (prebound_w2_rows.table != nullptr)
+        ? prebound_w2_rows
+        : detail::w2_rows(d_s2_ptrs, d_s2_offs, N, K);
     const int max_active = (M * kTopK < kNumRoutedExperts) ? (M * kTopK) : kNumRoutedExperts;
     const int ntiles     = (N + 63) / 64;
     const bool use_m32   = (M >= 24) && K != 768; // three CTAs per SM hold no 32-row tile at 768
@@ -4929,14 +5266,17 @@ inline bool launch_decode_moe_lpt_ordered(
     int early_w2_k_ready_override = -1,
     int early_w2_frac_den_override = -1,
     c1::Options c1_opts = {},
-    LptPdlRedAsyncCtx pdl_ra = {}
+    LptPdlRedAsyncCtx pdl_ra = {},
+    W2Rows prebound_w2_rows = {}
 ) {
     if (!ds41::moe_w2::lpt_width(I_rank) && I_rank != ds41::moe_w2::kTp2InterPerRank && I_rank != ds41::moe_w2::kTp1InterPerRank) return false;
     // Width 768 has no fused kernel. Its split pair gives the same bits, but only a fused kernel can
     // poll the shared-expert flag of a low-level caller.
     const bool has_fused = I_rank != ds41::moe_w2::kTp3InterPerRank;
     if (!has_fused && !split && d_shared_done_flag != nullptr) return false;
-    const W2Rows rows = detail::w2_rows(d_s2_ptrs, d_s2_offs, H, I_rank);
+    const W2Rows rows = (prebound_w2_rows.table != nullptr)
+        ? prebound_w2_rows
+        : detail::w2_rows(d_s2_ptrs, d_s2_offs, H, I_rank);
     const bool is_wh2w   = (dmr_sink.mode == LptDirectMrMode::WORMHOLE_2WAVE) &&
                            (dmr_sink.ring_ctrl != nullptr) && (dmr_sink.ring_ds != nullptr) &&
                            (dmr_sink.wave_sync != nullptr) &&

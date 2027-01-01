@@ -372,6 +372,43 @@ void test_decode_graph_cache_logic() {
             if (handle > 0 && destroyed) ++(*destroyed);
         }
     };
+    unsetenv("DS41_GRAPH_FOLD_SHORT");
+    REQUIRE(!env_graph_fold_short());
+    setenv("DS41_GRAPH_FOLD_SHORT", "1", 1);
+    REQUIRE(env_graph_fold_short());
+    unsetenv("DS41_GRAPH_FOLD_SHORT");
+    for (int w = 1; w <= 4; ++w)
+        for (int r = 0; r < w; ++r) REQUIRE(tp::attn_shard(r, w).heads % 8 == 0);
+    for (int flags = 0; flags < 32; ++flags) {
+        for (int m : {0, 1, 7, 128, 129, kDecodeGraphMaxM}) {
+            const bool fold = flags == 31 && m > 0 && m <= 128;
+            for (int pos : {0, 31, 32, 511, 512, 16384})
+                REQUIRE(decode_graph_short_ctx(pos, m, flags & 1, flags & 2, flags & 4, flags & 8, flags & 16)
+                        == (pos < 32 && !fold));
+        }
+    }
+    for (bool fold : {false, true}) {
+        SpeculativeDecodeGraphCacheT<int, DestroyCounter> opened;
+        for (int pos : {31, 32, 31}) {
+            DecodeGraphKey k{};
+            k.M = 4;
+            k.generation = opened.generation();
+            k.short_idx_skip = decode_short_idx_skip_mask(pos, true);
+            k.short_ctx = decode_graph_short_ctx(pos, k.M, fold, true, true, true, true);
+            opened.advance_capture_step();
+            for (int seg : {1, 2, 3}) {
+                auto key = make_decode_graph_segment_key(k, seg, 3);
+                int handle;
+                if (!opened.find(key, handle)) {
+                    REQUIRE(opened.should_capture_on_miss(key));
+                    opened.insert(key, seg);
+                }
+                key.kernel_flags ^= 64u;
+                REQUIRE(!opened.find(key, handle)); // planted 16K alias
+            }
+        }
+        REQUIRE(opened.stats().captures == (fold ? 3u : 6u));
+    }
     int destroyed_count = 0;
     DecodeGraphCacheT<int, DestroyCounter> cache(DestroyCounter{&destroyed_count}, /*max_entries=*/4u, /*strict=*/false);
 
@@ -559,6 +596,19 @@ void test_p0_1_cluster_capability_agreement() {
         c.rabenseifner_min_elems = 128u * 5120u;
         return c;
     };
+
+    for (int w = 1; w <= 4; ++w) {
+        ClusterCollectiveCaps caps[4]{}, agreed{};
+        for (auto& c : caps) {
+            c = make_full();
+            c.flags = kClusterCapValidMask;
+        }
+        REQUIRE(agree_cluster_collective_caps(caps, w, &agreed));
+        REQUIRE(agreed.flags == kClusterCapValidMask);
+        caps[w - 1].flags = 0;
+        REQUIRE(agree_cluster_collective_caps(caps, w, &agreed));
+        REQUIRE(agreed.flags == 0);
+    }
 
     // 6a. Happy path: all 4 identical -> exact match, zero mismatch!
     {
@@ -1283,6 +1333,211 @@ void test_p12b_dspark_ring_graph_and_short_idx_skip() {
     std::printf("[PASS] test_p12b_dspark_ring_graph_and_short_idx_skip (reduce4 tie-break parity, 16B-4096B byte AG, caps, short_idx_skip, DsparkFullGraphKey)\n");
 }
 
+// ----------------------------------------------------------------------------
+// 12. GO #1 C=16 Intermediate Graph Bucket Admission, 48-Entry Cap & Hot Isolation
+// ----------------------------------------------------------------------------
+void test_go1_c16_intermediate_graph_admission_and_isolation() {
+    struct DestroyCounter {
+        int* destroyed = nullptr;
+        void operator()(int h) const noexcept {
+            if (h > 0 && destroyed) ++(*destroyed);
+        }
+    };
+
+    static_assert(kC16IntermediateDecodeBuckets.size() == 8u);
+    for (int m : {44, 52, 60, 72, 88, 104, 112, 120}) {
+        REQUIRE(is_c16_intermediate_decode_bucket(m));
+        REQUIRE(!is_canonical_decode_bucket(m));
+    }
+
+    // 12a. Speculative cache admits {52,60,72,88,104,112,120} on 1st miss (and M=44 as Hot),
+    //      strict_buckets rejects all 8, and Canonical admission requires 3-hit warmup!
+    {
+        int destroyed = 0;
+        SpeculativeDecodeGraphCacheT<int, DestroyCounter> spec(DestroyCounter{&destroyed});
+        DecodeGraphCacheT<int, DestroyCounter> canon(DestroyCounter{&destroyed});
+        REQUIRE(spec.c16_intermediate_cap() == spec.kMaxC16IntermediateEntries);
+        REQUIRE(spec.kMaxC16IntermediateEntries == 48u);
+
+        int h = 1;
+        for (int m : {44, 52, 60, 72, 88, 104, 112, 120}) {
+            DecodeGraphKey k{};
+            k.M = m;
+            k.has_spec_snapshot = 1;
+            k.do_head = 1;
+            k.generation = spec.generation();
+
+            // Canonical admission MUST NOT auto-capture on 1st miss!
+            DecodeGraphKey kc = k;
+            kc.generation = canon.generation();
+            REQUIRE(!canon.should_capture_on_miss(kc));
+
+            // Strict buckets MUST reject all intermediate shapes!
+            spec.set_strict_buckets(true);
+            REQUIRE(!spec.should_capture_on_miss(k));
+            spec.set_strict_buckets(false);
+
+            // Speculative 1st-hit capture across 3 Engram segments!
+            for (uint8_t seg : {kDecodeGraphSegmentA, kDecodeGraphSegmentB, kDecodeGraphSegmentC}) {
+                const DecodeGraphKey sk = make_decode_graph_segment_key(k, seg, 3u);
+                REQUIRE(spec.should_capture_on_miss(sk));
+                spec.insert(sk, h++);
+            }
+        }
+        // M=44 is in 9..48 Hot band (3 entries); the 7 shapes above 48 occupy 7*3 = 21 C16Intermediate entries!
+        REQUIRE(spec.stats().cached_entries == 24u);
+        REQUIRE(spec.stats().c16_intermediate_entries == 21u);
+        REQUIRE(spec.stats().evictions == 0u);
+
+        // Capture backoff still suppresses retries on intermediate shapes!
+        DecodeGraphKey kb{};
+        kb.M = 72; kb.has_spec_snapshot = 1; kb.short_idx_skip = 3u; kb.generation = spec.generation();
+        spec.record_capture_failure(kb);
+        REQUIRE(!spec.should_capture_on_miss(kb));
+        spec.advance_capture_step(64ull);
+        REQUIRE(spec.should_capture_on_miss(kb));
+
+        spec.invalidate_all();
+        REQUIRE(spec.stats().cached_entries == 0u);
+        REQUIRE(spec.stats().c16_intermediate_entries == 0u);
+        REQUIRE(destroyed == 24);
+    }
+
+    // 12b. Bounded 48-entry cap: churning 90 C=16 intermediate keys NEVER exceeds 48 entries
+    //      and NEVER evicts canonical Hot entries!
+    {
+        int destroyed = 0;
+        SpeculativeDecodeGraphCacheT<int, DestroyCounter> cache(DestroyCounter{&destroyed});
+        std::vector<DecodeGraphKey> hot_keys;
+        for (int b : kCanonicalDecodeBuckets) {
+            for (uint8_t seg : {kDecodeGraphSegmentA, kDecodeGraphSegmentB, kDecodeGraphSegmentC}) {
+                DecodeGraphKey k{};
+                k.M = b; k.do_head = 1; k.generation = cache.generation();
+                const DecodeGraphKey sk = make_decode_graph_segment_key(k, seg, 3u);
+                REQUIRE(cache.should_capture_on_miss(sk));
+                cache.insert(sk, 100 + static_cast<int>(hot_keys.size()));
+                hot_keys.push_back(sk);
+            }
+        }
+        REQUIRE(hot_keys.size() == 72u);
+
+        const int inter_m[7] = {52, 60, 72, 88, 104, 112, 120};
+        for (int i = 0; i < 90; ++i) {
+            DecodeGraphKey k{};
+            k.M = inter_m[i % 7];
+            k.has_spec_snapshot = 1;
+            k.kernel_flags = static_cast<uint8_t>(i / 7);
+            k.do_head = 1;
+            k.generation = cache.generation();
+            REQUIRE(cache.should_capture_on_miss(k));
+            cache.insert(k, 1000 + i);
+            REQUIRE(cache.stats().c16_intermediate_entries <= cache.kMaxC16IntermediateEntries);
+            REQUIRE(cache.stats().cached_entries <= cache.kDefaultMaxEntries);
+        }
+        REQUIRE(cache.stats().c16_intermediate_entries == 48u);
+        REQUIRE(cache.stats().cached_entries == 72u + 48u);
+        REQUIRE(cache.stats().evictions == 90u - 48u);
+        // Every single canonical Hot entry survived untouched!
+        for (size_t i = 0; i < hot_keys.size(); ++i) {
+            int out = 0;
+            REQUIRE(cache.find(hot_keys[i], out) && out == 100 + static_cast<int>(i));
+        }
+    }
+
+    // 12c. Saturated Hot cache (192/192 Hot entries): intermediate keys decline capture
+    //      so ZERO other-workload Hot entries are ever evicted; and when 144 Hot + 48 Intermediate
+    //      are resident, new Hot entries evict Intermediate entries FIRST (zero Hot evictions)!
+    {
+        int destroyed = 0;
+        SpeculativeDecodeGraphCacheT<int, DestroyCounter> sat(DestroyCounter{&destroyed});
+        std::vector<DecodeGraphKey> full_hot;
+        for (int i = 0; i < 64; ++i) {
+            const int M = kCanonicalDecodeBuckets[static_cast<size_t>(i % 24)];
+            const uint8_t kf = static_cast<uint8_t>(i / 24);
+            for (uint8_t seg = 1u; seg <= 3u; ++seg) {
+                DecodeGraphKey k{};
+                k.M = M; k.segment = seg; k.kernel_flags = kf; k.generation = sat.generation();
+                sat.insert(k, 500 + static_cast<int>(full_hot.size()));
+                full_hot.push_back(k);
+            }
+        }
+        REQUIRE(sat.stats().cached_entries == 192u);
+        for (int m : {52, 60, 72, 88, 104, 112, 120}) {
+            DecodeGraphKey ki{};
+            ki.M = m; ki.has_spec_snapshot = 1; ki.generation = sat.generation();
+            REQUIRE(!sat.should_capture_on_miss(ki));
+        }
+        REQUIRE(sat.stats().evictions == 0u);
+        for (size_t i = 0; i < full_hot.size(); ++i) {
+            int out = 0;
+            REQUIRE(sat.find(full_hot[i], out) && out == 500 + static_cast<int>(i));
+        }
+
+        // Near-saturation (190 and 191 Hot entries): < 3 non-Hot slots remain, so decline
+        // capture to avoid 3-segment A/B/C cyclic thrashing!
+        for (int hot_count : {190, 191}) {
+            int dn = 0;
+            SpeculativeDecodeGraphCacheT<int, DestroyCounter> near_sat(DestroyCounter{&dn});
+            for (int idx = 0; idx < hot_count; ++idx) {
+                DecodeGraphKey k{};
+                k.M = kCanonicalDecodeBuckets[static_cast<size_t>((idx / 3) % 24)];
+                k.kernel_flags = static_cast<uint8_t>((idx / 3) / 24);
+                k.segment = static_cast<uint8_t>(1 + (idx % 3));
+                k.generation = near_sat.generation();
+                near_sat.insert(k, 800 + idx);
+            }
+            REQUIRE(near_sat.stats().cached_entries == static_cast<size_t>(hot_count));
+            DecodeGraphKey ki{};
+            ki.M = 72; ki.has_spec_snapshot = 1; ki.generation = near_sat.generation();
+            REQUIRE(!near_sat.should_capture_on_miss(ki));
+            REQUIRE(near_sat.stats().evictions == 0u);
+        }
+
+        // Priority eviction: 144 Hot + 48 Intermediate -> 20 new Hot evict 20 Intermediate, 0 Hot!
+        int d2 = 0;
+        SpeculativeDecodeGraphCacheT<int, DestroyCounter> prio(DestroyCounter{&d2});
+        std::vector<DecodeGraphKey> hot144;
+        for (int i = 0; i < 48; ++i) {
+            const int M = kCanonicalDecodeBuckets[static_cast<size_t>(i % 24)];
+            const uint8_t kf = static_cast<uint8_t>(i / 24);
+            for (uint8_t seg = 1u; seg <= 3u; ++seg) {
+                DecodeGraphKey k{};
+                k.M = M; k.segment = seg; k.kernel_flags = kf; k.generation = prio.generation();
+                prio.insert(k, 2000 + static_cast<int>(hot144.size()));
+                hot144.push_back(k);
+            }
+        }
+        const int inter_m[7] = {52, 60, 72, 88, 104, 112, 120};
+        for (int i = 0; i < 48; ++i) {
+            DecodeGraphKey ki{};
+            ki.M = inter_m[i % 7]; ki.has_spec_snapshot = 1;
+            ki.kernel_flags = static_cast<uint8_t>(i / 7);
+            ki.generation = prio.generation();
+            REQUIRE(prio.should_capture_on_miss(ki));
+            prio.insert(ki, 3000 + i);
+        }
+        REQUIRE(prio.stats().cached_entries == 192u);
+        REQUIRE(prio.stats().c16_intermediate_entries == 48u);
+        for (int j = 0; j < 20; ++j) {
+            DecodeGraphKey kh{};
+            kh.M = kCanonicalDecodeBuckets[static_cast<size_t>(j % 24)];
+            kh.kernel_flags = 99u;
+            kh.segment = 1u;
+            kh.generation = prio.generation();
+            prio.insert(kh, 4000 + j);
+        }
+        REQUIRE(prio.stats().cached_entries == 192u);
+        REQUIRE(prio.stats().c16_intermediate_entries == 28u);
+        REQUIRE(prio.stats().evictions == 20u);
+        for (size_t i = 0; i < hot144.size(); ++i) {
+            int out = 0;
+            REQUIRE(prio.find(hot144[i], out) && out == 2000 + static_cast<int>(i));
+        }
+    }
+
+    std::printf("[PASS] test_go1_c16_intermediate_graph_admission_and_isolation (48-entry cap, 0 Hot evictions, 0 peak RAM growth)\n");
+}
+
 } // namespace
 
 int main() {
@@ -1298,6 +1553,7 @@ int main() {
     test_p12a_three_segment_engram_decode_graph();
     test_three_rank_argmax_and_merge_gate();
     test_p12b_dspark_ring_graph_and_short_idx_skip();
+    test_go1_c16_intermediate_graph_admission_and_isolation();
     std::printf("=== ALL PASS 6A HOST TESTS PASSED (0-ULP EXACT) ===\n");
     return 0;
 }

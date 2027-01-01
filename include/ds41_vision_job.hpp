@@ -1,11 +1,11 @@
 #pragma once
 // ============================================================================
-// include/ds41_vision_job.hpp: sliced Vision on rank 0 (DS41_VISION_ASYNC=1).
+// include/ds41_vision_job.hpp: sliced Vision on rank 0 (DS41_VISION_ASYNC, on by default with two and four ranks).
 //
 // Zero-CUDA header (host-testable on macOS and Linux), the same for 1 to 4 ranks.
 //
-// Without the switch rank 0 runs the whole ViT inside a submit, and every decode
-// stream waits for it. With it the image becomes a job. Rank 0 runs the job in
+// With DS41_VISION_ASYNC=0 rank 0 runs the whole ViT inside a submit, and every decode
+// stream waits for it. Otherwise the image becomes a job. Rank 0 runs the job in
 // units of a few milliseconds, up to DS41_VISION_ASYNC_QUANTUM_MS per engine step,
 // between two decode steps:
 //
@@ -23,6 +23,7 @@
 // ============================================================================
 
 #include "ds41_fast.h"
+#include "ds41_kv_make_room.hpp"
 #include "ds41_vision_inject.hpp"
 
 #include <algorithm>
@@ -39,6 +40,7 @@
 #include <new>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace ds41::vision_job {
 
@@ -53,12 +55,15 @@ inline constexpr int kQuantumDefaultMs = 40;
 inline constexpr int kQuantumMinMs     = 8;   // one unit
 inline constexpr int kQuantumMaxMs     = 100; // hard cap of what one step may add to a token gap
 
-// Strict opt-in, as DS41_VISION_DP: only the literal "1" enables.
-inline bool enabled_from_str(const char* v) noexcept { return v != nullptr && std::strcmp(v, "1") == 0; }
-inline bool recognised(const char* v) noexcept {
-    return v == nullptr || v[0] == '\0' || std::strcmp(v, "0") == 0 || enabled_from_str(v);
+// Auto (unset or empty): on where TpFeaturePolicy::picture_defaults says so, unless something else encodes the images:
+// DS41_VISION_TP, a --shard-vision pack or DS41_VISION_DP. "1" also takes them away from DS41_VISION_DP. Anything else: off.
+enum class Setting : uint8_t { Auto, Off, On };
+inline Setting setting_from_str(const char* v) noexcept {
+    if (v == nullptr || v[0] == '\0') return Setting::Auto;
+    return std::strcmp(v, "1") == 0 ? Setting::On : Setting::Off;
 }
-inline bool env_enabled() noexcept { return enabled_from_str(std::getenv(kEnv)); }
+inline bool recognised(const char* v) noexcept { return setting_from_str(v) != Setting::Off || std::strcmp(v, "0") == 0; }
+inline Setting env_setting() noexcept { return setting_from_str(std::getenv(kEnv)); }
 
 // A value that is not a whole number gives the default; any other is clamped to the range above.
 inline int quantum_ms_from_str(const char* v, bool* changed = nullptr) noexcept {
@@ -77,14 +82,16 @@ inline int quantum_ms_from_str(const char* v, bool* changed = nullptr) noexcept 
 inline int env_quantum_ms() noexcept { return quantum_ms_from_str(std::getenv(kQuantumEnv)); }
 
 // The job runs on the full weights of rank 0, which a TP4 slice (DS41_VISION_TP=1, --shard-vision) does not have.
-inline constexpr bool conflicts_with_tp(bool requested, bool vision_tp_active) noexcept {
-    return requested && vision_tp_active;
+inline constexpr bool conflicts_with_tp(Setting s, bool vision_tp_active) noexcept {
+    return s == Setting::On && vision_tp_active;
 }
-inline constexpr bool effective(bool requested, bool vision_enabled, bool vision_tp_active) noexcept {
-    return requested && vision_enabled && !vision_tp_active;
+// Every rank gets the same answer: the arguments are part of the startup agreement.
+inline constexpr bool effective(Setting s, bool on_by_default, bool vision_enabled, bool vision_tp_active,
+                                bool vision_dp_active) noexcept {
+    return vision_enabled && !vision_tp_active && (s == Setting::On || (s == Setting::Auto && on_by_default && !vision_dp_active));
 }
 
-// Startup agreement: unchanged while off, so the default digest is the one of a build without this feature.
+// Startup agreement: unchanged while off.
 // The tag digit is the revision of the scheduler. All ranks need the same quantum too: one configuration
 // for the cluster.
 inline uint64_t fold_startup_agreement(uint64_t digest, bool active, int quantum_ms) noexcept {
@@ -200,14 +207,22 @@ struct Cursor {
 // ---- Time --------------------------------------------------------------------------------------------------
 
 // Nanoseconds per unit of work: query-key pairs (over all 16 heads) for AttnRows, patches for everything else.
-// Rank-0 wall clock only: it moves the cuts, never a bit of the result. The attention rate is the scalar kernel,
-// 262 ms per layer at 8,649 patches. A faster kernel needs no change here: the first job runs in units that are
-// too small, and later ones are cut with the measured rate. The other rates are estimates.
+// Rank-0 wall clock only: it moves the cuts, never a bit of the result. The attention rate starts with the one of the
+// kernel in use, because a job keeps the cuts it starts with: from the scalar rate, the first full HD image after a
+// start ran in 1,154 units instead of 130 and took 0.16 s longer. The other rates are estimates.
 class CostModel {
 public:
-    static constexpr std::array<double, kUnitKinds> kStart{150.0, 250.0, 3.5, 80.0, 450.0, 450.0};
+    static constexpr double kAttnScalar = 3.5; // 262 ms per layer at 8,649 patches
+    static constexpr double kAttnTensor = 0.1; // DS41_VISION_VIT_MMA: 6.7 ms per layer, and 0.16 ms per unit
+    static constexpr std::array<double, kUnitKinds> kStart{150.0, 250.0, kAttnScalar, 80.0, 450.0, 450.0};
+
+    explicit CostModel(double attn_ns = kAttnScalar) noexcept { ns_[size_t(UnitKind::AttnRows)] = attn_ns; }
 
     double attn_ns_per_pair() const noexcept { return ns_[size_t(UnitKind::AttnRows)]; }
+    void set_attn_ns_per_pair(double ns) noexcept {
+        if (!std::isfinite(ns) || ns <= 0.0) return;
+        ns_[size_t(UnitKind::AttnRows)] = std::clamp(ns, kAttnTensor / 256.0, kAttnScalar * 8.0);
+    }
     double predict_ms(const UnitPlan& p, const Unit& u) const noexcept { return ns_[size_t(u.kind)] * work(p, u) * 1e-6; }
 
     void note(const UnitPlan& p, const Unit& u, double ms) noexcept {
@@ -274,6 +289,11 @@ inline constexpr uint64_t kHeadroomMib = 64u; // as image admission in ds41_engi
 inline constexpr bool memory_fits(const MemoryView& m, size_t bytes) noexcept {
     return m.known && m.avail_mib >= m.floor_mib + kHeadroomMib + (bytes + 1048575u) / 1048576u;
 }
+// MiB above the floor that the images of a request need for their rows: the GPU slab, two copies on the host, the buffer for the
+// other ranks, and the headroom. `missing`: rows that are not encoded yet. With slices the server itself will hold them once more.
+inline constexpr size_t rows_need_mib(size_t rows, size_t missing, bool slices) noexcept {
+    return (rows * 4u + (slices ? missing : 0u) + 1048575u) / 1048576u + static_cast<size_t>(kHeadroomMib);
+}
 // May the buffers of the loaded encoder grow by `bytes` for a job that starts now? The headroom above is for the time
 // between the admission and this check, so only the floor counts here.
 inline constexpr bool growth_fits(const MemoryView& m, size_t bytes) noexcept {
@@ -339,13 +359,78 @@ struct Request {
     uint32_t deadline_ms = 0u; // 0 = kDefaultDeadlineMs
 };
 
+// The parked prefixes that image requests continue, from the moment they are asked for new images until their last submit.
+// Meanwhile an image of any request may need room, and its prefix may be all that keeps such a request within the limits.
+class WaitingPrefixes {
+public:
+    static constexpr size_t kMax = 64u;
+    static constexpr std::chrono::minutes kLongest{10}; // for a request that never comes back
+    // `needed`: without this prefix the request has too many new images.
+    void put(uint64_t request, int32_t slot, bool needed, Clock::time_point now) {
+        drop(request);
+        if (slot < 0) return;
+        if (all_.size() == kMax) all_.erase(all_.begin());
+        all_.push_back({request, slot, needed, now + kLongest});
+    }
+    void drop(uint64_t request) {
+        all_.erase(std::remove_if(all_.begin(), all_.end(), [&](const Entry& e) { return e.request == request; }), all_.end());
+    }
+    // The prefixes to keep: all of them, or if that leaves too little room, only the needed ones.
+    std::vector<int32_t> slots(bool only_needed, Clock::time_point now) const {
+        std::vector<int32_t> out;
+        for (const Entry& e : all_) {
+            if (now < e.until && (e.needed || !only_needed)) out.push_back(e.slot);
+        }
+        return out;
+    }
+
+private:
+    struct Entry { uint64_t request; int32_t slot; bool needed; Clock::time_point until; };
+    std::vector<Entry> all_; // oldest first
+};
+
+// make_room_idle() beside waiting requests. Their prefixes go last, and those that they need never.
+//   reclaimable(keep) -> uint64_t   the KV in MiB that can be unmapped without these prefixes
+//   evict_lru(keep) -> int          as there, but none of these
+template <typename ReclaimableFn, typename AvailFn, typename ShrinkFn, typename EvictFn>
+kv_vmm::MakeRoom make_room_beside(const WaitingPrefixes& waiting, Clock::time_point now, uint64_t need_mib, uint64_t spare_mib,
+                                  ReclaimableFn&& reclaimable, AvailFn&& avail, ShrinkFn&& shrink, EvictFn&& evict_lru,
+                                  uint64_t extra_reclaimable_mib = 0u) {
+    for (bool only_needed = false;; only_needed = true) {
+        const std::vector<int32_t> keep = waiting.slots(only_needed, now);
+        const auto r = kv_vmm::make_room_idle(
+            need_mib, spare_mib, reclaimable(keep), avail, shrink, [&] { return evict_lru(keep); },
+            extra_reclaimable_mib);
+        if (r != kv_vmm::MakeRoom::kShort || only_needed || keep.empty()) return r;
+        // If post-KV fallback (e.g. Engram trim) can now cover the remaining deficit after pass 1,
+        // stop before pass 2 so waiting prefixes are preserved.
+        if (extra_reclaimable_mib > 0u) {
+            uint64_t cur_mib = 0u;
+            if (avail(cur_mib)) {
+                const uint64_t with_extra = (cur_mib > std::numeric_limits<uint64_t>::max() - extra_reclaimable_mib)
+                    ? std::numeric_limits<uint64_t>::max()
+                    : (cur_mib + extra_reclaimable_mib);
+                if (with_extra >= need_mib) return r;
+            }
+        }
+    }
+}
+
+// begin() without a way to free memory.
+struct NoRoom {
+    MemoryView operator()(uint64_t /*need_mib*/) const noexcept { return {}; }
+};
+
 // The jobs of rank 0, oldest first. Not thread-safe: the engine calls it under its mutex.
 class JobTable {
 public:
     // Queues a job, or joins the one that already encodes the same picture. `fill(dst, n)` writes the BF16
     // patches. Order of the checks: arguments, sharing, queue length, memory; only then an allocation.
-    template <typename Fill>
-    ds41_status_t begin(const Request& q, const MemoryView& mem, Clock::time_point now, Fill&& fill, uint64_t& id) {
+    // `encoder_mib`: what the encoder still has to load or to grow for this picture. If the memory is short,
+    // `make_room(need_mib)` may free some and returns what is there then.
+    template <typename Fill, typename MakeRoom = NoRoom>
+    ds41_status_t begin(const Request& q, const MemoryView& mem, Clock::time_point now, Fill&& fill, uint64_t& id,
+                        size_t encoder_mib = 0u, MakeRoom&& make_room = {}) {
         id = 0u;
         if (!valid_grid(q.n_vit_h, q.n_vit_w)) return DS41_ERR_INVALID_ARG;
         const uint32_t ms = q.deadline_ms == 0u ? kDefaultDeadlineMs : std::min(q.deadline_ms, kMaxDeadlineMs);
@@ -357,7 +442,10 @@ public:
             return DS41_OK;
         }
         if (jobs_.size() >= kMaxJobs) return DS41_ERR_ADMISSION;
-        if (!memory_fits(mem, job_bytes(q.n_vit_h, q.n_vit_w) + pending_row_bytes())) return DS41_ERR_OOM_FLOOR;
+        const size_t bytes = job_bytes(q.n_vit_h, q.n_vit_w) + pending_row_bytes();
+        const uint64_t need_mib = mem.floor_mib + std::max<uint64_t>(encoder_mib, kHeadroomMib) + (bytes + 1048575u) / 1048576u;
+        const auto fits = [&](const MemoryView& m) { return m.known && m.avail_mib >= need_mib; };
+        if (!fits(mem) && !(mem.known && fits(make_room(need_mib)))) return DS41_ERR_OOM_FLOOR;
         const size_t n = patch_elems(q.n_vit_h, q.n_vit_w);
         std::unique_ptr<uint16_t[]> patches(new (std::nothrow) uint16_t[n]);
         if (!patches) return DS41_ERR_OOM_FLOOR;

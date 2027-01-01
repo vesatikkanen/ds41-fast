@@ -117,8 +117,12 @@ static __global__ void qtail_place_kernel(
                 }
                 __nanosleep(spins < 4096u ? 16u : spins < 16384u ? 256u : 1024u);
             }
-            if (ok) src = reinterpret_cast<const uint4*>(ds->rx_buf[sidx][k]);
-            else if (lane == 0u) ds->fault_cached = 1u;
+            if (ok) {
+                src = reinterpret_cast<const uint4*>(ds->rx_buf[sidx][k]);
+            } else {
+                __syncwarp(0xFFFFFFFFu); // every lane has read the flag
+                if (lane == 0u) ds->fault_cached = 1u;
+            }
         }
         if (lane == 0u) s_src = src;
     }

@@ -1,5 +1,6 @@
 // Split Engram reads must write exactly the bytes of the single reader, or report failure.
 #include "ds41_engram_read_rings.hpp"
+#include "ds41_host_worker_pool.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -7,22 +8,60 @@
 #include <random>
 #include <set>
 #include <stdexcept>
-#include <thread>
+#include <string>
 #include <unistd.h>
 
 namespace eg = ds41::engram;
 static void check(bool ok, const char* m) { if (!ok) throw std::runtime_error(m); }
 
-struct Pool { // one thread per slice, like HostWorkerPool with enough workers
-    template <typename Fn> void parallel_for(size_t n, size_t, Fn&& fn) {
-        std::vector<std::thread> t;
-        for (size_t i = 1; i < n; ++i) t.emplace_back([&fn, i] { fn(i, i + 1); });
-        fn(size_t(0), size_t(1));
-        for (auto& x : t) x.join();
-    }
+struct Pool : ds41::HostWorkerPool {
+    Pool() : ds41::HostWorkerPool(3) {}
 };
 
+static void test_worker_errors() {
+    Pool pool;
+    for (unsigned mask = 1u; mask < 8u; ++mask) {
+        for (int round = 0; round < 40; ++round) {
+            std::atomic<unsigned> ran{0};
+            bool caught = false;
+            try {
+                pool.parallel_for(3, 1, [&](size_t i, size_t) {
+                    ran.fetch_or(1u << i);
+                    if (mask & (1u << i)) throw std::bad_alloc();
+                });
+            } catch (const std::bad_alloc&) {
+                caught = true;
+            }
+            check(caught && ran == 7u, "failed slice abandoned a caller or a worker");
+            ran = 0;
+            pool.parallel_for(3, 1, [&](size_t i, size_t) { ran.fetch_or(1u << i); });
+            check(ran == 7u, "pool did not recover");
+        }
+    }
+    pool.stop();
+    bool caught = false;
+    try {
+        pool.parallel_for(2, 1, [](size_t i, size_t) { if (i) throw 17; });
+    } catch (int e) {
+        caught = e == 17;
+    }
+    check(caught, "nonstandard worker exception lost");
+    struct Reader {
+        bool bad;
+        bool is_ring_poisoned() const noexcept { return bad; }
+    };
+    Reader a{false}, b{false}, c{false};
+    Reader* readers[]{&a, &b, &c};
+    check(!eg::any_poisoned(readers), "retry a short read");
+    for (Reader* r : readers) {
+        r->bad = true;
+        check(eg::any_poisoned(readers), "poisoned reader still available");
+        r->bad = false;
+    }
+}
+
 int main() try {
+    test_worker_errors();
     check(eg::parse_read_rings(nullptr) == 4 && eg::parse_read_rings("") == 4 && eg::parse_read_rings("x") == 4 &&
           eg::parse_read_rings("2x") == 4 && eg::parse_read_rings("1") == 1 && eg::parse_read_rings("0") == 1 &&
           eg::parse_read_rings("-3") == 1 && eg::parse_read_rings("99") == 6, "parser");
@@ -42,7 +81,10 @@ int main() try {
     }
 
     constexpr uint32_t kRow = 264; constexpr size_t kPages = 3000;
-    char path[] = "/tmp/ds41_read_rings_XXXXXX"; const int fd = ::mkstemp(path); check(fd >= 0, "tmp");
+    const char* dir = std::getenv("TMPDIR");
+    std::string file_name = std::string(dir && *dir ? dir : "/tmp") + "/ds41_read_rings_XXXXXX";
+    char* path = file_name.data();
+    const int fd = ::mkstemp(path); check(fd >= 0, "tmp");
     std::mt19937_64 rng(1214); std::vector<uint8_t> file(kPages * eg::kPageBytes);
     for (size_t i = 0; i < file.size(); i += 8) { const uint64_t v = rng(); std::memcpy(&file[i], &v, 8); }
     check(::write(fd, file.data(), file.size()) == static_cast<ssize_t>(file.size()), "write"); ::close(fd);
@@ -62,6 +104,13 @@ int main() try {
             std::vector<uint8_t> out((n + 1) * kRow, 0xA5); std::vector<uint8_t*> p(n);
             for (size_t i = 0; i < n; ++i) p[i] = out.data() + (n - 1 - i) * kRow; // any disjoint mapping
             auto lease = primary.acquire_slab_lease(); check(bool(lease), "lease");
+            if (n == 4096u && !ptrs) {
+                // Allocation failed in a slice. Every reader must have stopped
+                // writing by the time run returns to the single-reader retry.
+                check(!rr.run(primary, lease, t, nullptr, out.data(), n, kRow, 1u, pool,
+                              [](size_t, size_t) { throw std::bad_alloc(); }), "worker did not fail");
+                check(rr.size() == rings, "a failed gate damaged a reader");
+            }
             std::mutex mu; size_t calls = 0, whole = 0; bool in_range = true;
             const auto gate = [&](size_t done, size_t total) {
                 std::lock_guard<std::mutex> lk(mu); ++calls; whole += done == 0; in_range = in_range && done < total;
@@ -121,6 +170,22 @@ int main() try {
             }
             ++cases;
         }
+    }
+    // Sequential/clustered pages on by-page rings must stay in 128 KiB stripes and coalesce
+    // into full max_sqe_bytes runs instead of splitting every 4 KiB page onto a different ring.
+    {
+        eg::ReadRings rr; rr.open(path, o, 4, 1); check(rr.size() == 4, "clustered size");
+        constexpr size_t kCluster = 1024; // 1024 consecutive 4 KiB pages = 4 MiB = 32 x 128 KiB stripes
+        std::vector<eg::CoalescedPageTask> t(kCluster);
+        for (size_t i = 0; i < kCluster; ++i) t[i] = {i * eg::kPageBytes, static_cast<uint32_t>(i), static_cast<uint16_t>(kRow * (i % 15)), 0};
+        std::vector<uint8_t> out(kCluster * kRow, 0x5A);
+        auto lease = primary.acquire_slab_lease(); check(bool(lease), "clustered lease");
+        check(rr.run(primary, lease, t, nullptr, out.data(), kCluster, kRow, 0u, pool), "clustered run");
+        const uint64_t expected_runs = (kCluster * eg::kPageBytes + primary.max_sqe_bytes() - 1u) / primary.max_sqe_bytes();
+        check(rr.last_pages() == kCluster, "clustered pages");
+        check(rr.last_runs() == expected_runs, "clustered coalesced runs (expected 32, not 1024)");
+        for (const auto& x : t) check(!std::memcmp(out.data() + size_t(x.raw_idx) * kRow, file.data() + x.page_offset + x.in_page, kRow), "clustered bytes");
+        ++cases;
     }
     eg::ReadRings none; none.open("/nonexistent/shard", o, 4, 1); check(none.size() == 1 && !none.use_for(1u << 20), "missing file must mean one reader");
     ::unlink(path); std::printf("test_engram_read_rings_host PASS (%d cases)\n", cases); return 0;

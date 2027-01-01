@@ -65,6 +65,9 @@ inline constexpr int      kDefaultHeadroomSlabs      = 2;    // ~89 MiB warm hea
 inline constexpr int      kDefaultShrinkHysteresis   = 4;    // avoid map/unmap thrash between consecutive requests
 inline constexpr int      kDefaultShrinkCooldownMs   = 30000;
 inline constexpr uint64_t kDefaultPressureMarginMiB  = 1024ULL;
+// Unloaded lazy Vision encoder reserve on W=1/W=2 (DS41_VISION=1): covers 926 MiB weights +
+// <=212 MiB max workspace/stage + 64 MiB reload cushion + ~24 MiB job staging (~1,226 MiB).
+inline constexpr uint64_t kLazyVisionKvReserveMiB    = 1280ULL;
 inline constexpr int      kForkReservePages          = 64;   // covers F<=4 COW forks + partial tail copy + rollback
 inline constexpr uint32_t kMaxWireSlabs              = 16384u;
 inline constexpr size_t   kDefaultEngramReserveMiB   = 4096u;
@@ -279,6 +282,85 @@ constexpr size_t compute_vmm_engram_hard_cap_mib(
     return static_cast<size_t>(static_cast<uint64_t>(avail_mib) - total_reserve);
 }
 
+// Reserve kept for an unloaded lazy Vision encoder on this rank (0 when lazy Vision is
+// inactive or already loaded in VRAM).
+constexpr uint64_t lazy_vision_kv_reserve_mib(bool vision_offload_lazy, bool vision_encoder_ready) noexcept {
+    return (vision_offload_lazy && !vision_encoder_ready) ? kLazyVisionKvReserveMiB : 0ULL;
+}
+
+// Effective KV VMM pressure margin: raises empty-slab shrink pressure above the unloaded lazy
+// Vision reload threshold so empty slabs are returned promptly instead of holding min_slabs.
+constexpr uint64_t effective_kv_pressure_margin_mib(
+    uint64_t base_margin_mib,
+    uint64_t lazy_vision_reserve_mib
+) noexcept {
+    return std::max(base_margin_mib, lazy_vision_reserve_mib);
+}
+
+// Effective pressure threshold for a rank voting on a VMM command whose wire floor
+// (`eff_floor_mib`) may already include the lazy-vision reserve: never double-count the
+// reserve on top of `eff_floor_mib`.
+constexpr uint64_t effective_kv_pressure_threshold_mib(
+    uint64_t eff_floor_mib,
+    uint64_t local_floor_mib,
+    uint64_t base_margin_mib,
+    uint64_t lazy_vision_reserve_mib
+) noexcept {
+    const uint64_t margin_mib = effective_kv_pressure_margin_mib(base_margin_mib, lazy_vision_reserve_mib);
+    const uint64_t local_thresh = (local_floor_mib > std::numeric_limits<uint64_t>::max() - margin_mib)
+        ? std::numeric_limits<uint64_t>::max()
+        : (local_floor_mib + margin_mib);
+    return std::max(eff_floor_mib, local_thresh);
+}
+
+// Effective KV VMM grow floor: protects the unloaded lazy Vision reserve from opportunistic
+// soft/headroom growth and from growth while stale parked prompts can be evicted and reused,
+// while still allowing hard active-request growth down to `base_floor_mib` once no evictable
+// parked prompts remain.
+constexpr uint64_t effective_kv_grow_floor_mib(
+    uint64_t base_floor_mib,
+    uint64_t lazy_vision_reserve_mib,
+    bool protect_lazy_vision
+) noexcept {
+    if (!protect_lazy_vision || lazy_vision_reserve_mib == 0ULL) return base_floor_mib;
+    return (base_floor_mib > std::numeric_limits<uint64_t>::max() - lazy_vision_reserve_mib)
+        ? std::numeric_limits<uint64_t>::max()
+        : (base_floor_mib + lazy_vision_reserve_mib);
+}
+
+// Rank-local KV VMM grow floor enforced during CMD_KV_VMM_SYNC (kKvVmmOpGrow):
+// applies this rank's own unloaded lazy Vision reserve when `protect_lazy_vision` is signaled
+// on the wire (e.g. L5-Rebal Rank 1 holds 1,280 MiB while Rank 0 holds 0 MiB), without
+// double-counting `cmd_floor_mib` when the coordinator already added its own reserve.
+constexpr uint64_t effective_kv_rank_grow_floor_mib(
+    uint64_t cmd_floor_mib,
+    uint64_t local_floor_mib,
+    uint64_t local_lazy_vision_reserve_mib,
+    bool protect_lazy_vision
+) noexcept {
+    const uint64_t local_grow_floor = effective_kv_grow_floor_mib(
+        local_floor_mib, local_lazy_vision_reserve_mib, protect_lazy_vision);
+    return (cmd_floor_mib > local_grow_floor) ? cmd_floor_mib : local_grow_floor;
+}
+
+// Reclaimable MiB from unmapping `mapped_slabs - keep_slabs` KV VMM slabs without per-slab
+// floor truncation.
+constexpr uint64_t kv_vmm_reclaimable_mib(
+    size_t physical_mapped_bytes,
+    int mapped_slabs,
+    int keep_slabs
+) noexcept {
+    if (mapped_slabs <= 0 || physical_mapped_bytes == 0u) return 0ULL;
+    const int clamped_keep = std::max(0, keep_slabs);
+    if (mapped_slabs <= clamped_keep) return 0ULL;
+    const uint64_t free_slabs = static_cast<uint64_t>(mapped_slabs - clamped_keep);
+    const uint64_t total_slabs = static_cast<uint64_t>(mapped_slabs);
+    const uint64_t q = static_cast<uint64_t>(physical_mapped_bytes) / total_slabs;
+    const uint64_t r = static_cast<uint64_t>(physical_mapped_bytes) % total_slabs;
+    const uint64_t reclaim_bytes = q * free_slabs + (r * free_slabs) / total_slabs;
+    return reclaim_bytes >> 20u;
+}
+
 // ============================================================================
 // LowestFreeBitmap — Deterministic O(1) lowest-page-ID-first free allocator
 // ============================================================================
@@ -436,6 +518,45 @@ enum class MapResult : uint8_t {
     kOk            = 0, // Mapped, zeroed, synced, and published cleanly
     kRejectedClean = 1, // Rejected/failed and 100% cleanly rolled back (state unchanged)
     kFatal         = 2, // Failed with incomplete cleanup or stream sync fault (terminal!)
+};
+
+enum class MapRejectReason : uint8_t {
+    kNone              = 0,
+    kOk                = 1,
+    kFaulted           = 2,
+    kMeminfoUnreadable = 3,
+    kPreFloor          = 4,
+    kMapTimeout        = 5,
+    kMapRejected       = 6,
+    kMapFatal          = 7,
+    kPostFloor         = 8,
+    kUnmapFatal        = 9,
+};
+
+constexpr const char* map_reject_reason_str(MapRejectReason r) noexcept {
+    switch (r) {
+        case MapRejectReason::kOk:                return "ok";
+        case MapRejectReason::kFaulted:           return "faulted";
+        case MapRejectReason::kMeminfoUnreadable: return "meminfo_unreadable";
+        case MapRejectReason::kPreFloor:          return "pre_floor";
+        case MapRejectReason::kMapTimeout:        return "map_timeout";
+        case MapRejectReason::kMapRejected:       return "map_rejected";
+        case MapRejectReason::kMapFatal:          return "map_fatal";
+        case MapRejectReason::kPostFloor:         return "post_floor";
+        case MapRejectReason::kUnmapFatal:        return "unmap_fatal";
+        case MapRejectReason::kNone:
+        default:                                  return "none";
+    }
+}
+
+struct MapDiag {
+    uint64_t        avail_before_mib = 0ULL;
+    uint64_t        avail_after_mib  = 0ULL;
+    uint64_t        need_mib         = 0ULL;
+    uint64_t        floor_mib        = 0ULL;
+    bool            has_before       = false;
+    bool            has_after        = false;
+    MapRejectReason reason           = MapRejectReason::kNone;
 };
 
 // ============================================================================
@@ -744,7 +865,9 @@ public:
     // stream sync or physical rollback failed.
     // No page is asked for after `until`; what is mapped by then is rolled back (kRejectedClean).
     MapResult map_slabs(const std::vector<int32_t>& slabs, VmmBackend& backend,
-                        std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max()) noexcept {
+                        std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max(),
+                        bool* timed_out_out = nullptr) noexcept {
+        if (timed_out_out) *timed_out_out = false;
         if (!initialized_) return MapResult::kRejectedClean;
         if (slabs.empty()) return MapResult::kOk;
         if (slabs.size() > static_cast<size_t>(num_slabs_)) return MapResult::kRejectedClean;
@@ -797,7 +920,11 @@ public:
                         return rollback_unmapped_phase(/*must_sync_first=*/false);
                     }
                     if (refs[g] == 0u) {
-                        if (tx_newly_mapped_.size() >= tx_newly_mapped_.capacity() || std::chrono::steady_clock::now() >= until) {
+                        if (tx_newly_mapped_.size() >= tx_newly_mapped_.capacity()) {
+                            return rollback_unmapped_phase(/*must_sync_first=*/false);
+                        }
+                        if (std::chrono::steady_clock::now() >= until) {
+                            if (timed_out_out) *timed_out_out = true;
                             return rollback_unmapped_phase(/*must_sync_first=*/false);
                         }
                         const GranuleOpResult gr = backend.map_granule(b, g, gran_bytes_);
@@ -976,6 +1103,71 @@ private:
     bool gpu_sync_lost_ = false;
     bool quarantined_ = false;
 };
+
+// Shared 3-step slab-mapping flow with per-rank refusal diagnostics (pre-floor check, transactional
+// map with explicit deadline tracking, post-map floor check with rollback). Used by Ds41KvPool and
+// exercised directly by host fault-injection tests.
+template <typename ReadAvailFn, typename DropHeldFn, typename UnmapSlabsFn>
+MapResult map_slabs_with_diag(
+    ElasticKvVmm& state,
+    VmmBackend& backend,
+    const std::vector<int32_t>& slabs,
+    size_t held_bytes,
+    uint64_t floor_mib,
+    std::chrono::steady_clock::time_point until,
+    ReadAvailFn&& read_avail_mib,
+    DropHeldFn&& drop_held_pages,
+    UnmapSlabsFn&& unmap_slabs,
+    MapDiag& diag
+) {
+    diag = MapDiag{};
+    diag.floor_mib = floor_mib;
+    if (slabs.empty()) {
+        diag.reason = MapRejectReason::kOk;
+        return MapResult::kOk;
+    }
+
+    uint64_t avail_before = 0ULL;
+    const bool has_before = read_avail_mib(avail_before);
+    const size_t need_bytes = state.estimate_map_additional_bytes(slabs);
+    const size_t add_bytes  = need_bytes - std::min(need_bytes, held_bytes);
+    diag.avail_before_mib = avail_before;
+    diag.has_before       = has_before;
+    diag.need_mib         = estimate_required_mem_mib(add_bytes);
+    if (!fits_mem_floor(avail_before, has_before, floor_mib, add_bytes)) {
+        diag.reason = has_before ? MapRejectReason::kPreFloor : MapRejectReason::kMeminfoUnreadable;
+        return MapResult::kRejectedClean;
+    }
+
+    bool map_timed_out = false;
+    MapResult mr = state.map_slabs(slabs, backend, until, &map_timed_out);
+    if ((mr != MapResult::kRejectedClean || !map_timed_out) && !drop_held_pages()) {
+        mr = MapResult::kFatal;
+    }
+    if (mr != MapResult::kOk) {
+        if (mr == MapResult::kFatal) {
+            diag.reason = MapRejectReason::kMapFatal;
+        } else {
+            diag.reason = map_timed_out ? MapRejectReason::kMapTimeout : MapRejectReason::kMapRejected;
+        }
+        return mr;
+    }
+
+    uint64_t avail_after = 0ULL;
+    const bool has_after = read_avail_mib(avail_after);
+    diag.avail_after_mib = avail_after;
+    diag.has_after       = has_after;
+    if (!has_after || avail_after < floor_mib) {
+        if (!unmap_slabs()) {
+            diag.reason = MapRejectReason::kUnmapFatal;
+            return MapResult::kFatal;
+        }
+        diag.reason = has_after ? MapRejectReason::kPostFloor : MapRejectReason::kMeminfoUnreadable;
+        return MapResult::kRejectedClean;
+    }
+    diag.reason = MapRejectReason::kOk;
+    return MapResult::kOk;
+}
 
 // Rank 0 changes the pool on all ranks with one command for each growth, shrink, probe and eviction. Its tx_id only grows.
 // Behind the command the ranks vote on the ring, not over TCP: DS41_PEERS may be a Wi-Fi network, where one lost packet

@@ -24,27 +24,35 @@ static void check_dispatch() {
 
     pp::PingPongConfig cfg;
     cfg.hybrid_16k_w1w3 = true;
-    for (int m : {2048, 2560, 2561, 3583, 3584, 4095, 4096, 4112, 7167, 7168, 8192, 8193, 8212, 16384}) {
+    for (int m : {2048, 2560, 2561, 3583, 3584, 4095, 4096, 4112, 7167, 7168, 8192, 8193, 8212, 8703, 8704, 16384}) {
         cfg.total_tokens = m;
         const auto sel = pp::select_pingpong_mode(cfg);
         assert(sel.selected_mode == (m < 7168 ? Mode::kSingleBatch :
-            m <= 8192 ? Mode::kAttnPingPongUnifiedMoe : Mode::kHybrid16kW1W3));
-        if (m == 7168) assert(sel.split.a_tokens == 3584 && sel.split.b_tokens == 3584);
-        if (m == 8212) assert(sel.split.a_tokens == 4096 && sel.split.b_tokens == 4116);
+            m < pp::kTp4SingleChunkHybrid16kMinTokens ? Mode::kAttnPingPongUnifiedMoe : Mode::kHybrid16kW1W3));
+        if (m == 7168) assert(sel.split.a_tokens == 4608 && sel.split.b_tokens == 2560);
+        if (m == 8212) assert(sel.split.a_tokens == 5632 && sel.split.b_tokens == 2580);
         assert(w::can_use_w1w3_p24d(m, kHiddenSize, 576, true, false, -1,
                                      0x1000, 0x2000, true, cap) == (m >= 4096));
         assert(w::should_use_ws_variant(m, -1) == (m >= 12000));
         assert(w::use_sized_queues(m, 576, cap, false, p37b::sized_w1w3()) == encoder);
     }
+    cfg.h16_asym_split = false;
+    cfg.total_tokens = 7168;
+    assert(pp::select_pingpong_mode(cfg).split.a_tokens == 3584 &&
+           pp::select_pingpong_mode(cfg).split.b_tokens == 3584);
+    cfg.total_tokens = 8212;
+    assert(pp::select_pingpong_mode(cfg).split.a_tokens == 4096 &&
+           pp::select_pingpong_mode(cfg).split.b_tokens == 4116);
+    cfg.h16_asym_split = true;
     cfg.hybrid_16k_w1w3 = false;
     cfg.total_tokens = 8212;
     assert(pp::select_pingpong_mode(cfg).selected_mode == Mode::kAttnPingPongUnifiedMoe);
 
     // The hybrid CED call uses the trimmed query count and explicit P24D
     // eligibility below the encoder's automatic 4096-row threshold.
-    for (int m : {1, 128, 509, 576, 577, 636, 1398, 2048, 2414, 2560, 2561, 4112, 8212}) {
+    for (int m : {1, 128, 509, 576, 577, 636, 1344, 1345, 1398, 2048, 2414, 2560, 2561, 4112, 8212}) {
         assert(ced_w2_p24b::should_use_ced_w2_direct_mr_p24b(m, kHiddenSize, 576, 1024, 16384)
-               == (m >= 577 && m <= 2560));
+               == (m >= 577 && m <= ced_w2_p24b::kP24bDefaultMaxM));
         assert(w::can_use_w1w3_p24d(m, kHiddenSize, 576, true, false, 1,
                                      0x1000, 0x2000, true, cap) == (m > 128));
         assert(w::use_sized_queues(m, 576, cap, false, p37b::ced_sized_w1w3()) == (ced && m > 128));

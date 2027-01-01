@@ -23,7 +23,7 @@ Prefill uses one kernel class for this. A text chunk of up to 2,048 rows, whethe
 2. **Batch- and rank-independent reductions.**
    - Routed experts are combined in **ascending expert ID order** with explicit IEEE `__fmul_rn` / `__fadd_rn`. There are no atomic accumulation races and no `__expf` approximations.
    - TP4 collectives sum rank partials in the fixed FP32 order **`(r0 + r1) + (r2 + r3)`** through a CUDA-graph-safe two-kernel sequence (`publish_and_wait<<<1,1>>>` + `reduce_fp32`).
-   - On live GB10 (`spark-01`), `Wide (M=6)` and `Narrow (M=1)` differ in `0` bits across all active experts.
+   - On live GB10 (single node), `Wide (M=6)` and `Narrow (M=1)` differ in `0` bits across all active experts.
 3. **Exact hybrid UE8M0 scale coding.**
    - Each row of `H/32 = 160` block scales is stored in mode `1` (`span ≤ 1`, 22 B), mode `2` (`span ≤ 3`, 42 B) or mode `0` (raw fallback, 161 B).
    - `exp_byte == 0` decodes to exactly `2^-127` (`0x00400000`, never `0.0`). `exp_byte == 255` is the NaN sentinel (`0.0`).
@@ -43,7 +43,7 @@ Prefill uses one kernel class for this. A text chunk of up to 2,048 rows, whethe
 
 The reference is DeepSeek's official `inference/model.py` and `inference/kernel.py` for `1214`.
 
-**Operator parity** — `tests/test_real_1214_golden_layer.cu` runs the GPU kernels on real checkpoint tensors and compares them with the official math (v0.4.0 receipts, `spark-01`):
+**Operator parity** — `tests/test_real_1214_golden_layer.cu` runs the GPU kernels on real checkpoint tensors and compares them with the official math (v0.4.0 receipts, single GB10):
 
 | Operator | Result |
 | :--- | :--- |
@@ -63,6 +63,8 @@ The reference is DeepSeek's official `inference/model.py` and `inference/kernel.
 - The golden teacher below also ranks in FP32, so agreement with it does not cover this step.
 
 **Whole-model reference** — `tools/golden_teacher_1214.py` runs an independent 40-layer forward pass of the official math in plain PyTorch on one Spark. It supplies reference logits and routing traces. It follows the official math, except that it ranks index scores in FP32 (see above). See [tools/README.md](../tools/README.md).
+
+**Upstream checkpoint short-prefix collapse** — The base `DeepSeek-V4.1-Flash-1214` checkpoint can enter a short-prefix collapse mode on very short prompts without a system prompt when `thinking` is off (for example, around opening boundaries such as `How can`, `What can I`, or `I don`). See [karminski/deepseek-v4.1-flash-1214-issue-pov](https://github.com/karminski/deepseek-v4.1-flash-1214-issue-pov) for an independent write-up and reproduction. `ds41-fast` runs the original checkpoint weights losslessly (`K=5` speculative decoding and `K=0` plain decoding agree bit-for-bit on the same seed in the default `gumbel` verify mode) and does not alter activations by default; in that write-up's tests, a short one-line system prompt was not enough, while a sufficiently long prompt (around 270 tokens or more) avoided the collapse.
 
 **End-to-end task scores** — RealMark and `qeval` ([below](#release-qualification)) catch quality regressions, but they do not prove numerical parity.
 
@@ -99,6 +101,7 @@ With `--no-vision` passed and `--glp` unset, the engine adds `0 B` of VRAM and `
 
 - **Text-only invariance.** Text-only requests on a `--vision` server match stock output at `0-ULP`.
 - **Image resize.** The PIL-exact antialiased bicubic algorithm stays within 1 LSB of PIL output (`91.69 dB` PSNR).
+- **Encoder.** At each of 66 stages it is about as close to DeepSeek's own `vision.py` in FP32 as their BF16 code is: 0.96 to 1.19 times their distance in the median (v0.20.4, one Spark, four pictures of 900×900). Over all 32 layers small rounding differences grow, in their code as in ours, so single picture rows are not equal number by number.
 - **MoE routing.** Image rows use `bias_vl` and text rows keep the stock bias. Row mapping is tested across L20–L39.
 - **Engram masking.** N-gram lookups do not cross image boundaries.
 - **Startup check.** All ranks must agree on `(vision_enabled, has_bias_vl)`.
@@ -118,7 +121,7 @@ Details: [glp.md](glp.md).
 
 - **Dinkelbach Adaptive-K.** DSpark is masked bidirectional (`[root, MASK×5]`), so `mtp_2_confidence_head` scores depend only on the committed prefix, never on sampled draft tokens. Choosing `K(conf)` before target verification is therefore unbiased at all `T ≥ 0`, with no replay.
 - **Strictly causal CED layer-20 pruning.** The decision to prune `x_j` before layers `20..39` uses **only `H_20(x_0..x_{j-1})`** and never looks at `x_j`. This preserves Leviathan rejection sampling at all `T ≥ 0`, with no replay.
-- **Drafter-side accelerations** (Skeleton SAM, SVD LM-head screen, token recycling, EAGLE-3) change only the proposal distribution. Full target verification preserves the output distribution.
+- **Drafter-side accelerations** (SVD LM-head screen, token recycling, EAGLE-3) change only the proposal distribution. Full target verification preserves the output distribution.
 
 ## 5. Prompt & Tool-Call Parity (`1214`)
 

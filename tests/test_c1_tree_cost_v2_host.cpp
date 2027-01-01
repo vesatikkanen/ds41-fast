@@ -577,7 +577,22 @@ void test_env_and_startup_digest_sensitivity() {
         assert(!bad.apply_step_ms_spec("21.0,23.0,25.0"));
         assert(!bad.apply_step_ms_spec("21.0,23.0,22.0,28.0,30.0,32.0,33.8,35.0"));
         assert(!bad.apply_step_ms_spec("21.0,23.5,26.0,28.0,30.0,32.0,33.8,35.0,34.0"));
-        assert(std::fabs(bad.primary_ms(8) - 38.50) < 1e-9);
+        // Default W=4 unlocks K=8 (step_ms[9] = 36.10 ms); explicit DS41_W4_K8_UNLOCK=0 keeps 38.50 ms.
+        assert(std::fabs(bad.primary_ms(8) - 36.10) < 1e-6);
+        // Copy-tail extrapolation (k >= 9): min(step_ms[9]-step_ms[8], step_ms[8]-step_ms[7]).
+        // Default W=4 (k8_unlocked=true, M=9=36.10 ms): min(1.23, 1.28) = 1.23 ms/row.
+        // Explicit DS41_W4_K8_UNLOCK=0 (M=9=38.50 ms): capped by M=7..8 slope (1.28 ms/row).
+        assert(std::fabs(base.primary_ms(7) - 34.87) < 1e-9);
+        assert(std::fabs(base.primary_ms(8) - 36.10) < 1e-6);
+        const double tail_delta = base.primary_ms(15) - base.primary_ms(8);
+        assert(std::fabs(tail_delta - 7.0 * (base.step_ms[9] - base.step_ms[8])) < 1e-6);
+        clear_v2_env();
+        setenv("DS41_W4_K8_UNLOCK", "0", 1);
+        const auto base_off = TreeCostV2Config::from_env({}, 4);
+        unsetenv("DS41_W4_K8_UNLOCK");
+        assert(std::fabs(base_off.primary_ms(8) - 38.50) < 1e-9);
+        const double tail_delta_off = base_off.primary_ms(15) - base_off.primary_ms(8);
+        assert(std::fabs(tail_delta_off - 7.0 * (34.87 - 33.59)) < 1e-9);
     }
 
     // Canonical microsecond quantization: 1.78049 -> 1780 us, 1.78051 -> 1781 us MUST differ!
@@ -667,8 +682,12 @@ void test_three_rank_prices() {
     const auto c = TreeCostV2Config::from_env(s);
     assert(c.digest_u64() != four);
     // Four-rank stage medians scaled by shard width (4/3 experts and vocabulary, 3/2 heads), M = 1..9.
-    const double by_stage[] = {25.2, 28.5, 31.9, 34.6, 37.5, 40.3, 42.6, 44.7, 49.4};
+    // With default-on W4 K8 unlock, M=9 uses step_ms[8] * kM9OverM8 (~46.3 ms); explicit W4_K8_UNLOCK=0 uses 49.4 ms.
+    const double by_stage[] = {25.2, 28.5, 31.9, 34.6, 37.5, 40.3, 42.6, 44.7, 46.3};
     for (int m = 1; m <= TreeCostV2Config::kMaxM; ++m) assert(std::fabs(c.step_ms[m] - by_stage[m - 1]) < 0.35);
+    setenv("DS41_W4_K8_UNLOCK", "0", 1);
+    assert(std::fabs(TreeCostV2Config::from_env(s).step_ms[9] - 49.4) < 0.35);
+    unsetenv("DS41_W4_K8_UNLOCK");
     assert(std::fabs(c.sibling_ms - 2.37) < 0.01 && std::fabs(c.cont_ms - 2.52) < 0.01);
     assert(std::fabs(c.init_tps * c.step_ms[6] - 90.0 * 31.77) < 1.0);
     // A sibling is worth the same number of experts, so the correction for shared routes stays unbiased.
@@ -713,12 +732,15 @@ void test_three_rank_stream_prices() {
     for (const bool greedy : {false, true}) {
         for (const int live : {1, 5}) assert(c.for_step(-1.0, live, 1, greedy).digest_u64() == c.digest_u64());
     }
-    // Fingerprints from before the change: one and two ranks with offload, and four. Without DS41_SAMPLED_SIBLING, which is
-    // newer and on by default at one and two ranks.
+    // Fingerprints: one and two ranks with offload unchanged, four ranks with default-on W4 K8 unlock
+    // (and legacy 0xa7e8257f75ec951fULL when DS41_W4_K8_UNLOCK=0).
     setenv("DS41_SAMPLED_SIBLING", "0", 1);
     assert(TreeCostV2Config::from_env(tp3::offload_scale_from_env(1), 1).digest_u64() == 0x3b6e60031dad9eccULL);
     assert(TreeCostV2Config::from_env(tp3::offload_scale_from_env(2), 2).digest_u64() == 0x16fcda41d40ab98cULL);
+    assert(TreeCostV2Config::from_env(tp3::from_env(4), 4).digest_u64() == 0x8e1b992492841cc7ULL);
+    setenv("DS41_W4_K8_UNLOCK", "0", 1);
     assert(TreeCostV2Config::from_env(tp3::from_env(4), 4).digest_u64() == 0xa7e8257f75ec951fULL);
+    unsetenv("DS41_W4_K8_UNLOCK");
     unsetenv("DS41_SAMPLED_SIBLING");
 
     setenv("DS41_C1_TREE_COST_V2_MS", "24,27,30,33,36,39,42,45,48", 1);
@@ -736,25 +758,31 @@ void test_three_rank_stream_prices() {
     for (int m = 1; m <= TreeCostV2Config::kMaxM; ++m) assert(scaled.step_ms[m] == ms[m - 1]);
 }
 
-// DS41_C1_K8_UNLOCK_TP3: at two or three ranks K=8 needs no lead, and M=9 gets another price where none is measured. Four ranks
-// see nothing of it. Two ranks without offload have the table of four, so they show the switch alone.
+// DS41_C1_K8_UNLOCK_TP3 (W=2,3 default ON) & DS41_W4_K8_UNLOCK (W=4 default ON, explicit 0 disables).
 void test_three_rank_k8_unlock() {
     clear_v2_env();
     unsetenv("DS41_C1_K8_UNLOCK_TP3");
-    const TreeCostV2Config four = TreeCostV2Config::from_env();
-    assert(!four.k8_unlocked && four.step_ms[9] == 38.50);
-    assert(four.digest_u64() == 0xa7e8257f75ec951fULL); // of the release before the switch
+    unsetenv("DS41_W4_K8_UNLOCK");
+    const TreeCostV2Config four = TreeCostV2Config::from_env({}, 4);
+    assert(four.k8_unlocked && std::fabs(four.step_ms[9] - 36.10) < 1e-6);
+    assert(four.digest_u64() == 0x8e1b992492841cc7ULL);
+    setenv("DS41_W4_K8_UNLOCK", "0", 1);
+    const TreeCostV2Config four_off = TreeCostV2Config::from_env({}, 4);
+    unsetenv("DS41_W4_K8_UNLOCK");
+    assert(!four_off.k8_unlocked && four_off.step_ms[9] == 38.50);
+    assert(four_off.digest_u64() == 0xa7e8257f75ec951fULL); // legacy locked release digest
     for (const char* v : {"", "0", "1", "junk"}) {
         setenv("DS41_C1_K8_UNLOCK_TP3", v, 1);
-        for (int world : {1, 4}) {
-            const auto c = TreeCostV2Config::from_env({}, world);
-            assert(!c.k8_unlocked && c.step_ms[9] == 38.50 && c.digest_u64() == four.digest_u64());
-        }
-        // Anything but unset, empty and "1" switches it off, and then two ranks without offload plan like four.
+        // W=1 stays locked (38.50); W=4 is governed by DS41_W4_K8_UNLOCK (stays unlocked).
+        const auto c1 = TreeCostV2Config::from_env({}, 1);
+        assert(!c1.k8_unlocked && c1.step_ms[9] == 38.50 && c1.digest_u64() == four_off.digest_u64());
+        const auto c4 = TreeCostV2Config::from_env({}, 4);
+        assert(c4.k8_unlocked && std::fabs(c4.step_ms[9] - 36.10) < 1e-6 && c4.digest_u64() == four.digest_u64());
+        // Anything but unset, empty and "1" switches TP3 unlock off, and then two ranks without offload match four_off.
         for (int world : {2, 3}) {
             const auto c_un = TreeCostV2Config::from_env({}, world);
             assert(c_un.k8_unlocked == (v[0] == '\0' || v[0] == '1'));
-            if (world == 2) assert((c_un.digest_u64() == four.digest_u64()) == !c_un.k8_unlocked);
+            if (world == 2) assert((c_un.digest_u64() == four_off.digest_u64()) == !c_un.k8_unlocked);
             else assert(c_un.step_ms[9] == 50.40);
         }
     }
@@ -778,6 +806,66 @@ void test_three_rank_k8_unlock() {
     assert(TreeCostV2Config::from_env({}, 3).step_ms[9] == 52.25 && TreeCostV2Config::from_env({}, 3).digest_u64() != on);
     unsetenv("DS41_C1_K8_UNLOCK_TP3");
     clear_v2_env();
+
+    // DS41_W4_K8_UNLOCK: default ON on four ranks (unset/""/"1"); "0"/junk disables; non-W4 ignores it.
+    unsetenv("DS41_W4_K8_UNLOCK");
+    for (const char* v : {"0", "junk", "2", "true"}) {
+        setenv("DS41_W4_K8_UNLOCK", v, 1);
+        const auto c = TreeCostV2Config::from_env({}, 4);
+        assert(!c.k8_unlocked && c.step_ms[9] == 38.50 && c.digest_u64() == four_off.digest_u64());
+    }
+    for (const char* v : {"", "1"}) {
+        setenv("DS41_W4_K8_UNLOCK", v, 1);
+        const auto w4_on = TreeCostV2Config::from_env({}, 4);
+        assert(w4_on.k8_unlocked && std::fabs(w4_on.step_ms[9] - 36.10) < 1e-6);
+        for (int m = 1; m <= 8; ++m) assert(w4_on.step_ms[m] == four_off.step_ms[m]);
+        assert(w4_on.digest_u64() == four.digest_u64() && w4_on.digest_u64() != four_off.digest_u64());
+        // Non-W4 worlds ignore DS41_W4_K8_UNLOCK.
+        assert(!TreeCostV2Config::from_env({}, 1).k8_unlocked);
+    }
+    {
+        // Explicit DS41_C1_TREE_COST_V2_MS still overrides step_ms[9], and digest still differs from off.
+        setenv("DS41_W4_K8_UNLOCK", "1", 1);
+        setenv("DS41_C1_TREE_COST_V2_MS", "9:36.75", 1);
+        const auto w4_ov = TreeCostV2Config::from_env({}, 4);
+        assert(w4_ov.k8_unlocked && w4_ov.step_ms[9] == 36.75);
+        setenv("DS41_W4_K8_UNLOCK", "0", 1);
+        const auto w4_ov_off = TreeCostV2Config::from_env({}, 4);
+        assert(!w4_ov_off.k8_unlocked && w4_ov_off.step_ms[9] == 36.75 && w4_ov_off.digest_u64() != w4_ov.digest_u64());
+    }
+    unsetenv("DS41_W4_K8_UNLOCK");
+    clear_v2_env();
+
+    // Paired M=8 -> M=9 verify-only delta (m9_verify_delta_ms & m9_verify_step_ms):
+    // subtracts embedded draft cost (no double-counting) and 251 us mHC sharding saving when active,
+    // while honoring explicit DS41_C1_TREE_COST_V2_MS overrides.
+    {
+        setenv("DS41_W4_K8_UNLOCK", "0", 1);
+        const auto w4_off = TreeCostV2Config::from_env({}, 4);
+        assert(std::fabs(w4_off.m9_verify_delta_ms(false, 0.25) - (38.50 - 34.87 - 0.25)) < 1e-9);
+        assert(std::fabs(w4_off.m9_verify_delta_ms(true, 0.25) - (38.50 - 34.87 - 0.25 - TreeCostV2Config::kM9ShardedSavingMs)) < 1e-9);
+        assert(std::fabs(w4_off.m9_verify_step_ms(false, 0.0) - 38.50) < 1e-9);
+        assert(std::fabs(w4_off.m9_verify_step_ms(true, 0.0) - (38.50 - TreeCostV2Config::kM9ShardedSavingMs)) < 1e-9);
+        unsetenv("DS41_W4_K8_UNLOCK");
+
+        const auto w4 = TreeCostV2Config::from_env({}, 4);
+        assert(std::fabs(w4.m9_verify_delta_ms(false, 0.25) - (36.10 - 34.87 - 0.25)) < 1e-6);
+        assert(std::fabs(w4.m9_verify_delta_ms(true, 0.25) - (36.10 - 34.87 - 0.25 - TreeCostV2Config::kM9ShardedSavingMs)) < 1e-6);
+        assert(std::fabs(w4.m9_verify_step_ms(false, 0.0) - 36.10) < 1e-6);
+        assert(std::fabs(w4.m9_verify_step_ms(true, 0.0) - (36.10 - TreeCostV2Config::kM9ShardedSavingMs)) < 1e-6);
+
+        TreeCostV2Config ov = w4;
+        assert(ov.apply_step_ms_spec("9:41.50"));
+        assert(std::fabs(ov.m9_verify_delta_ms(true, 0.25) - (41.50 - 34.87 - 0.25)) < 1e-9);
+        assert(std::fabs(ov.m9_verify_step_ms(true, 0.0) - 41.50) < 1e-9);
+
+        // Live plant_t_ms already reflects mHC sharding; do not subtract kM9ShardedSavingMs a second time.
+        const double plant[TreeCostV2Config::kMaxM + 1] = {
+            0.0, 21.0, 23.4, 25.9, 27.8, 29.8, 31.8, 33.6, 35.00, 38.25
+        };
+        assert(std::fabs(w4.m9_verify_delta_ms(true, 0.25, plant) - (38.25 - 35.00 - 0.25)) < 1e-9);
+        assert(std::fabs(w4.m9_verify_step_ms(true, 0.0, plant) - 38.25) < 1e-9);
+    }
 }
 
 } // namespace

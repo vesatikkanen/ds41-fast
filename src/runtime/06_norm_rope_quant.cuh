@@ -209,6 +209,7 @@ __global__ void rt_kv_win_norm_rope_fp8qdq_kernel(
     }
 }
 
+template <int kFaultCap = kMaxActiveRequests>
 __global__ void rt_rmsnorm_bf16_inplace_kernel(
     __nv_bfloat16* __restrict__ x, // [M, D]
     const void* __restrict__ w,    // [D]
@@ -247,7 +248,7 @@ __global__ void rt_rmsnorm_bf16_inplace_kernel(
     if (slot_fault != nullptr && tid == 0 && !isfinite(sm[0]) &&
         (pair_positions == nullptr || (pair_positions[m] & 1) != 0)) {
         const int slot = (fault_rows != nullptr) ? fault_rows[m] : fault_slot;
-        if (slot >= 0 && slot < kMaxSlots) {
+        if (slot >= 0 && slot < kFaultCap) {
             if (slot_fault_pos != nullptr) {
                 const uint32_t fpos = (fault_positions != nullptr && fault_positions[m] >= 0)
                     ? static_cast<uint32_t>(fault_positions[m])

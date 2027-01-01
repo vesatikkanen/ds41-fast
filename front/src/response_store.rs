@@ -132,6 +132,7 @@ pub fn heap_bytes(v: &JsonVal) -> usize {
         JsonVal::Num(n) => n.heap_bytes(),
         JsonVal::Str(s) => s.capacity(),
         JsonVal::Arr(a) => a.capacity() * size_of::<JsonVal>() + a.iter().map(heap_bytes).sum::<usize>(),
+        JsonVal::IntArr(a) => a.capacity() * size_of::<i32>(),
         JsonVal::Obj(o) => {
             o.capacity() * size_of::<(String, JsonVal)>()
                 + o.iter().map(|(k, v)| k.capacity() + heap_bytes(v)).sum::<usize>()

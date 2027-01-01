@@ -5,8 +5,10 @@
 #include "ds41_config.h"
 #include "ds41_ctrl_fastpath.hpp"
 #include "ds41_gpu_direct_ring.hpp"
+#include "ds41_numeric_guard.hpp"
 #include "ds41_sparknet_config.hpp"
 #include "ds41_tp4_runtime.hpp"
+#include "ds41_tp_layout.hpp"
 
 #include <sparknet_roce_mesh.h>
 #include <sparknet_roce_proxy.h>
@@ -65,10 +67,11 @@ class SparknetRingMesh final : public ds41::comm::IRingTransport {
 public:
     SparknetRingMesh() = default;
 
-    void bind(roce_mesh_t* mesh, int rank, size_t max_msg_bytes) noexcept {
+    void bind(roce_mesh_t* mesh, int rank, size_t max_msg_bytes, size_t slab_bytes = 0u) noexcept {
         mesh_ = mesh;
         rank_ = rank;
         max_msg_bytes_ = max_msg_bytes;
+        slab_bytes_ = slab_bytes;
         stats_ = ds41::comm::RingTransportStats{};
     }
 
@@ -76,6 +79,7 @@ public:
         mesh_ = nullptr;
         rank_ = -1;
         max_msg_bytes_ = 0u;
+        slab_bytes_ = 0u;
     }
 
     int rank() const noexcept override { return rank_; }
@@ -107,6 +111,17 @@ public:
         uint64_t wr_id
     ) override {
         if (!mesh_) return false;
+        if (slab_bytes_ > 0u) {
+            if (!ds41::comm::ring_transfer_span_valid(ds41::comm::RingTransferSpan{
+                    slab_bytes_, local_data_off, remote_data_off, data_bytes, remote_flag_off})) {
+                return false;
+            }
+        } else {
+            if ((remote_flag_off & (alignof(uint64_t) - 1u)) != 0u ||
+                data_bytes > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+                return false;
+            }
+        }
         return roce_mesh_post_direct_write(
             mesh_, peer_rank, rail,
             local_data_off, remote_data_off, data_bytes,
@@ -137,6 +152,7 @@ private:
     roce_mesh_t* mesh_ = nullptr;
     int rank_ = -1;
     size_t max_msg_bytes_ = 0u;
+    size_t slab_bytes_ = 0u;
     ds41::comm::RingTransportStats stats_{};
 };
 
@@ -308,7 +324,7 @@ public:
         if (host_wake_policy.forced_off_for_oversleep) {
             roce_set_host_wake(0);
         }
-        ring_mesh_.bind(mesh_, rank, ds41::comm::kRingSlotRxBytes);
+        ring_mesh_.bind(mesh_, rank, ds41::comm::kRingSlotRxBytes, slab_bytes);
 
         // 2. Initialize isolated host-side collective context (Engram / argmax / small AG).
         uint64_t host_layout[7] = {0};
@@ -490,7 +506,11 @@ public:
         return true;
     }
 
-    bool host_allreduce_argmax(ds41::runtime::DistributedArgmaxCandidate* cands, int M) {
+    bool host_allreduce_argmax(
+        ds41::runtime::DistributedArgmaxCandidate* cands,
+        int M,
+        bool enforce_shards = false
+    ) {
         if (M <= 0) return true;
         const size_t nbytes = static_cast<size_t>(M) * sizeof(ds41::runtime::DistributedArgmaxCandidate);
         ds41::runtime::DistributedArgmaxCandidate stack_all[kWorld * 64];
@@ -501,14 +521,22 @@ public:
             all = heap_all.data();
         }
         if (!host_allgather_bytes(cands, all, nbytes)) return false;
+        const auto bounds_for = [&](int r) noexcept -> ds41::tp::Range {
+            return enforce_shards ? ds41::tp::vocab_range(r, kWorld) : ds41::tp::Range{0, 0};
+        };
+        const ds41::tp::Range r0_rng = bounds_for(0);
         for (int m = 0; m < M; ++m) {
-            auto best = all[static_cast<size_t>(m)];
+            auto best = ds41::numeric_guard::sanitize_argmax_cand(
+                all[static_cast<size_t>(m)],
+                static_cast<int32_t>(r0_rng.begin()),
+                static_cast<int32_t>(r0_rng.end()));
             for (int r = 1; r < kWorld; ++r) {
-                const auto& cand = all[static_cast<size_t>(r * M + m)];
-                if (cand.score > best.score ||
-                    (cand.score == best.score && cand.token_id < best.token_id)) {
-                    best = cand;
-                }
+                const ds41::tp::Range rr = bounds_for(r);
+                const auto cand = ds41::numeric_guard::sanitize_argmax_cand(
+                    all[static_cast<size_t>(r * M + m)],
+                    static_cast<int32_t>(rr.begin()),
+                    static_cast<int32_t>(rr.end()));
+                best = ds41::numeric_guard::merge_argmax_cand(best, cand);
             }
             cands[m] = best;
         }
@@ -622,16 +650,17 @@ public:
         }
         uint64_t rx_counts[4] = {0, 0, 0, 0};
         uint64_t global_max = 0ull;
+        const uint64_t max_per_peer_u64 = static_cast<uint64_t>(max_rx_entries_per_peer);
         for (int r = 0; r < kWorld; ++r) {
             for (int q = 0; q < kWorld; ++q) {
                 if (r == q) continue;
+                if (all_tx[r][q] > max_per_peer_u64) return false;
                 if (all_tx[r][q] > global_max) global_max = all_tx[r][q];
             }
         }
         for (int p = 0; p < kWorld; ++p) {
             if (p == cfg_.rank) continue;
             rx_counts[p] = all_tx[p][cfg_.rank];
-            if (rx_counts[p] > static_cast<uint64_t>(max_rx_entries_per_peer)) return false;
         }
         if (global_max == 0ull) return true;
         const uint64_t (&tx_counts)[4] = all_tx[cfg_.rank];
@@ -718,15 +747,18 @@ public:
             }
         }
         uint64_t sum_cnt = 0ull, max_cnt = 0ull;
+        const uint64_t exp_u64 = static_cast<uint64_t>(total_expected_rows);
         for (int r = 0; r < kWorld; ++r) {
+            if (all_counts[r] > exp_u64 - sum_cnt) return false;
             sum_cnt += all_counts[r];
             max_cnt = std::max(max_cnt, all_counts[r]);
         }
-        if (sum_cnt != static_cast<uint64_t>(total_expected_rows)) return false;
+        if (sum_cnt != exp_u64) return false;
         if (local_count > 0u && !scatter_entries(local_entries_268b, local_count)) return false;
         if (max_cnt == 0ull) return true;
 
         const size_t max_chunk_entries = (static_cast<size_t>(host_slot_bytes_) & ~15ull) / kEntryBytes;
+        if (max_chunk_entries == 0u) return false;
         for (uint64_t off_e = 0ull; off_e < max_cnt; off_e += static_cast<uint64_t>(max_chunk_entries)) {
             const size_t chunk_e = static_cast<size_t>(
                 std::min<uint64_t>(static_cast<uint64_t>(max_chunk_entries), max_cnt - off_e));

@@ -17,8 +17,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 #include <string>
+#include <vector>
 
 #if defined(__CUDACC__) || defined(DS41_USE_CUDART)
 #include <cuda_bf16.h>
@@ -103,6 +105,62 @@ ds41::vision_tp::VisionWeightLayout detect_pack_vision_layout_metadata(
     const ds41::pack::PackVmmLoader& loader,
     std::string* err_out = nullptr
 );
+
+// Where to look for libcublas: beside the libcublasLt of DS41_CUDA_LIB_DIR first, then the usual places.
+inline std::vector<std::string> cublas_library_candidates(const char* cuda_lib_dir) {
+    std::vector<std::string> out = {
+        "libcublas.so.13",
+        "libcublas.so.12",
+        "libcublas.so",
+        "/usr/local/cuda/lib64/libcublas.so.13",
+        "/usr/local/cuda/lib64/libcublas.so.12",
+        "/usr/local/cuda/lib64/libcublas.so",
+    };
+    if (cuda_lib_dir && cuda_lib_dir[0] != '\0') out.insert(out.begin(), std::string(cuda_lib_dir) + "/libcublas.so.13");
+    return out;
+}
+
+// libcublas hands its own structures to libcublasLt, so both must have the same version. Returns the warning for the log,
+// or "" for the same version and when nobody can tell. cublas_file, lt_file: the files that are really loaded; lt_version:
+// cublasLtGetVersion(), e.g. 130101. libcublas only passes that number on, its own stands in the name of its file.
+inline std::string cublas_pair_warning(const std::string& cublas_file, const std::string& lt_file, size_t lt_version) {
+    if (cublas_file.empty() || lt_file.empty() || lt_version == 0u) return {};
+    const size_t slash = cublas_file.rfind('/') + 1u; // 0 without a folder
+    unsigned a = 0u, b = 0u, c = 0u;
+    const bool known = std::sscanf(cublas_file.c_str() + slash, "libcublas.so.%u.%u.%u", &a, &b, &c) == 3;
+    // A copy without the numbers: beside its libcublasLt it most likely belongs to it.
+    if (known ? size_t(a) * 10000u + b * 100u + c == lt_version
+              : cublas_file.compare(0u, slash, lt_file, 0u, lt_file.rfind('/') + 1u) == 0) return {};
+    return "WARNING: " + cublas_file + " and " + lt_file + " (version " + std::to_string(lt_version) + ") " +
+           (known ? "have different versions" : "may have different versions") +
+           ". This can end the server during a picture or when the picture part is unloaded (DS41_VISION_IDLE_UNLOAD_SEC). "
+           "Put libcublas.so.13 and libcublasLt.so.13 of one version into one folder and set DS41_CUDA_LIB_DIR to it.";
+}
+
+// Opens the libcublas to use: the first candidate without a warning. If all have one, the one that the usual places give,
+// and the folder's only without any other. open(path, &warning) returns nullptr for a file that does not open or lacks a
+// function. A file must be closed before the next is tried: dlopen("libcublas.so.13") returns one that is open already.
+template <class Open, class Close>
+void* choose_cublas(const char* cuda_lib_dir, Open&& open, Close&& close, std::string* warning) {
+    const auto paths = cublas_library_candidates(cuda_lib_dir);
+    const size_t usual_from = cuda_lib_dir && cuda_lib_dir[0] != '\0' ? 1u : 0u;
+    std::string held;
+    bool usual = false;
+    for (size_t i = 0u; i < paths.size(); ++i) {
+        // Another major version only as before: when no usual place has a libcublas.so.13.
+        if (usual && paths[i].compare(paths[i].size() - 3u, 3u, ".13") != 0) continue;
+        warning->clear();
+        void* const lib = open(paths[i], warning);
+        if (!lib) continue;
+        if (warning->empty()) return lib;
+        close(lib);
+        if (usual) continue;
+        held = paths[i];
+        usual = i >= usual_from;
+    }
+    warning->clear();
+    return held.empty() ? nullptr : open(held, warning);
+}
 
 // Compare a vision pack's checkpoint_sha256 against an LM pack's checkpoint_sha256.
 // Synthetic test packs are rejected unless `allow_synthetic` is explicitly true.

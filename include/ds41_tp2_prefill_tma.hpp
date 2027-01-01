@@ -16,6 +16,7 @@
 #include "ds41_config.h"
 #include "ds41_tp2_compact_slot.hpp"
 #include "ds41_tp2_doorbell_abi.hpp"
+#include "ds41_tp2_ws_loan.hpp"
 
 #include <algorithm>
 #include <array>
@@ -34,6 +35,11 @@ inline constexpr int kW2Bands   = ds41::kHiddenSize / 256; // P24A output tiles 
 inline constexpr int kTileRows  = 128;                    // rows of one P24A tile
 inline constexpr int kW1w3Rows  = 96;                     // rows of one P43A tile
 inline constexpr int kW1w3Cols  = 192;                    // columns of one P43A tile
+
+inline bool env_wave_reset() noexcept {
+    const char* v = std::getenv("DS41_TP2_WAVE_RESET");
+    return v && !std::strcmp(v, "1");
+}
 
 // DS41_TP2_PREFILL_TMA: 1 (default) = P43A + P24A, 0 = the scalar slot kernels. The output is the same.
 inline bool parse_enabled(const char* raw) noexcept {
@@ -192,10 +198,43 @@ inline bool parse_join(const char* raw, int world_size) noexcept {
 }
 inline bool join_from_env(int world_size) noexcept { return parse_join(std::getenv("DS41_PREFILL_JOIN_CHUNKS"), world_size); }
 
+inline bool parse_block_w2(const char* raw, int world_size, bool one_fence) noexcept {
+    return world_size == 1 && one_fence && raw && std::strcmp(raw, "1") == 0;
+}
+inline bool use_block_w2(bool enabled, bool joined, int rows) noexcept {
+    return enabled && joined && rows >= 2 * kJoinRows;
+}
+
 // A copy to device memory costs an expert about as much as reading its weights twice, so it pays from the third tile of
 // W1/W3 on: with 192 rows a copied expert took 5 % longer, with 256 rows 8 % less, with 1,024 rows 54 % less
 // (tests/bench_tp1_super_csr_gpu.cu).
 inline constexpr int kCopyMinRows = 2 * kW1w3Rows + 1;
+
+// DS41_PREFILL_SHARED_COPY: only the part of d_q_local_ beyond the last byte of phase 4.
+inline tp2_ws::Span shared_copy_range(int world_size, const char* value, uintptr_t arena, size_t moe_end, uintptr_t q_end) noexcept {
+    if (world_size != 1 || !arena || !parse_bool_with_default(value, false) || q_end <= arena || moe_end >= q_end - arena) return {};
+    return {arena + moe_end, q_end};
+}
+
+// Takes only whole workspace slots that have tensor maps. `bytes`: the size of a resident slot. The copy packs a raw blob.
+inline constexpr int kSharedCopyMinRows = 48000;
+inline void shared_copy_refs(int layer, int rows, const tp2_ws::Owner& owner, tp2_ws::Span range,
+                             const std::vector<uint8_t*>& slots, const SlotIndex& index, uint64_t bytes,
+                             int limit, std::vector<uint8_t*>& refs) {
+    if (layer >= kNumEncoderLayers || rows < kSharedCopyMinRows || owner.lent || owner.large <= 0 || !refs.empty() ||
+        range.end <= range.begin || range.end - range.begin < bytes || limit <= 0) return;
+    const bool compact = bytes == ds41::tp2::compact_slot_layout(index.raw()).stride_bytes;
+    if (!compact && bytes != index.raw().slot_bytes) return;
+    for (uint8_t* p : slots) {
+        const uintptr_t at = reinterpret_cast<uintptr_t>(p);
+        if (at < range.begin || at > range.end - bytes) continue;
+        uint8_t* const ref = ds41::tp2::make_slot_ref(p, compact);
+        if (index.find(ref) < 0) continue;
+        refs.push_back(ref);
+        range.begin = at + bytes;
+        if (static_cast<int>(refs.size()) == limit) break;
+    }
+}
 
 // The cold experts of a wave that go to device memory first: those with the most rows, at most `slots`. `rows[e]` counts
 // the rows of expert e in all chunks. The order of `cold` decides between equals. Returns how many are in `out`.

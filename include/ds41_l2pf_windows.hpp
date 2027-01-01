@@ -43,7 +43,7 @@
 // `skip_ring_l2pf_for_deferred_mhc` now keeps the prefetch armed there.
 //
 // `DS41_L2PF_W1_WQB_TAIL` (default 1) gives the MoE AllReduce wait more to prefetch at
-// 4..8 decode rows. wq_a + wkv take about 10 us of an 18-25 us wait; after that DRAM idles.
+// 4..16 decode rows. wq_a + wkv take about 10 us of an 18-25 us wait; after that DRAM idles.
 //
 //   any layer   wq_a, wkv, then the last 6 MiB of this rank's wq_b slice (10 MiB). W2 starts at
 //               the head of the same slice, so the two meet only if W2 reads more than 4 MiB.
@@ -86,11 +86,11 @@ enum Bits : unsigned {
     kAll           = 31u,
 };
 
-// Same caps as the existing ring-wait prefetch (M <= 42) and the P38A split
-// (M <= 8). C1 verify runs at M = 1..8.
+// Same caps as the existing ring-wait prefetch (M <= 42) and QKV AllGather
+// prefetch (M <= 16). Meets kW1PostMinM = 17 with zero gap or overlap.
 inline constexpr int    kAgWqbMaxM     = 16;
 inline constexpr int    kAttnArMaxM    = 42;
-inline constexpr int    kW1QkvMaxM     = 8;
+inline constexpr int    kW1QkvMaxM     = 16;
 inline constexpr int    kW1PostMinM    = 17;
 inline constexpr int    kW1PostMaxM    = 32;
 // From the arrival, absolute. GB10, us per layer over 12 (M, wait) cells x 2 runs: 16 us +0.5,
@@ -176,10 +176,11 @@ inline Span wq_b_shard_span(const uint8_t* weight, int rows_total, int cols, int
 }
 
 // ---- DS41_L2PF_W1_WQB_TAIL ----
-inline constexpr int    kW1TailMinM   = 4; // below, wq_a + wkv alone outlast the wait of four ranks
-inline constexpr int    kW1TailMaxM   = kW1QkvMaxM;
-inline constexpr size_t kW1TailBytes  = 6u * 1024u * 1024u; // beat 4 MiB at 5 and 6 rows on one GB10
-inline constexpr size_t kHeadHintBytes = 5u * 1000u * 1000u;
+inline constexpr int    kW1TailMinM     = 4; // below, wq_a + wkv alone outlast the wait of four ranks
+inline constexpr int    kW1TailMinMMax  = 8; // DS41_L2PF_W1_TAIL_MIN_M upper bound (single digit 1..8)
+inline constexpr int    kW1TailMaxM     = kW1QkvMaxM;
+inline constexpr size_t kW1TailBytes    = 6u * 1024u * 1024u; // beat 4 MiB at 5 and 6 rows on one GB10
+inline constexpr size_t kHeadHintBytes  = 5u * 1000u * 1000u;
 
 inline bool w1_tail_enabled() noexcept {
     static const bool on = ds41::parse_bool_with_default(std::getenv("DS41_L2PF_W1_WQB_TAIL"), true);
@@ -187,7 +188,7 @@ inline bool w1_tail_enabled() noexcept {
 }
 // DS41_L2PF_W1_TAIL_MIN_M: one digit, 1..8. Unset, empty or anything else is the default.
 inline constexpr bool w1_tail_min_m_recognised(const char* v) noexcept {
-    return v == nullptr || v[0] == '\0' || (v[0] >= '1' && v[0] <= '0' + kW1TailMaxM && v[1] == '\0');
+    return v == nullptr || v[0] == '\0' || (v[0] >= '1' && v[0] <= '0' + kW1TailMinMMax && v[1] == '\0');
 }
 inline constexpr int parse_w1_tail_min_m(const char* v) noexcept {
     return v != nullptr && v[0] != '\0' && w1_tail_min_m_recognised(v) ? v[0] - '0' : kW1TailMinM;

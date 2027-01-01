@@ -1,6 +1,8 @@
 #pragma once
 #include "ds41_config.h"
+#include "ds41_kv_grow.hpp"
 #include "ds41_kv_layout.hpp"
+#include "ds41_ultralong_isolation.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -9,6 +11,9 @@
 #include <vector>
 
 namespace ds41 {
+
+static_assert(kKvCompressRatios[kNumKvSources - 1] == 1,
+              "last KV source must have compression ratio 1 for exact slot seq_len tracking");
 
 // Compressed lengths round down per source, then up to physical pages.
 // Credit only pages already owned by this slot. Parked and cancelled slots
@@ -33,12 +38,26 @@ inline bool kv_pages_available(const Pool& pool, int growth) noexcept {
 struct KvAdmissionBudget {
     uint64_t tokens = 0;
     int pages = 0;
+    // Physical VMM mapped pages needed up front under DS41_KV_VMM=1 (full prompt + committed
+    // decode + bounded cushion). Logical capacity (`tokens`, `pages`, `fits()`) always enforces
+    // the full declared `prompt + generation` so VA space is never overcommitted.
+    int vmm_pages = 0;
 
     template<class Pool>
-    void reserve(const Pool* pool, int slot, uint64_t prompt, uint64_t generation) noexcept {
+    void reserve(const Pool* pool, int slot, uint64_t prompt, uint64_t generation,
+                 bool track_slot_progress = true,
+                 uint64_t vmm_cushion = kv_vmm::kDecodeVmmCushionTokens) noexcept {
         const uint64_t end = prompt + generation;
         tokens += end;
-        if (pool) pages += kv_growth_pages(*pool, slot, static_cast<int>(end));
+        if (pool) {
+            const int full_growth = kv_growth_pages(*pool, slot, static_cast<int>(end));
+            pages += full_growth;
+            const uint64_t cur_seq = (track_slot_progress && slot >= 0)
+                ? static_cast<uint64_t>(std::max(0, pool->slot_comp_len(slot, kNumKvSources - 1)))
+                : 0ULL;
+            const uint64_t vmm_end = kv_vmm::vmm_physical_target_end(prompt, generation, cur_seq, vmm_cushion);
+            vmm_pages += (vmm_end == end) ? full_growth : kv_growth_pages(*pool, slot, static_cast<int>(vmm_end));
+        }
     }
 
     template<class Pool>
@@ -118,7 +137,7 @@ inline DinkelbachDecision dinkelbach_select_c1_rows(
     int32_t max_draft,
     double running_tok_per_ms = 0.090, // lambda ~ 90 tok/s = 0.090 tok/ms
     float root_entropy_nats   = 1.0f,  // target root H(p_0) before drafting
-    bool sam_high_conf_run    = false, // true when Skeleton SAM matches >= 4 tokens with high hit EMA
+    bool sam_high_conf_run    = false, // true when prompt lookup matches >= 4 tokens with high hit EMA
     double delta_u_per_row    = 3.8    // marginal unique experts per C1 row
 ) {
     DinkelbachDecision dec;
@@ -207,8 +226,63 @@ struct PrefillQueueItem {
     uint64_t arrival          = 0; // admission order (ActiveReq::admit_serial), smaller = earlier
     ChunkRule chunks{};            // for next_long_chunk()
     int32_t  place_tokens     = 0; // DS41_PREFIX_SPLIT: sorted as if this many rows were left, 0 = remaining_tokens
+    // Remaining-tokens awareness: true for packable text continuations/tails whose remaining_tokens
+    // fits in the short-prompt batch queue without violating chunk-boundary or micro-cont provenance.
+    bool     short_tail_ok    = false;
+    // Cold single-chunk text prompt eligible to pack alongside other whole prompts up to
+    // `long_pack_cap` (default 0 = legacy solo-only long turns). Never set for vision, micro_cont,
+    // resume_first_chunk, split leaders, or live-donor prefixes.
+    bool     can_pack_long    = false;
     int32_t  order_tokens() const noexcept { return place_tokens > 0 ? place_tokens : remaining_tokens; }
 };
+
+// Opt-in DS41_PREFILL_BATCH_CAP=<rows> (default 0 = legacy kPrefillBatchMaxRows = 2048):
+//   - 0 / unset / off / false: unchanged legacy cap and zero extra tap VRAM.
+//   - 256..8192: explicit row cap for combined multi-request prefill batches (agreed at startup).
+//     Raising to 4096 or 8192 packs 64-agent short/tail bursts into 5 or 3 sweeps instead of 11;
+//     lowering (e.g. 512..1024) bounds a single combined prefill wave.
+namespace prefill_batch_cap {
+
+inline constexpr int kMinRows = 256;
+inline constexpr int kMaxRows = 8192;
+
+inline int parse_env(const char* v) noexcept {
+    if (!v || v[0] == '\0') return 0;
+    while (*v == ' ' || *v == '\t') ++v;
+    if (*v == '\0' || std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0) {
+        return 0;
+    }
+    char* end = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (end == v || (*end != '\0' && *end != ' ' && *end != '\t') || n <= 0) return 0;
+    return static_cast<int>(std::clamp<long>(n, kMinRows, kMaxRows));
+}
+
+inline int from_env() noexcept {
+    return parse_env(std::getenv("DS41_PREFILL_BATCH_CAP"));
+}
+
+// Runtime DSpark batch tap/hidden capacity: 0 extra VRAM when DS41_PREFILL_BATCH_CAP=0.
+inline int runtime_tap_cap(int env_cap, int max_m) noexcept {
+    const int target = (env_cap > 0) ? std::max(kPrefillBatchMaxRows, env_cap) : kPrefillBatchMaxRows;
+    return std::min(max_m, target);
+}
+
+// Effective combined multi-request batch cap: returns base_cap verbatim when env_cap == 0.
+inline int effective_batch_cap(
+    int env_cap,
+    int base_cap,
+    int max_prefill_chunk,
+    int tap_cap,
+    bool has_dspark
+) noexcept {
+    if (env_cap <= 0) return base_cap;
+    int cap = std::min(env_cap, std::max(1, max_prefill_chunk));
+    if (has_dspark && tap_cap > 0) cap = std::min(cap, tap_cap);
+    return std::max(1, cap);
+}
+
+} // namespace prefill_batch_cap
 
 struct PrefillFairness {
     static constexpr int kMaxShortTurns = 3;
@@ -216,13 +290,14 @@ struct PrefillFairness {
 };
 
 // Order of the long prompts (rank 0 only; chunk sizes and boundaries never depend on it).
-//   srtf = false: longest wait first, i.e. round-robin over all waiting prompts.
+//   srtf = false: longest wait first, i.e. round-robin over waiting prompts within the same tier.
 //   srtf = true:  shortest remaining prompt first. A prompt that others wait for (unblock_tokens)
 //                 goes ahead of the ones nobody waits for, nearest release first: its chunks count
-//                 for all of them. A prompt passed over for max_wait_turns planning turns goes ahead
-//                 of all of these for one chunk, longest wait first, so with Q long prompts waiting
-//                 each one gets a chunk within max_wait_turns + 4 * Q turns (4: short prompts may
-//                 take three turns out of four).
+//                 for all of them. A prompt passed over for max_wait_turns planning turns (or
+//                 max(32, max_wait_turns) for >256K prompts isolated in tier 1/2 behind <=64K chats
+//                 or an active >256K prompt) promotes to tier 0 and goes ahead for one chunk,
+//                 longest wait first, so with Q long prompts waiting each one gets a chunk within
+//                 B + 4 * Q turns (4: short prompts may take three turns out of four).
 // Ties: longer wait, then smaller request id.
 //   tie_rows > 0 (srtf only): prompts within tie_rows rows of the shortest one count as equally long
 //                 and run in arrival order. An exact comparison lets a prompt that is one token
@@ -276,8 +351,13 @@ inline void note_prefill_hold(bool hold, bool suspended, int& held, PrefillOrder
 inline size_t first_long_prompt(const std::vector<PrefillQueueItem>& longs, const PrefillOrder& order) noexcept {
     size_t best = 0;
     if (!order.srtf || order.tie_rows <= 0 || longs.empty() || order.aged(longs[0]) || longs[0].unblock_tokens > 0) return best;
+    const bool ul0 = ultralong::is_ultralong(longs[0].total_tokens);
+    const bool inprog0 = ultralong::is_in_progress_ultralong(longs[0].total_tokens, longs[0].remaining_tokens);
     for (size_t i = 1; i < longs.size(); ++i) {
         if (longs[i].order_tokens() - longs[0].order_tokens() > order.tie_rows) break; // sorted by it
+        // Never swap across ultra-long isolation tiers (e.g. an unstarted >256K peer behind an in-progress >256K).
+        if (ul0 != ultralong::is_ultralong(longs[i].total_tokens)) break;
+        if (inprog0 && longs[i].remaining_tokens >= longs[i].total_tokens) break;
         if (longs[i].arrival < longs[best].arrival) best = i;
     }
     return best;
@@ -308,7 +388,8 @@ inline std::vector<PrefillBatchGroup> group_prefill_slices(
     int max_slice_tokens = 512,
     const std::vector<uint8_t>* solo = nullptr, // solo[i] != 0: slice i is never batched
     bool batch_invariant = true,
-    const std::vector<uint8_t>* batch_class = nullptr // optional per-slice compatibility class (only equal classes pack)
+    const std::vector<uint8_t>* batch_class = nullptr, // optional per-slice compatibility class (only equal classes pack)
+    int binv_max_batch_tokens = kPrefillBatchMaxRows   // agreed BINV batch-sized row limit (2048 default; DS41_PREFILL_BATCH_CAP opt-in)
 ) {
     const auto is_solo = [&](size_t k) { return solo != nullptr && k < solo->size() && (*solo)[k] != 0u; };
     const auto same_class = [&](size_t a, size_t b) {
@@ -322,8 +403,9 @@ inline std::vector<PrefillBatchGroup> group_prefill_slices(
     if (n == 0u || max_prefill_chunk <= 0) return groups;
 
     // A mixed group must use the same BINV kernel class as each solo slice: the runtime runs that
-    // class on up to kPrefillBatchMaxRows rows, without SP below kSpMinRows rows and with SP above.
-    if (batch_invariant) max_batch_tokens = std::min(max_batch_tokens, kPrefillBatchMaxRows);
+    // class on up to binv_max_batch_tokens rows (default kPrefillBatchMaxRows), without SP below
+    // kSpMinRows rows and with SP above.
+    if (batch_invariant) max_batch_tokens = std::min(max_batch_tokens, std::max(1, binv_max_batch_tokens));
     const int eff_batch_cap = std::min(max_prefill_chunk, std::max(1, max_batch_tokens));
     const int eff_slice_cap = std::min(eff_batch_cap, std::max(1, max_slice_tokens));
 
@@ -398,7 +480,8 @@ inline int32_t prefill_even_rows(const char* v, int world_size, bool full_only =
 // the known buffers. A start can need more, but one that fits must not get smaller chunks, they read long prompts slower.
 inline constexpr size_t chunk_start_mib(int world_size, int32_t rows) noexcept {
     const double per_row = world_size == 1 ? 0.28 : 0.215; // one node has all 64 heads: larger Q, O and mHC buffers
-    const size_t rest    = world_size == 3 ? 2150u : world_size == 4 ? 1800u : 0u;
+    // W=3 includes +640 MiB of hard v0.22.0 parity reservations (L20 512 + Wide-Verify ~48 + 4K follow-up taps/hidden ~80).
+    const size_t rest    = world_size == 3 ? 2790u : world_size == 4 ? 1800u : 0u;
     return static_cast<size_t>(static_cast<double>(rows) * per_row + 64.0) + rest;
 }
 
@@ -470,9 +553,22 @@ inline bool next_chunk_is_usual(int32_t remaining, int32_t chunk, const ChunkRul
     return std::min(alone, cap) == std::min(remaining, chunk);
 }
 
+inline bool is_short_queue_item(
+    const PrefillQueueItem& q,
+    int32_t short_thresh,
+    const PrefillOrder& order
+) noexcept {
+    return (q.total_tokens <= short_thresh) ||
+           (order.srtf && q.short_tail_ok && q.remaining_tokens <= short_thresh);
+}
+
 // Traffic-invariant interleaved prefill scheduler:
-//  - If short prompts wait, they run in their own micro-prefill turn (up to max_short_per_step)
-//    without altering the fixed chunk size (`fixed_long_chunk`, even multiple of 256) of any long prompt!
+//  - If short prompts (or eligible short-remaining continuations under SRTF) wait, they run in
+//    their own micro-prefill turn (up to max_short_per_step) without altering the fixed chunk
+//    size (`fixed_long_chunk`, even multiple of 256) of any long prompt!
+//  - Under SRTF without short-queue overflow, orders short items shortest-remaining-first (with
+//    wait-turn aging) so the fastest-finishing agents pack into the earliest prefill group and
+//    emit their first tokens promptly while protecting median TTFT.
 //  - Guarantees long-prompt prefill boundaries are 100% invariant to concurrent traffic (0-ULP safe!).
 inline std::vector<PrefillSlicePlan> plan_interleaved_prefill(
     const std::vector<PrefillQueueItem>& queue,
@@ -480,12 +576,13 @@ inline std::vector<PrefillSlicePlan> plan_interleaved_prefill(
     int32_t short_thresh = 256,
     int32_t max_short_per_step = 4,
     PrefillFairness* fairness = nullptr,
-    PrefillOrder order = {}
+    PrefillOrder order = {},
+    int32_t long_pack_cap = 0
 ) {
     std::vector<PrefillQueueItem> shorts, longs;
     for (const auto& q : queue) {
         if (q.remaining_tokens <= 0) continue;
-        if (q.total_tokens <= short_thresh) shorts.push_back(q);
+        if (is_short_queue_item(q, short_thresh, order)) shorts.push_back(q);
         else longs.push_back(q);
     }
     auto by_id = [](const PrefillQueueItem& a, const PrefillQueueItem& b) {
@@ -494,9 +591,30 @@ inline std::vector<PrefillSlicePlan> plan_interleaved_prefill(
     // When some have to wait, newer prompts with smaller IDs must not keep passing them.
     const bool by_arrival = order.one_group || (max_short_per_step > 0 && shorts.size() > static_cast<size_t>(max_short_per_step));
     std::sort(shorts.begin(), shorts.end(), [&](const auto& a, const auto& b) {
+        if (order.srtf && !by_arrival) {
+            const bool aged_a = order.aged(a), aged_b = order.aged(b);
+            if (aged_a != aged_b) return aged_a;
+            if (!aged_a && a.order_tokens() != b.order_tokens()) {
+                return a.order_tokens() < b.order_tokens();
+            }
+            if (a.wait_turns != b.wait_turns) return a.wait_turns > b.wait_turns;
+        }
         return by_arrival && a.arrival != b.arrival ? a.arrival < b.arrival : by_id(a, b);
     });
+    bool has_active_ul = false;
+    bool has_interactive_long = false;
+    for (const auto& q : longs) {
+        if (ultralong::is_in_progress_ultralong(q.total_tokens, q.remaining_tokens)) has_active_ul = true;
+        if (ultralong::is_interactive(q.total_tokens)) has_interactive_long = true;
+    }
+    auto tier_of = [&](const PrefillQueueItem& q) noexcept -> int {
+        return ultralong::priority_tier(
+            q.total_tokens, q.remaining_tokens, q.wait_turns, q.unblock_tokens,
+            has_active_ul, has_interactive_long, order.max_wait_turns);
+    };
     std::sort(longs.begin(), longs.end(), [&](const auto& a, const auto& b) {
+        const int ta = tier_of(a), tb = tier_of(b);
+        if (ta != tb) return ta < tb;
         if (order.srtf) {
             const bool aged_a = order.aged(a), aged_b = order.aged(b);
             if (aged_a != aged_b) return aged_a;
@@ -533,9 +651,39 @@ inline std::vector<PrefillSlicePlan> plan_interleaved_prefill(
         if (fairness) fairness->consecutive_short = 0;
         // Strict fixed even chunk size (without a rule only the final tail can be < fixed_long_chunk)
         int32_t aligned_chunk = effective_prefill_chunk_cap(fixed_long_chunk, /*is_short=*/false);
-        const PrefillQueueItem& next = longs[first_long_prompt(longs, order)];
+        const size_t primary_idx = first_long_prompt(longs, order);
+        const PrefillQueueItem& next = longs[primary_idx];
         int32_t take = next_long_chunk(next.remaining_tokens, aligned_chunk, next.chunks);
         plan.push_back({next.request_id, take, false});
+        // Multi-request cold long packing (opt-in via long_pack_cap > 0, e.g. TP4 4,096-row batch cap):
+        // When the chosen long prompt is a whole single-chunk cold text prompt that leaves room in
+        // `long_pack_cap`, greedily pack additional whole cold prompts from the already-sorted `longs`
+        // (tier/aged/SRTF order) and `shorts` vectors without altering any multi-chunk prompt's chunk
+        // boundaries or custom ChunkRule.
+        if (long_pack_cap > 0 && next.can_pack_long &&
+            next.chunks.even_rows == 0 && next.chunks.long_rows == 0 &&
+            take == next.remaining_tokens && next.remaining_tokens == next.total_tokens &&
+            take < long_pack_cap) {
+            const int32_t max_packed = std::max<int32_t>(1, max_short_per_step);
+            int32_t sum = take;
+            for (size_t i = 0; i < longs.size() && static_cast<int32_t>(plan.size()) < max_packed; ++i) {
+                if (i == primary_idx) continue;
+                const auto& cand = longs[i];
+                if (!cand.can_pack_long || cand.remaining_tokens != cand.total_tokens) continue;
+                if (cand.chunks.even_rows != 0 || cand.chunks.long_rows != 0) continue;
+                if (cand.remaining_tokens > aligned_chunk || cand.remaining_tokens > long_pack_cap - sum) continue;
+                sum += cand.remaining_tokens;
+                plan.push_back({cand.request_id, cand.remaining_tokens, false});
+            }
+            for (size_t i = 0; i < shorts.size() && static_cast<int32_t>(plan.size()) < max_packed; ++i) {
+                const auto& cand = shorts[i];
+                if (!cand.can_pack_long || cand.remaining_tokens != cand.total_tokens) continue;
+                if (cand.chunks.even_rows != 0 || cand.chunks.long_rows != 0) continue;
+                if (cand.remaining_tokens > long_pack_cap - sum) continue;
+                sum += cand.remaining_tokens;
+                plan.push_back({cand.request_id, cand.remaining_tokens, true});
+            }
+        }
     }
     return plan;
 }
@@ -551,6 +699,13 @@ inline std::vector<PrefillSlicePlan> plan_interleaved_prefill(
 inline bool prefill_must_yield_after_chunk(const std::vector<PrefillQueueItem>& queue, uint64_t id,
                                            int32_t short_thresh, const PrefillOrder& order,
                                            int32_t chunk_tokens) noexcept {
+    bool id_is_ultralong = false;
+    for (const auto& q : queue) {
+        if (q.request_id == id && q.remaining_tokens > 0) {
+            id_is_ultralong = ultralong::is_ultralong(q.total_tokens);
+            break;
+        }
+    }
     for (const auto& q : queue) {
         if (q.remaining_tokens <= 0) continue;
         if (q.request_id == id) {
@@ -558,7 +713,9 @@ inline bool prefill_must_yield_after_chunk(const std::vector<PrefillQueueItem>& 
             if (q.unblock_tokens > 0 && q.unblock_tokens <= chunk_tokens) return true;
             continue;
         }
-        if (!order.srtf || q.total_tokens <= short_thresh || q.wait_turns + 1u >= order.max_wait_turns) return true;
+        if (id_is_ultralong && ultralong::is_interactive(q.total_tokens)) return true;
+        if (!order.srtf || is_short_queue_item(q, short_thresh, order) ||
+            ultralong::saturating_add_u32(q.wait_turns, 1u) >= order.max_wait_turns) return true;
     }
     return false;
 }

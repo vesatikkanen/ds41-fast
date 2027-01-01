@@ -11,7 +11,7 @@
 //             with Attention/MoE GEMMs, 100% hidden behind RoCE wire latency!).
 //           * Fuses `Ring Reduce4 (1-hop FP32)` / `Ring Unpack (2-round BF16-AG)`
 //             directly with `dspark_mhc_post_update_norm_quant_256t` across ALL
-//             `M_d = 1..128`, preserving Layer-0 `DEDUP_IN` (`B+1 -> B*blk`) and
+//             `M_d = 1..192` (`kMaxVerifyRows`), preserving Layer-0 `DEDUP_IN` (`B+1 -> B*blk`) and
 //             Layer-2 `WRITE_X_PRE` (`d_o_local_` confidence tap) with 0 ULP diffs!
 //   17F.2 — Prologue `commit_dspark_window_from_batch` + Coalesced Metadata H2D:
 //           * Defers step-t `commit_dspark_window_from_batch` into a bucketed
@@ -68,9 +68,9 @@ namespace ds41::dspark_p17f {
 // 1. Host + Device Configuration, Bucket Policy, & Coalesced Metadata Slab
 // ============================================================================
 
-inline constexpr int kMaxMetaBatch   = ds41::kMaxSlots;
+inline constexpr int kMaxMetaBatch   = ds41::kMaxActiveRequests;
 inline constexpr int kMaxMetaDraftM  = ds41::kDsparkRouterRows;
-inline constexpr int kMaxMhcRingRows = 128;
+inline constexpr int kMaxMhcRingRows = ds41::kMaxVerifyRows;
 static_assert(kMaxMetaDraftM == 256 && kMaxMetaBatch + 1 <= 256);
 inline constexpr int kMaxMetaCommit  = 128;             // kSwaWindow = 128
 
@@ -193,22 +193,6 @@ inline void rotate_kv_pair(T* row, int lane, float s, float c) {
     row[p0] = T(x0 * c - x1 * s);
     row[p1] = T(x0 * s + x1 * c);
 }
-
-// A captured rollout keeps only the address of this device descriptor.
-// The uncaptured verification publisher selects a fresh mapped slot on every replay.
-struct DraftPublication {
-    gumbel_top8::DsparkTop8Out* proposals;
-    uint64_t* drafted_steps;
-    uint64_t sequence;
-
-#ifdef __CUDACC__
-    __device__ __forceinline__ void publish(int j, const gumbel_top8::DsparkTop8Out& o) const {
-        proposals[j] = o;
-        const uint64_t word = (sequence << 4) | uint64_t(j + 1);
-        asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(drafted_steps), "l"(word) : "memory");
-    }
-#endif
-};
 
 #ifdef __CUDACC__
 
@@ -461,7 +445,7 @@ __global__ void dspark_kv_norm_rope_qdq_scatter_pred_kernel(
 
 // ============================================================================
 // 3. Fused Ring-Reduce4 / Ring-Unpack-BF16AG + DSpark mHC Epilogue
-//    Supports ALL M = 1..128, Layer-0 DEDUP_IN, WRITE_FP8, and WRITE_X_PRE!
+//    Supports ALL M = 1..192 (`kMaxVerifyRows`), Layer-0 DEDUP_IN, WRITE_FP8, and WRITE_X_PRE!
 //    100% 0-ULP bit-exact with `ring_allreduce_f32 + dspark_mhc_post_update_norm_quant_256t`!
 // ============================================================================
 
@@ -810,7 +794,9 @@ __global__ void pack_draft5_kernel(const int8_t* raw, p37d::Draft5Tile* dst, uns
 
 // Pack the already quantized bytes once. Do not publish a view until the
 // upload is complete, including for runtimes using a nonblocking stream.
-inline cudaError_t prepare_packed7(DsparkHostState& state, const int8_t* raw,
+// State: DsparkHostState, or draft_vocab::PackedTables for the rows of a smaller vocabulary.
+template <class State>
+inline cudaError_t prepare_packed7(State& state, const int8_t* raw,
                                    const float* scale, int n, int k,
                                    const bool want_draft5 = p37d::env_dspark_head_packed5()) {
     if (state.packed7.tiles || !raw || !scale || (uintptr_t(raw) & 15u) ||
@@ -1714,6 +1700,7 @@ void dspark_markov_asym_p17f_part_kernel(
                     if (do_hyb_bi) {
                         pv  = (has_prev && lane < K_HYB_TOT) ? sm_top_v[bi][lane]  : neg_inf;
                         pid = (has_prev && lane < K_HYB_TOT) ? sm_top_id[bi][lane] : -1;
+                        __syncwarp(); // every lane has read the list of the last wave, lane 0 overwrites it
                         #pragma unroll
                         for (int k = 0; k < K_CLEAN_HYB; ++k) {
                             float   cv  = pv;
@@ -1785,6 +1772,7 @@ void dspark_markov_asym_p17f_part_kernel(
                     pid = (has_prev && lane < K_LOCAL) ? sm_top_id[bi][lane] : -1;
                     did_extract = (!has_prev || (__any_sync(0xFFFFFFFFu, any_beat_lane) != 0));
                     if (did_extract) {
+                        __syncwarp(); // every lane has read the list of the last wave, lane 0 overwrites it
                         #pragma unroll
                         for (int k = 0; k < K_LOCAL; ++k) {
                             float   cv  = pv;
@@ -2167,12 +2155,10 @@ void dspark_asym_lse_final_pack_p17f_kernel(
 
 __device__ __forceinline__ void publish_top8_step(
     const gumbel_top8::DsparkTop8Out& o, int j, int bc, int bi, int continuation_row,
-    engram_dpf::DsparkStreamMailbox* mb, const DraftPublication* queued
+    engram_dpf::DsparkStreamMailbox* mb
 ) {
     if (bi != 0 || (bc != 1 && continuation_row < 0)) return;
-    if (queued) {
-        queued->publish(j, o);
-    } else if (mb) {
+    if (mb) {
         mb->tokens[j] = o.primary_id;
         mb->alt_tokens[j] = o.fork_alt_id;
         mb->alt2_tokens[j] = o.fork2_alt_id;
@@ -2203,7 +2189,6 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
     int pack_offset,
     ds41::engram_dpf::DsparkStreamMailbox* __restrict__ stream_mb = nullptr,
     const uint16_t* b2_weights = nullptr, const float* b2_ctx = nullptr, int b2_stride = 0,
-    const DraftPublication* queued = nullptr,
     int continuation_row = -1
 ) {
     const int bi = static_cast<int>(blockIdx.x);
@@ -2213,7 +2198,6 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
     if (continuation_row >= 0 && bi == 1) {
         pack_offset = continuation_row - bi;
         stream_mb = nullptr;
-        queued = nullptr;
     }
     const int lane = static_cast<int>(threadIdx.x);
 
@@ -2683,7 +2667,7 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
             if (out_prev_toks != nullptr) {
                 out_prev_toks[bi] = -1;
             }
-            publish_top8_step(o, j, bc, bi, continuation_row, stream_mb, queued);
+            publish_top8_step(o, j, bc, bi, continuation_row, stream_mb);
         }
         return;
     }
@@ -2804,7 +2788,7 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
             if (out_prev_toks != nullptr) {
                 out_prev_toks[bi] = o.primary_id;
             }
-            publish_top8_step(o, j, bc, bi, continuation_row, stream_mb, queued);
+            publish_top8_step(o, j, bc, bi, continuation_row, stream_mb);
         }
         return;
     }
@@ -2909,7 +2893,7 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
             if (out_prev_toks != nullptr) {
                 out_prev_toks[bi] = o.primary_id;
             }
-            publish_top8_step(o, j, bc, bi, continuation_row, stream_mb, queued);
+            publish_top8_step(o, j, bc, bi, continuation_row, stream_mb);
         }
         return;
     }
@@ -3200,7 +3184,7 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
             out_prev_toks[bi] = o.primary_id;
         }
         // Fused C1 mailbox publish (eliminates 5 separate launches/step when bc == 1!)
-        publish_top8_step(o, j, bc, bi, continuation_row, stream_mb, queued);
+        publish_top8_step(o, j, bc, bi, continuation_row, stream_mb);
     }
 }
 
@@ -3403,7 +3387,7 @@ inline void launch_dspark_asym_lse_final_pack_p17f(
     const float* d_temps = nullptr,
     int j = 0,
     int k_race_local = 0,
-    const RowMap* map = nullptr // up to three nodes, without the race
+    const RowMap* map = nullptr // without the race
 ) {
     if (map != nullptr) {
         const auto launch = [&](auto k) {
@@ -3413,7 +3397,8 @@ inline void launch_dspark_asym_lse_final_pack_p17f(
         };
         if (k_local >= 12) launch(std::integral_constant<int, 12>{});
         else if (k_local == 4) launch(std::integral_constant<int, 4>{});
-        else launch(std::integral_constant<int, 2>{});
+        else if (k_local == 2) launch(std::integral_constant<int, 2>{});
+        else launch(std::integral_constant<int, 1>{}); // nodes 2 and 3 of four
         return;
     }
     const bool use_hyb = (k_race_local > 0 && d_seeds != nullptr && d_seq_pos_base != nullptr && d_temps != nullptr);

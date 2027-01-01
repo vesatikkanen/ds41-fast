@@ -20,22 +20,42 @@ bool Ds41Tp4Runtime::commit_slot_tap_from_batch(
         if (err_out) *err_out = "Invalid slot_id or batch_row in commit_slot_tap_from_batch";
         return false;
     }
+    if (!batch_row_validity_.tap_valid(batch_row, dspark_max_tap_rows_) ||
+        !batch_row_validity_.hidden_valid(batch_row, dspark_max_tap_rows_)) {
+        if (err_out) *err_out = "batch_row was not captured in compact SP pass (commit_slot_tap_from_batch)";
+        return false;
+    }
     if (async_ckpt_faulted_ || async_ckpt_fsm_.active) {
         if (!finish_pending_async_checkpoint(err_out)) return false;
     }
 
     const size_t tap_elems = static_cast<size_t>(dspark_num_taps_) * kHiddenSize;
+    __nv_bfloat16* const dst_taps = d_slot_taps_ + static_cast<size_t>(slot_id) * tap_elems;
+    const __nv_bfloat16* const src_taps = d_batch_taps_ + static_cast<size_t>(batch_row) * tap_elems;
+    __nv_bfloat16* const dst_hid = d_slot_last_hidden_ + static_cast<size_t>(slot_id) * kHiddenSize;
+    const __nv_bfloat16* const src_hid = d_batch_last_hidden_ + static_cast<size_t>(batch_row) * kHiddenSize;
+    static_assert((kHiddenSize % 8) == 0, "kHiddenSize must be 16-byte aligned in BF16");
+    if ((tap_elems % 8u) == 0u &&
+        (reinterpret_cast<uintptr_t>(dst_taps) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(src_taps) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(dst_hid) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(src_hid) & 15u) == 0u) {
+        rt_commit_slot_tap_and_hidden_kernel<<<16, 256, 0, stream_>>>(
+            reinterpret_cast<uint4*>(dst_taps),
+            reinterpret_cast<const uint4*>(src_taps),
+            tap_elems / 8u,
+            reinterpret_cast<uint4*>(dst_hid),
+            reinterpret_cast<const uint4*>(src_hid),
+            static_cast<size_t>(kHiddenSize) / 8u);
+        return check_cuda(cudaGetLastError(), "rt_commit_slot_tap_and_hidden_kernel", err_out);
+    }
     if (!check_cuda(cudaMemcpyAsync(
-            d_slot_taps_ + static_cast<size_t>(slot_id) * tap_elems,
-            d_batch_taps_ + static_cast<size_t>(batch_row) * tap_elems,
-            tap_elems * sizeof(__nv_bfloat16),
+            dst_taps, src_taps, tap_elems * sizeof(__nv_bfloat16),
             cudaMemcpyDeviceToDevice, stream_), "D2D commit_slot_tap", err_out)) {
         return false;
     }
     if (!check_cuda(cudaMemcpyAsync(
-            d_slot_last_hidden_ + static_cast<size_t>(slot_id) * kHiddenSize,
-            d_batch_last_hidden_ + static_cast<size_t>(batch_row) * kHiddenSize,
-            static_cast<size_t>(kHiddenSize) * sizeof(__nv_bfloat16),
+            dst_hid, src_hid, static_cast<size_t>(kHiddenSize) * sizeof(__nv_bfloat16),
             cudaMemcpyDeviceToDevice, stream_), "D2D commit_slot_hidden", err_out)) {
         return false;
     }
@@ -126,11 +146,6 @@ bool Ds41Tp4Runtime::effective_dspark_win_kv() const noexcept {
     return freeze ? dspark_win_kv_ : env_dspark_win_kv();
 }
 
-bool Ds41Tp4Runtime::effective_dspark_dense_fp4_want() const noexcept {
-    const bool freeze = a1_prologue_commit_fix_ || (weights_ && weights_->world_size() > 1);
-    return freeze ? dspark_dense_fp4_want_ : ds41::dspark_diet_p20a::env_dspark_dense_fp4();
-}
-
 bool Ds41Tp4Runtime::effective_dspark_direct_mr() const noexcept {
     const bool freeze = a1_prologue_commit_fix_ || (weights_ && weights_->world_size() > 1);
     return freeze ? dspark_direct_mr_ : ds41::dspark_diet_p20a::env_dspark_direct_mr();
@@ -180,7 +195,6 @@ bool Ds41Tp4Runtime::flush_and_sync_pending_dspark_window(
 
 void Ds41Tp4Runtime::reset_dspark_window_slot(int slot_id) noexcept {
     clear_inflight_dspark_win_slot(slot_id);
-    if (auto* ps = h_c1_; ps && ps->plan.slot == slot_id) ps->discard();
     if (pending_dspark_seed_ && pending_dspark_seed_count_ > 0) {
         bool any_left = false;
         for (int i = 0; i < pending_dspark_seed_count_; ++i) {
@@ -227,6 +241,7 @@ void Ds41Tp4Runtime::reset_dspark_window_slot(int slot_id) noexcept {
         }
     }
     if (slot_id < 0 || static_cast<size_t>(slot_id) >= dspark_win_last_pos_.size()) return;
+    clear_pre_think_slot_state(slot_id);
     const size_t si = static_cast<size_t>(slot_id);
     dspark_win_slot_epoch_[si] = kv_pool_.slot_reset_epoch(slot_id);
     dspark_win_last_pos_[si] = -1;
@@ -234,8 +249,6 @@ void Ds41Tp4Runtime::reset_dspark_window_slot(int slot_id) noexcept {
 }
 
 void Ds41Tp4Runtime::truncate_dspark_window_slot(int slot_id, int new_len) noexcept {
-    if (auto* ps = h_c1_; ps && ps->reusable && ps->plan.slot == slot_id)
-        ps->discard();
     if (pending_dspark_seed_ && pending_dspark_seed_count_ > 0) {
         bool any_left = false;
         for (int i = 0; i < pending_dspark_seed_count_; ++i) {
@@ -315,6 +328,7 @@ l2pf_windows::Span Ds41Tp4Runtime::dspark_draft_head_span() const noexcept {
     }
     if (h_dspark_meta_slab_ == nullptr) return {};
     const auto& s = *static_cast<const ds41::dspark_p17f::DsparkHostState*>(h_dspark_meta_slab_);
+    if (const auto& v = draft_vocab_packed_; v.packed7.draft5) return {v.packed7.draft5, v.draft5_bytes};
     if (s.packed7.draft5) return {s.packed7.draft5, s.draft5_bytes};
     return {s.packed7.tiles, s.packed7_bytes};
 }
@@ -583,14 +597,11 @@ bool Ds41Tp4Runtime::defer_dspark_window_from_batch(
         if (err_out) *err_out = "Null pointer in defer_dspark_window_from_batch";
         return false;
     }
-    const int max_valid_row = std::min(dspark_last_batch_m_, dspark_max_tap_rows_);
-    for (int i = 0; i < count; ++i) {
-        if (slot_ids[i] < 0 || slot_ids[i] >= cfg_.max_slots ||
-            batch_rows[i] < 0 || batch_rows[i] >= max_valid_row ||
-            positions[i] < 0) {
-            if (err_out) *err_out = "Invalid slot_id, batch_row, or position in defer_dspark_window_from_batch";
-            return false;
-        }
+    if (!ds41::packed_sp::validate_batch_window_rows(
+            batch_row_validity_, dspark_last_batch_m_, dspark_max_tap_rows_, cfg_.max_slots,
+            slot_ids, batch_rows, positions, count)) {
+        if (err_out) *err_out = "Invalid or uncaptured slot_id, batch_row, or position in defer_dspark_window_from_batch";
+        return false;
     }
     const size_t new_size = pending_batch_seed_slots_.size() + static_cast<size_t>(count);
     pending_batch_seed_slots_.reserve(new_size);
@@ -602,21 +613,16 @@ bool Ds41Tp4Runtime::defer_dspark_window_from_batch(
     return true;
 }
 
-bool Ds41Tp4Runtime::dspark_seed_fp4_main() const noexcept {
-    return dspark_cfg_.dense_fp4 &&
-           dspark_dense_fp4_ready_ &&
-           dspark_main_proj_fp4_.valid() &&
-           dspark_main_proj_fp4_.rows == kHiddenSize &&
-           dspark_main_proj_fp4_.cols == weights_->dspark().num_taps * kHiddenSize;
-}
-
 // Taps -> main_proj (sharded unless force_local_main_proj) -> main_norm -> MXFP8.
 // Both sharded and local paths accumulate sequentially in K and are 0-ULP identical.
+// When `d_src_rows != nullptr`, quantize directly from indexed rows of `d_taps` via
+// `launch_gather_quant_taps`, eliminating the intermediate BF16 gather write and reread.
 bool Ds41Tp4Runtime::project_dspark_seed_main(
     const __nv_bfloat16* d_taps,
     int count,
     std::string* err_out,
-    bool force_local_main_proj
+    bool force_local_main_proj,
+    const int32_t* d_src_rows
 ) {
     ScopedLinearCfgOverride dspark_lin_cfg(
         dspark_cfg_.tc_decode_gemv, dspark_cfg_.binv_exact_val, dspark_cfg_.prefill_attn_opt);
@@ -625,23 +631,27 @@ bool Ds41Tp4Runtime::project_dspark_seed_main(
     const int tap_dim = dsp.num_taps * H;
 
     // 1. Batched main_proj + main_norm ONCE across all `count` rows (`[count, 15360] -> [count, 5120]`)
-    const bool use_fp4_main = dspark_seed_fp4_main();
+    // When DS41_TC_DECODE_GEMV=0, force MMA sequential-K accumulation across all seed chunk counts
+    // (`M = 1..128`) so split seed fragments (e.g. 128+1) match bit-for-bit without GEMV warp-sum drift.
+    const bool force_seq_k = !dspark_cfg_.tc_decode_gemv;
     const bool use_shard_main = !force_local_main_proj && should_shard_dspark_main_proj(count);
+    if (d_src_rows != nullptr) {
+        launch_gather_quant_taps(
+            d_taps, d_src_rows, d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_, count, tap_dim, stream_);
+    } else {
+        launch_act_quant_mxfp8(
+            d_taps, d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_, count, tap_dim, stream_);
+    }
     if (use_shard_main) {
         const int W = weights_->world_size();
         const auto rows = ds41::sharded::row_shard(H, weights_->rank(), W); // 1280 on each of four ranks
         const int n_local = rows.rows;
         const int row_off = rows.first;
-        if (use_fp4_main) {
-            launch_act_quant_mxfp8(d_taps, d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_, count, tap_dim, stream_);
-            ds41::dspark_diet_p20a::cuda::launch_linear_mxfp4_bf16_p20a(
-                d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_, dspark_main_proj_fp4_,
-                d_sharded_ag_tx_, count, n_local, tap_dim, row_off, 0, stream_);
-        } else {
-            launch_linear_fp8(d_taps, d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_,
-                              dsp.main_proj, d_sharded_ag_tx_, true,
-                              count, n_local, tap_dim, row_off, 0, stream_);
-        }
+        launch_linear_fp8_prequant(
+            d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_,
+            dsp.main_proj, d_sharded_ag_tx_, true,
+            count, n_local, tap_dim, row_off, 0, stream_,
+            1, 0, 0, 0, 0, 0, nullptr, nullptr, false, force_seq_k);
         const size_t elems_per_rank = static_cast<size_t>(count) * static_cast<size_t>(rows.slot);
         if (count == 1 && W == kWorldSize) {
             if (!run_allgather_bf16(d_sharded_ag_tx_, d_dspark_seed_x_, elems_per_rank, stream_, err_out)) {
@@ -656,15 +666,10 @@ bool Ds41Tp4Runtime::project_dspark_seed_main(
                     "DSpark main_proj unpack", err_out)) return false;
         }
     } else {
-        if (use_fp4_main) {
-            launch_act_quant_mxfp8(d_taps, d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_, count, tap_dim, stream_);
-            ds41::dspark_diet_p20a::cuda::launch_linear_mxfp4_bf16_p20a(
-                d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_, dspark_main_proj_fp4_,
-                d_dspark_seed_x_, count, H, tap_dim, 0, 0, stream_);
-        } else {
-            launch_linear_fp8(d_taps, d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_,
-                              dsp.main_proj, d_dspark_seed_x_, true, count, H, tap_dim, 0, 0, stream_);
-        }
+        launch_linear_fp8_prequant(
+            d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_,
+            dsp.main_proj, d_dspark_seed_x_, true, count, H, tap_dim, 0, 0, stream_,
+            1, 0, 0, 0, 0, 0, nullptr, nullptr, false, force_seq_k);
     }
     if (dspark_cfg_.fast_p17f && H == kHiddenSize) {
         ds41::dspark_p17f::dspark_main_norm_quant_5120_kernel<><<<count, 256, 0, stream_>>>(
@@ -684,16 +689,10 @@ void Ds41Tp4Runtime::launch_dspark_seed_wkv(int m, int count, __nv_bfloat16* d_k
     ScopedLinearCfgOverride dspark_lin_cfg(
         dspark_cfg_.tc_decode_gemv, dspark_cfg_.binv_exact_val, dspark_cfg_.prefill_attn_opt);
     const DsparkLayerWeights& lw = weights_->dspark().layers[m];
-    const bool use_fp4_main = dspark_seed_fp4_main();
-    if (use_fp4_main && dspark_layers_fp4_[static_cast<size_t>(m)].wkv.valid()) {
-        ds41::dspark_diet_p20a::cuda::launch_linear_mxfp4_bf16_p20a(
-            d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_,
-            dspark_layers_fp4_[static_cast<size_t>(m)].wkv,
-            d_kv_out, count, kHeadDim, kHiddenSize, 0, 0, stream_);
-    } else {
-        launch_linear_fp8_prequant(d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_,
-                                   lw.wkv, d_kv_out, true, count, kHeadDim, kHiddenSize, 0, 0, stream_);
-    }
+    const bool force_seq_k = !dspark_cfg_.tc_decode_gemv;
+    launch_linear_fp8_prequant(d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_,
+                               lw.wkv, d_kv_out, true, count, kHeadDim, kHiddenSize, 0, 0, stream_,
+                               1, 0, 0, 0, 0, 0, nullptr, nullptr, false, force_seq_k);
 }
 
 bool Ds41Tp4Runtime::seed_dspark_window_from_taps_dev(
@@ -702,7 +701,8 @@ bool Ds41Tp4Runtime::seed_dspark_window_from_taps_dev(
     const int32_t* h_positions,
     int count,
     std::string* err_out,
-    bool force_local_main_proj
+    bool force_local_main_proj,
+    const int32_t* d_src_rows
 ) {
     if (!has_dspark() || count <= 0) return true;
     TcDecodeGemvScopeGuard tc_gemv_guard(freeze_tc_decode_gemv(), tc_decode_gemv_, batch_invariant_exact_);
@@ -777,7 +777,7 @@ bool Ds41Tp4Runtime::seed_dspark_window_from_taps_dev(
         }
     }
 
-    if (!project_dspark_seed_main(d_taps, count, err_out, force_local_main_proj)) return fail_seed();
+    if (!project_dspark_seed_main(d_taps, count, err_out, force_local_main_proj, d_src_rows)) return fail_seed();
     for (int m = 0; m < dsp.num_layers; ++m) {
         const DsparkLayerWeights& lw = dsp.layers[m];
         launch_dspark_seed_wkv(m, count, d_dspark_seed_kv_);
@@ -820,23 +820,18 @@ bool Ds41Tp4Runtime::seed_dspark_window_prologue_graphed(int C_pad, std::string*
     launch_gather_quant_taps(d_batch_taps_, d_dspark_seed_row_, d_dspark_seed_act_fp8_,
                              d_dspark_seed_act_sc_, C_pad, tap_dim, stream_);
 
-    // 2. Batched `main_proj` (sharded TP4 or unsharded, MXFP4 when dense FP4 active!)
-    const bool use_fp4_main = dspark_seed_fp4_main();
+    // 2. Batched `main_proj` (sharded TP4 or unsharded)
+    const bool force_seq_k = !dspark_cfg_.tc_decode_gemv;
     const bool use_shard_main = should_shard_dspark_main_proj(C_pad);
     if (use_shard_main) {
         const int W = weights_->world_size();
         const auto rows = ds41::sharded::row_shard(H, weights_->rank(), W); // 1280 on each of four ranks
         const int n_local = rows.rows;
         const int row_off = rows.first;
-        if (use_fp4_main) {
-            ds41::dspark_diet_p20a::cuda::launch_linear_mxfp4_bf16_p20a(
-                d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_, dspark_main_proj_fp4_,
-                d_sharded_ag_tx_, C_pad, n_local, tap_dim, row_off, 0, stream_);
-        } else {
-            launch_linear_fp8_prequant(d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_,
-                              dsp.main_proj, d_sharded_ag_tx_, true,
-                              C_pad, n_local, tap_dim, row_off, 0, stream_);
-        }
+        launch_linear_fp8_prequant(d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_,
+                          dsp.main_proj, d_sharded_ag_tx_, true,
+                          C_pad, n_local, tap_dim, row_off, 0, stream_,
+                          1, 0, 0, 0, 0, 0, nullptr, nullptr, false, force_seq_k);
         const size_t elems_per_rank = static_cast<size_t>(C_pad) * static_cast<size_t>(rows.slot);
         prep_mark(p38a::AgStart);
         if (!run_allgather_bf16(d_sharded_ag_tx_, d_sharded_ag_buf_, elems_per_rank, stream_, err_out)) {
@@ -847,14 +842,9 @@ bool Ds41Tp4Runtime::seed_dspark_window_prologue_graphed(int C_pad, std::string*
                 d_sharded_ag_buf_, d_dspark_seed_x_, C_pad, H, W, stream_),
                 "DSpark main_proj unpack (graph)", err_out)) return false;
     } else {
-        if (use_fp4_main) {
-            ds41::dspark_diet_p20a::cuda::launch_linear_mxfp4_bf16_p20a(
-                d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_, dspark_main_proj_fp4_,
-                d_dspark_seed_x_, C_pad, H, tap_dim, 0, 0, stream_);
-        } else {
-            launch_linear_fp8_prequant(d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_,
-                              dsp.main_proj, d_dspark_seed_x_, true, C_pad, H, tap_dim, 0, 0, stream_);
-        }
+        launch_linear_fp8_prequant(d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_,
+                          dsp.main_proj, d_dspark_seed_x_, true, C_pad, H, tap_dim, 0, 0, stream_,
+                          1, 0, 0, 0, 0, 0, nullptr, nullptr, false, force_seq_k);
     }
 
     // 3. Fused 0-ULP `main_norm + act_quant_mxfp8` (saves 1 launch + [C_pad, 5120] DRAM round-trip!)
@@ -865,15 +855,9 @@ bool Ds41Tp4Runtime::seed_dspark_window_prologue_graphed(int C_pad, std::string*
     // 4. 3x (`wkv` + predicated `kv_norm_rope_qdq_scatter` skipping `slot < 0` padded rows!)
     for (int m = 0; m < dsp.num_layers; ++m) {
         const DsparkLayerWeights& lw = dsp.layers[m];
-        if (use_fp4_main && dspark_layers_fp4_[static_cast<size_t>(m)].wkv.valid()) {
-            ds41::dspark_diet_p20a::cuda::launch_linear_mxfp4_bf16_p20a(
-                d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_,
-                dspark_layers_fp4_[static_cast<size_t>(m)].wkv,
-                d_dspark_seed_kv_, C_pad, kHeadDim, H, 0, 0, stream_);
-        } else {
-            launch_linear_fp8_prequant(d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_,
-                                       lw.wkv, d_dspark_seed_kv_, true, C_pad, kHeadDim, H, 0, 0, stream_);
-        }
+        launch_linear_fp8_prequant(d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_,
+                                   lw.wkv, d_dspark_seed_kv_, true, C_pad, kHeadDim, H, 0, 0, stream_,
+                                   1, 0, 0, 0, 0, 0, nullptr, nullptr, false, force_seq_k);
         ds41::dspark_p17f::dspark_kv_norm_rope_qdq_scatter_pred_kernel<><<<C_pad, 256, 0, stream_>>>(
             d_dspark_seed_kv_, lw.kv_norm.data, lw.kv_norm.dtype,
             d_dspark_seed_pos_, freqs32,
@@ -925,26 +909,11 @@ bool Ds41Tp4Runtime::commit_dspark_window_from_batch_impl(
         if (err_out) *err_out = "Null pointer in commit_dspark_window_from_batch";
         return false;
     }
-    const int max_valid_row = std::min(dspark_last_batch_m_, dspark_max_tap_rows_);
-    for (int i = 0; i < count; ++i) {
-        if (slot_ids[i] < 0 || slot_ids[i] >= cfg_.max_slots ||
-            batch_rows[i] < 0 || batch_rows[i] >= max_valid_row ||
-            positions[i] < 0) {
-            if (err_out) *err_out = "Invalid slot_id, batch_row, or position in commit_dspark_window_from_batch";
-            return false;
-        }
-    }
-
-    if (auto* ps = h_c1_; ps && ps->awaiting_commit) {
-        if (!ps->matches_commit(slot_ids, batch_rows, positions, count)) {
-            if (err_out) *err_out = "C1 verified tap rows disagree with host commit";
-            return false;
-        }
-        for (int i = 0; i < count; ++i) record_dspark_win_pos(slot_ids[i], positions[i]);
-        mark_inflight_dspark_win_slots(slot_ids, count);
-        ps->awaiting_commit = false;
-        ps->reusable = !ps->current().packet.reason;
-        return true;
+    if (!ds41::packed_sp::validate_batch_window_rows(
+            batch_row_validity_, dspark_last_batch_m_, dspark_max_tap_rows_, cfg_.max_slots,
+            slot_ids, batch_rows, positions, count)) {
+        if (err_out) *err_out = "Invalid or uncaptured slot_id, batch_row, or position in commit_dspark_window_from_batch";
+        return false;
     }
 
     // DS41_EARLY_WORK bit 2: every row of this verify pass is already seeded in the staging buffer
@@ -978,7 +947,6 @@ bool Ds41Tp4Runtime::commit_dspark_window_from_batch_impl(
     // until the enclosing synchronization and fault check.
     InflightDsparkWinGuard eager_commit_guard{this, true};
     const int tap_dim = weights_->dspark().num_taps * kHiddenSize;
-    const int gather_blocks = ((tap_dim & 7) == 0) ? (((tap_dim >> 3) + 255) / 256) : ((tap_dim + 255) / 256);
     for (int c0 = 0; c0 < count; c0 += kSwaWindow) {
         const int nc = std::min(kSwaWindow, count - c0);
         bool contiguous_rows = true;
@@ -990,6 +958,7 @@ bool Ds41Tp4Runtime::commit_dspark_window_from_batch_impl(
             }
         }
         const __nv_bfloat16* d_src_taps = nullptr;
+        const int32_t* d_src_rows = nullptr;
         if (contiguous_rows) {
             // Zero-copy fast path: rows are contiguous inside d_batch_taps_!
             d_src_taps = d_batch_taps_ + static_cast<size_t>(r0) * tap_dim;
@@ -1000,16 +969,13 @@ bool Ds41Tp4Runtime::commit_dspark_window_from_batch_impl(
                 invalidate_dspark_win_slots(slot_ids + c0, nc);
                 return false;
             }
-            rt_gather_slot_taps_kernel<<<dim3(gather_blocks, nc), 256, 0, stream_>>>(
-                d_batch_taps_, d_dspark_seed_row_, d_dspark_seed_taps_, nc, tap_dim);
-            if (!check_cuda(cudaGetLastError(), "rt_gather_slot_taps_kernel", err_out)) {
-                invalidate_dspark_win_slots(slot_ids + c0, nc);
-                return false;
-            }
-            d_src_taps = d_dspark_seed_taps_;
+            // Direct indexed quantization from d_batch_taps_ via d_dspark_seed_row_,
+            // skipping the intermediate BF16 gather into d_dspark_seed_taps_.
+            d_src_taps = d_batch_taps_;
+            d_src_rows = d_dspark_seed_row_;
         }
         if (!seed_dspark_window_from_taps_dev(
-                d_src_taps, slot_ids + c0, positions + c0, nc, err_out, force_local_main_proj)) {
+                d_src_taps, slot_ids + c0, positions + c0, nc, err_out, force_local_main_proj, d_src_rows)) {
             return false;
         }
     }
@@ -1398,32 +1364,6 @@ bool Ds41Tp4Runtime::ensure_cert_int8_head(std::string* err_out) {
     owned_dspark_int8_head_.vocab_local = V_local;
     owned_dspark_int8_head_.vocab_offset = weights_->head_vocab_offset();
     owned_dspark_int8_head_.hidden_size = kHiddenSize;
-    if (env_cert_hi4_low_m() && ((kHiddenSize & 63) == 0)) {
-        const size_t hi4_bytes = static_cast<size_t>(V_local) * static_cast<size_t>(kHiddenSize >> 1);
-        const uint64_t need_mib = (hi4_bytes + v_bytes + (1ULL << 20) - 1ULL) >> 20;
-        const uint64_t avail_mib = ds41::z2b::read_mem_available_mib();
-        if (ds41::z2b::ram_budget_allows(avail_mib, need_mib, env_cert_hi4_min_free_mib(min_free_ram_mib_), 256ULL)) {
-            uint8_t* d_hi4 = nullptr;
-            float* d_bd_hi4 = nullptr;
-            if (cudaMalloc(&d_hi4, hi4_bytes) == cudaSuccess &&
-                cudaMalloc(&d_bd_hi4, v_bytes) == cudaSuccess) {
-                ds41::cert_p17c::cuda::p17c_cert_build_decoupled_hi4_from_bf16_kernel<<<V_local, 256, 0, stream_>>>(
-                    static_cast<const __nv_bfloat16*>(hw.data), d_sc, d_hi4, d_bd_hi4, V_local, kHiddenSize);
-                if (cudaStreamSynchronize(stream_) == cudaSuccess) {
-                    ds41::cert_p17c::cuda::register_decoupled_hi4_plane(
-                        d_w, {d_hi4, d_bd_hi4, V_local, kHiddenSize});
-                } else {
-                    (void)cudaGetLastError();
-                    cudaFree(d_hi4);
-                    cudaFree(d_bd_hi4);
-                }
-            } else {
-                (void)cudaGetLastError();
-                if (d_hi4) cudaFree(d_hi4);
-                if (d_bd_hi4) cudaFree(d_bd_hi4);
-            }
-        }
-    }
     return true;
 }
 
@@ -1441,7 +1381,9 @@ ds41::lmhead_g16::HeadCaps Ds41Tp4Runtime::lm_head_caps() const noexcept {
     c.certified     = env_batch_invariant_exact() == 0 || env_cert_int8_in_binv();
     c.g16           = lmhead_g16_enabled_ && weights_->lmhead_g16().vocab_local == hw.rows;
     c.g16_max_rows  = lmhead_g16_max_rows_;
-    c.g16_parts_max = ds41::m192_fast::head_parts_max_rows(decode_m192_mask_, lmhead_g16_max_rows_);
+    c.g16_parts_max = ds41::wide_decode::g16_parts_max_rows(
+        ds41::m192_fast::head_parts_max_rows(decode_m192_mask_, lmhead_g16_max_rows_),
+        cfg_.decode_max_m, cfg_.max_active_reqs);
     c.int8          = int8 != nullptr && int8->vocab_local == hw.rows;
     c.int8_max_m    = cert_int8_max_m_;
     return c;
@@ -1648,17 +1590,37 @@ bool Ds41Tp4Runtime::ensure_dspark_mk_int8_head(
     return true;
 }
 
-// DS41_DRAFT_VOCAB. Local to a rank: without it the drafter reads all rows, and the other ranks do not notice.
+// Why not, or empty.
+static std::string draft_vocab_no_room(uint64_t min_free_ram_mib) {
+    namespace dv = ds41::draft_vocab;
+    const uint64_t avail_mib = ds41::z2b::read_mem_available_mib();
+    if (ds41::z2b::ram_budget_allows(avail_mib, dv::kBuildMib, min_free_ram_mib, dv::kLaterMib)) return {};
+    return dv::no_room_text(avail_mib, min_free_ram_mib);
+}
+
+// DS41_DRAFT_VOCAB. The startup agreement compares the setting. The rest is local to a rank: without memory its drafter
+// reads all rows, and the other ranks do not notice.
 bool Ds41Tp4Runtime::init_draft_vocab(std::string* err_out) {
     namespace dv = ds41::draft_vocab;
     const dv::Mode mode = dv::env_mode(weights_->world_size());
-    if (mode == dv::Mode::Off) return true;
+    if (mode == dv::Mode::Off) {
+        if (const char* env = std::getenv("DS41_DRAFT_VOCAB"); env && env[0]) {
+            std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DRAFT_VOCAB: not active, set to %s\n", weights_->rank(), env);
+        }
+        return true;
+    }
     const auto& g16_view = weights_->lmhead_g16();
     const int shard = weights_->head_weight().rows, D_mk = dspark_mk_i8_d_mk_;
-    const char* why = g16_view.row_ids == nullptr ? "it needs DS41_LMHEAD_G16"
+    const dv::Form form = dv::form_of(mode, weights_->world_size(), dspark_head_g16_, dspark_head_bf16_refine_);
+    if (form == dv::Form::Packed) return init_draft_vocab_packed(mode, err_out);
+    // Only the 4-bit draft head of three and four nodes has no form. Three have one if it refines from head.weight.
+    const char* why = form == dv::Form::None ? "with this number of nodes it needs DS41_DSPARK_HEAD_G16=0"
+        : g16_view.row_ids == nullptr ? "it needs DS41_LMHEAD_G16"
         : !dspark_head_g16_ || !dspark_head_bf16_refine_ || !owned_dspark_int8_head_.row_scale ? "it needs DS41_DSPARK_HEAD_G16 and DS41_DSPARK_HEAD_BF16_REFINE"
         : !dspark_mk_int8_ready_ || dspark_mk_i8_v_local_ != shard || D_mk % 16 != 0 ? "it needs the INT8 Markov table, 16 columns or a multiple"
         : gumbel_top8_cfg_.hybrid_toprace ? "it does not work with DS41_HYBRID_TOPRACE" : nullptr;
+    const std::string no_room = why == nullptr ? draft_vocab_no_room(min_free_ram_mib_) : std::string();
+    if (!no_room.empty()) why = no_room.c_str();
     if (why == nullptr) {
         const cudaError_t st = dvoc::build(draft_vocab_, g16_view.draft_rows, g16_view.row_ids, d_dspark_mk_i8_w_, d_dspark_mk_i8_sc_,
                                            owned_dspark_int8_head_.row_scale, D_mk, stream_);
@@ -1677,8 +1639,55 @@ bool Ds41Tp4Runtime::init_draft_vocab(std::string* err_out) {
     return true;
 }
 
-// True if the small vocabulary fits every request of the batch. A draft that is queued behind the target pass has only the
-// last token before that pass; try_reuse_c1_draft() asks again.
+// Three and four nodes. The target may read the INT8 head of the drafter, so it keeps its order and the kept rows are copied.
+bool Ds41Tp4Runtime::init_draft_vocab_packed(ds41::draft_vocab::Mode mode, std::string* err_out) {
+    namespace dv = ds41::draft_vocab;
+    const int shard = weights_->head_weight().rows, D_mk = dspark_mk_i8_d_mk_;
+    const auto* state = static_cast<const ds41::dspark_p17f::DsparkHostState*>(h_dspark_meta_slab_);
+    const CertInt8HeadView& head = weights_->has_cert_int8_head() ? weights_->cert_int8_head() : owned_dspark_int8_head_;
+    int kept = 0;
+    const std::vector<int32_t> ids = dv::shard_order(weights_->head_vocab_offset(), shard, kept, dv::kHeadTile);
+    const char* why = ids.empty() ? "this shard has no other vocabulary"
+        : !lmhead_g16_enabled_ && !head.w_int8 ? "it needs DS41_LMHEAD_G16" // the first wider draft gives Packed7 back then
+        : !state || !state->packed7.tiles || state->packed_scale != head.row_scale || head.split_nibble ? "it needs the packed INT8 draft head"
+        : !dspark_mk_int8_ready_ || dspark_mk_i8_v_local_ != shard || D_mk % 16 != 0 ? "it needs the INT8 Markov table, 16 columns or a multiple"
+        : gumbel_top8_cfg_.hybrid_toprace ? "it does not work with DS41_HYBRID_TOPRACE" : nullptr;
+    const std::string no_room = why == nullptr ? draft_vocab_no_room(min_free_ram_mib_) : std::string();
+    if (!no_room.empty()) why = no_room.c_str();
+    if (why == nullptr) {
+        const int8_t* raw = head.w_int8; // the drafter dropped it unless the target needs it
+        int8_t* unpacked = nullptr;
+        cudaError_t st = cudaSuccess;
+        if (raw == nullptr) {
+            st = ds41::dspark_p17f::restore_raw_head(state->packed7, raw, stream_);
+            unpacked = const_cast<int8_t*>(raw);
+        }
+        if (st == cudaSuccess) {
+            st = dvoc::build_packed(draft_vocab_, draft_vocab_packed_, ids, kept, raw, head.row_scale, kHiddenSize, d_dspark_mk_i8_w_,
+                                    d_dspark_mk_i8_sc_, D_mk, state->packed7.draft5 != nullptr, stream_);
+        }
+        if (unpacked != nullptr) (void)cudaFree(unpacked);
+        if (st == cudaErrorMemoryAllocation) {
+            (void)cudaGetLastError();
+            why = "no memory for its copies";
+        } else if (!check_cuda(st, "build the copies of DS41_DRAFT_VOCAB", err_out)) {
+            return false;
+        }
+    }
+    if (why != nullptr) {
+        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DRAFT_VOCAB: not active, %s\n", weights_->rank(), why);
+        return true;
+    }
+    draft_vocab_mode_ = mode;
+    draft_vocab_follow_.reset(cfg_.max_slots);
+    const size_t bytes = dv::Tables::bytes(kept, D_mk) + static_cast<size_t>(kept) * (kHiddenSize + sizeof(int32_t)) +
+                         draft_vocab_packed_.packed7_bytes + draft_vocab_packed_.draft5_bytes;
+    std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DRAFT_VOCAB=%d: drafts read %d of %d rows (%.1f MiB of copies)\n",
+                 weights_->rank(), static_cast<int>(mode), kept, shard, static_cast<double>(bytes) / (1 << 20));
+    return true;
+}
+
+// True if the small vocabulary fits every request of the batch.
 bool Ds41Tp4Runtime::draft_vocab_small(const int32_t* slot_ids, const int32_t* tokens, const int32_t* anchor_positions,
                                        const ds41::SampleParams* sample_params, int B) const noexcept {
     namespace dv = ds41::draft_vocab;
@@ -1699,110 +1708,6 @@ void Ds41Tp4Runtime::count_draft_vocab(bool small) noexcept {
     if (++n.drafts % 64 != 0) return;
     std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DRAFT_VOCAB: %llu drafts, %llu with the small vocabulary, choices %016llx\n", weights_->rank(),
                  static_cast<unsigned long long>(n.drafts), static_cast<unsigned long long>(n.small), static_cast<unsigned long long>(n.choices));
-}
-
-bool Ds41Tp4Runtime::ensure_dspark_shortlist_scratch(int min_k, std::string* err_out) {
-    if (!initialized_ || min_k <= 0) return false;
-    const int alloc_k = std::max(min_k, kMaxSpecK);
-    if (d_dspark_sl_local_ && d_dspark_sl_gather_ && dspark_sl_cap_k_ >= alloc_k) {
-        return true;
-    }
-    void* d_loc = nullptr;
-    void* d_gat = nullptr;
-    const size_t loc_bytes = static_cast<size_t>(alloc_k) *
-                             static_cast<size_t>(ds41::dspark_diet_p20a::kShortlistTopS) *
-                             sizeof(ds41::dspark_diet_p20a::ShortlistCandI8);
-    const size_t gat_bytes = static_cast<size_t>(kWorldSize) * loc_bytes;
-    if (!check_cuda(cudaMalloc(&d_loc, loc_bytes), "cudaMalloc dspark_sl_local", err_out) ||
-        !check_cuda(cudaMalloc(&d_gat, gat_bytes), "cudaMalloc dspark_sl_gather", err_out)) {
-        if (d_loc) cudaFree(d_loc);
-        if (d_gat) cudaFree(d_gat);
-        (void)cudaGetLastError();
-        return false;
-    }
-    if (d_dspark_sl_local_)  cudaFree(d_dspark_sl_local_);
-    if (d_dspark_sl_gather_) cudaFree(d_dspark_sl_gather_);
-    d_dspark_sl_local_  = d_loc;
-    d_dspark_sl_gather_ = d_gat;
-    dspark_sl_cap_k_    = alloc_k;
-    invalidate_dspark_full_graphs();
-    return true;
-}
-
-void Ds41Tp4Runtime::release_dspark_dense_fp4() noexcept {
-    for (void* p : dspark_dense_fp4_allocs_) {
-        if (p) (void)cudaFree(p);
-    }
-    dspark_dense_fp4_allocs_.clear();
-    dspark_main_proj_fp4_ = ds41::dspark_diet_p20a::DsparkMxfp4WeightView{};
-    for (auto& l : dspark_layers_fp4_) {
-        l = DsparkLayerFp4Cache{};
-    }
-    dspark_dense_fp4_src_   = nullptr;
-    dspark_dense_fp4_ready_ = false;
-}
-
-bool Ds41Tp4Runtime::ensure_dspark_dense_fp4(std::string* err_out) {
-    if (!initialized_ || !weights_ || !weights_->has_dspark()) return false;
-    const auto& dsp = weights_->dspark();
-    if (dspark_dense_fp4_ready_ && dspark_dense_fp4_src_ == dsp.main_proj.weight) {
-        return true;
-    }
-    release_dspark_dense_fp4();
-
-    auto quant_one = [&](const Fp8WeightView& src,
-                         ds41::dspark_diet_p20a::DsparkMxfp4WeightView& dst) -> bool {
-        if (!src.valid() || (src.cols & 31) != 0) return true;
-        uint8_t* d_w = nullptr;
-        uint8_t* d_s = nullptr;
-        const size_t w_bytes = static_cast<size_t>(src.rows) * static_cast<size_t>(src.cols >> 1);
-        const size_t s_bytes = static_cast<size_t>(src.rows) * static_cast<size_t>(src.cols >> 5);
-        if (!check_cuda(cudaMalloc(&d_w, w_bytes), "cudaMalloc dspark_fp4_w", err_out) ||
-            !check_cuda(cudaMalloc(&d_s, s_bytes), "cudaMalloc dspark_fp4_s", err_out)) {
-            if (d_w) cudaFree(d_w);
-            if (d_s) cudaFree(d_s);
-            (void)cudaGetLastError();
-            return false;
-        }
-        dspark_dense_fp4_allocs_.push_back(d_w);
-        dspark_dense_fp4_allocs_.push_back(d_s);
-        ds41::dspark_diet_p20a::cuda::launch_quant_fp8_to_mxfp4(
-            src.weight, src.scale, d_w, d_s, src.rows, src.cols, stream_);
-        dst.weight = d_w;
-        dst.scale  = d_s;
-        dst.rows   = src.rows;
-        dst.cols   = src.cols;
-        return true;
-    };
-
-    if (!quant_one(dsp.main_proj, dspark_main_proj_fp4_)) {
-        release_dspark_dense_fp4();
-        return false;
-    }
-    for (int m = 0; m < dsp.num_layers; ++m) {
-        const auto& lw = dsp.layers[static_cast<size_t>(m)];
-        auto& dst = dspark_layers_fp4_[static_cast<size_t>(m)];
-        if (!quant_one(lw.wq_a, dst.wq_a) ||
-            !quant_one(lw.wkv, dst.wkv) ||
-            !quant_one(lw.wq_b, dst.wq_b) ||
-            !quant_one(lw.wo_a, dst.wo_a) ||
-            !quant_one(lw.wo_b, dst.wo_b) ||
-            !quant_one(lw.shared_w1, dst.shared_w1) ||
-            !quant_one(lw.shared_w3, dst.shared_w3) ||
-            !quant_one(lw.shared_w2, dst.shared_w2)) {
-            release_dspark_dense_fp4();
-            return false;
-        }
-    }
-    if (!check_cuda(cudaGetLastError(), "ensure_dspark_dense_fp4", err_out) ||
-        !check_cuda(cudaStreamSynchronize(stream_), "sync ensure_dspark_dense_fp4", err_out)) {
-        release_dspark_dense_fp4();
-        return false;
-    }
-    dspark_dense_fp4_src_   = dsp.main_proj.weight;
-    dspark_dense_fp4_ready_ = true;
-    invalidate_dspark_body_graphs();
-    return true;
 }
 
 void Ds41Tp4Runtime::invalidate_dspark_full_graphs() noexcept {

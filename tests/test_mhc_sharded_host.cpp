@@ -49,11 +49,37 @@ void test_partition_and_alignment() {
     for (int s = 0; s < sh::kSplits; ++s) {
         CHECK(seen[s] == 1, "each split owned by exactly one rank");
     }
-    for (int m = 1; m <= sh::kMaxRows; ++m) {
+    for (int m = 1; m <= sh::kMaxRowsTp4; ++m) {
         const size_t row_bytes = static_cast<size_t>(m) * sh::kPayloadBytesPerRow;
-        CHECK((row_bytes & 31u) == 0u, "per-rank payload bytes 32B aligned for every M=1..8");
+        CHECK((row_bytes & 31u) == 0u, "per-rank payload bytes 32B aligned for every M=1..16");
         const size_t qkv_off = static_cast<size_t>(m) * static_cast<size_t>(ds41::kQLoraRank / 4 + ds41::kHeadDim / 4) * sizeof(uint16_t);
-        CHECK((qkv_off & 31u) == 0u, "QKV payload byte offset 32B aligned for every M=1..8");
+        CHECK((qkv_off & 31u) == 0u, "QKV payload byte offset 32B aligned for every M=1..16");
+    }
+    // Exact M=9 and M=16 wire payload budgets on W=4:
+    //   M=9:  9  * (448 + 144) u16 = 5,328 u16 = 10,656 B/rank.
+    //   M=16: 16 * (448 + 144) u16 = 9,472 u16 = 18,944 B/rank.
+    const size_t m9_qkv_elems = 9u * static_cast<size_t>(ds41::kQLoraRank / 4 + ds41::kHeadDim / 4);
+    const size_t m9_slot_elems = sh::shard_slot_elems(ds41::kWorldSize, 9, m9_qkv_elems);
+    CHECK(m9_qkv_elems * sizeof(uint16_t) == 8064u, "M=9 QKV payload is 8,064 B/rank");
+    CHECK(9u * sh::kPayloadBytesPerRow == 2592u, "M=9 mHC payload is 2,592 B/rank");
+    CHECK(m9_slot_elems == 5328u && m9_slot_elems * sizeof(uint16_t) == 10656u,
+          "M=9 total QKV+mHC wire slot is 10,656 B/rank");
+    const size_t m16_qkv_elems = 16u * static_cast<size_t>(ds41::kQLoraRank / 4 + ds41::kHeadDim / 4);
+    const size_t m16_slot_elems = sh::shard_slot_elems(ds41::kWorldSize, 16, m16_qkv_elems);
+    CHECK(m16_qkv_elems * sizeof(uint16_t) == 14336u, "M=16 QKV payload is 14,336 B/rank");
+    CHECK(16u * sh::kPayloadBytesPerRow == 4608u, "M=16 mHC payload is 4,608 B/rank");
+    CHECK(m16_slot_elems == 9472u && m16_slot_elems * sizeof(uint16_t) == 18944u,
+          "M=16 total QKV+mHC wire slot is 18,944 B/rank");
+    // Scratch capacity check: M=16 sharded uses 16*24*10 floats (15,360 B) << d_mhc_split_scratch_ (480 KiB).
+    CHECK(static_cast<size_t>(sh::kMaxRowsTp4) * sh::kCols * sh::kSplitsPerRank <=
+              ds41::mhc_behind_ar::kMhcSplitScratchElems,
+          "M=16 sharded staging fits well within kMhcSplitScratchElems");
+    // Local stage & wire payload indexing for rows 8..15 never collide with rows 0..7.
+    for (int r = 8; r < sh::kMaxRowsTp4; ++r) {
+        CHECK(sh::local_stage_index(r, 0, 0) == static_cast<size_t>(r) * sh::kCols * sh::kSplitsPerRank,
+              "M=9..16 row local_stage_index starts immediately after previous row");
+        CHECK(sh::payload_index(r, 0, 0) == static_cast<size_t>(r) * sh::kGroupsPerRank * sh::kCols,
+              "M=9..16 row payload_index starts immediately after previous row");
     }
 }
 
@@ -103,6 +129,66 @@ void test_bit_exact_reduction() {
         std::memcpy(&u_ref, &ref, sizeof(u_ref));
         std::memcpy(&u_got, &got, sizeof(u_got));
         CHECK(u_ref == u_got, "3-group quarter reduction is 0-ULP bit-identical to split40");
+    }
+
+    // 16-row full staging + 3-group wire payload roundtrip (rows 0..15, all 24 cols):
+    // proves rows 8..15 (second MMA half-tile row1 = row0 + 8) preserve exact pair-sum order
+    // across rank boundaries (8/9+10/11 and 28/29+30/31) with zero overlap against rows 0..7.
+    constexpr int M16 = sh::kMaxRowsTp4;
+    std::vector<float> all_splits(static_cast<size_t>(M16) * sh::kCols * sh::kSplits, 0.0f);
+    for (int row = 0; row < M16; ++row) {
+        for (int col = 0; col < sh::kCols; ++col) {
+            for (int sk = 0; sk < sh::kSplits; ++sk) {
+                all_splits[(static_cast<size_t>(row) * sh::kCols + col) * sh::kSplits + sk] =
+                    dist(rng) * std::ldexp(1.0f, ((row + col + sk) % 5 == 0) ? exp_dist(rng) : 0);
+            }
+        }
+    }
+    std::vector<float> rank_stage[4];
+    std::vector<float> rank_wire[4];
+    for (int r = 0; r < 4; ++r) {
+        rank_stage[r].assign(static_cast<size_t>(M16) * sh::kCols * sh::kSplitsPerRank, 0.0f);
+        rank_wire[r].assign(static_cast<size_t>(M16) * sh::kPayloadFloatsPerRow, 0.0f);
+        const int base = sh::rank_split_begin(r);
+        for (int row = 0; row < M16; ++row) {
+            for (int col = 0; col < sh::kCols; ++col) {
+                for (int lsk = 0; lsk < sh::kSplitsPerRank; ++lsk) {
+                    rank_stage[r][sh::local_stage_index(row, col, lsk)] =
+                        all_splits[(static_cast<size_t>(row) * sh::kCols + col) * sh::kSplits + base + lsk];
+                }
+            }
+        }
+        for (int row = 0; row < M16; ++row) {
+            for (int g = 0; g < sh::kGroupsPerRank; ++g) {
+                const int lb = sh::rank_group_local_begin(r, g);
+                const int lc = sh::rank_group_split_count(r, g);
+                for (int col = 0; col < sh::kCols; ++col) {
+                    const float* p = rank_stage[r].data() + sh::local_stage_index(row, col, lb);
+                    const float lo = p[0] + p[1];
+                    rank_wire[r][sh::payload_index(row, g, col)] = (lc == 2) ? lo : (lo + (p[2] + p[3]));
+                }
+            }
+        }
+    }
+    for (int row = 0; row < M16; ++row) {
+        for (int col = 0; col < sh::kCols; ++col) {
+            float ref = 0.0f;
+            const float* sp = all_splits.data() + (static_cast<size_t>(row) * sh::kCols + col) * sh::kSplits;
+            for (int k = 0; k < 10; ++k) {
+                ref += (sp[4 * k + 0] + sp[4 * k + 1]) + (sp[4 * k + 2] + sp[4 * k + 3]);
+            }
+            float r_slots[4][3];
+            for (int r = 0; r < 4; ++r) {
+                for (int g = 0; g < 3; ++g) {
+                    r_slots[r][g] = rank_wire[r][sh::payload_index(row, g, col)];
+                }
+            }
+            const float got = sh::reduce_rank_groups_to_f32(r_slots[0], r_slots[1], r_slots[2], r_slots[3]);
+            uint32_t u_ref = 0u, u_got = 0u;
+            std::memcpy(&u_ref, &ref, sizeof(u_ref));
+            std::memcpy(&u_got, &got, sizeof(u_got));
+            CHECK(u_ref == u_got, "M=16 full 16x24 staged 3-group reduction is 0-ULP bit-identical to split40");
+        }
     }
 }
 
@@ -162,6 +248,23 @@ void test_env_parsers_and_priorities() {
     for (const char* v : {"2", "3", "4", "1 ", "on"}) {
         CHECK(!sh::mhc_sharded_value_recognised(v), "sharded unrecognised value warns");
     }
+
+    // DS41_MHC_SHARDED_M9 parser (default ON = 1 for M <= 16 on W==4, OFF on W<4; "0" rollback to M <= 8, malformed = off + warning)
+    CHECK(sh::parse_mhc_sharded_m9(nullptr), "sharded_m9 unset -> on (M <= 16)");
+    CHECK(!sh::parse_mhc_sharded_m9(nullptr, false), "sharded_m9 unset (default off) -> off");
+    CHECK(sh::parse_mhc_sharded_m9(""), "sharded_m9 empty -> on (M <= 16)");
+    CHECK(!sh::parse_mhc_sharded_m9("", false), "sharded_m9 empty (default off) -> off");
+    CHECK(!sh::parse_mhc_sharded_m9("0"), "sharded_m9 0 -> off rollback (M <= 8)");
+    CHECK(sh::parse_mhc_sharded_m9("1"), "sharded_m9 1 -> on");
+    CHECK(!sh::parse_mhc_sharded_m9("2"), "sharded_m9 2 -> off");
+    CHECK(!sh::parse_mhc_sharded_m9("1 "), "sharded_m9 '1 ' -> off");
+    CHECK(!sh::parse_mhc_sharded_m9("true"), "sharded_m9 'true' -> off");
+    for (const char* v : {static_cast<const char*>(nullptr), "", "0", "1"}) {
+        CHECK(sh::mhc_sharded_m9_value_recognised(v), "sharded_m9 recognised value");
+    }
+    for (const char* v : {"2", "1 ", "on", "-1"}) {
+        CHECK(!sh::mhc_sharded_m9_value_recognised(v), "sharded_m9 unrecognised value warns");
+    }
 }
 
 void test_policy_and_digest() {
@@ -195,45 +298,91 @@ void test_policy_and_digest() {
     reject([](auto& c) { c.p41a_terms = true; }, "p41a_terms rejected");
     reject([](auto& c) { c.paired = false; }, "unpaired rejected");
     reject([](auto& c) { c.rows = 0; }, "M=0 rejected");
-    reject([](auto& c) { c.rows = 9; }, "M=9 rejected");
+    reject([](auto& c) { c.rows = 9; }, "M=9 rejected when m9_enabled=false");
+    reject([](auto& c) { c.rows = 17; c.m9_enabled = true; }, "M=17 rejected even with m9_enabled");
+    reject([](auto& c) { c.rows = 17; c.m9_enabled = true; c.world = 2; }, "M=17 rejected on W=2");
+    reject([](auto& c) { c.rows = 9; c.m9_enabled = false; c.world = 2; }, "M=9 rejected on W=2 when m9_enabled=false");
+    reject([](auto& c) { c.rows = 9; c.m9_enabled = true; c.world = 3; c.rank2_balance = true; }, "M=9 rejected on W=3");
+    reject([](auto& c) { c.rows = 9; c.m9_enabled = true; c.enabled = false; }, "M=9 rejected when DS41_MHC_SHARDED=0");
+    for (int w : {2, 4}) {
+        sh::ShardPolicyInput m16_ok = ok;
+        m16_ok.world = w;
+        m16_ok.m9_enabled = true;
+        for (int m = 1; m <= sh::kMaxRowsTp4; ++m) {
+            m16_ok.rows = m;
+            CHECK(sh::can_shard(m16_ok), "M=1..16 all eligible on W=2 and W=4 with m9_enabled=true");
+        }
+    }
     reject([](auto& c) { c.hidden = 4096; }, "H!=5120 rejected");
     reject([](auto& c) { c.world = 1; }, "W!=4 rejected");
     reject([](auto& c) { c.transport_ok = false; }, "no transport rejected");
 
     // Startup agreement digest
     const uint64_t base = 0x123456789abcdef0ULL;
-    const sh::ShardAgreement a_off{false, true, true, false, true, true};
-    const sh::ShardAgreement a_on{true, true, true, false, true, true};
-    const sh::ShardAgreement a_no_otf{true, false, true, false, true, true};
-    const sh::ShardAgreement a_unp{true, true, false, false, true, true};
-    const sh::ShardAgreement a_p41{true, true, true, true, true, true};
-    const sh::ShardAgreement a_no_fused{true, true, true, false, false, true};
-    const sh::ShardAgreement a_no_tc{true, true, true, false, true, false};
+    const sh::ShardAgreement a_off{false, true, true, false, true, true, false};
+    const sh::ShardAgreement a_off_m9{false, true, true, false, true, true, true};
+    const sh::ShardAgreement a_on{true, true, true, false, true, true, false};
+    const sh::ShardAgreement a_on_m9{true, true, true, false, true, true, true};
+    const sh::ShardAgreement a_no_otf{true, false, true, false, true, true, false};
+    const sh::ShardAgreement a_unp{true, true, false, false, true, true, false};
+    const sh::ShardAgreement a_p41{true, true, true, true, true, true, false};
+    const sh::ShardAgreement a_no_fused{true, true, true, false, false, true, false};
+    const sh::ShardAgreement a_no_tc{true, true, true, false, true, false, false};
     const uint64_t d_off      = sh::fold_startup_agreement(base, a_off);
+    const uint64_t d_off_m9   = sh::fold_startup_agreement(base, a_off_m9);
     const uint64_t d_on       = sh::fold_startup_agreement(base, a_on);
+    const uint64_t d_on_m9    = sh::fold_startup_agreement(base, a_on_m9);
     const uint64_t d_no_otf   = sh::fold_startup_agreement(base, a_no_otf);
     const uint64_t d_unp      = sh::fold_startup_agreement(base, a_unp);
     const uint64_t d_p41      = sh::fold_startup_agreement(base, a_p41);
     const uint64_t d_no_fused = sh::fold_startup_agreement(base, a_no_fused);
     const uint64_t d_no_tc    = sh::fold_startup_agreement(base, a_no_tc);
-    CHECK(d_off == base, "off leaves startup digest unchanged");
+    CHECK(d_off == base && d_off_m9 == base, "off leaves startup digest unchanged even with m9_enabled");
     CHECK(d_on != base, "enabled sharded attention alters digest");
+    CHECK(d_on_m9 != d_on && d_on_m9 != base, "m9_enabled=true produces distinct startup digest");
     CHECK(d_on != d_no_otf && d_on != d_unp && d_on != d_p41 &&
           d_on != d_no_fused && d_on != d_no_tc,
           "every wire-eligibility flag alters startup agreement digest");
 
-    // Env agreement: default ON, obeys DS41_MHC_SHARDED=0 and DS41_MHC_BEHIND_AR=0
+    // Distinct from legacy RC6 M9 tag {'M', '9', 1u} so M<=16 and M<=9 ranks cannot mix on the wire.
+    {
+        uint64_t legacy_m9 = d_on;
+        for (uint8_t b : {uint8_t('M'), uint8_t('9'), uint8_t(1u)}) {
+            legacy_m9 ^= static_cast<uint64_t>(b);
+            legacy_m9 *= 1099511628211ULL;
+        }
+        CHECK(d_on_m9 != legacy_m9, "M<=16 startup digest is strictly distinct from legacy RC6 M<=9 tag");
+    }
+
+    // Env agreement: default ON (with m9 ON on W=4 -> M<=16, OFF on W<4), obeys DS41_MHC_SHARDED=0,
+    // DS41_MHC_BEHIND_AR=0, and DS41_MHC_SHARDED_M9=0 rollback.
     ::unsetenv("DS41_MHC_SHARDED");
+    ::unsetenv("DS41_MHC_SHARDED_M9");
     ::unsetenv("DS41_MHC_BEHIND_AR");
     ::unsetenv("DS41_MHC_ONTHEFLY_FP32");
     ::unsetenv("DS41_C1_MHC_PAIRED");
     ::unsetenv("DS41_DECODE_FUSED");
     ::unsetenv("DS41_TC_DECODE_GEMV");
     CHECK(sh::env_mhc_sharded(), "DS41_MHC_SHARDED defaults ON");
-    CHECK(sh::env_shard_agreement().enabled, "default env_shard_agreement is enabled");
+    CHECK(sh::env_mhc_sharded_m9(4) && sh::env_mhc_sharded_m9(2), "DS41_MHC_SHARDED_M9 defaults ON on W=2 and W=4");
+    CHECK(!sh::env_mhc_sharded_m9(3) && !sh::env_mhc_sharded_m9(1),
+          "DS41_MHC_SHARDED_M9 defaults OFF on W=1 and W=3");
+    CHECK(sh::env_shard_agreement(4).enabled && sh::env_shard_agreement(4).m9_enabled,
+          "default env_shard_agreement(4) has enabled=true, m9_enabled=true (M<=16)");
+    CHECK(sh::env_shard_agreement(2).enabled && sh::env_shard_agreement(2).m9_enabled,
+          "default env_shard_agreement(2) has enabled=true, m9_enabled=true (M<=16)");
+    CHECK(sh::env_shard_agreement(3).enabled && !sh::env_shard_agreement(3).m9_enabled,
+          "default env_shard_agreement(3) has m9_enabled=false (M<=8)");
 
+    ::setenv("DS41_MHC_SHARDED_M9", "0", 1);
+    CHECK(sh::env_shard_agreement(4).enabled && !sh::env_shard_agreement(4).m9_enabled,
+          "DS41_MHC_SHARDED_M9=0 rolls back m9_enabled in agreement to M<=8 on W=4");
+    CHECK(sh::env_shard_agreement(2).enabled && !sh::env_shard_agreement(2).m9_enabled,
+          "DS41_MHC_SHARDED_M9=0 rolls back m9_enabled in agreement to M<=8 on W=2");
+    ::unsetenv("DS41_MHC_SHARDED_M9");
     ::setenv("DS41_MHC_SHARDED", "0", 1);
-    CHECK(!sh::env_shard_agreement().enabled, "DS41_MHC_SHARDED=0 disables agreement");
+    CHECK(!sh::env_shard_agreement(4).enabled && !sh::env_shard_agreement(4).m9_enabled,
+          "DS41_MHC_SHARDED=0 disables both enabled and m9_enabled in agreement");
     ::setenv("DS41_MHC_SHARDED", "1", 1);
     ::setenv("DS41_MHC_BEHIND_AR", "0", 1);
     CHECK(!sh::env_shard_agreement().enabled, "BEHIND_AR=0 disables sharded agreement");

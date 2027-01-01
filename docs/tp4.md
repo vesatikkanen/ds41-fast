@@ -32,6 +32,45 @@ Leave `DS41_RDMA_TRAFFIC_CLASS` at `0` unless your switch is set up for lossless
 
 Then follow [From Hugging Face to the first request](running.md#from-hugging-face-to-the-first-request) with `WORLD=4`.
 
+### Check both rails on a lossless switch
+
+**Use `106` on all four ranks if your switch maps DSCP 26 to priority 3, with priority flow control (PFC) on 3 and explicit congestion notification (ECN) enabled.** Keep `0` on a non-PFC fabric. If your network uses a different mapping, check it with the switch operator first. The [traffic class](tuning.md#rocev2-transport) is the whole IP field, not a queue number: `106 = (26 << 2) | 2` (DSCP 26 and ECT(0)).
+
+Add `DS41_RDMA_TRAFFIC_CLASS=106` **inside the existing** `DS41_ENV=(...)` in `cluster.conf`. Keep it on one line. Starting from the four-Spark example, the line becomes:
+
+```bash
+DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=8192 DS41_DRIVER_BURST_CAP_US=12000 DS41_ROCE_QP_TIMEOUT=14 DS41_RDMA_TRAFFIC_CLASS=106)
+```
+
+Here is one working setup with a MikroTik CRS812 (RouterOS 7.25.3), one 200G cable per Spark and MTU 9000 end to end:
+
+| Where | What to verify |
+| :--- | :--- |
+| Both network interfaces on **each** Spark | Trust DSCP, not VLAN priority (PCP). DSCP 26 maps to priority 3 and 48 to 6. PFC is on for priority 3 only. |
+| All four switch ports | Preserve DSCP (`trust-l3=keep`). Map 26 to traffic class 3 and 48 to class 6 for congestion notifications. Enable PFC transmit and receive on 3 and verify ECN is active on queue 3. Global Ethernet pause is off. |
+| All four rank logs | Look for `tc=106` in the dual-rail mesh line. This confirms the engine setting, not the switch mapping. |
+
+On each Spark, use `show_gids` to match each RDMA device to the intended local interface, address and RoCEv2 index. Recheck after a link change. The launcher passes the same `DS41_VERBS` list to every rank; a valid index on one Spark can point elsewhere on another. Check both interfaces, not just the first one. For example, with the interface names from one Spark:
+
+```bash
+show_gids
+for nic in enp1s0f0np0 enP2p1s0f0np0; do
+    mlnx_qos -i "$nic"
+    ethtool -S "$nic" | grep -E 'rx_prio[03]_(bytes|buf_discard|pause):'
+done
+```
+
+Run the counter check before and after a long prompt. If priority 0 buffer drops grow while priority 3 bytes stay flat, check the marking and trust settings on both rails. PFC on priority 3 cannot protect traffic classified as priority 0. Compare `packet_seq_err` and `roce_adp_retrans` under each device's `ports/1/hw_counters/` in `/sys/class/infiniband/`. Pause frames and ECN marks alone are not packet drops. Some counters are shared by both functions of one physical port, so check before adding them together.
+
+### Pictures behind a switch
+
+On a switchless ring, pictures use the cables. **Behind a switch they still go over TCP** to the addresses in `DS41_PEERS`, and so does the part of the prompt with the picture. If that network is slow, for example Wi-Fi, running answers wait, and a delay of more than 30&nbsp;s stops the engine. Two ways out:
+
+- use addresses on the 200G network in `DS41_PEERS`, or
+- send pictures over RDMA, on all four Sparks. Add `DS41_VISION_ROCE_BCAST=1` **inside** the parentheses of your `DS41_ENV=( ... )` in `cluster.conf`. A second `DS41_ENV=` line would replace all your other settings.
+
+It is off by default because it has not been run on four Sparks behind a switch yet. On two and three Sparks and on a ring of four the same way is the default and tested.
+
 ## Results
 
 **v0.15.0, measured on 2026-12-22** on four DGX Sparks behind a 200G switch: default settings, no `DS41_ENV` overrides, CUDA 13.5.79 build with `libcublasLt` 13.11.0.59, vision on, GLP off, GPU clock capped at 2,200&nbsp;MHz.

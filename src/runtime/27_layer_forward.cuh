@@ -454,7 +454,8 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     };
 
     const bool binv_mhc_smallm =
-        (env_batch_invariant_exact() > 0) && (!force_prefill_kernels) && (!sp_active) && (M <= 1024);
+        (env_batch_invariant_exact() > 0) && (!force_prefill_kernels) && (!sp_active) &&
+        (M <= 1024 || wide_forward_in_progress_);
 
     auto launch_mhc_proj = [&](const __nv_bfloat16* h4_src, const DenseTensorView& fn,
                                const __nv_bfloat16* hilo_ptr = nullptr, bool rsqrt_ready = false,
@@ -506,6 +507,10 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     const auto one_node_side = [&](bool ffn) {
         return ds41::mhc_behind_ar::one_node_side_stream(mhc_one_node_side_, mhc_side_decode_scope_, mhc_side_mode_, ffn);
     };
+    const int wide_mhc_max_m = ds41::wide_decode::wide_mhc_max_m_limit(
+        cfg_.decode_max_m, cfg_.max_active_reqs,
+        tp_policy_.wide_mhc_epilogue, env_batch_invariant_exact() > 0,
+        wide_forward_in_progress_, force_prefill_kernels, sp_active);
     const bool defer_attn_mhc = ds41::mhc_behind_ar::can_defer_mhc_behind_ar({
         mhc_behind_ar_,
         force_prefill_kernels,
@@ -519,6 +524,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         lw.attn_norm.dtype == ds41::pack::DTYPE_BF16,
         has_p17b_scratch,
         one_node_side(/*ffn=*/false),
+        wide_mhc_max_m,
     });
     const bool defer_ffn_mhc = ds41::mhc_behind_ar::can_defer_mhc_behind_ar({
         mhc_behind_ar_,
@@ -533,6 +539,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         lw.ffn_norm.dtype == ds41::pack::DTYPE_BF16,
         has_p17b_scratch,
         one_node_side(/*ffn=*/true),
+        wide_mhc_max_m,
     });
 
     // DS41_FORCE_PREFILL_FAST bit 8: the prefill class splits its fused mHC kernel. The input of the
@@ -541,7 +548,8 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     const auto split_prefill_mhc = [&](const DenseTensorView& fn, const DenseTensorView& norm,
                                        const __nv_bfloat16* hilo) {
         return ds41::force_prefill_fast::mhc_on(
-                   ds41::force_prefill_fast::mask(), force_prefill_kernels, sp_active, M, M_q) &&
+                   ds41::force_prefill_fast::mask(), force_prefill_kernels, sp_active, M, M_q,
+                   vis_chunk_active_ ? 0 : prefill_mhc_rows_) &&
                mhc_behind_ar_ && has_p17b_scratch && env_batch_invariant_exact() > 0 && env_prefill_mhc_p13e() &&
                H == kHiddenSize && fn.dtype == ds41::pack::DTYPE_F32 && norm.dtype == ds41::pack::DTYPE_BF16 &&
                (mhc_onthefly_fp32_ || hilo != nullptr);
@@ -555,11 +563,11 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                                              const __nv_bfloat16* hilo, const float* rsqrt_src, int rows,
                                              cudaStream_t s, const DenseTensorView& scale, const DenseTensorView& base,
                                              float* out_pre) {
-        const int split_k = launch_mhc_proj_smallm_split(h4_src, fn, hilo, nullptr, rows, s, nullptr, nullptr,
-                                                         nullptr, nullptr, nullptr, d_mhc_split_scratch_);
-        rt_mhc_split_sinkhorn_kernel<<<rows, 16, 0, s>>>(
-            d_mhc_split_scratch_, scale.data, scale.dtype, base.data, base.dtype,
-            out_pre, d_hc_post_, d_hc_comb_, rows, d_mhc_split_scratch_, rsqrt_src, split_k);
+        launch_prefill_mhc_windows(h4_src, rsqrt_src, rows, s, scale.data, scale.dtype, base.data, base.dtype,
+            out_pre, d_hc_post_, d_hc_comb_, d_mhc_split_scratch_, [&](const __nv_bfloat16* h4, int n) {
+                return launch_mhc_proj_smallm_split(h4, fn, hilo, nullptr, n, s, nullptr, nullptr,
+                                                    nullptr, nullptr, nullptr, d_mhc_split_scratch_);
+            });
     };
 
     const auto mark_mhc = [&](cudaStream_t s, p38a::Mark edge) {
@@ -623,7 +631,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     };
     auto arm_mhc_task = [&](mbar::DeferredMhcTask<cudaStream_t>& task, cudaEvent_t ev_join, bool side, bool at_core,
                             std::function<void(cudaStream_t)> fn) -> bool {
-        if (!side || !(mhc_side_decode_scope_ || mhc_side_prefill_) ||
+        if (!side || !mhc_side_decode_scope_ ||
             s_mhc_ == nullptr || ev_mhc_fork_ == nullptr || ev_join == nullptr) {
             task.arm(std::move(fn));
             return true;
@@ -659,6 +667,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         weights_->world_size(),
         shard_comm_ready,
         tp3_mhc_balance_,
+        mhc_shard_m9_,
     });
     auto shard_attn_rx = [&](cudaStream_t s) {
         const auto* dmr_ds = static_cast<const ds41::comm::GpuRingDevState*>(comm_.direct_mr_ring_dev_state);
@@ -696,7 +705,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                 mark_mhc(s, p38a::AttnMhcEnd);
             },
             ops);
-        if (side_attn && side_attn_core && (mhc_side_decode_scope_ || mhc_side_prefill_)) {
+        if (side_attn && side_attn_core && mhc_side_decode_scope_) {
             mhc_core_fork_task_ = &attn_mhc_task;
         }
         mhc_shard_req_.armed = true;
@@ -960,7 +969,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         (lw.ffn_norm.dtype == ds41::pack::DTYPE_BF16) && ((H & 31) == 0);
     const bool want_pdl_attn_to_ffn =
         can_fuse_smallm_attn_to_ffn && !glp_hc_fold_layer_active(layer_id) &&
-        (M_q > 0) && ds41::pdl_epilogue::fused_epilogue_enabled_for_m(M) &&
+        (M_q > 0) && ds41::pdl_epilogue::fused_epilogue_enabled_for_m_wide(M, wide_mhc_max_m) &&
         (H == kHiddenSize) && tp_policy_.fused_mhc_epilogue &&
         env_pdl_fused_epilogue() && (d_pdl_epilogue_scratch_ != nullptr) &&
         static_cast<bool>(comm_.allreduce_f32_fused_mhc_epilogue);
@@ -1012,7 +1021,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     }
 
     if (!want_pdl_attn_to_ffn) stamp_decode(p36a::offset(layer_id, p36a::FfnMhc));
-    if (!sp_active && !force_prefill_kernels && M_q == M && !launch_gap_l2pf(l2pf_windows::kGapAttn, layer_id, M, err_out)) {
+    if (!sp_active && M_q == M && !launch_gap_l2pf(l2pf_windows::kGapAttn, layer_id, M, err_out)) {
         return false;
     }
 
@@ -1422,7 +1431,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         (next_lw_for_fusion->hc_attn_fn.dtype == ds41::pack::DTYPE_F32) &&
         (next_lw_for_fusion->attn_norm.dtype == ds41::pack::DTYPE_BF16) && ((H & 31) == 0);
     const bool want_pdl_ffn_to_next =
-        can_fuse_smallm_ffn_to_next && ds41::pdl_epilogue::fused_epilogue_enabled_for_m(M) &&
+        can_fuse_smallm_ffn_to_next && ds41::pdl_epilogue::fused_epilogue_enabled_for_m_wide(M, wide_mhc_max_m) &&
         (H == kHiddenSize) && tp_policy_.fused_mhc_epilogue &&
         env_pdl_fused_epilogue() && (d_pdl_epilogue_scratch_ != nullptr) &&
         static_cast<bool>(comm_.allreduce_f32_fused_mhc_epilogue);
@@ -1557,7 +1566,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
             next_attn_carry_out->attn_hc_bank           = s3_next_hc_bank;
         }
         if (!sp_active && env_prefill_discard_l2() &&
-            (env_batch_invariant_exact() == 0 || M_q > 1024 || force_prefill_kernels) && M_q >= 256) {
+            (env_batch_invariant_exact() == 0 || (M_q > 1024 && !wide_forward_in_progress_) || force_prefill_kernels) && M_q >= 256) {
             ds41::prefill_p15o::launch_p15o_discard_l2_range(
                 d_sub_out_, static_cast<size_t>(M_q) * static_cast<size_t>(H) * sizeof(float), stream_);
         }
@@ -1568,6 +1577,11 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         if (want_pdl_ffn_to_next) {
             ds41::mhc_behind_ar::ArOverlapArmGuard<cudaStream_t> ffn_ar_guard(
                 &comm_.set_next_ar_overlap_fn, ffn_mhc_task.make_callback());
+            ds41::mhc_behind_ar::FusedMhcTapArmGuard ffn_tap_guard(
+                &comm_.set_next_fused_mhc_tap,
+                (!sp_active && next_layer_tap_target_.active())
+                    ? next_layer_tap_target_
+                    : ds41::mhc_behind_ar::FusedMhcTapTarget{});
             if (moe_wh_2w_armed) {
                 if (!comm_.wormhole_2wave_finish_fused_mhc_epilogue(
                         d_h4_b_, d_hc_post_, d_hc_comb_,
@@ -1651,6 +1665,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
             next_lw_for_fusion->attn_norm.dtype == ds41::pack::DTYPE_BF16,
             has_p17b_scratch,
             one_node_side(/*ffn=*/false),
+            wide_mhc_max_m,
         });
         if (defer_next_attn_mhc) {
             // Defer Layer L+1 Attention mHC projection into Layer L+1 Attention's AR window!

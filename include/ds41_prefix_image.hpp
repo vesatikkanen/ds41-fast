@@ -175,11 +175,13 @@ inline prefix_resume::CkptGateResult checkpoint_gate(int32_t ckpt_id, int32_t hi
                                                      int32_t chunk, const prefix_resume::Provenance& prov,
                                                      const prefix_resume::DispatchThresholds& th,
                                                      const Marks& prompt_marks,
-                                                     bool micro_cont_enabled = false) noexcept {
+                                                     bool micro_cont_enabled = false,
+                                                     bool ckpt1_prompt_end = false) noexcept {
     namespace pr = prefix_resume;
     // Micro-continuations are text-only: vision chunks have their own dispatch.
     pr::CkptGateResult r = pr::checkpoint_gate(ckpt_id, hit, prompt_len, chunk, prov, th,
-                                               micro_cont_enabled && prompt_marks.empty());
+                                               micro_cont_enabled && prompt_marks.empty(),
+                                               ckpt1_prompt_end);
     if (prompt_marks.empty() || hit == prompt_len) return r;
     if (!r.allowed() && r.verdict != pr::CkptGate::kContinuationClass) return r;
     const uint32_t cls = pr::dispatch_class(chunk, th);

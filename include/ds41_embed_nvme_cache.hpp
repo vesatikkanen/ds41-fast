@@ -37,7 +37,7 @@ namespace ds41::embed_offload {
 
 inline constexpr char     kTensorName[] = "embed.weight";
 inline constexpr uint32_t kHotRows      = 16384u; // 160 MiB
-inline constexpr int      kStageRows    = 256;    // distinct rows of one staged GPU batch, 2.5 MiB
+inline constexpr int      kStageRows    = 512;    // distinct rows of one staged GPU batch (covers M=1..512 wide decode), 5.0 MiB
 inline constexpr int      kStageTokens  = 4096;   // tokens of one staged GPU batch
 
 static_assert(kStageRows >= kMaxVerifyRows, "a whole decode batch must fit into one staged batch");
@@ -77,7 +77,7 @@ inline constexpr Decision decide(int world_size, const char* env, bool ids_on_gp
     if (!want) return {};
     if (!ids_on_gpu) return {true, false, nullptr};
     return {false, env_is_explicitly_set(env),
-            "DS41_C1_GPU_PIPELINE and the causal refiner embed token ids that only the GPU knows"};
+            "the causal refiner embeds token ids that only the GPU knows"};
 }
 
 // ---- Row checksum ----------------------------------------------------------------------------------------
@@ -114,7 +114,7 @@ struct StageBatch {
 // distinct ids in order of first use, and for every token the index of its row. For any M > 0 at least one
 // token is taken.
 inline StageBatch plan_stage_batch(const int32_t* token_ids, int M, int32_t* unique_ids, int32_t* row_of) noexcept {
-    constexpr uint32_t kTable = 1024u; // power of two, 4 * kStageRows
+    constexpr uint32_t kTable = 2048u; // power of two, 4 * kStageRows
     static_assert(kTable >= 4u * static_cast<uint32_t>(kStageRows));
     std::array<int16_t, kTable> table;
     table.fill(-1);
@@ -122,7 +122,7 @@ inline StageBatch plan_stage_batch(const int32_t* token_ids, int M, int32_t* uni
     const int limit = std::min(M, kStageTokens);
     for (; b.tokens < limit; ++b.tokens) {
         const int32_t id = token_ids[b.tokens];
-        uint32_t h = (static_cast<uint32_t>(id) * 2654435761u) >> 22;
+        uint32_t h = (static_cast<uint32_t>(id) * 2654435761u) >> 21;
         while (table[h] >= 0 && unique_ids[table[h]] != id) h = (h + 1u) & (kTable - 1u);
         if (table[h] < 0) {
             if (b.rows == kStageRows) break;

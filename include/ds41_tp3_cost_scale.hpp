@@ -144,16 +144,31 @@ inline Scale from_env(int world) noexcept {
     return world == 3 && v && std::strcmp(v, "1") == 0 ? kThreeRanks : Scale{};
 }
 
-// DS41_C1_K8_UNLOCK_TP3 (default on, two or three ranks): lets a single stream verify eight drafts.
+// DS41_C1_K8_UNLOCK_TP3 (default on, two or three ranks) & DS41_W4_K8_UNLOCK (default on, four ranks):
+// lets a single stream verify eight drafts without the untested K=8 option margin (0.065 tokens) and
+// with a lower default M=9 step-time estimate.
 //
-// K=8 has to beat K=7 by 5% until one K=8 step has run, and only a K=8 step counts as that trial. The
-// built-in M=9 price is a cautious guess that caps the gain near 1-2%, so the trial never comes. At two
-// or three ranks K=8 competes with K=7 on equal terms. M=9 then costs 3.5% more than M=8, unless the
-// step times of one stream are known: kThreeRankStream, and stream_scale() with NVMe offload on two ranks.
-// Four ranks keep the guess and the 5%. A price in DS41_C1_TREE_COST_V2_MS wins.
+// With two-stage K=8 option pricing, a single stream prices drafting K=8 as an option to keep the 8th
+// draft only when its step-local survival justifies the paired M=8->M=9 verify delta, subject to a small
+// untested option margin (0.065 tokens) until one K=8 step has run. When unlocked, that untested margin
+// is dropped and M=9 defaults to 3.5% more than M=8 (36.10 ms on four ranks), unless the step times of
+// one stream are known (kThreeRankStream, or stream_scale() with NVMe offload on two ranks). Explicit
+// DS41_W4_K8_UNLOCK=0 restores 38.50 ms and the 0.065-token untested margin on four ranks. An explicit
+// price in DS41_C1_TREE_COST_V2_MS always wins.
 inline constexpr double kM9OverM8 = 36.10 / 34.87;
 
+inline bool w4_k8_unlock_from_env(int world) noexcept {
+    if (world != 4) return false;
+    const char* v = std::getenv("DS41_W4_K8_UNLOCK");
+    return !v || !*v || std::strcmp(v, "1") == 0;
+}
+
+inline const char* k8_unlock_env_name(int world) noexcept {
+    return world == 4 ? "DS41_W4_K8_UNLOCK" : "DS41_C1_K8_UNLOCK_TP3";
+}
+
 inline bool k8_unlock_from_env(int world) noexcept {
+    if (world == 4) return w4_k8_unlock_from_env(world);
     const char* v = std::getenv("DS41_C1_K8_UNLOCK_TP3");
     return (world == 2 || world == 3) && (!v || !*v || std::strcmp(v, "1") == 0);
 }

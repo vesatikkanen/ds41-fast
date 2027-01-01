@@ -266,11 +266,80 @@ static void packed_router() {
     }
 }
 
+template <int K_BLKS>
+void check_load_sfa_width() {
+    constexpr int SFW = (K_BLKS + 3) / 4;
+    // Allocate a multi-row buffer with canary guard bytes before and after every row.
+    alignas(16) std::array<uint8_t, 64 + 16 * K_BLKS + 64> buf{};
+    for (size_t i = 0; i < buf.size(); ++i) buf[i] = static_cast<uint8_t>(0xA5u ^ ((i * 73u + 19u) & 0xFFu));
+
+    for (int offset_mod4 : {0, 2}) {
+        const uint8_t* base = buf.data() + 16 + offset_mod4;
+        for (int row = 0; row < 8; ++row) {
+            const uint8_t* p0 = base + static_cast<size_t>(row) * K_BLKS;
+            const uintptr_t lo_bound = reinterpret_cast<uintptr_t>(p0);
+            const uintptr_t hi_bound = lo_bound + static_cast<uintptr_t>(K_BLKS);
+            int u16_loads = 0, u32_loads = 0;
+            std::array<uint32_t, SFW> got{};
+            p39e::load_sfa_words<K_BLKS, SFW>(
+                p0,
+                [&](const uint16_t* p) -> uint16_t {
+                    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+                    assert((a & 1u) == 0u && a >= lo_bound && a + 2u <= hi_bound);
+                    ++u16_loads;
+                    uint16_t v = 0;
+                    std::memcpy(&v, p, sizeof(v));
+                    return v;
+                },
+                [&](const uint32_t* p) -> uint32_t {
+                    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+                    assert((a & 3u) == 0u && a >= lo_bound && a + 4u <= hi_bound);
+                    ++u32_loads;
+                    uint32_t v = 0;
+                    std::memcpy(&v, p, sizeof(v));
+                    return v;
+                },
+                [&](int ks, uint32_t w) {
+                    assert(ks >= 0 && ks < SFW);
+                    got[static_cast<size_t>(ks)] = w;
+                });
+            // Compare bit-for-bit against exact byte-wise reference with neutral 0x7F padding past K_BLKS.
+            for (int ks = 0; ks < SFW; ++ks) {
+                uint32_t want = 0u;
+                for (int b = 0; b < 4; ++b) {
+                    const int idx = ks * 4 + b;
+                    const uint32_t byte_v = (idx < K_BLKS) ? static_cast<uint32_t>(p0[idx]) : 0x7Fu;
+                    want |= byte_v << (b * 8);
+                }
+                assert(got[static_cast<size_t>(ks)] == want);
+            }
+            // Verify coalesced load count savings (vs K_BLKS/2 naive uint16_t loads).
+            if constexpr ((K_BLKS & 3) == 0) {
+                if ((lo_bound & 3u) == 0u) {
+                    assert(u32_loads == SFW && u16_loads == 0);
+                } else {
+                    assert(u32_loads == SFW - 1 && u16_loads == 2);
+                }
+            } else {
+                assert(u32_loads == SFW - 1 && u16_loads == 1);
+            }
+        }
+    }
+}
+
+void load_sfa_words_parity() {
+    check_load_sfa_width<18>(); // TP4 (InterWidth=576)
+    check_load_sfa_width<24>(); // TP3 (InterWidth=768)
+    check_load_sfa_width<36>(); // TP2 (InterWidth=1152)
+    check_load_sfa_width<72>(); // TP1 (InterWidth=2304)
+}
+
 int main() {
     paired();
     short_prompts();
     overlap();
     w2_staging();
     packed_router();
-    std::puts("PASS P35B dual sweeps, short Direct-MR and staged layouts, local B, P24D, P39E W2 staging and router");
+    load_sfa_words_parity();
+    std::puts("PASS P35B dual sweeps, short Direct-MR and staged layouts, local B, P24D, P39E W2 staging, load_sfa_words, and router");
 }

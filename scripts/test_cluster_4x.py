@@ -149,7 +149,7 @@ class EngramShaTests(unittest.TestCase):
         """Three and four nodes load the whole pack. A node without room for it says so before anything starts."""
         (self.work / "proc").mkdir()
         (self.work / "proc/meminfo").write_text(f"MemAvailable: {102400 * 1024} kB\n")
-        for world, rest in ((3, 6512), (4, 3000)):  # three: 512 MiB more, the floor of the engine
+        for world, rest in ((3, 7152), (4, 3512)):  # with 512 MiB more, the floor of the engine
             with self.subTest(world=world):
                 self.make_pack(world)
                 fits = 102400 - rest - 3072
@@ -292,7 +292,7 @@ class LauncherTests(unittest.TestCase):
     def test_defaults_and_roles(self):
         for config in ("", EXAMPLE.read_text()):
             out = self.invoke("--port", "8200", config=config)
-            self.assertIn("v0.20.2 TP4", out)
+            self.assertIn("v0.22.1 TP4", out)
             self.assertIn("vision=on(zero-copy)", out)
             self.assertEqual(out.count(" --vision "), 4)
             self.assertIn("glp=off", out)
@@ -300,8 +300,8 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(out.count("--bind"), 1)
             self.assertIn("--bind 127.0.0.1:8200", out)
             self.assertEqual(out.count("--worker"), 3)
-            self.assertEqual(out.count("--max-slots 64 "), 4)
-            for key in ("MAX_SLOTS=64", "KV_TOKENS=20971520", "MAX_MODEL_LEN=1048576",
+            self.assertEqual(out.count("--max-slots 128 "), 4)
+            for key in ("MAX_SLOTS=128", "KV_TOKENS=20971520", "MAX_MODEL_LEN=1048576",
                         "BATCH_INVARIANT_EXACT=1", "KV_PACKED_ONLY=1", "CDFP16_RS=0",
                         "W2_DIRECT_MR_CDFP16=0", "ENGRAM_CACHE_MIB=8192", "SPEC_MEM=0",
                         "ENGRAM_SAFETY_FLOOR_MIB=4096", "KV_VMM=1", "CONC_UNIFY=1",
@@ -314,6 +314,13 @@ class LauncherTests(unittest.TestCase):
                          "DS41_SPEC_VERIFY_MODE=", "DS41_PROFILE_SKEW="):
             self.assertNotIn(promoted, out, promoted)
         self.assertEqual(self.invoke(script=STOP, config=EXAMPLE.read_text()).count("acquire "), 4)
+        # Explicit DS41_MAX_SLOTS=64 override via CLI and env; TP4 default is 128.
+        out_64_cli = self.invoke("--max-slots=64")
+        self.assertEqual(out_64_cli.count("--max-slots 64 "), 4)
+        self.assertEqual(out_64_cli.count("DS41_MAX_SLOTS=64 "), 4)
+        out_64_env = self.invoke(DS41_MAX_SLOTS="64")
+        self.assertEqual(out_64_env.count("--max-slots 64 "), 4)
+        self.assertEqual(out_64_env.count("DS41_MAX_SLOTS=64 "), 4)
 
     def check_metadata_preflight(self, start, world):
         # Run the remote preflight locally. A missing manifest stops valid cases before startup.
@@ -632,7 +639,7 @@ case "$script" in
         for key in ("DS41_GLP_FILE", "DS41_GLP_ALPHA", "DS41_GLP_DUAL_MODEL", "DS41_GLP_MODEL_NAME",
                     "DS41_VISION", "DS41_VISION_PACK"):
             self.invoke(config=f"DS41_ENV=({key}=1)", reject="cannot override")
-        for flag in ("--worker", "--rank=1", "--world-size=1", "--max-slots=0",
+        for flag in ("--worker", "--rank=1", "--world-size=1", "--max-slots=0", "--max-slots=129",
                      "--lib=/tmp/a.so", "--pack=/tmp/r.ds41", "--peers=10.0.0.1:1",
                      "--verbs=roce", "--tokenizer=/tmp/tok.json"):
             self.invoke(config=f"DS41_EXTRA_ARGS=({flag})", reject="cannot override")
@@ -874,15 +881,16 @@ case "$script" in
         self.assertIn('>>"$LOG"\n      kill -TERM "$PID"', start_src)
 
     def test_engine_floor_above_watchdog_floor(self):
-        """One to three nodes: the engine stops growing 512 MiB above the floor of the watchdog. Four: same floor."""
-        for hosts, engine in (("spark-01", 3584), ("spark-01 spark-02", 3584), ("a b c", 3584), ("a b c d", 3072)):
+        """The engine stops growing 512 MiB above the floor of the watchdog, with any number of nodes."""
+        for hosts in ("spark-01", "spark-01 spark-02", "a b c", "a b c d"):
             out = self.invoke(config=f"DS41_HOSTS=({hosts})\n")
-            self.assertEqual(out.count(f"DS41_MIN_FREE_MIB={engine} "), len(hosts.split()))
+            self.assertEqual(out.count("DS41_MIN_FREE_MIB=3584 "), len(hosts.split()))
             self.assertIn("MemAvailable>=3072 MiB", out)
         out = self.invoke(config="DS41_HOSTS=(spark-01 spark-02)\nDS41_MIN_FREE_MIB=4096\n")
         self.assertEqual(out.count("DS41_MIN_FREE_MIB=4608 "), 2)
         start_src = START.read_text()
         self.assertIn('"DS41_MIN_FREE_MIB=${ENGINE_FLOOR_MIB}"', start_src)
+        self.assertIn('KEEP_MIB=$((MIN_FREE_MIB + 512))\n', start_src)
         self.assertIn('"$WD_TAG" "$PID" "$START" "$FLOOR_MIB" "$LOG"', start_src)
 
     def test_vision_default_on_and_flags(self):
@@ -951,13 +959,14 @@ case "$script" in
         lines = [line for line in doc.splitlines() if line.startswith("DS41_ENV")]
         self.assertEqual(lines, ["DS41_ENV=(DS41_VISION_TP=1)", "DS41_ENV=(DS41_VISION_DP=1)",
                                  "DS41_ENV=(DS41_VISION_VIT_MMA=0)",
-                                 "DS41_ENV=(DS41_VISION_ASYNC=1)"])
+                                 "DS41_ENV=(DS41_VISION_ASYNC=0)"])
         self.assertEqual(self.invoke(config=lines[0] + "\n").count("DS41_VISION_TP=1 "), 4)
         self.assertNotIn("DS41_VISION_TP=", self.invoke())
         for script, ranks in ((START, 4), (START3, 3)):
             for line, name, val in ((lines[1], "DS41_VISION_DP", "1"),
                                     (lines[2], "DS41_VISION_VIT_MMA", "0"),
-                                    (lines[3], "DS41_VISION_ASYNC", "1")):
+                                    (lines[3], "DS41_VISION_ASYNC", "0"),
+                                    ("DS41_ENV=(DS41_VISION_HOST_MIB=512)", "DS41_VISION_HOST_MIB", "512")):
                 out = self.invoke(script=script, config=line + "\n")
                 self.assertEqual(out.count(f"{name}={val} "), ranks)
                 self.assertEqual(out.count(" --vision "), ranks)
@@ -980,11 +989,19 @@ case "$script" in
                              ("v0.19.0", True), ("v0190", True),
                              ("v0.20.0", True), ("v0200", True),
                              ("v0.20.1", True), ("v0201", True),
-                             ("v0.20.2", False), ("v0202", False)):
+                             ("v0.20.2", True), ("v0202", True),
+                             ("v0.20.3", True), ("v0203", True),
+                             ("v0.20.4", True), ("v0204", True), ("v0.21.0", True), ("v0210", True), ("v0.22.0", True), ("v0220", True), ("v0.22.1", False), ("v0221", False)):
             with self.subTest(version=version):
                 lib = f"libds41_fast-{version}-sm121a-cuda135.so"
                 self.invoke(config=f"DS41_LIB=/opt/{lib}\n")
                 self.assertEqual(f"{older} ({lib})" in self.stderr, old, self.stderr)
+        for version, old in (("v0.9.0", True), ("v0190", True), ("v0.20.0", True), ("v0200", True), ("v0.20.2", True),
+                             ("v0202", True), ("v0.20.3", True), ("v0203", True), ("v0.20.4", True), ("v0204", True),
+                             ("v0.21.0", True), ("v0210", True), ("v0.22.0", True), ("v0220", True), ("v0.22.1", False), ("v0221", False)):
+            with self.subTest(server=version):
+                self.invoke(config=f"DS41_SERVE_BIN=/opt/ds41-serve-{version}\nDS41_LIB=/opt/libds41_fast-v0.22.1.so\n")
+                self.assertEqual(f"{older} (ds41-serve-{version})" in self.stderr, old, self.stderr)
         for flag in ("DS41_PREFILL_SRTF", "DS41_C64_COPY_ONLY", "DS41_PREFIX_INFLIGHT_SHARE", "DS41_PREFIX_CLASS_MIN_M",
                      "DS41_PREFIX_MICRO_CONT", "DS41_CSA2_SHARED_BIGM", "DS41_DECODE_M32_FAST",
                      "DS41_PREFILL_INDEXER_Q8", "DS41_C1_OPT_TREE", "DS41_DSPARK_C8_ADAPT_BLK",
@@ -996,12 +1013,12 @@ case "$script" in
                 self.invoke(config=f"DS41_ENV=({flag}=0)\n")
                 self.assertIn(f"{disabled} ({flag}=0)", self.stderr)
         legacy = ("DS41_C64_K0_MIN_SLOTS=48 DS41_DECODE_MAX_M=96 DS41_PREFIX_CLASS_MIN_M=4096 "
-                  "DS41_H16_HOIST_SHARED_W2_A=1 DS41_LMHEAD_G16_MAX_M=16")
+                  "DS41_LMHEAD_G16_MAX_M=16")
         self.invoke(config=f"DS41_ENV=({legacy})\n")
         self.assertIn(f"{disabled} ({legacy})", self.stderr)
         for env in ("DS41_C64_K0_MIN_SLOTS=0 DS41_PREFIX_CLASS_MIN_M=7168 DS41_PREFIX_MICRO_CONT=1",
                     "DS41_CSA2_SHARED_BIGM=1",
-                    "DS41_DECODE_M32_FAST=14 DS41_PREFILL_INDEXER_Q8=1 DS41_H16_HOIST_SHARED_W2_A=0",
+                    "DS41_DECODE_M32_FAST=14 DS41_PREFILL_INDEXER_Q8=1",
                     "DS41_C1_OPT_TREE=1 DS41_DSPARK_C8_ADAPT_BLK=1 DS41_DSPARK_C2_ADAPT_K7=1 DS41_DSPARK_K7_PROTECT_MASK=1",
                     "DS41_C1_RDMA_STRIPE=0 DS41_LMHEAD_G16=1 DS41_LMHEAD_G16_MAX_M=64 DS41_L2PF_W1_WQB_TAIL=1",
                     "DS41_PREFILL_W1W3_PIPE=1 DS41_DECODE_M64_FAST=14 DS41_FORCE_PREFILL_FAST=15 DS41_DSPARK_PREP_FAST=1 DS41_DSPARK_HEAD_G16=0",
@@ -1013,7 +1030,7 @@ case "$script" in
     def test_combined_vision_and_glp_dry_run(self):
         # Combined --vision + --glp + --glp-alpha
         out = self.invoke("--vision", "--glp", "~/vec.gguf", "--glp-alpha", "0.5")
-        self.assertIn("v0.20.2 TP4", out)
+        self.assertIn("v0.22.1 TP4", out)
         self.assertIn("glp=~/vec.gguf(alpha=0.5)", out)
         self.assertIn("vision=on(zero-copy)", out)
         self.assertEqual(out.count(" --vision --glp ~/vec.gguf --glp-alpha 0.5"), 4)

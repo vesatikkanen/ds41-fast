@@ -64,6 +64,7 @@ struct P24aCyclic3Tx {};
 // Base of a Tx that holds the output, shared expert and ticket pointers of several chunks: the tiles have the rows of all
 // of them (ds41_tp2_prefill_tma.cuh). One rank stores everything itself.
 struct P24aJoinedTag {};
+struct P24aBlockedRows;
 template <class Tx>
 inline constexpr bool p24a_joined_v = std::is_base_of_v<P24aJoinedTag, Tx>;
 template <class Tx>
@@ -145,6 +146,7 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
     constexpr int K_BLKS  = K / 32;
     constexpr int SFW     = (K_BLKS + 3) / 4;  // words of four K32 scales per row
     constexpr int FULL    = K / 128;           // whole K128 steps; 576 adds one K64 step, 768=6, 1152=9
+    constexpr bool kPatchW = (InterWidth >= 1152); // Patch W active on W <= 2 (1152/2304); W >= 3 keeps baseline P24A W2
     static_assert(ds41::prefill_moe::has_tile_kernel_inst(K));
     static_assert(FULL == SFW ? K % 128 == 0 : K % 128 == 64);
     static_assert(!WIDE_HINTS || (FULL > 6 && !DUAL_MB)); // elsewhere it would change nothing
@@ -311,23 +313,33 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
                     const int r = tid - 256;
                     if (r < m_valid) {
                         const uint8_t* p0_a = sh_act_sc + static_cast<size_t>(row0 + r) * K_BLKS;
-                        #pragma unroll
-                        for (int ks = 0; ks < SFW; ++ks) {
-                            const uint8_t* p = p0_a + ks * 4;
-                            uint32_t lo16 = static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(p)));
-                            uint32_t hi16 = (ks * 4 + 2 < K_BLKS) ? static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(p + 2))) : 0x7F7Fu;
-                            smSFA[ks][r] = lo16 | (hi16 << 16);
+                        if constexpr (kPatchW) {
+                            p39e::load_sfa_words<K_BLKS, SFW>(
+                                p0_a,
+                                [](const uint16_t* p) { return __ldg(p); },
+                                [](const uint32_t* p) { return __ldg(p); },
+                                [&](int ks, uint32_t w) { smSFA[ks][r] = w; });
+                        } else {
+                            #pragma unroll
+                            for (int ks = 0; ks < SFW; ++ks) {
+                                const uint8_t* p = p0_a + ks * 4;
+                                uint32_t lo16 = static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(p)));
+                                uint32_t hi16 = (ks * 4 + 2 < K_BLKS) ? static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(p + 2))) : 0x7F7Fu;
+                                smSFA[ks][r] = lo16 | (hi16 << 16);
+                            }
                         }
                     } else {
                         #pragma unroll
                         for (int ks = 0; ks < SFW; ++ks) smSFA[ks][r] = 0x7F7F7F7Fu;
                     }
                 }
-                const int r_end = min(M_TILE, (m_valid + 15) & ~15);
-                for (int u = tid + m_valid * 4; u < r_end * 4; u += 512) {
-                    const int mr = u >> 2, c16 = u & 3, sw = c16 ^ (mr & 3);
-                    smA_sh[mr * 4 + sw] = make_uint4(0u, 0u, 0u, 0u);
-                    smA_sh[M_TILE * 4 + mr * 4 + sw] = make_uint4(0u, 0u, 0u, 0u);
+                if (!kPatchW || m_valid < M_TILE) {
+                    const int r_end = min(M_TILE, (m_valid + 15) & ~15);
+                    for (int u = tid + m_valid * 4; u < r_end * 4; u += 512) {
+                        const int mr = u >> 2, c16 = u & 3, sw = c16 ^ (mr & 3);
+                        smA_sh[mr * 4 + sw] = make_uint4(0u, 0u, 0u, 0u);
+                        smA_sh[M_TILE * 4 + mr * 4 + sw] = make_uint4(0u, 0u, 0u, 0u);
+                    }
                 }
 
                 float d0[4][4], d1[4][4], d2[4][4], d3[4][4];
@@ -367,17 +379,47 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
                                 const int br = wn + 16 + b_lane_r, bc = kb_in * 2 + b_lane_c;
                                 dev_ldmatrix_x4(nb0_0, nb1_0, nb0_1, nb1_1, &smB_c[br * 4 + (bc ^ (br & 3))]);
                             }
-                            #pragma unroll
-                            for (int mi = 0; mi < 4; ++mi) if (mi < m_sub_act) {
-                                uint32_t a0, a1, a2, a3;
-                                const int ar = wm + mi * 16 + a_lane_r, ac = kb_in * 2 + a_lane_c;
-                                dev_ldmatrix_x4(a0, a1, a2, a3, &smA_c[ar * 4 + (ac ^ (ar & 3))]);
-                                const int r0 = wm + mi * 16 + g;
-                                const uint32_t sfa_v = (smSFA[ks128][(t & 1) ? (r0 + 8) : r0] >> sh_b) & 0xFFu;
-                                dev_mma_m16n8k32_e4m3_e4m3(d0[mi][0], d1[mi][0], d2[mi][0], d3[mi][0], a0, a1, a2, a3, b0_0,  b1_0,  sfa_v, sfb_v);
-                                dev_mma_m16n8k32_e4m3_e4m3(d0[mi][1], d1[mi][1], d2[mi][1], d3[mi][1], a0, a1, a2, a3, b0_1,  b1_1,  sfa_v, sfb_v);
-                                dev_mma_m16n8k32_e4m3_e4m3(d0[mi][2], d1[mi][2], d2[mi][2], d3[mi][2], a0, a1, a2, a3, nb0_0, nb1_0, sfa_v, sfb_v);
-                                dev_mma_m16n8k32_e4m3_e4m3(d0[mi][3], d1[mi][3], d2[mi][3], d3[mi][3], a0, a1, a2, a3, nb0_1, nb1_1, sfa_v, sfb_v);
+                            if constexpr (kPatchW) {
+                                if (m_sub_act == 4) {
+                                    #pragma unroll
+                                    for (int mi = 0; mi < 4; ++mi) {
+                                        uint32_t a0, a1, a2, a3;
+                                        const int ar = wm + mi * 16 + a_lane_r, ac = kb_in * 2 + a_lane_c;
+                                        dev_ldmatrix_x4(a0, a1, a2, a3, &smA_c[ar * 4 + (ac ^ (ar & 3))]);
+                                        const int r0 = wm + mi * 16 + g;
+                                        const uint32_t sfa_v = (smSFA[ks128][(t & 1) ? (r0 + 8) : r0] >> sh_b) & 0xFFu;
+                                        dev_mma_m16n8k32_e4m3_e4m3(d0[mi][0], d1[mi][0], d2[mi][0], d3[mi][0], a0, a1, a2, a3, b0_0,  b1_0,  sfa_v, sfb_v);
+                                        dev_mma_m16n8k32_e4m3_e4m3(d0[mi][1], d1[mi][1], d2[mi][1], d3[mi][1], a0, a1, a2, a3, b0_1,  b1_1,  sfa_v, sfb_v);
+                                        dev_mma_m16n8k32_e4m3_e4m3(d0[mi][2], d1[mi][2], d2[mi][2], d3[mi][2], a0, a1, a2, a3, nb0_0, nb1_0, sfa_v, sfb_v);
+                                        dev_mma_m16n8k32_e4m3_e4m3(d0[mi][3], d1[mi][3], d2[mi][3], d3[mi][3], a0, a1, a2, a3, nb0_1, nb1_1, sfa_v, sfb_v);
+                                    }
+                                } else {
+                                    #pragma unroll
+                                    for (int mi = 0; mi < 4; ++mi) if (mi < m_sub_act) {
+                                        uint32_t a0, a1, a2, a3;
+                                        const int ar = wm + mi * 16 + a_lane_r, ac = kb_in * 2 + a_lane_c;
+                                        dev_ldmatrix_x4(a0, a1, a2, a3, &smA_c[ar * 4 + (ac ^ (ar & 3))]);
+                                        const int r0 = wm + mi * 16 + g;
+                                        const uint32_t sfa_v = (smSFA[ks128][(t & 1) ? (r0 + 8) : r0] >> sh_b) & 0xFFu;
+                                        dev_mma_m16n8k32_e4m3_e4m3(d0[mi][0], d1[mi][0], d2[mi][0], d3[mi][0], a0, a1, a2, a3, b0_0,  b1_0,  sfa_v, sfb_v);
+                                        dev_mma_m16n8k32_e4m3_e4m3(d0[mi][1], d1[mi][1], d2[mi][1], d3[mi][1], a0, a1, a2, a3, b0_1,  b1_1,  sfa_v, sfb_v);
+                                        dev_mma_m16n8k32_e4m3_e4m3(d0[mi][2], d1[mi][2], d2[mi][2], d3[mi][2], a0, a1, a2, a3, nb0_0, nb1_0, sfa_v, sfb_v);
+                                        dev_mma_m16n8k32_e4m3_e4m3(d0[mi][3], d1[mi][3], d2[mi][3], d3[mi][3], a0, a1, a2, a3, nb0_1, nb1_1, sfa_v, sfb_v);
+                                    }
+                                }
+                            } else {
+                                #pragma unroll
+                                for (int mi = 0; mi < 4; ++mi) if (mi < m_sub_act) {
+                                    uint32_t a0, a1, a2, a3;
+                                    const int ar = wm + mi * 16 + a_lane_r, ac = kb_in * 2 + a_lane_c;
+                                    dev_ldmatrix_x4(a0, a1, a2, a3, &smA_c[ar * 4 + (ac ^ (ar & 3))]);
+                                    const int r0 = wm + mi * 16 + g;
+                                    const uint32_t sfa_v = (smSFA[ks128][(t & 1) ? (r0 + 8) : r0] >> sh_b) & 0xFFu;
+                                    dev_mma_m16n8k32_e4m3_e4m3(d0[mi][0], d1[mi][0], d2[mi][0], d3[mi][0], a0, a1, a2, a3, b0_0,  b1_0,  sfa_v, sfb_v);
+                                    dev_mma_m16n8k32_e4m3_e4m3(d0[mi][1], d1[mi][1], d2[mi][1], d3[mi][1], a0, a1, a2, a3, b0_1,  b1_1,  sfa_v, sfb_v);
+                                    dev_mma_m16n8k32_e4m3_e4m3(d0[mi][2], d1[mi][2], d2[mi][2], d3[mi][2], a0, a1, a2, a3, nb0_0, nb1_0, sfa_v, sfb_v);
+                                    dev_mma_m16n8k32_e4m3_e4m3(d0[mi][3], d1[mi][3], d2[mi][3], d3[mi][3], a0, a1, a2, a3, nb0_1, nb1_1, sfa_v, sfb_v);
+                                }
                             }
                         }
                     }
@@ -450,18 +492,25 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
         // ---- 2. Routed W2 Tile (Unrolled K-loop, Sibling act_fp8 L2 Reuse, TX L2::evict_first) ----
         const int rem_rt = FUSE_SHARED ? (rem_all - n_sh_mtiles * cur_grp) : rem_all;
         const int wt         = p39e::tile_row(rem_rt, cur_grp);
-        const int loc_in_grp = rem_rt - wt * cur_grp;
-        const int nt_loc     = nt_base + loc_in_grp;
-        const int col_global = (nt256_start + nt_loc) * N_TILE;
+        int loc_in_grp = rem_rt - wt * cur_grp;
 
         const int ei      = tile_ei[wt];
-        const int m_off   = tile_moff[wt];
+        int m_off         = tile_moff[wt];
         const int e       = active_exp[ei];
         const int p0      = expert_offs[ei];
         const int m_cnt   = (expert_ends ? expert_ends[ei] : expert_offs[ei + 1]) - p0;
+        if constexpr (std::is_same_v<Tx, P24aBlockedRows>) p39e::block_w2(m_cnt, m_off, loc_in_grp);
+        const int nt_loc     = nt_base + loc_in_grp;
+        const int col_global = (nt256_start + nt_loc) * N_TILE;
         const int m_valid = min(M_TILE, m_cnt - m_off);
 
-        const uint8_t* w2_e = w2_ptrs[e];
+        const uint8_t*  w2_e = w2_ptrs[e];
+        const uint8_t*  s2_e_pre = nullptr;
+        const uint32_t* o2_e_pre = nullptr;
+        if constexpr (kPatchW) {
+            s2_e_pre = s2_ptrs[e];
+            o2_e_pre = s2_offs ? s2_offs[e] : nullptr;
+        }
         const int base_row  = p0 + m_off;
         // Keep only weights with a following M sibling under normal L2
         // replacement. The last reader streams them like the baseline.
@@ -471,6 +520,24 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
         const uint64_t polA = loc_in_grp + 1 < cur_grp ? en : ef;
         const uint8_t* act_base    = act_fp8 + static_cast<size_t>(base_row) * K;
         const uint8_t* w2_col_base = w2_e + static_cast<size_t>(col_global) * (K >> 1);
+
+        // Software-pipeline S2 scale row pointer resolution ahead of cp.async issue & zero-fill (W <= 2 only)
+        // so the dependent s2_offs[e][col] load hides underneath stage 0/1 async copies.
+        bool packed_slot_pre = false;
+        const uint8_t* sp2_row_pre = nullptr;
+        if constexpr (kPatchW) {
+            if (tid < N_TILE) {
+                if constexpr (ds41::tp2::has_compact_slots(InterWidth)) {
+                    packed_slot_pre = ds41::tp2::slot_ref_is_compact(s2_e_pre);
+                }
+                if (!packed_slot_pre) {
+                    const int sc_col = col_global + tid;
+                    sp2_row_pre = (o2_e_pre == nullptr)
+                        ? (s2_e_pre + static_cast<size_t>(sc_col) * K_BLKS)
+                        : (s2_e_pre + __ldg(o2_e_pre + sc_col));
+                }
+            }
+        }
 
         // sm_121a: keep cache-hint descriptors out of dual cp.async
         // instructions and rolled K-loops (FULL > 6, i.e. I_rank == 1152)
@@ -494,16 +561,32 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
             uint4* smB_st = smB_base + stage * (N_TILE * 4);
             if constexpr (IS_FULL) {
                 const int mr0 = tid >> 3, c0 = tid & 7;
-                if (mr0 < m_valid) {
-                    const uint4* src = reinterpret_cast<const uint4*>(
-                        act_base + static_cast<size_t>(mr0) * K + kb0 * 32);
-                    copy16(&smA_st[mr0 * 8 + (c0 ^ (mr0 & 7))], src + c0, polA);
-                }
-                const int mr1 = mr0 + 64;
-                if (mr1 < m_valid) {
-                    const uint4* src = reinterpret_cast<const uint4*>(
-                        act_base + static_cast<size_t>(mr1) * K + kb0 * 32);
-                    copy16(&smA_st[mr1 * 8 + (c0 ^ (mr1 & 7))], src + c0, polA);
+                if constexpr (kPatchW) {
+                    if (m_valid >= 64 || mr0 < m_valid) {
+                        const uint4* src = reinterpret_cast<const uint4*>(
+                            act_base + static_cast<size_t>(mr0) * K + kb0 * 32);
+                        copy16(&smA_st[mr0 * 8 + (c0 ^ (mr0 & 7))], src + c0, polA);
+                    }
+                    if (m_valid > 64) {
+                        const int mr1 = mr0 + 64;
+                        if (m_valid == M_TILE || mr1 < m_valid) {
+                            const uint4* src = reinterpret_cast<const uint4*>(
+                                act_base + static_cast<size_t>(mr1) * K + kb0 * 32);
+                            copy16(&smA_st[mr1 * 8 + (c0 ^ (mr1 & 7))], src + c0, polA);
+                        }
+                    }
+                } else {
+                    if (mr0 < m_valid) {
+                        const uint4* src = reinterpret_cast<const uint4*>(
+                            act_base + static_cast<size_t>(mr0) * K + kb0 * 32);
+                        copy16(&smA_st[mr0 * 8 + (c0 ^ (mr0 & 7))], src + c0, polA);
+                    }
+                    const int mr1 = mr0 + 64;
+                    if (mr1 < m_valid) {
+                        const uint4* src = reinterpret_cast<const uint4*>(
+                            act_base + static_cast<size_t>(mr1) * K + kb0 * 32);
+                        copy16(&smA_st[mr1 * 8 + (c0 ^ (mr1 & 7))], src + c0, polA);
+                    }
                 }
                 const int ln0 = tid >> 2, bc = tid & 3;
                 {
@@ -532,11 +615,13 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
             dev_cp_async_commit();
         };
 
-        const int r_end = min(M_TILE, (m_valid + 15) & ~15);
-        for (int u = tid + m_valid * 8; u < r_end * 8; u += 512) {
-            const int mr = u >> 3, c16 = u & 7, sw = c16 ^ (mr & 7);
-            smA_base[mr * 8 + sw] = make_uint4(0u, 0u, 0u, 0u);
-            smA_base[M_TILE * 8 + mr * 8 + sw] = make_uint4(0u, 0u, 0u, 0u);
+        if (!kPatchW || m_valid < M_TILE) {
+            const int r_end = min(M_TILE, (m_valid + 15) & ~15);
+            for (int u = tid + m_valid * 8; u < r_end * 8; u += 512) {
+                const int mr = u >> 3, c16 = u & 7, sw = c16 ^ (mr & 7);
+                smA_base[mr * 8 + sw] = make_uint4(0u, 0u, 0u, 0u);
+                smA_base[M_TILE * 8 + mr * 8 + sw] = make_uint4(0u, 0u, 0u, 0u);
+            }
         }
         issue_cp(std::true_type{}, 0, 0);
         // Both stages are free at tile entry. Overlap the second K128
@@ -548,20 +633,28 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
             sm_slot[tid] = __ldg(pair_slot + base_row + tid);
         }
         if (tid < N_TILE) {
-            const uint8_t*  s2_e = s2_ptrs[e];
-            const uint32_t* o2_e = s2_offs ? s2_offs[e] : nullptr;
             const int sc_col = col_global + tid;
+            const uint8_t* s2_e = nullptr;
             const uint8_t* sp2_row = nullptr;
+            bool packed_slot = false;
             uint8_t mode2_row = 255u;
-            bool packed_slot = false; // S2 of a compact expert slot (its table pointer is tagged)
-            if constexpr (ds41::tp2::has_compact_slots(InterWidth)) packed_slot = ds41::tp2::slot_ref_is_compact(s2_e);
-            if (packed_slot) {
-            } else if (o2_e == nullptr) {
-                sp2_row   = s2_e + static_cast<size_t>(sc_col) * K_BLKS;
-                mode2_row = 255u;
+            if constexpr (kPatchW) {
+                s2_e        = s2_e_pre;
+                sp2_row     = sp2_row_pre;
+                packed_slot = packed_slot_pre;
+                mode2_row   = (packed_slot || o2_e_pre == nullptr) ? 255u : __ldg(sp2_row);
             } else {
-                sp2_row   = s2_e + __ldg(o2_e + sc_col);
-                mode2_row = __ldg(sp2_row);
+                s2_e = s2_ptrs[e];
+                const uint32_t* o2_e = s2_offs ? s2_offs[e] : nullptr;
+                if constexpr (ds41::tp2::has_compact_slots(InterWidth)) packed_slot = ds41::tp2::slot_ref_is_compact(s2_e);
+                if (packed_slot) {
+                } else if (o2_e == nullptr) {
+                    sp2_row   = s2_e + static_cast<size_t>(sc_col) * K_BLKS;
+                    mode2_row = 255u;
+                } else {
+                    sp2_row   = s2_e + __ldg(o2_e + sc_col);
+                    mode2_row = __ldg(sp2_row);
+                }
             }
             if (packed_slot) {
                 if constexpr (ds41::tp2::has_compact_slots(InterWidth)) {
@@ -651,12 +744,20 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
             const int r = tid - 256;
             if (r < m_valid) {
                 const uint8_t* p0_a = act_scale + static_cast<size_t>(base_row + r) * K_BLKS;
-                #pragma unroll
-                for (int ks = 0; ks < SFW; ++ks) {
-                    const uint8_t* p = p0_a + ks * 4;
-                    uint32_t lo16 = static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(p)));
-                    uint32_t hi16 = (ks * 4 + 2 < K_BLKS) ? static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(p + 2))) : 0x7F7Fu;
-                    smSFA[ks][r] = lo16 | (hi16 << 16);
+                if constexpr (kPatchW) {
+                    p39e::load_sfa_words<K_BLKS, SFW>(
+                        p0_a,
+                        [](const uint16_t* p) { return __ldg(p); },
+                        [](const uint32_t* p) { return __ldg(p); },
+                        [&](int ks, uint32_t w) { smSFA[ks][r] = w; });
+                } else {
+                    #pragma unroll
+                    for (int ks = 0; ks < SFW; ++ks) {
+                        const uint8_t* p = p0_a + ks * 4;
+                        uint32_t lo16 = static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(p)));
+                        uint32_t hi16 = (ks * 4 + 2 < K_BLKS) ? static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(p + 2))) : 0x7F7Fu;
+                        smSFA[ks][r] = lo16 | (hi16 << 16);
+                    }
                 }
             } else {
                 #pragma unroll
@@ -697,19 +798,55 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
                         0x5410u);
                     dev_expand_8fp4_to_mxf8f6f4_b(pk, b0[ni], b1[ni]);
                 }
-                #pragma unroll
-                for (int mi = 0; mi < M_SUB; ++mi) if (mi < m_sub_act) {
-                    uint32_t a0, a1, a2, a3;
-                    const int ar = wm + mi * 16 + a_lane_r;
-                    const int ac = kb_in * 2 + a_lane_c;
-                    dev_ldmatrix_x4(a0, a1, a2, a3, &smA_c[ar * 8 + (ac ^ (ar & 7))]);
-                    const int r0 = wm + mi * 16 + g;
-                    const uint32_t sfa_pk = smSFA[ks][(t & 1) ? (r0 + 8) : r0];
+                if constexpr (kPatchW) {
+                    if (m_sub_act == M_SUB) {
+                        #pragma unroll
+                        for (int mi = 0; mi < M_SUB; ++mi) {
+                            uint32_t a0, a1, a2, a3;
+                            const int ar = wm + mi * 16 + a_lane_r;
+                            const int ac = kb_in * 2 + a_lane_c;
+                            dev_ldmatrix_x4(a0, a1, a2, a3, &smA_c[ar * 8 + (ac ^ (ar & 7))]);
+                            const int r0 = wm + mi * 16 + g;
+                            const uint32_t sfa_pk = smSFA[ks][(t & 1) ? (r0 + 8) : r0];
+                            #pragma unroll
+                            for (int ni = 0; ni < N_SUB; ++ni) {
+                                dev_mma_m16n8k32_e4m3_e2m1_bid<kb_in>(
+                                    d0[mi][ni], d1[mi][ni], d2[mi][ni], d3[mi][ni],
+                                    a0, a1, a2, a3, b0[ni], b1[ni], sfa_pk, sfb_pk[ni]);
+                            }
+                        }
+                    } else {
+                        #pragma unroll
+                        for (int mi = 0; mi < M_SUB; ++mi) if (mi < m_sub_act) {
+                            uint32_t a0, a1, a2, a3;
+                            const int ar = wm + mi * 16 + a_lane_r;
+                            const int ac = kb_in * 2 + a_lane_c;
+                            dev_ldmatrix_x4(a0, a1, a2, a3, &smA_c[ar * 8 + (ac ^ (ar & 7))]);
+                            const int r0 = wm + mi * 16 + g;
+                            const uint32_t sfa_pk = smSFA[ks][(t & 1) ? (r0 + 8) : r0];
+                            #pragma unroll
+                            for (int ni = 0; ni < N_SUB; ++ni) {
+                                dev_mma_m16n8k32_e4m3_e2m1_bid<kb_in>(
+                                    d0[mi][ni], d1[mi][ni], d2[mi][ni], d3[mi][ni],
+                                    a0, a1, a2, a3, b0[ni], b1[ni], sfa_pk, sfb_pk[ni]);
+                            }
+                        }
+                    }
+                } else {
                     #pragma unroll
-                    for (int ni = 0; ni < N_SUB; ++ni) {
-                        dev_mma_m16n8k32_e4m3_e2m1_bid<kb_in>(
-                            d0[mi][ni], d1[mi][ni], d2[mi][ni], d3[mi][ni],
-                            a0, a1, a2, a3, b0[ni], b1[ni], sfa_pk, sfb_pk[ni]);
+                    for (int mi = 0; mi < M_SUB; ++mi) if (mi < m_sub_act) {
+                        uint32_t a0, a1, a2, a3;
+                        const int ar = wm + mi * 16 + a_lane_r;
+                        const int ac = kb_in * 2 + a_lane_c;
+                        dev_ldmatrix_x4(a0, a1, a2, a3, &smA_c[ar * 8 + (ac ^ (ar & 7))]);
+                        const int r0 = wm + mi * 16 + g;
+                        const uint32_t sfa_pk = smSFA[ks][(t & 1) ? (r0 + 8) : r0];
+                        #pragma unroll
+                        for (int ni = 0; ni < N_SUB; ++ni) {
+                            dev_mma_m16n8k32_e4m3_e2m1_bid<kb_in>(
+                                d0[mi][ni], d1[mi][ni], d2[mi][ni], d3[mi][ni],
+                                a0, a1, a2, a3, b0[ni], b1[ni], sfa_pk, sfb_pk[ni]);
+                        }
                     }
                 }
             };
@@ -755,6 +892,20 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
                 uint32_t sfb_pk[N_SUB];
                 #pragma unroll
                 for (int ni = 0; ni < N_SUB; ++ni) sfb_pk[ni] = smSFB[ks][wn + ni * 8 + g];
+                uint32_t sfa_pk[M_SUB];
+                if (m_sub_act == M_SUB) {
+                    #pragma unroll
+                    for (int mi = 0; mi < M_SUB; ++mi) {
+                        const int r0 = wm + mi * 16 + g;
+                        sfa_pk[mi] = smSFA[ks][(t & 1) ? (r0 + 8) : r0];
+                    }
+                } else {
+                    #pragma unroll
+                    for (int mi = 0; mi < M_SUB; ++mi) if (mi < m_sub_act) {
+                        const int r0 = wm + mi * 16 + g;
+                        sfa_pk[mi] = smSFA[ks][(t & 1) ? (r0 + 8) : r0];
+                    }
+                }
                 auto compute_kb_r = [&](auto kb_tag) {
                     constexpr int kb_in = decltype(kb_tag)::value;
                     uint32_t b0[N_SUB], b1[N_SUB];
@@ -769,19 +920,33 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
                             0x5410u);
                         dev_expand_8fp4_to_mxf8f6f4_b(pk, b0[ni], b1[ni]);
                     }
-                    #pragma unroll
-                    for (int mi = 0; mi < M_SUB; ++mi) if (mi < m_sub_act) {
-                        uint32_t a0, a1, a2, a3;
-                        const int ar = wm + mi * 16 + a_lane_r;
-                        const int ac = kb_in * 2 + a_lane_c;
-                        dev_ldmatrix_x4(a0, a1, a2, a3, &smA_c[ar * 8 + (ac ^ (ar & 7))]);
-                        const int r0 = wm + mi * 16 + g;
-                        const uint32_t sfa_pk = smSFA[ks][(t & 1) ? (r0 + 8) : r0];
+                    if (m_sub_act == M_SUB) {
                         #pragma unroll
-                        for (int ni = 0; ni < N_SUB; ++ni) {
-                            dev_mma_m16n8k32_e4m3_e2m1_bid<kb_in>(
-                                d0[mi][ni], d1[mi][ni], d2[mi][ni], d3[mi][ni],
-                                a0, a1, a2, a3, b0[ni], b1[ni], sfa_pk, sfb_pk[ni]);
+                        for (int mi = 0; mi < M_SUB; ++mi) {
+                            uint32_t a0, a1, a2, a3;
+                            const int ar = wm + mi * 16 + a_lane_r;
+                            const int ac = kb_in * 2 + a_lane_c;
+                            dev_ldmatrix_x4(a0, a1, a2, a3, &smA_c[ar * 8 + (ac ^ (ar & 7))]);
+                            #pragma unroll
+                            for (int ni = 0; ni < N_SUB; ++ni) {
+                                dev_mma_m16n8k32_e4m3_e2m1_bid<kb_in>(
+                                    d0[mi][ni], d1[mi][ni], d2[mi][ni], d3[mi][ni],
+                                    a0, a1, a2, a3, b0[ni], b1[ni], sfa_pk[mi], sfb_pk[ni]);
+                            }
+                        }
+                    } else {
+                        #pragma unroll
+                        for (int mi = 0; mi < M_SUB; ++mi) if (mi < m_sub_act) {
+                            uint32_t a0, a1, a2, a3;
+                            const int ar = wm + mi * 16 + a_lane_r;
+                            const int ac = kb_in * 2 + a_lane_c;
+                            dev_ldmatrix_x4(a0, a1, a2, a3, &smA_c[ar * 8 + (ac ^ (ar & 7))]);
+                            #pragma unroll
+                            for (int ni = 0; ni < N_SUB; ++ni) {
+                                dev_mma_m16n8k32_e4m3_e2m1_bid<kb_in>(
+                                    d0[mi][ni], d1[mi][ni], d2[mi][ni], d3[mi][ni],
+                                    a0, a1, a2, a3, b0[ni], b1[ni], sfa_pk[mi], sfb_pk[ni]);
+                            }
                         }
                     }
                 };
@@ -826,17 +991,47 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
             if (chunk_valid <= 0) break;
 
             if (mw == c_idx) {
-                #pragma unroll
-                for (int mi = 0; mi < M_SUB; ++mi) {
-                    const int lr0 = mi * 16 + g, lr1 = lr0 + 8;
-                    #pragma unroll
-                    for (int ni = 0; ni < N_SUB; ++ni) {
-                        const int lc = wn + ni * 8 + t * 2, c4 = lc >> 2, sub = lc & 3;
-                        if (lr0 < chunk_valid) {
-                            *reinterpret_cast<float2*>(&smOut[lr0 * N_TILE + p39e::out_vec(lr0, c4) * 4 + sub]) = make_float2(d0[mi][ni], d1[mi][ni]);
+                if constexpr (kPatchW) {
+                    if (chunk_valid == 64) {
+                        #pragma unroll
+                        for (int mi = 0; mi < M_SUB; ++mi) {
+                            const int lr0 = mi * 16 + g, lr1 = lr0 + 8;
+                            #pragma unroll
+                            for (int ni = 0; ni < N_SUB; ++ni) {
+                                const int lc = wn + ni * 8 + t * 2, c4 = lc >> 2, sub = lc & 3;
+                                *reinterpret_cast<float2*>(&smOut[lr0 * N_TILE + p39e::out_vec(lr0, c4) * 4 + sub]) = make_float2(d0[mi][ni], d1[mi][ni]);
+                                *reinterpret_cast<float2*>(&smOut[lr1 * N_TILE + p39e::out_vec(lr1, c4) * 4 + sub]) = make_float2(d2[mi][ni], d3[mi][ni]);
+                            }
                         }
-                        if (lr1 < chunk_valid) {
-                            *reinterpret_cast<float2*>(&smOut[lr1 * N_TILE + p39e::out_vec(lr1, c4) * 4 + sub]) = make_float2(d2[mi][ni], d3[mi][ni]);
+                    } else {
+                        #pragma unroll
+                        for (int mi = 0; mi < M_SUB; ++mi) {
+                            const int lr0 = mi * 16 + g, lr1 = lr0 + 8;
+                            #pragma unroll
+                            for (int ni = 0; ni < N_SUB; ++ni) {
+                                const int lc = wn + ni * 8 + t * 2, c4 = lc >> 2, sub = lc & 3;
+                                if (lr0 < chunk_valid) {
+                                    *reinterpret_cast<float2*>(&smOut[lr0 * N_TILE + p39e::out_vec(lr0, c4) * 4 + sub]) = make_float2(d0[mi][ni], d1[mi][ni]);
+                                }
+                                if (lr1 < chunk_valid) {
+                                    *reinterpret_cast<float2*>(&smOut[lr1 * N_TILE + p39e::out_vec(lr1, c4) * 4 + sub]) = make_float2(d2[mi][ni], d3[mi][ni]);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    #pragma unroll
+                    for (int mi = 0; mi < M_SUB; ++mi) {
+                        const int lr0 = mi * 16 + g, lr1 = lr0 + 8;
+                        #pragma unroll
+                        for (int ni = 0; ni < N_SUB; ++ni) {
+                            const int lc = wn + ni * 8 + t * 2, c4 = lc >> 2, sub = lc & 3;
+                            if (lr0 < chunk_valid) {
+                                *reinterpret_cast<float2*>(&smOut[lr0 * N_TILE + p39e::out_vec(lr0, c4) * 4 + sub]) = make_float2(d0[mi][ni], d1[mi][ni]);
+                            }
+                            if (lr1 < chunk_valid) {
+                                *reinterpret_cast<float2*>(&smOut[lr1 * N_TILE + p39e::out_vec(lr1, c4) * 4 + sub]) = make_float2(d2[mi][ni], d3[mi][ni]);
+                            }
                         }
                     }
                 }
@@ -844,9 +1039,20 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
             __syncthreads();
 
             uint32_t rem_mask = 0u;
-            #pragma unroll
-            for (int r_step = 0; r_step < 4; ++r_step) {
-                if (warp_id + r_step * 16 < chunk_valid) rem_mask |= (1u << r_step);
+            if constexpr (kPatchW) {
+                if (chunk_valid == 64) {
+                    rem_mask = 0xFu;
+                } else {
+                    #pragma unroll
+                    for (int r_step = 0; r_step < 4; ++r_step) {
+                        if (warp_id + r_step * 16 < chunk_valid) rem_mask |= (1u << r_step);
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int r_step = 0; r_step < 4; ++r_step) {
+                    if (warp_id + r_step * 16 < chunk_valid) rem_mask |= (1u << r_step);
+                }
             }
             // Parallel 4-lane ticket metadata (lanes 0..3 own r_step 0..3!)
             int my_tok = 0;

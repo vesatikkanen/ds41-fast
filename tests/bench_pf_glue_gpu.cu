@@ -2,6 +2,7 @@
 // 16K ping-pong shapes (A: 2,336 local rows, B: 1,760), same TU sources as the runtime.
 // DRAM-cold L2 before every sample. Usage: bench_pf_glue_gpu [filter]
 #include "ds41_tp4_runtime.hpp"
+#include "ds41_fork_slot_reserve.hpp"
 #include "ds41_cuda_primitives.cuh"
 #include "ds41_prefill_attn_opt.cuh"
 #include "ds41_prefill_cqsp64_enc.cuh"
@@ -391,7 +392,7 @@ template <int MODE, bool DEFER> void test_mhc_mode(int m, int grid, int seed, in
                  *fn = dev<float>(24 * 4 * H), *sc = dev<float>(3), *base = dev<float>(24);
     static uint4* hilo = dev<uint4>((H / 64) * 2304);
     struct Out { __nv_bfloat16 *h4, *h4o, *xn; float *pre, *post, *comb, *inv; uint8_t *fp8, *sc, *ag; };
-    static Out o[2] = {}; 
+    static Out o[2] = {};
     if (!o[0].h4) for (auto& x : o) x = {dev<__nv_bfloat16>(size_t(MM) * 4 * H), dev<__nv_bfloat16>(size_t(MM) * 4 * H), dev<__nv_bfloat16>(size_t(MM) * H),
         dev<float>(MM * 4), dev<float>(MM * 4), dev<float>(MM * 16), dev<float>(MM), dev<uint8_t>(size_t(MM) * H), dev<uint8_t>(size_t(MM) * 160), dev<uint8_t>(size_t(MM) * 5376)};
     fb(h0, size_t(MM) * 4 * H, seed, seed % 2 ? 0.8f : 40.f); fb(asub, size_t(MM) * H, seed + 1, 0.3f); fb(fsub, size_t(MM) * H, seed + 2, 0.3f); fb(nw, H, seed + 3, 1.f);

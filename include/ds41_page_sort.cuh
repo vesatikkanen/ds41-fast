@@ -221,7 +221,7 @@ inline bool sort_pages(const void* base, size_t n_pages, double limit_ms, uint8_
     r.ms = passed();
     char line[512];
     print_line(line, sizeof line, r, ok);
-    std::fprintf(stderr, "[ds41_pages] %s%s%s\n", line, error != cudaSuccess ? " | " : "", error != cudaSuccess ? cudaGetErrorString(error) : "");
+    std::fprintf(stderr, "[ds41_pages] %s%s%s%s\n", line, r.pauses ? " | looked again after a pause" : "", error != cudaSuccess ? " | " : "", error != cudaSuccess ? cudaGetErrorString(error) : "");
     if (report) *report = r;
     return ok;
 }

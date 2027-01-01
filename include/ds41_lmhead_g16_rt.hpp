@@ -73,14 +73,26 @@ inline constexpr bool wants_planes(const char* v, bool head_fits) noexcept {
     return conc_unify::parse_strict_opt_in(v) || (parse_enabled(v) && head_fits);
 }
 
-// DS41_LMHEAD_G16_WARPS: shape of the stage-1 scan, 16 (default), 24 or 8 warps per CTA. Speed only.
-inline constexpr int kMaxScanWarps = 24;
+// DS41_LMHEAD_G16_WARPS: stage-1 scan warps per CTA.
+// Unset, empty, or "auto" (default): 8 warps for M <= 9 and 16 warps for M >= 10
+// (empirically measured 0-ULP fastest on GB10 across M=1..9 and M=16).
+// Explicit "8", "16", or "24" overrides M <= 16; passes with M > 16 always use 16.
+// Speed only (0-ULP bit-identical).
+inline constexpr int kMaxScanWarps        = 24;
+inline constexpr int kAutoScanWarpsLowMMax = 9;
 inline int parse_scan_warps(const char* v) noexcept {
     if (v != nullptr && std::strcmp(v, "24") == 0) return 24;
+    if (v != nullptr && std::strcmp(v, "16") == 0) return 16;
     if (v != nullptr && std::strcmp(v, "8") == 0) return 8;
-    return 16;
+    return 0; // auto: 8 warps for M <= 9, 16 warps for M >= 10
 }
 inline int env_scan_warps() noexcept { return parse_scan_warps(std::getenv("DS41_LMHEAD_G16_WARPS")); }
+
+inline constexpr int lmhead_g16_scan_warps(int rows, int env_override = 0) noexcept {
+    if (rows > kMaxRows) return 16;
+    if (env_override == 8 || env_override == 16 || env_override == 24) return env_override;
+    return (rows <= kAutoScanWarpsLowMMax) ? 8 : 16;
+}
 
 // DS41_LMHEAD_G16_MAX_M: largest pass that takes the g16 head. Unset or empty: 64, the default. A number
 // from 17 to 64: that many rows. "0" or anything else: 16, the rows of one tile. Wider passes read each

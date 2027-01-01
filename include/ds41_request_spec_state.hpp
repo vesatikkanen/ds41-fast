@@ -23,6 +23,7 @@
 
 #include "ds41_block_verify.hpp"
 #include "ds41_c1_tree_cost_v2.hpp"
+#include "ds41_step_forecast.hpp"
 #include "ds41_moe_tetris.hpp"
 #include "ds41_ot_fork_exact.hpp"
 #include "ds41_oco_sam_hfd.hpp"
@@ -56,8 +57,12 @@ struct StaticSpecCostTable {
     double draft_base_ms  = 2.10;
     double draft_per_k_ms = 0.25;
 
+    // Long-context KV floor curve at {16K, 32K, 64K, 128K} (us) for M <= 8 MXFP4 CSA2
+    // certified-pruned radix indexing + top-512 sparse attention (+0.5 / +1.5 / +3.5 / +7.5 ms
+    // over the 29.0 ms short-context floor, 62.5 us/1K above 8K), replacing the legacy pre-MXFP4
+    // dense scan curve ({44, 58, 80, 122} ms) that understated lambda ~4x at 128K.
     static constexpr int32_t kPositions[5] = {8192, 16384, 32768, 65536, 131072};
-    int64_t long_floor_us[4] = {44000, 58000, 80000, 122000};
+    int64_t long_floor_us[4] = {29500, 30500, 32500, 36500};
 
     static StaticSpecCostTable from_env(const tp3_cost::Scale& scale = {}) noexcept {
         StaticSpecCostTable tbl{};
@@ -183,6 +188,8 @@ struct RequestSpecState {
     ds41::p25b::HfdThinkGuard                      hfd_guard{};       // Per-request HFD <think> guard
     ds41::moe_tetris::RequestExpertAffinity        expert_affinity{}; // Per-request 384-bit MoE-TETRIS affinity
     ds41::c1::TreeRenewalState                     tree_v2_state{};   // Opt-in DS41_C1_TREE_COST_V2 per-request renewal state
+    ds41::c1::StepForecastState                    step_forecast{};   // Strictly-causal overlapping forecast state
+    ds41::c1::StepForecastState                    frozen_step_forecast{}; // Frozen copy at draft start
 
     RequestSpecStateSnapshot frozen_snap{};
     StaticSpecCostTable      static_cost{};
@@ -209,6 +216,8 @@ struct RequestSpecState {
         hfd_guard.reset(hfd_guard_cfg);
         expert_affinity.reset();
         tree_v2_state.reset(tree_v2_cfg);
+        step_forecast.clear();
+        frozen_step_forecast.clear();
         if (enable_local_tage_ras && tage_cfg.enabled) {
             if (!local_tage_ras) {
                 local_tage_ras = std::make_unique<ds41::tage_ras::TageRasPredictor>(tage_cfg);
@@ -280,6 +289,7 @@ struct RequestSpecState {
             snap.prop_step_active = false;
         }
         oco_cal.freeze_for_step();
+        frozen_step_forecast = step_forecast;
         snap.oco_inv_tau = oco_cal.proposal_inv_temp(0);
         snap.hfd_allow   = hfd_guard.freeze_for_step(use_exact_verify);
         snap.frozen      = true;
@@ -375,6 +385,10 @@ struct RequestSpecState {
         if (tree_v2_state.active) {
             const uint64_t tv2_h = tree_v2_state.digest_u64();
             mix_bytes(&tv2_h, sizeof(tv2_h));
+        }
+        if (step_forecast.active()) {
+            const uint64_t sf_h = step_forecast.digest_u64();
+            mix_bytes(&sf_h, sizeof(sf_h));
         }
         return h;
     }

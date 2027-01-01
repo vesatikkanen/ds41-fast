@@ -920,6 +920,74 @@ void test_security_and_throughput() {
     std::printf("[PASS] Test 6: Security checks & 64K sequential throughput measurement\n");
 }
 
+// ============================================================================
+// Test 7: Buffered-Fallback Page-Cache Eviction (sync_file_range + DONTNEED)
+// ============================================================================
+void test_buffered_write_eviction() {
+    using namespace ds41::kv_l2;
+    TempDir tmp("ds41_t7_bufevict_");
+
+    Config cfg;
+    cfg.dir             = tmp.path();
+    cfg.max_bytes       = 64ULL * 1024ULL * 1024ULL;
+    cfg.storage_mode    = StorageMode::PackedSegment;
+    cfg.use_o_direct    = false; // Force buffered write fallback path deterministically
+    cfg.fsync_on_write  = false;
+
+    NvmeKvL2Store store;
+    CHECK(store.open(cfg));
+
+    const KeyContext ctx = make_default_ctx(0u);
+    const auto toks = make_tokens(2u, ctx.page_tokens, 777);
+    std::vector<PagePayload> payloads = {
+        make_canonical_payload(0x7001ULL),
+        make_canonical_payload(0x7002ULL),
+    };
+
+    const auto wres = store.write_prefix_pages(ctx, toks.data(), toks.size(), payloads);
+    CHECK(wres.ok);
+    CHECK_EQ(wres.written_pages, 2u);
+
+    const Stats st = store.stats();
+    CHECK(!st.o_direct_enabled);
+#ifdef __linux__
+    CHECK(st.buffered_write_evictions >= 1ULL);
+#else
+    CHECK_EQ(st.buffered_write_evictions, 0ULL);
+#endif
+
+    // Direct helper safety checks on invalid/zero ranges and valid buffered fd
+    CHECK(!detail::evict_buffered_write_range(-1, 0ULL, 4096u, false));
+    const std::string probe = tmp.path() + "/evict_probe.bin";
+    const int fd = ::open(probe.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    CHECK(fd >= 0);
+    if (fd >= 0) {
+        std::vector<uint8_t> pattern(4096u, 0x5Au);
+        CHECK(detail::pwrite_exact(fd, pattern.data(), pattern.size(), 0ULL));
+        CHECK(!detail::evict_buffered_write_range(fd, 0ULL, 0u, false));
+        const bool evicted = detail::evict_buffered_write_range(fd, 0ULL, pattern.size(), false);
+        const bool evicted_synced = detail::evict_buffered_write_range(fd, 0ULL, pattern.size(), true);
+#ifdef __linux__
+        CHECK(evicted);
+        CHECK(evicted_synced);
+#else
+        CHECK(!evicted);
+        CHECK(!evicted_synced);
+#endif
+        ::close(fd);
+    }
+
+    // Data written on buffered fallback must still read back bit-exact
+    const auto rres = store.read_prefix_pages(ctx, toks.data(), toks.size());
+    CHECK_EQ(rres.hit_pages, 2u);
+    CHECK_EQ(rres.stop_status, ReadStatus::Ok);
+    CHECK(rres.pages[0] == payloads[0]);
+    CHECK(rres.pages[1] == payloads[1]);
+    store.close();
+
+    std::printf("[PASS] Test 7: Buffered-fallback write page-cache eviction (sync_file_range + DONTNEED)\n");
+}
+
 } // namespace
 
 int main() {
@@ -931,11 +999,12 @@ int main() {
     test_lru_quota_and_restart_persistence();
     test_four_rank_lockstep_agreement();
     test_security_and_throughput();
+    test_buffered_write_eviction();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "FAILED with %d error(s)\n", g_failures);
         return 1;
     }
-    std::printf("=== ALL 7 TEST SUITES PASSED (0 failures, 0-ULP bit-exact) ===\n");
+    std::printf("=== ALL 8 TEST SUITES PASSED (0 failures, 0-ULP bit-exact) ===\n");
     return 0;
 }

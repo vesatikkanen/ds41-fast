@@ -105,6 +105,21 @@ void test_engram_draft_prefetch_primitives() {
     REQUIRE(!cache.has_entries());
     REQUIRE(!cache.lookup(1u, 0xABCDEFULL, got));
 
+    std::atomic<bool> stop{false};
+    const auto fail = [&] {
+        REQUIRE(cache.insert(1, 23, row));
+        throw std::bad_alloc();
+    };
+    std::thread worker([&] { run_draft_prefetch(stop, fail); });
+    worker.join();
+    REQUIRE(stop.load(std::memory_order_acquire));
+    REQUIRE(cache.lookup(1, 23, got) && std::memcmp(got, row, sizeof(row)) == 0);
+    REQUIRE(!cache.lookup(1, 24, got));
+    stop.store(false);
+    cache.begin_step();
+    run_draft_prefetch(stop, [&] { REQUIRE(cache.insert(14, 24, row)); });
+    REQUIRE(!stop.load() && !cache.contains(1, 23) && cache.contains(14, 24));
+
     // 3. build_incremental_toks4 bit-exact parity with snapshot_toks4 across positions & depths
     for (int32_t base_pos : {0, 1, 2, 3, 4, 17, 128, 500}) {
         std::vector<int32_t> hist(static_cast<size_t>(base_pos + 16), 0);

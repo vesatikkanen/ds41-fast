@@ -26,6 +26,7 @@
 #include "ds41_config.h"
 #include "ds41_cuda_primitives.cuh"
 #include "ds41_pack.h"
+#include "ds41_router_guard.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>

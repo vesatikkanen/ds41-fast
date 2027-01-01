@@ -449,7 +449,8 @@ void pb_cert_base_gemv_kernel(
     const int v    = static_cast<int>(blockIdx.x) * 4 + wid;
 
     __shared__ float sm_ub[4][M_FIXED];
-    if (lane < M_FIXED) sm_ub[wid][lane] = -INFINITY;
+    // Only for a row past the end. Otherwise lane 0 writes every entry that is read, and nothing may race with it.
+    if (v >= layout.V_local && lane < M_FIXED) sm_ub[wid][lane] = -INFINITY;
 
     if (v < layout.V_local) {
         const uint64_t ef = pbc_evict_first_pol();

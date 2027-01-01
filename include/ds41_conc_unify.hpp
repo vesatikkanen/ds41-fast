@@ -94,7 +94,7 @@ inline bool env_cert_int8_wide_fused() noexcept {
 }
 
 // C64 K=0 target-only slot crossover:
-//   - Explicit valid DS41_C64_K0_MIN_SLOTS (0 or 17..kMaxSlots+1) ALWAYS takes precedence.
+//   - Explicit valid DS41_C64_K0_MIN_SLOTS (0 or 17..kMaxActiveRequests+1) ALWAYS takes precedence.
 //   - Zero disables the crossover.
 inline int resolve_c64_k0_min_slots(bool conc_unify, const char* env_val) noexcept {
     const int def_slots = conc_unify ? kUnifyC64K0Slots : kDefaultC64K0Slots;
@@ -102,7 +102,7 @@ inline int resolve_c64_k0_min_slots(bool conc_unify, const char* env_val) noexce
     char* end = nullptr;
     const long n = std::strtol(env_val, &end, 10);
     if (end && end != env_val && *end == '\0' &&
-        (n == 0L || (n > 16L && n <= static_cast<long>(ds41::kMaxSlots + 1)))) {
+        (n == 0L || (n > 16L && n <= static_cast<long>(ds41::kMaxActiveRequests + 1)))) {
         return static_cast<int>(n);
     }
     return def_slots;
@@ -156,6 +156,32 @@ inline int decode_max_m(const char* raw) noexcept {
     if (raw && std::strcmp(raw, "128") == 0) return 128;
     if (raw && std::strcmp(raw, "160") == 0) return 160;
     return kMaxVerifyRows;
+}
+
+inline constexpr int kWideDecodeMaxM = 512;
+
+// Resolve decode verify row ceiling for the configured active request cap.
+// When effective_max_active <= 64 (default), preserves decode_max_m(raw) verbatim (<= 192).
+// When effective_max_active > 64, defaults to 512 and honors documented explicit buckets
+// {96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 448, 512} clamped >= effective_max_active.
+inline int resolve_decode_max_m(const char* raw, uint32_t effective_max_active) noexcept {
+    if (effective_max_active <= static_cast<uint32_t>(kMaxActiveRequests)) {
+        return decode_max_m(raw);
+    }
+    const int min_m = static_cast<int>(effective_max_active);
+    int resolved = kWideDecodeMaxM;
+    if (raw && *raw) {
+        char* end = nullptr;
+        const long n = std::strtol(raw, &end, 10);
+        if (end && end != raw && *end == '\0') {
+            if (n == 96L || n == 128L || n == 160L ||
+                n == 192L || n == 224L || n == 256L || n == 288L ||
+                n == 320L || n == 352L || n == 384L || n == 448L || n == 512L) {
+                resolved = static_cast<int>(n);
+            }
+        }
+    }
+    return resolved < min_m ? min_m : resolved;
 }
 
 inline int resolve_profiled_budget_max_m(bool conc_unify, const char* env_val) noexcept {
@@ -293,6 +319,19 @@ inline constexpr int resolve_conc_b18_row_cap(int active_slots, bool conc_unify,
     if (!conc_unify || active_slots <= 16 || active_slots >= 32) return b18_rows;
     return (b18_rows > kUnifyMidConcRowCap) ? kUnifyMidConcRowCap : b18_rows;
 }
+
+// DS41_MID_CONC_DRAFT=1: 17 to 31 requests draft as deep as 16 and 32 do. Rank 0 plans for all.
+struct DraftPolicy {
+    bool mid_conc = parse_strict_opt_in(std::getenv("DS41_MID_CONC_DRAFT"));
+
+    // At most 31 x 3 draft rows. The profiled planner still chooses the verify rows.
+    int predraft_b18_rows(int slots, bool unify, int rows, int world_size,
+                          bool profiled_wide, int blk, int row_limit) const noexcept {
+        const int capped = resolve_conc_b18_row_cap(slots, unify, rows);
+        return mid_conc && world_size == 4 && profiled_wide && blk == kUnifyC16ShortBlk &&
+               row_limit >= kCertInt8ExtMaxM ? rows : capped;
+    }
+};
 
 // Draft depth from recent acceptance (`DS41_DSPARK_C8_ADAPT_BLK`, `DS41_DSPARK_C2_ADAPT_K7`, see
 // ds41_dspark_adapt_blk.hpp). They act only on steps planned by DS41_PROFILED_BUDGET.

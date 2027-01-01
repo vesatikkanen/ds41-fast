@@ -942,9 +942,10 @@ static __global__ void lctx_select_l20_blocks_kernel(
 
 inline void launch_l20_blocks(const LctxDecodeIndexerWorkspace& ws, const int32_t* positions,
                               int32_t* blocks, int32_t* counts, int M, int layer_id,
-                              int ratio, cudaStream_t stream) {
+                              int ratio, cudaStream_t stream, int split_rows = 0) {
     if (layer_id == kCandidateSourceLayer && blocks && counts && M > 0) {
-        const int splits = std::max(1, std::min(16, 48 / M));
+        // split_rows: rows that do work when the others are trivial (DS41_IDX_SPLIT); sizes the grid only.
+        const int splits = std::max(1, std::min(16, 48 / (split_rows > 0 ? std::min(split_rows, M) : M)));
         lctx_select_l20_blocks_kernel<<<dim3(splits, M), cand::threads, 0, stream>>>(
             ws.d_ord_scores, ws.max_c_len, positions, ratio, blocks, counts,
             ws.d_blk_max, ws.d_hist0, ws.d_out_cnt, splits);
@@ -3674,8 +3675,11 @@ __device__ __forceinline__ void lctx_csa2_flash_split_merge_body(
 
     // Fused KV ring commit on `hd == 0` CTA (all attention CTAs have finished!)
     if (do_commit) {
+        // The KV norm writes this buffer several launches earlier. It has finished even before the wait above, but
+        // only because the wq_b kernel in between releases its successor after its own full wait. With __ldg this
+        // read stood in front of the wait and depended on that.
         *reinterpret_cast<uint2*>(win_ring_commit + c_dst) =
-            __ldg(reinterpret_cast<const uint2*>(kv_win_cur_commit + static_cast<size_t>(m) * kHeadDim + d0));
+            prim::ld_awaited(reinterpret_cast<const uint2*>(kv_win_cur_commit + static_cast<size_t>(m) * kHeadDim + d0));
     }
 
     const float* ml_row = split_ml + (static_cast<size_t>(m) * H_local + hd) * num_splits * 2;
@@ -4909,6 +4913,7 @@ __global__ __launch_bounds__((Q_GRP == 6 ? 192 : 256), 2) void lctx_csa2_indexer
                     const int nc = sm_n_cand[q];
                     if (nc > 0) flush_query_q(q, nc);
                 }
+                __syncthreads(); // every warp has read the counts, and the next one may be written
                 if (want_flush) my_nc = 0;
                 my_tv = sm_top_v[my_q * kIndexTopK + kIndexTopK - 1];
                 my_ti = sm_top_i[my_q * kIndexTopK + kIndexTopK - 1];
@@ -5948,10 +5953,17 @@ void lctx_csa2_indexer_grouped_radix_score_kernel(
 ) {
     const int count = groups->count;
     if (count == 0) return;
-    const int splits = grid.splits(count);
     const int block = static_cast<int>(blockIdx.x);
-    const int group = block / splits;
-    if (group >= count) return;
+    int group, split, splits;
+    if (!seed_only && groups->prop_ctas > 0 &&
+        static_cast<int>(groups->prop_ctas) <= static_cast<int>(gridDim.x)) {
+        if (!groups->resolve_prop_cta(block, group, split, splits)) return;
+    } else {
+        splits = grid.splits(count);
+        group  = block / splits;
+        if (group >= count) return;
+        split  = block % splits;
+    }
     const int m0 = groups->first[group];
     const int row_end = groups->first[group + 1];
     const bool prunes = ds41::runtime::lctx_group_prunes(row_end - m0);
@@ -5962,7 +5974,7 @@ void lctx_csa2_indexer_grouped_radix_score_kernel(
         lctx_mq_radix_score_rows<Q_GRP, TOP_K, false, SCREEN && ds41::runtime::lctx_group_prunes(Q_GRP)>(
             iq_packed, iw, slot_ids, positions, page_tables, idx_k_packed_pool,
             d_ord_scores, d_hist0, out_topk, out_topk_n, cand_count,
-            m0, row_end, layer_id, src_idx, ratio, max_pages_per_slot, block % splits, splits, score_stride,
+            m0, row_end, layer_id, src_idx, ratio, max_pages_per_slot, split, splits, score_stride,
             0, 1, 0, seed_only, cutoffs);
     };
     switch (ds41::runtime::lctx_group_width(row_end - m0)) {
@@ -6675,8 +6687,12 @@ inline void launch_decode_indexer_mxf4_radix(
     bool fork_aware = false, bool cert_prune = false,
     // Device address of the row groups of these M rows, read at replay. Replaces the uniform query
     // groups (tp_world == 1 only).
-    const ds41::runtime::LctxQueryGroups* groups = nullptr
+    const ds41::runtime::LctxQueryGroups* groups = nullptr,
+    // DS41_IDX_SPLIT: rows that do work when the others have trivial positions. Sizes the selection
+    // grids as for that many rows; every row is still covered, and the output does not depend on it.
+    int split_rows = 0
 ) {
+    const int sel_rows = split_rows > 0 ? std::min(split_rows, M) : M;
     const int total_pages = (max_c_len + 63) >> 6;
     const int pages_per_rank = (total_pages + tp_world - 1) / tp_world;
     const int rank_pg0 = tp_rank * pages_per_rank;
@@ -6709,7 +6725,10 @@ inline void launch_decode_indexer_mxf4_radix(
             using ds41::runtime::LctxGroupGrid;
             using ds41::runtime::LctxQueryGroups;
             // A captured launch also serves later, longer contexts: do not size it for this length.
-            const int budget = dyn_graph_tp1 ? 96 : target_ctas;
+            // On eager launches with >= 96 pages, use 96 CTAs so proportional group tables stay active.
+            const int budget = dyn_graph_tp1
+                ? LctxQueryGroups::kMaxPropCtas
+                : (rank_pages >= LctxQueryGroups::kMaxPropCtas ? LctxQueryGroups::kMaxPropCtas : target_ctas);
             const LctxGroupGrid scan{budget, min_splits,
                                      dyn_graph_tp1 ? std::max(budget, min_splits) : std::max(1, rank_pages)};
             // One seed page per block up to eight groups. With more groups the blocks take several.
@@ -6771,8 +6790,8 @@ inline void launch_decode_indexer_mxf4_radix(
     if (tp_world == 1) {
         if (max_c_len > TOP_K || dyn_graph_tp1) {
             const int sel_splits = dyn_graph_tp1
-                ? std::max(1, std::min(48 / std::max(1, M), 8))
-                : std::max(1, std::min(48 / std::max(1, M), std::max(1, (max_c_len + 4095) / 4096)));
+                ? std::max(1, std::min(48 / std::max(1, sel_rows), 8))
+                : std::max(1, std::min(48 / std::max(1, sel_rows), std::max(1, (max_c_len + 4095) / 4096)));
             lctx_radix_topk_filter_kernel<TOP_K><<<dim3(sel_splits, M), 256, 0, stream>>>(
                 ws.d_ord_scores, ws.d_hist0, positions,
                 out_topk, nullptr, ws.d_out_cnt, ws.d_piv_ord, ws.d_piv_idx, ws.d_piv_cnt, ws.d_hist1,
@@ -6782,7 +6801,7 @@ inline void launch_decode_indexer_mxf4_radix(
                 ws.d_piv_ord, ws.d_piv_idx, ws.d_out_cnt, ws.d_piv_cnt,
                 positions, out_topk, nullptr, out_topk_n, cand_blocks, cand_count,
                 M, max_c_len, layer_id, ratio, score_stride, 0, 1);
-            launch_l20_blocks(ws, positions, cand_blocks, cand_count, M, layer_id, ratio, stream);
+            launch_l20_blocks(ws, positions, cand_blocks, cand_count, M, layer_id, ratio, stream, sel_rows);
         }
     } else {
         if (rank_len > kIndexTopK) {
@@ -6964,13 +6983,14 @@ inline void launch_cand_indexer_mxf4(
     int32_t* out_topk,
     int32_t* out_topk_n,
     int M, int src_idx, int ratio, int max_pages_per_slot,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int split_rows = 0  // DS41_IDX_SPLIT: as in launch_decode_indexer_mxf4_radix
 ) {
     // Each plane needs min(M, radix_rows) * stride_{a,b} words.
     // Reuse it in stream order, including for mixed-length prefill.
     for (int first = 0; first < M; first += cand::radix_rows) {
         const int rows = std::min(cand::radix_rows, M - first);
-        const int splits = std::max(1, std::min(8, 48 / rows));
+        const int splits = std::max(1, std::min(8, 48 / (split_rows > 0 ? std::min(split_rows, rows) : rows)));
         const auto* blocks = cand_blocks + static_cast<size_t>(first) * kCandidateTopKBlocks;
         lctx_csa2_indexer_cand_mxf4_kernel<true><<<dim3(splits, rows), 256, 0, stream>>>(
             iq_packed + first, iw + static_cast<size_t>(first) * kIndexHeads,

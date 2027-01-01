@@ -121,45 +121,6 @@ inline bool env_cert_split_nibble_lo4_refine() {
     if (!v || !*v) return false;
     return std::atoi(v) != 0;
 }
-inline bool env_cert_hi4_low_m() {
-    // Decoupled low-M hi4 plane (`82.7 MB/rank`) keeping flat INT8 intact for M32!
-    const char* v = std::getenv("DS41_CERT_HI4_LOW_M");
-    if (!v || !*v) return false;
-    return std::atoi(v) != 0;
-}
-inline int env_cert_hi4_low_m_max_m() {
-    const char* v = std::getenv("DS41_CERT_HI4_LOW_M_MAX_M");
-    if (!v || !*v) return 12;
-    const int parsed = std::atoi(v);
-    if (parsed < 1) return 1;
-    if (parsed > 16) return 16;
-    return parsed;
-}
-inline bool env_cert_hi4_low_m_i8_refine() {
-    const char* v = std::getenv("DS41_CERT_HI4_LOW_M_I8_REFINE");
-    if (!v || !*v) return false;
-    return std::atoi(v) != 0;
-}
-inline uint64_t env_cert_hi4_min_free_mib(uint64_t runtime_floor_mib = 0ULL) {
-    const uint64_t resolved_floor = ds41::resolve_min_free_ram_mib(runtime_floor_mib);
-    const char* v = std::getenv("DS41_CERT_HI4_MIN_FREE_MIB");
-    if (v && v[0] >= '0' && v[0] <= '9') {
-        char* end = nullptr;
-        const unsigned long long parsed = std::strtoull(v, &end, 10);
-        if (end != v && *end == '\0') {
-            return std::max(resolved_floor, static_cast<uint64_t>(parsed));
-        }
-    }
-    return resolved_floor;
-}
-inline bool env_gate_sep() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("DS41_GATE_SEP");
-        return v && v[0] != '\0' && std::atoi(v) != 0;
-    }();
-    return enabled;
-}
-static __global__ void rt_gate_sep_nop_kernel() {}
 inline bool env_attn_fuse_ring_commit() {
     // Fuse SWA ring commit into `lctx_csa2_flash_split_merge_kernel` (`hd == 0`, 0-ULP exact!)
     return env_flag_default_on("DS41_ATTN_FUSE_RING_COMMIT");

@@ -483,7 +483,7 @@ void test_dual_regime_packed_prefill_and_wiring() {
         CHECK(e12.find("force_prefill_class || engine->tp4_runtime.hfd_enabled(),") != std::string::npos);
         // P0-5 & P1-2 source contract checks
         CHECK(e12.find("engine->batch_invariant_exact && !tp2_packed_short_active") == std::string::npos);
-        CHECK(e12.find("&pf_solo, engine->batch_invariant_exact, &pf_glp_class)") != std::string::npos);
+        CHECK(e12.find("&pf_solo, engine->batch_invariant_exact, &pf_glp_class, binv_batch_cap)") != std::string::npos);
         CHECK(e12.find("suffix_replay_plan.eligible ? 0u : 2u") != std::string::npos);
         CHECK(e12.find("is_final_prefill_chunk && !suffix_replay_plan.eligible") != std::string::npos);
         CHECK(e14.find("ds41_socket_set_tcp_nodelay") != std::string::npos);
@@ -503,23 +503,26 @@ void test_offload_defaults_by_world() {
         ::unsetenv(name);
     }
     for (int world = 1; world <= 4; ++world) {
-        const bool on = world <= 2;
-        CHECK(ds41::tp::uses_nvme_offload(world) == on);
-        CHECK(DeadRowsTauConfig::from_env(world, true).enabled == on);
-        CHECK(knapsack_k_enabled_from_env(world, true) == on);
-        CHECK(pp::PackedShortPrefillConfig::from_env(world).enabled == on);
-        CHECK(pp::DecodeSuffixReplayConfig::from_env(world).enabled == on);
+        const bool offload_on = world <= 2;
+        const bool packed_on  = offload_on || world == 3 || world == 4;
+        CHECK(ds41::tp::uses_nvme_offload(world) == offload_on);
+        CHECK(DeadRowsTauConfig::from_env(world, true).enabled == offload_on);
+        CHECK(knapsack_k_enabled_from_env(world, true) == offload_on);
+        CHECK(pp::PackedShortPrefillConfig::from_env(world).enabled == packed_on);
+        CHECK(pp::DecodeSuffixReplayConfig::from_env(world).enabled == offload_on);
         const auto slice = ps::Config::from_env(world);
-        CHECK(slice.packed_short.enabled == on && slice.suffix_replay.enabled == on);
-        // A run without the offload keeps them off with any number of ranks.
+        CHECK(slice.packed_short.enabled == packed_on && slice.suffix_replay.enabled == offload_on);
+        // Without offload, offload-only features stay off; resident packed_short remains on for W in {3, 4}.
         CHECK(!DeadRowsTauConfig::from_env(world, false).enabled);
         CHECK(!knapsack_k_enabled_from_env(world, false));
-        CHECK(!pp::PackedShortPrefillConfig::from_env(world, false).enabled);
+        CHECK(pp::PackedShortPrefillConfig::from_env(world, false).enabled == (world == 3 || world == 4));
         CHECK(!pp::DecodeSuffixReplayConfig::from_env(world, false).enabled);
     }
-    // The switches still win over the default.
+    // The switches still win over the default on W=1, W=3, and W=4.
     ::setenv("DS41_PACKED_SHORT_PREFILL", "0", 1);
     CHECK(!ps::Config::from_env(1).packed_short.enabled);
+    CHECK(!ps::Config::from_env(3).packed_short.enabled);
+    CHECK(!ps::Config::from_env(4).packed_short.enabled);
     ::unsetenv("DS41_PACKED_SHORT_PREFILL");
 }
 

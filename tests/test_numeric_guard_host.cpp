@@ -1,12 +1,12 @@
 // Numerical quarantine: the fault score, its path through every host-side argmax reduction, and
 // the "no exact draw left" flags of the fork verifiers.
-#include "c1_pipeline_cases.hpp"
 #include "ds41_decode_stage_telemetry.hpp"
 #include "ds41_numeric_guard.hpp"
 #include "ds41_ot_fork_exact.hpp"
 
 #include <cstdio>
 #include <limits>
+#include <vector>
 
 #undef NDEBUG
 #include <cassert>
@@ -51,23 +51,6 @@ static void test_reductions() {
     }
 }
 
-// The C1 packet forwards the score of every row, so the host can reject a consumed one.
-static void test_c1_packet() {
-    c1_pipe::Plan p{};
-    p.slot = 0; p.base = 100; p.remaining = 9; p.rows = p.primary = p.span = 4;
-    const int in[4] = {1, 2, 3, 4};
-    for (int i = 0; i < 4; ++i) p.input[i] = in[i];
-    Cand w[4] = {{1.0, 2, 0}, {numeric_guard::fault_score(), 3, 0}, {1.0, 99, 0}, {1.0, 5, 0}};
-    const auto r = c1_pipe::verify(p, w);
-    assert(r.accepted_primary == 2);
-    int bad = -1;
-    for (int j = 0; j <= r.accepted_primary; ++j) if (score_faulted(r.scores[j])) bad = j;
-    assert(bad == 1);
-    w[1].score = 1.0; w[3].score = numeric_guard::fault_score(); // row 3 is never consumed
-    const auto q = c1_pipe::verify(p, w);
-    for (int j = 0; j <= q.accepted_primary; ++j) assert(!score_faulted(q.scores[j]));
-}
-
 // g over-covers the residual, so a rejected sibling leaves nothing to draw from. With exact
 // arithmetic that has probability 0; the token must be flagged, not published.
 static void test_sparse_fork_residual_lost() {
@@ -95,10 +78,25 @@ static void test_sparse_fork_residual_lost() {
         assert(!ot_fork::resolve_sparse_ot_fork_r2_f64(1, 60, bonus, sup, m, seed, 5).residual_lost());
 }
 
+static void test_all_in_vocab() {
+    using numeric_guard::all_in_vocab;
+    for (int n = 0; n <= 200; ++n) {
+        std::vector<int32_t> rows(static_cast<size_t>(n), 129279);
+        assert(all_in_vocab(rows.data(), n, 129280));
+        for (int at = 0; at < n; ++at) {
+            for (int32_t bad : {129280, std::numeric_limits<int32_t>::max(), -1, -2013235812, std::numeric_limits<int32_t>::min()}) {
+                rows[static_cast<size_t>(at)] = bad;
+                assert(!all_in_vocab(rows.data(), n, 129280) && all_in_vocab(rows.data(), at, 129280));
+            }
+            rows[static_cast<size_t>(at)] = 0;
+        }
+    }
+}
+
 int main() {
+    test_all_in_vocab();
     test_scores();
     test_reductions();
-    test_c1_packet();
     test_sparse_fork_residual_lost();
     std::puts("numeric guard host: OK");
 }

@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <random>
 #include <vector>
 
 namespace {
@@ -162,7 +163,7 @@ void test_bounds_every_batch() {
     std::array<bool, 17 * 9> shapes{};
     long steps = 0;
     int max_body = 0, max_rows = 0;
-    for (int B = 1; B <= ds41::kMaxSlots; ++B) {
+    for (int B = 1; B <= ds41::kMaxActiveRequests; ++B) {
         for (const int max_m : {96, 128, 160, 192}) {
             for (const int chunk : {64, 256, 2048}) {
                 for (const int c16 : {0, 2, 3}) {
@@ -529,6 +530,344 @@ void test_replay() {
     std::printf("[PASS] replay: gains on code and thinking, prose unchanged\n");
 }
 
+void test_wide_physical_blocks_b2_k57() {
+    namespace pbd = ds41::plan_before_draft;
+    namespace tile = ds41::dspark_tile;
+    auto cost = ds41::profiled_budget::CostTable{};
+    cost.allow_wide_rows = true;
+
+    auto make_slot = [](float p, int max_k = 7) {
+        pbd::SlotInput s{};
+        s.allow_neural = true;
+        s.max_k = max_k;
+        s.finish_weight = 1.0f;
+        float prod = 1.0f;
+        for (int d = 0; d < pbd::kMaxDepth; ++d) {
+            prod *= p;
+            s.joint_surv[d] = prod;
+        }
+        return s;
+    };
+
+    // 1. Guards: B <= 16, non-TP4, causal refiner, and depth_cap < 5 stay untouched (active == false).
+    {
+        std::vector<pbd::SlotInput> s16(16, make_slot(0.80f));
+        pbd::HysteresisState h{};
+        WidePhysicalBlockLimits lim{};
+        lim.world_size = 4; lim.batch = 16; lim.depth_cap = 7; lim.max_depth = 7;
+        lim.configured_blk = 3; lim.verify_limit = 192; lim.max_body_rows = 512;
+        REQUIRE(!plan_wide_physical_blocks(s16.data(), lim, cost, h, 0u).active);
+
+        std::vector<pbd::SlotInput> s32(32, make_slot(0.80f));
+        for (int ws : {1, 2, 3}) {
+            lim.world_size = ws; lim.batch = 32;
+            REQUIRE(!plan_wide_physical_blocks(s32.data(), lim, cost, h, 0u).active);
+        }
+        lim.world_size = 4; lim.use_causal_refiner = true;
+        REQUIRE(!plan_wide_physical_blocks(s32.data(), lim, cost, h, 0u).active);
+        lim.use_causal_refiner = false; lim.depth_cap = 3;
+        REQUIRE(!plan_wide_physical_blocks(s32.data(), lim, cost, h, 0u).active);
+    }
+
+    // 2. Typical Prose selects genuine physical b=2 (<=128 body rows/tile) at B=64 (p=0.70)
+    //    and B=128 (p=0.65 under calibrated 0.36 ms/row wide slope), saving 64 body rows/tile vs b=3;
+    //    very hard Prose (p=0.40) cleanly skips DSpark (N=0 roots-only).
+    for (const auto& tc : std::array<std::pair<int, float>, 2>{{{64, 0.70f}, {128, 0.65f}}}) {
+        const int B = tc.first;
+        const float p = tc.second;
+        std::vector<pbd::SlotInput> prose(static_cast<size_t>(B), make_slot(p));
+        WidePhysicalBlockLimits lim{};
+        lim.world_size = 4; lim.batch = B; lim.depth_cap = 7; lim.max_depth = 7;
+        lim.configured_blk = 3;
+        lim.verify_limit = (B <= 64) ? 192 : 512;
+        lim.max_body_rows = 1024;
+        lim.mean_ctx = 4096.0f;
+        lim.switch_margin = 0.0f;
+        lim.hysteresis_steps = 1;
+        pbd::HysteresisState h{};
+        const auto pl = plan_wide_physical_blocks(prose.data(), lim, cost, h, 0u);
+        REQUIRE(pl.active);
+        REQUIRE(pl.physical_blk_override == 2);
+        REQUIRE(pl.actual_body_blk == 2);
+        REQUIRE(pl.max_tile_rows <= 128);
+        REQUIRE(pl.body_rows_d == pl.chosen_n * 2);
+        REQUIRE(pl.chosen_m <= lim.verify_limit);
+        const float ms_b2 = pbd::modeled_step_ms_for_body(B * 2, pl.chosen_m, B, lim.mean_ctx, cost);
+        const float ms_b3 = pbd::modeled_step_ms_for_body(B * 3, pl.chosen_m, B, lim.mean_ctx, cost);
+        REQUIRE(ms_b3 - ms_b2 > 4.0f); // genuine physical b=2 saves > 4 ms/step
+    }
+    {
+        std::vector<pbd::SlotInput> hard64(64, make_slot(0.40f));
+        WidePhysicalBlockLimits lim{};
+        lim.world_size = 4; lim.batch = 64; lim.depth_cap = 7; lim.max_depth = 7;
+        lim.configured_blk = 3; lim.verify_limit = 192; lim.max_body_rows = 1024;
+        lim.mean_ctx = 4096.0f; lim.switch_margin = 0.0f; lim.hysteresis_steps = 1;
+        pbd::HysteresisState h{};
+        const auto pl = plan_wide_physical_blocks(hard64.data(), lim, cost, h, 0u);
+        REQUIRE(pl.active && pl.chosen_n == 0 && pl.body_rows_d == 0 && pl.chosen_m == 64);
+    }
+
+    // 3. Selective K=5 (<=32 lanes/tile = <=160 rows) and K=7 (<=24 lanes/tile = <=168 rows) on easy Code.
+    {
+        // B=64 heterogeneous: 24 ultra-easy Code (p=0.985) + 40 hard Prose (p=0.20)
+        std::vector<pbd::SlotInput> het_k7(64, make_slot(0.20f));
+        for (int i = 0; i < 24; ++i) het_k7[static_cast<size_t>(i)] = make_slot(0.985f);
+        WidePhysicalBlockLimits lim{};
+        lim.world_size = 4; lim.batch = 64; lim.depth_cap = 7; lim.max_depth = 7;
+        lim.configured_blk = 3; lim.verify_limit = 512; lim.max_body_rows = 1024;
+        lim.mean_ctx = 4096.0f; lim.switch_margin = 0.0f; lim.hysteresis_steps = 1;
+        pbd::HysteresisState h{};
+        const auto pl7 = plan_wide_physical_blocks(het_k7.data(), lim, cost, h, 0u);
+        REQUIRE(pl7.active);
+        REQUIRE(pl7.chosen_blk == 7 || pl7.chosen_blk == 5);
+        REQUIRE(pl7.actual_body_blk >= 5);
+        REQUIRE(pl7.physical_blk_override == 0);
+        REQUIRE(pl7.max_tile_rows <= 192);
+        int selected_easy = 0;
+        for (int i = 0; i < 24; ++i) if (pl7.slot_k[static_cast<size_t>(i)] >= 5) ++selected_easy;
+        REQUIRE(selected_easy == 24);
+        // Verify exact K=7 selection when verify_limit fits 24*7 + 64 = 232 <= 256
+        lim.verify_limit = 256;
+        pbd::HysteresisState h7{};
+        const auto pl7_exact = plan_wide_physical_blocks(het_k7.data(), lim, cost, h7, 0u);
+        REQUIRE(pl7_exact.active && pl7_exact.chosen_blk == 7 && pl7_exact.actual_body_blk == 7);
+        REQUIRE(pl7_exact.tile_cap == 24 && pl7_exact.max_tile_rows <= 168);
+
+        // B=64 heterogeneous: 32 easy Code (p=0.95) + 32 hard Prose (p=0.20) under K<=5 cap
+        std::vector<pbd::SlotInput> het_k5(64, make_slot(0.20f, 5));
+        for (int i = 0; i < 32; ++i) het_k5[static_cast<size_t>(i)] = make_slot(0.95f, 5);
+        lim.max_depth = 5; lim.depth_cap = 5; lim.verify_limit = 256;
+        pbd::HysteresisState h5{};
+        const auto pl5 = plan_wide_physical_blocks(het_k5.data(), lim, cost, h5, 0u);
+        REQUIRE(pl5.active && pl5.chosen_blk == 5 && pl5.actual_body_blk == 5);
+        REQUIRE(pl5.tile_cap == 32 && pl5.max_tile_rows <= 160);
+    }
+
+    // 4. Required batch x depth coverage: B in {16,17,31,32,33,63,64,65,66,71,72,96,127,128}
+    //    x K in {0,1,2,3,5,7} plus 200-step fuzzed Prose/Code/Mixed simulation verifying
+    //    post-pruning cost consistency, <=192 rows/tile, Rank-0/worker tile parity, and hysteresis.
+    const int batches[] = {16, 17, 31, 32, 33, 63, 64, 65, 66, 71, 72, 96, 127, 128};
+    const int depths[]  = {0, 1, 2, 3, 5, 7};
+    std::mt19937 rng(0xB2571280u);
+    std::uniform_real_distribution<float> pdist(0.15f, 0.985f);
+    int checked_plans = 0;
+
+    for (int B : batches) {
+        const int vlim = (B <= 64) ? 192 : 512;
+        for (int max_k : depths) {
+            std::vector<pbd::SlotInput> slots(static_cast<size_t>(B));
+            for (int i = 0; i < B; ++i) {
+                const float p = (i % 3 == 0) ? 0.96f : ((i % 3 == 1) ? 0.50f : 0.25f);
+                slots[static_cast<size_t>(i)] = make_slot(p, max_k);
+                slots[static_cast<size_t>(i)].allow_neural = (max_k > 0);
+            }
+            WidePhysicalBlockLimits lim{};
+            lim.world_size = 4; lim.batch = B; lim.depth_cap = 7; lim.max_depth = 7;
+            lim.configured_blk = 3; lim.verify_limit = vlim; lim.max_body_rows = 1024;
+            lim.mean_ctx = 4096.0f;
+            pbd::HysteresisState h{};
+            for (int step = 0; step < 3; ++step) {
+                const auto pl = plan_wide_physical_blocks(slots.data(), lim, cost, h, static_cast<uint64_t>(step));
+                if (B <= 16) {
+                    REQUIRE(!pl.active);
+                    continue;
+                }
+                REQUIRE(pl.active);
+                REQUIRE(static_cast<int>(pl.slot_k.size()) == B);
+                REQUIRE(pl.chosen_m >= B && pl.chosen_m <= vlim && pl.chosen_m <= 512);
+                REQUIRE(pl.max_tile_rows <= 192);
+                int n_pos = 0, mk = 0, sum_k = 0;
+                for (int i = 0; i < B; ++i) {
+                    REQUIRE(pl.slot_k[static_cast<size_t>(i)] >= 0 && pl.slot_k[static_cast<size_t>(i)] <= max_k);
+                    if (pl.slot_k[static_cast<size_t>(i)] > 0) {
+                        ++n_pos;
+                        mk = std::max(mk, pl.slot_k[static_cast<size_t>(i)]);
+                        sum_k += pl.slot_k[static_cast<size_t>(i)];
+                    }
+                }
+                REQUIRE(n_pos == pl.chosen_n);
+                REQUIRE(B + sum_k <= pl.chosen_m);
+                if (n_pos == 0) {
+                    REQUIRE(pl.body_rows_d == 0 && pl.physical_blk_override == 0 && pl.actual_body_blk == 0);
+                } else {
+                    if (pl.physical_blk_override == 2) REQUIRE(mk <= 2);
+                    // Rank-0 vs worker tile cap & decomposition parity
+                    const int r0_cap = tile::resolve_dispatch_tile_cap(
+                        n_pos, mk, false, lim.configured_blk, lim.max_body_rows, false, false, pl.physical_blk_override);
+                    const int wk_cap = tile::resolve_dispatch_tile_cap(
+                        n_pos, mk, false, lim.configured_blk, lim.max_body_rows, false, false, pl.physical_blk_override);
+                    REQUIRE(r0_cap == wk_cap && r0_cap == pl.tile_cap);
+                    const auto tplan = tile::plan_tiles(n_pos, mk, r0_cap);
+                    REQUIRE(tplan.valid());
+                    int sum_body = 0;
+                    for (int t = 0; t < tplan.num_tiles; ++t) {
+                        const int tn = tplan.tiles[static_cast<size_t>(t)].count;
+                        const int tb = pbd::runtime_tile_dspark_body_blk(
+                            tn, mk, false, lim.configured_blk, lim.max_body_rows, false, pl.physical_blk_override);
+                        REQUIRE(tn * tb <= 192);
+                        sum_body += tn * tb;
+                    }
+                    REQUIRE(sum_body == pl.body_rows_d);
+                }
+                const float ref_ms = pbd::modeled_step_ms_for_body(pl.body_rows_d, pl.chosen_m, B, lim.mean_ctx, cost);
+                REQUIRE(std::fabs(pl.step_ms - ref_ms) <= 1e-4f);
+                REQUIRE(std::fabs(pl.expected_tps - (pl.expected_tokens / ref_ms) * 1000.0f) <= 1e-2f);
+                ++checked_plans;
+            }
+        }
+    }
+
+    // Fuzzed 200-step multi-regime stress across B=17..128 with hysteresis + fairness
+    for (int trial = 0; trial < 200; ++trial) {
+        const int B = 17 + static_cast<int>(rng() % 112u); // 17..128
+        const int vlim = (B <= 64) ? ((trial & 1) ? 192 : 256) : 512;
+        std::vector<pbd::SlotInput> slots(static_cast<size_t>(B));
+        for (int i = 0; i < B; ++i) {
+            slots[static_cast<size_t>(i)] = make_slot(pdist(rng), 7);
+            if ((rng() % 10u) == 0u) slots[static_cast<size_t>(i)].skipped_steps = 8;
+        }
+        WidePhysicalBlockLimits lim{};
+        lim.world_size = 4; lim.batch = B; lim.depth_cap = 7; lim.max_depth = 7;
+        lim.configured_blk = 3; lim.verify_limit = vlim; lim.max_body_rows = 1024;
+        lim.mean_ctx = 4096.0f;
+        pbd::HysteresisState h{};
+        const auto pl = plan_wide_physical_blocks(slots.data(), lim, cost, h, static_cast<uint64_t>(trial));
+        REQUIRE(pl.active && pl.max_tile_rows <= 192 && pl.chosen_m <= vlim && pl.chosen_m <= 512);
+        const float ref_ms = pbd::modeled_step_ms_for_body(pl.body_rows_d, pl.chosen_m, B, lim.mean_ctx, cost);
+        REQUIRE(std::fabs(pl.step_ms - ref_ms) <= 1e-4f);
+        ++checked_plans;
+    }
+
+    // Hysteresis anti-chatter check: cold start at B=64 stays at incumbent b=3 on step 1,
+    // then switches cleanly to physical b=2 on step 2 after 2 consecutive wins.
+    {
+        std::vector<pbd::SlotInput> prose(64, make_slot(0.70f));
+        WidePhysicalBlockLimits lim{};
+        lim.world_size = 4; lim.batch = 64; lim.depth_cap = 7; lim.max_depth = 7;
+        lim.configured_blk = 3; lim.verify_limit = 192; lim.max_body_rows = 1024;
+        lim.mean_ctx = 4096.0f; lim.switch_margin = 0.02f; lim.hysteresis_steps = 2;
+        pbd::HysteresisState h{};
+        const auto s0 = plan_wide_physical_blocks(prose.data(), lim, cost, h, 0u);
+        const auto s1 = plan_wide_physical_blocks(prose.data(), lim, cost, h, 1u);
+        REQUIRE(s0.active && !s0.switched_regime && s0.actual_body_blk == 3);
+        REQUIRE(s1.active && s1.switched_regime && s1.physical_blk_override == 2 && s1.actual_body_blk == 2);
+    }
+
+    std::printf("[PASS] wide physical blocks b=2/3 & selective K=5/7 (%d plans, max_tile<=192, cost-consistent)\n",
+                checked_plans);
+}
+
+// Closed-loop workload-shift test proving N=0 is never an absorbing state:
+// 1) B in {24, 32, 48, 64}: 50 steps of hard Prose (p=0.45 -> enters N=0) followed by
+//    80 steps of easy Code (p=0.90) must recover out of N=0 via periodic rotating probes
+//    and exceed fixed-b3 or stay within 5% of fixed-b3 (instead of collapsing -27..-38%).
+// 2) B=128 cold start at p=0.92 must exit initial neutral-prior N=0 and exceed 800 tok/s.
+// 3) Steady hard Prose (p=0.45 for 80 steps) keeps probe overhead <= 2.5% vs pure N=0.
+void test_wide_n0_recovery_closed_loop() {
+    namespace pbd = ds41::plan_before_draft;
+    auto cost = ds41::profiled_budget::CostTable{};
+    cost.allow_wide_rows = true;
+
+    auto run_shift = [&](int B, int phase1_steps, float p1, int phase2_steps, float p2,
+                         double& out_phase1_tps, double& out_phase2_tps, int& out_late_draft_steps) {
+        pbd::PooledPrior pooled{};
+        std::vector<pbd::SlotSurvivalPrior> priors(static_cast<size_t>(B));
+        pbd::HysteresisState hyst{};
+        WidePhysicalBlockLimits lim{};
+        lim.world_size = 4; lim.batch = B; lim.depth_cap = 7; lim.max_depth = 7;
+        lim.configured_blk = 3;
+        lim.verify_limit = (B <= 64) ? 192 : 512;
+        lim.max_body_rows = 1024;
+        lim.mean_ctx = 4096.0f;
+
+        std::mt19937 rng(0x4E305245u + static_cast<uint32_t>(B));
+        std::uniform_real_distribution<float> u(0.0f, 1.0f);
+        double tok1 = 0.0, ms1 = 0.0, tok2 = 0.0, ms2 = 0.0;
+        out_late_draft_steps = 0;
+
+        const int total_steps = phase1_steps + phase2_steps;
+        for (int step = 0; step < total_steps; ++step) {
+            const float true_p = (step < phase1_steps) ? p1 : p2;
+            std::vector<pbd::SlotInput> in(static_cast<size_t>(B));
+            for (int i = 0; i < B; ++i) {
+                in[static_cast<size_t>(i)].allow_neural = true;
+                in[static_cast<size_t>(i)].max_k = 7;
+                in[static_cast<size_t>(i)].finish_weight = 1.0f;
+                in[static_cast<size_t>(i)].fairness_bonus = priors[static_cast<size_t>(i)].fairness_bonus();
+                in[static_cast<size_t>(i)].skipped_steps = priors[static_cast<size_t>(i)].skipped_steps;
+                priors[static_cast<size_t>(i)].fill_joint_survival(in[static_cast<size_t>(i)].joint_surv, pooled);
+            }
+            const auto pl = plan_wide_physical_blocks(in.data(), lim, cost, hyst, static_cast<uint64_t>(step));
+            REQUIRE(pl.active && pl.max_tile_rows <= 192 && pl.chosen_m <= lim.verify_limit);
+            const float ref_ms = pbd::modeled_step_ms_for_body(pl.body_rows_d, pl.chosen_m, B, lim.mean_ctx, cost);
+            REQUIRE(std::fabs(pl.step_ms - ref_ms) <= 1e-4f);
+
+            int step_toks = B;
+            for (int i = 0; i < B; ++i) {
+                const int k = pl.slot_k[static_cast<size_t>(i)];
+                if (k > 0) {
+                    int acc = 0;
+                    while (acc < k && u(rng) < true_p) ++acc;
+                    step_toks += acc;
+                    priors[static_cast<size_t>(i)].observe(k, acc);
+                    pooled.observe(k, acc);
+                } else {
+                    priors[static_cast<size_t>(i)].note_skipped();
+                }
+            }
+            if (step < phase1_steps) {
+                tok1 += static_cast<double>(step_toks);
+                ms1  += static_cast<double>(pl.step_ms);
+            } else if (step >= phase1_steps + 25) { // after probe recovery window
+                tok2 += static_cast<double>(step_toks);
+                ms2  += static_cast<double>(pl.step_ms);
+                if (pl.chosen_n > 0) ++out_late_draft_steps;
+            }
+        }
+        out_phase1_tps = (ms1 > 0.0) ? (1000.0 * tok1 / ms1) : 0.0;
+        out_phase2_tps = (ms2 > 0.0) ? (1000.0 * tok2 / ms2) : 0.0;
+    };
+
+    // 1. Workload shift p: 0.45 -> 0.90 across B in {24, 32, 48, 64}
+    const double min_recovered_tps[] = {430.0, 560.0, 650.0, 690.0};
+    const int shift_batches[] = {24, 32, 48, 64};
+    for (int idx = 0; idx < 4; ++idx) {
+        const int B = shift_batches[idx];
+        double t1 = 0.0, t2 = 0.0;
+        int late_draft = 0;
+        run_shift(B, 50, 0.45f, 80, 0.90f, t1, t2, late_draft);
+        std::printf("  N=0 shift recovery B=%-3d: hard=%.1f tok/s -> easy=%.1f tok/s (late drafting=%d/55)\n",
+                    B, t1, t2, late_draft);
+        REQUIRE(late_draft >= 50);
+        REQUIRE(t2 >= min_recovered_tps[idx]);
+    }
+
+    // 2. B=128 cold start at p=0.92 exits neutral-prior N=0 cleanly!
+    {
+        double t1 = 0.0, t2 = 0.0;
+        int late_draft = 0;
+        run_shift(128, 0, 0.92f, 80, 0.92f, t1, t2, late_draft);
+        std::printf("  N=0 cold-start recovery B=128 p=0.92: steady=%.1f tok/s (late drafting=%d/55)\n",
+                    t2, late_draft);
+        REQUIRE(late_draft >= 50);
+        REQUIRE(t2 >= 800.0);
+    }
+
+    // 3. Steady hard Prose (p=0.45 for 80 steps): probe overhead <= 2.5% vs pure N=0!
+    {
+        double t1 = 0.0, t2 = 0.0;
+        int late_draft = 0;
+        run_shift(64, 80, 0.45f, 0, 0.45f, t1, t2, late_draft);
+        const double pure_n0 = 1000.0 * 64.0 / static_cast<double>(
+            pbd::modeled_step_ms_for_body(0, 64, 64, 4096.0f, cost));
+        REQUIRE(t1 >= pure_n0 * 0.975);
+        std::printf("  N=0 steady hard prose B=64 p=0.45: %.1f vs pure N=0 %.1f tok/s (%.2f%%)\n",
+                    t1, pure_n0, 100.0 * (t1 / pure_n0 - 1.0));
+    }
+
+    std::printf("[PASS] N=0 rotating probe breaks absorbing state on shift & B=128 cold start\n");
+}
+
 } // namespace
 
 int main() {
@@ -540,6 +879,8 @@ int main() {
     test_copy_pricing();
     test_lossless();
     test_replay();
+    test_wide_physical_blocks_b2_k57();
+    test_wide_n0_recovery_closed_loop();
     std::printf("ALL PASS: test_dspark_adapt_blk_host\n");
     return 0;
 }

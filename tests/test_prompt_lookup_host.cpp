@@ -495,6 +495,60 @@ void test_zero_alloc_and_latency_bench() {
 #endif
 }
 
+void test_phase_boundary_propose_long_before() {
+    auto idx = std::make_unique<PromptLookup>();
+    // Prompt contains a short snippet [10..29], followed by a phase boundary.
+    for (int32_t t = 10; t < 30; ++t) idx->append(t);
+    idx->mark_phase_boundary();
+    const uint32_t prompt_end = idx->phase_boundary();
+    assert(prompt_end == 20u);
+
+    // 1) Copying from prompt before </think> works and clamps at prompt_end.
+    for (int32_t t = 10; t < 16; ++t) idx->append(t);
+    int32_t out[64]{};
+    int mlen = 0;
+    const int k_prompt = idx->propose_long_before(out, 64, mlen, idx->phase_boundary());
+    assert(k_prompt == 14); // tokens 16..29 strictly before prompt_end
+    assert(mlen == 6);
+    assert(out[0] == 16 && out[13] == 29);
+
+    // 2) Same-phase self-copy loop inside <think> (tokens 100..119 repeated):
+    //    unrestricted propose_long matches, but propose_long_before(phase_boundary) returns 0
+    //    (and does NOT fall back to stale prompt snippets).
+    for (int32_t t = 100; t < 120; ++t) idx->append(t);
+    for (int32_t t = 100; t < 108; ++t) idx->append(t);
+    const int k_unres = idx->propose_long(out, 64, mlen);
+    assert(k_unres >= 8);
+    const int k_blocked = idx->propose_long_before(out, 64, mlen, idx->phase_boundary());
+    assert(k_blocked == 0);
+
+    // 3) After </think>, mark_phase_boundary() right before appending </think> unlocks copying
+    //    the code drafted in <think> into the final answer, stopping strictly before </think>.
+    for (int32_t t = 200; t < 230; ++t) idx->append(t);
+    idx->mark_phase_boundary();
+    idx->append(128822); // </think>
+    for (int32_t t = 200; t < 208; ++t) idx->append(t);
+    const int k_think = idx->propose_long_before(out, 64, mlen, idx->phase_boundary());
+    assert(k_think == 22); // tokens 208..229 strictly before </think>
+    assert(mlen == 8);
+    assert(out[0] == 208 && out[21] == 229);
+    // And if a same-phase loop forms AFTER </think> (300..319 repeated), it is blocked too!
+    for (int32_t t = 300; t < 320; ++t) idx->append(t);
+    for (int32_t t = 300; t < 308; ++t) idx->append(t);
+    assert(idx->propose_long_before(out, 64, mlen, idx->phase_boundary()) == 0);
+
+    // 4) Long match >= 40 tokens (e.g. 44 tokens in <think> -> answer) produces mlen >= 40
+    //    so multi-slot Wide-Verify (pld_mlen >= 40) unlocks cleanly on real long copies.
+    auto idx2 = std::make_unique<PromptLookup>();
+    for (int32_t t = 1000; t < 1100; ++t) idx2->append(t);
+    idx2->mark_phase_boundary();
+    idx2->append(128822);
+    for (int32_t t = 1000; t < 1044; ++t) idx2->append(t);
+    int long_mlen = 0;
+    const int k_long = idx2->propose_long_before(out, 64, long_mlen, idx2->phase_boundary());
+    assert(long_mlen == 44 && k_long == 56 && out[0] == 1044 && out[55] == 1099);
+}
+
 } // namespace
 
 int main() {
@@ -504,6 +558,7 @@ int main() {
     test_ring_wraparound_and_expiration();
     test_differential_oracle();
     test_request_isolation_and_tail_compat();
+    test_phase_boundary_propose_long_before();
     test_zero_alloc_and_latency_bench();
     std::puts("test_prompt_lookup_host: ALL PASSED");
     return 0;

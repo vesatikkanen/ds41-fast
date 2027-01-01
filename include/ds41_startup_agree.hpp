@@ -23,7 +23,7 @@ namespace ds41 {
 enum StartupFlags : uint32_t {
     STARTUP_FLAG_NONE             = 0u,
     STARTUP_FLAG_REUSE_EXACT      = 1u << 0,
-    STARTUP_FLAG_SKELETON_SAM     = 1u << 1,
+    // bit 1: not set any more; v0.20.4 was the last to set it
     STARTUP_FLAG_CONF_ALLOC       = 1u << 2,
     STARTUP_FLAG_PREFILL_REPL     = 1u << 3,
     STARTUP_FLAG_SHARDED_EMBED    = 1u << 4,
@@ -63,10 +63,14 @@ enum StartupSettings : uint32_t {
     STARTUP_SETTING_DEC_CQSP64_TP2     = 1u << 2, // two ranks: DS41_DEC_CQSP64=1, there it is off by default
     STARTUP_SETTING_DENSE_RAW          = 1u << 3, // two ranks: DS41_DENSE_ONE_COPY=0
     STARTUP_SETTING_NO_ROW_LOGITS      = 1u << 4, // cannot gather the logits of a row. The switches of the ring are agreed before
+    STARTUP_SETTING_DRAFT_VOCAB        = 1u << 5, // DS41_DRAFT_VOCAB=0
+    STARTUP_SETTING_DRAFT_VOCAB_PICK   = 1u << 6, // DS41_DRAFT_VOCAB=2
+    STARTUP_SETTING_PRE_THINK_CKPT     = 1u << 7, // DS41_PRE_THINK_CKPT=0
 };
 inline constexpr uint32_t kStartupSettingsValidMask =
     STARTUP_SETTING_ATTN_DECODER_WHOLE | STARTUP_SETTING_DEC_CQSP64_OFF | STARTUP_SETTING_DEC_CQSP64_TP2 | STARTUP_SETTING_DENSE_RAW |
-    STARTUP_SETTING_NO_ROW_LOGITS;
+    STARTUP_SETTING_NO_ROW_LOGITS | STARTUP_SETTING_DRAFT_VOCAB | STARTUP_SETTING_DRAFT_VOCAB_PICK |
+    STARTUP_SETTING_PRE_THINK_CKPT;
 
 inline std::string format_startup_settings(uint32_t bits) {
     std::string out;
@@ -79,12 +83,13 @@ inline std::string format_startup_settings(uint32_t bits) {
         if (!out.empty()) out += ", ";
         out += "DS41_BATCH_INVARIANT_EXACT or DS41_TC_DECODE_GEMV";
     }
+    if (bits & (STARTUP_SETTING_DRAFT_VOCAB | STARTUP_SETTING_DRAFT_VOCAB_PICK)) out += out.empty() ? "DS41_DRAFT_VOCAB" : ", DS41_DRAFT_VOCAB";
+    if (bits & STARTUP_SETTING_PRE_THINK_CKPT) out += out.empty() ? "DS41_PRE_THINK_CKPT" : ", DS41_PRE_THINK_CKPT";
     return out.empty() ? "unknown" : out;
 }
 
 inline constexpr uint32_t kStartupFlagsValidMask =
     STARTUP_FLAG_REUSE_EXACT |
-    STARTUP_FLAG_SKELETON_SAM |
     STARTUP_FLAG_CONF_ALLOC |
     STARTUP_FLAG_PREFILL_REPL |
     STARTUP_FLAG_SHARDED_EMBED |
@@ -144,12 +149,22 @@ inline constexpr uint32_t kStartupFlagsValidMask =
 // 26: CMD_GRAMMAR_MASK without masks brings the logits of the rows to rank 0. An older rank ends on it.
 // 27: before a picture goes over the ring, before the forward behind it, before a shared encode and before the log
 // probabilities of a prompt, all ranks vote that they have the command. An older rank would wait for the data instead.
-inline constexpr uint64_t kStartupProtocolRev = 27ULL;
+// 28: no new command. DS41_DRAFT_VOCAB and DS41_PRE_THINK_CKPT leave no trace in the agreement while they are off, the default
+// with three ranks. So an older rank would join there without a word.
+// 29 (v0.20.4): the commands for pictures and for the log probabilities of a prompt take the RDMA control channel like all others,
+// and the vote behind them frees its room. A mix with an older rank was never run.
+// 30 (v0.21.0): the switches and defaults that came after v0.20.4 (token lists, turns, pictures in slices) are new to an older
+// rank, and a mix was never run.
+// 31: CMD_VISION_QUANTUM (30) for L5-Rebal Rank-1 lazy Vision on W=2, compact 268 B Engram exchange on W=2, and
+// WireKvVmmCmd::flags (kKvVmmFlagProtectLazyVision) for per-rank lazy-Vision reserve enforcement during KV VMM growth.
+// 32 (qspark fork): the fork's ds41_metrics_t is larger than upstream's (ABI 7 against 6), so a fork rank must not start
+// together with an upstream v0.22.1 rank that reports the same protocol 31.
+inline constexpr uint64_t kStartupProtocolRev = 32ULL;
 
 // DS41_DSPARK_MOE_M3_PDL & frozen DSpark control startup agreement tag (folded into
 // StartupAgreement proto_fields via FNV-1a). Unconditionally folds the requested flag and
 // all collective/dispatch-critical frozen DSpark control flags (PDL, MTP2 demand prune,
-// Direct-MR, dense FP4 requested/effective, body opt, fast P17F, C16 short-blk, TC GEMV,
+// Direct-MR, body opt, fast P17F, C16 short-blk, TC GEMV,
 // prefill attn opt, BINV, decode fused) even when M3 is disabled, and additionally folds
 // per-layer M3 eligibility mask and expert/gate geometry digest when M3 is requested.
 inline constexpr uint64_t dspark_moe_m3_pdl_startup_tag(
@@ -355,7 +370,6 @@ inline std::string format_startup_flags(uint32_t flags) {
     };
     static constexpr NamedBit kBits[] = {
         {STARTUP_FLAG_REUSE_EXACT,      "reuse_exact"},
-        {STARTUP_FLAG_SKELETON_SAM,     "skeleton_sam"},
         {STARTUP_FLAG_CONF_ALLOC,       "conf_alloc"},
         {STARTUP_FLAG_PREFILL_REPL,     "prefill_repl"},
         {STARTUP_FLAG_SHARDED_EMBED,    "sharded_embed"},
@@ -750,6 +764,30 @@ inline uint64_t fold_scheduler_startup_agreement(
     return h;
 }
 
+// Opt-in DS41_PREFILL_BATCH_CAP (> 0): all ranks must agree because DSpark batch tap sizing and
+// multi-slot BINV batch-class range depend on it. Strictly no-op at default 0 so legacy digests
+// remain bit-identical.
+inline uint64_t fold_prefill_batch_cap_startup_agreement(
+    uint64_t binary_digest_u64,
+    int prefill_batch_cap
+) noexcept {
+    if (prefill_batch_cap <= 0) return binary_digest_u64;
+    const uint32_t v = static_cast<uint32_t>(prefill_batch_cap);
+    const uint8_t tag[8] = {
+        'P', 'B', 'C', '1',
+        static_cast<uint8_t>(v & 0xFFu),
+        static_cast<uint8_t>((v >> 8) & 0xFFu),
+        static_cast<uint8_t>((v >> 16) & 0xFFu),
+        static_cast<uint8_t>((v >> 24) & 0xFFu),
+    };
+    uint64_t h = binary_digest_u64;
+    for (const uint8_t b : tag) {
+        h ^= static_cast<uint64_t>(b);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
 // WORLD=2 NVMe expert offload residency agreement fields.
 // Folded into StartupAgreement::binary_digest_u64 strictly when world_size == 2 so
 // sizeof(StartupAgreement) stays 64 bytes and W=3/W=4 startup digests remain 100% bit-identical.
@@ -790,6 +828,37 @@ inline void apply_tp2_residency_startup_agreement(
 ) noexcept {
     a.binary_digest_u64 = fold_tp2_residency_startup_agreement(
         a.binary_digest_u64, static_cast<int>(a.world_size), tp2_residency_digest_u64);
+}
+
+// Opt-in DS41_MAX_ACTIVE_REQUESTS (> 64) startup agreement tag.
+// Strictly 0ULL at the default (<= 64 active requests) so StartupAgreement::binary_digest_u64
+// stays bit-for-bit identical when the override is unset or <= 64.
+inline uint64_t max_active_requests_startup_tag(uint32_t effective_max_active) noexcept {
+    if (effective_max_active <= static_cast<uint32_t>(kMaxActiveRequests)) return 0ULL;
+    uint64_t h = 14695981039346656037ULL;
+    for (const char c : {'A', 'C', 'T', '2'}) {
+        h ^= static_cast<uint64_t>(static_cast<uint8_t>(c));
+        h *= 1099511628211ULL;
+    }
+    for (int i = 0; i < 4; ++i) {
+        h ^= static_cast<uint64_t>((effective_max_active >> (8 * i)) & 0xFFu);
+        h *= 1099511628211ULL;
+    }
+    return (h != 0ULL) ? h : 1ULL;
+}
+
+inline uint64_t fold_max_active_requests_startup_agreement(
+    uint64_t binary_digest_u64,
+    uint32_t effective_max_active
+) noexcept {
+    const uint64_t tag = max_active_requests_startup_tag(effective_max_active);
+    if (tag == 0ULL) return binary_digest_u64;
+    uint64_t h = binary_digest_u64;
+    for (int i = 0; i < 8; ++i) {
+        h ^= (tag >> (8 * i)) & 0xFFULL;
+        h *= 1099511628211ULL;
+    }
+    return h;
 }
 
 } // namespace ds41

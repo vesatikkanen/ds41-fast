@@ -324,12 +324,16 @@ void test_apst_keepalive(const std::string& shard_path) {
         CHECK(ka.start(shard_path, 5, true), "keepalive start(5ms) succeeded");
         CHECK(ka.is_running(), "keepalive running");
         CHECK(ka.interval_ms() == 5, "interval is 5ms");
-        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        // On a busy machine the ticks can come late.
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (ka.ticks_completed() < 3u && std::chrono::steady_clock::now() < until) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
         const uint64_t ticks = ka.ticks_completed();
         const uint64_t errs  = ka.read_errors();
         ka.stop();
         CHECK(!ka.is_running(), "keepalive stopped");
-        CHECK(ticks >= 3u, "at least 3 ticks completed in 40ms");
+        CHECK(ticks >= 3u, "at least 3 ticks completed within 2 s");
         CHECK(errs == 0u, "zero read errors");
         // Double stop is safe no-op
         ka.stop();

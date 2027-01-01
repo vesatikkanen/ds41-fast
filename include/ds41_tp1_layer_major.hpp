@@ -31,8 +31,9 @@ namespace ds41::tp1_lm {
 
 inline constexpr int kEncoderLayers     = 20;
 inline constexpr int kMaxSubchunks      = 8;
-inline constexpr int kDefaultSubchunks  = 4;  // six are faster from 73K tokens on, but a new request waits for all of them
-inline constexpr int kTailChunks        = 4;  // most full chunks next to a short rest, see plan_group()
+inline constexpr int kDefaultSubchunks  = 4;     // base cap; concurrent/non-solo and < 73K prompts stay here
+inline constexpr int kSoloLongMinTokens = 73000; // solo TP1 prompts >= 73K auto-unlock up to kMaxSubchunks (8)
+inline constexpr int kTailChunks        = 4;     // most full chunks next to a short rest, see plan_group()
 inline constexpr int kFirstLender       = 35; // L35..L39 lend, the last layer first
 inline constexpr int kLowestLender      = 28; // down to L28 if they have too little room
 // A chunk with this many rows or fewer at the end of the prompt leaves decoder rows to the chunk before it. Then that
@@ -46,19 +47,58 @@ inline constexpr int kMaxRanks = 2;
 
 // DS41_TP1_LAYER_MAJOR (one rank, default 1) or DS41_TP2_LAYER_MAJOR (two ranks, default 0), and for both
 // DS41_TP1_LAYER_MAJOR_MAX_SUBCHUNKS (2..8, default 4). 0 = off, which is the only answer for more ranks.
+// When unset or empty on one rank, solo prompts >= kSoloLongMinTokens auto-unlock up to kMaxSubchunks (8)
+// if lendable slots + copy headroom suffice; any set value (including malformed) disables auto-expansion.
+struct SubchunkConfig {
+    int base_subs     = 0;
+    int solo_max_subs = 0;
+
+    constexpr int cap_subs() const noexcept {
+        return base_subs < 2 ? 0 : std::max(base_subs, solo_max_subs);
+    }
+};
+
+inline SubchunkConfig subchunk_config(int world_size, const char* enable, const char* max_subs) noexcept {
+    if (world_size < 1 || world_size > kMaxRanks) return {};
+    if (enable && enable[0] != '\0' ? std::atoi(enable) == 0 : world_size != 1) return {};
+    if (max_subs && max_subs[0] != '\0') {
+        char* end = nullptr;
+        const long v = std::strtol(max_subs, &end, 10);
+        if (end == max_subs || *end != '\0') return {kDefaultSubchunks, kDefaultSubchunks};
+        const int n = static_cast<int>(std::clamp<long>(v, 2, kMaxSubchunks));
+        return {n, n};
+    }
+    return {kDefaultSubchunks, world_size == 1 ? kMaxSubchunks : kDefaultSubchunks};
+}
+
+inline SubchunkConfig subchunk_config_from_env(int world_size) noexcept {
+    return subchunk_config(world_size, std::getenv(world_size == 1 ? "DS41_TP1_LAYER_MAJOR" : "DS41_TP2_LAYER_MAJOR"),
+                           std::getenv("DS41_TP1_LAYER_MAJOR_MAX_SUBCHUNKS"));
+}
+
 inline int max_subchunks(int world_size, const char* enable, const char* max_subs) noexcept {
-    if (world_size < 1 || world_size > kMaxRanks) return 0;
-    if (enable && enable[0] != '\0' ? std::atoi(enable) == 0 : world_size != 1) return 0;
-    if (!max_subs || max_subs[0] == '\0') return kDefaultSubchunks;
-    char* end = nullptr;
-    const long v = std::strtol(max_subs, &end, 10);
-    if (end == max_subs || *end != '\0') return kDefaultSubchunks;
-    return static_cast<int>(std::clamp<long>(v, 2, kMaxSubchunks));
+    return subchunk_config(world_size, enable, max_subs).base_subs;
 }
 
 inline int max_subchunks_from_env(int world_size) noexcept {
-    return max_subchunks(world_size, std::getenv(world_size == 1 ? "DS41_TP1_LAYER_MAJOR" : "DS41_TP2_LAYER_MAJOR"),
-                         std::getenv("DS41_TP1_LAYER_MAJOR_MAX_SUBCHUNKS"));
+    return subchunk_config_from_env(world_size).base_subs;
+}
+
+inline constexpr bool is_solo_prefill(int resident_decoders, size_t prefill_queue_size, bool other_live_req) noexcept {
+    return resident_decoders == 0 && prefill_queue_size == 1u && !other_live_req;
+}
+
+inline constexpr int effective_max_subchunks(const SubchunkConfig& cfg, int prompt_tokens, bool solo) noexcept {
+    if (cfg.base_subs < 2) return 0;
+    if (solo && prompt_tokens >= kSoloLongMinTokens && cfg.solo_max_subs > cfg.base_subs) {
+        return cfg.solo_max_subs;
+    }
+    return cfg.base_subs;
+}
+
+// Maximum rows in one wave sweep (used to size W2 ticket and joined-CSR tables at init; ~8.4 MiB extra on W=1 for 8 vs 4).
+inline constexpr int sweep_max_rows(int cap_subs, int share_max_parts, int max_batch_tokens, bool tail) noexcept {
+    return std::max({2, cap_subs, share_max_parts}) * max_batch_tokens + (tail ? kDecoderTailRows : 0);
 }
 
 // DS41_TP1_ENGRAM_AHEAD (default 0), one rank: 1 = the GPU decodes the Engram rows of a prefill chunk, 2 = also reads
@@ -333,6 +373,24 @@ inline uint32_t add_whole_slots(Loan& loan, uint32_t want, const std::array<uint
         ++loan.whole[static_cast<size_t>(best)];
     }
     return added;
+}
+
+// Like plan_largest_loan(), but any auto-expanded count strictly above `base_subs` also requires
+// `reserve_copy_slots` whole copy slots to fit inside `lendable` so solo long-prompt expansion
+// never starves cold-expert device copies on tight-RAM systems.
+inline Loan plan_largest_loan_with_headroom(int max_subs, int base_subs, int rows, uint64_t slot_bytes,
+                                            const std::array<uint32_t, kNumLayers>& lendable, int ranks = 1,
+                                            bool engram = false, uint32_t reserve_copy_slots = 0u) {
+    for (int n = std::min(max_subs, kMaxSubchunks); n >= 2; --n) {
+        Loan loan = plan_loan(n, rows, slot_bytes, lendable, ranks, engram);
+        if (loan.frames != n) continue;
+        if (n > base_subs && reserve_copy_slots > 0u) {
+            Loan check = loan;
+            if (add_whole_slots(check, reserve_copy_slots, lendable) < reserve_copy_slots) continue;
+        }
+        return loan;
+    }
+    return {};
 }
 
 // What the ranks compare before they start: `work` and the slots that every layer lends for it. Never 0.

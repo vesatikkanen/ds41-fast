@@ -29,9 +29,20 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <vector>
 
 namespace ds41::engram_dpf {
+
+// Reads for drafts are only a head start. Without memory for them both layers stop, and the step reads what is missing.
+template <class Work>
+inline void run_draft_prefetch(std::atomic<bool>& stop, Work&& work) {
+    try {
+        work();
+    } catch (const std::bad_alloc&) {
+        stop.store(true, std::memory_order_release);
+    }
+}
 
 inline constexpr int    kMaxDraftBatch     = 32;
 inline constexpr int    kMaxDraftDepth     = 16;
@@ -43,8 +54,8 @@ inline constexpr size_t kStepCacheCapacity = 2048u; // power of 2 (~570 KiB tota
 inline constexpr size_t kStepCacheMaxProbe = 16u;
 inline constexpr size_t kStepCacheDeepProbe = 128u; // with DS41_ENGRAM_DRAFT_PF_DEPTH
 
-inline constexpr bool can_use_compact_roce_m(int M, int sp_min_m) noexcept {
-    return (M >= 1) && (M <= kCompactRoceMaxM) && (M < sp_min_m);
+inline constexpr bool can_use_compact_roce_m(int M, int sp_min_m, bool force_replicated = false) noexcept {
+    return (M >= 1) && (M <= kCompactRoceMaxM) && (force_replicated || M < sp_min_m);
 }
 
 inline bool parse_engram_draft_prefetch_str(const char* v) noexcept {
@@ -250,6 +261,16 @@ struct alignas(64) DsparkStreamMailbox {
 };
 static_assert(sizeof(DsparkStreamMailbox) % 64u == 0u, "DsparkStreamMailbox must be 64B aligned");
 
+// C1 L1 draft prefetch coalesces shallow d=0..1 fork siblings into the primary
+// j=0..1 io_uring batch (piggybacking on mod-8 IRQ pad slots and avoiding a late
+// fork-only NVMe read right at the draft->verify seam) whenever enabled and
+// DS41_ENGRAM_DRAFT_PREFETCH_FORKS is active.
+inline constexpr bool should_coalesce_c1_forks(
+    bool c1_p43d, int batch, bool draft_pf_forks, int layer_index
+) noexcept {
+    return c1_p43d && (batch == 1) && draft_pf_forks && (layer_index == 0);
+}
+
 // C1 only. The caller acquired [first, end) and built the corresponding
 // primary windows. Siblings replace just the current token. Keep indices
 // into the primary prefix since appending to it may reallocate the vector.
@@ -417,6 +438,182 @@ inline void build_incremental_toks4(
             out_toks4[sh] = tv;
         }
     }
+}
+
+// Grace-CPU 2-Step Engram NVMe Lookahead (strictly read-only cache warm into Tier-2
+// `EngramHotCache` during idle target layers L15..L39; 0% GPU/RoCE traffic, 0-ULP).
+inline constexpr int    kTwoStepMaxBatchM        = 16;
+inline constexpr int    kTwoStepLookaheadMaxCands = 12;
+inline constexpr int    kTwoStepHistContMax      = 8;
+inline constexpr size_t kTwoStepHistScanLimit    = 8192u;
+
+// Build up to `kTwoStepLookaheadMaxCands` unique next-step 4-token n-gram windows
+// `[t_p, t_{p-1}, t_{p-2}, t_{p-3}]` for a single-request (`C=1`) decode batch:
+//   1. Bounded reverse 4-gram suffix continuation in `slot_hist[0..min(len, base))`
+//      (warms consecutive EditCopy/PLD copy-bypass batches and verbatim spans on all ranks).
+//   2. Pruned DSpark primary continuation tokens (`mb->tokens[P-1 .. P]`) when tree pruning
+//      verified fewer drafts than DSpark published.
+//   3. Unforked DSpark runner-ups (`mb->alt_tokens[d]`, then `mb->alt2_tokens[d]` for
+//      `d = 0..P-1`), warming the next-step root token on rejection steps.
+// Returns the number of unique 4-grams written to `out_toks4` (0 for multi-slot batches,
+// cold prefills starting at pos 0, or invalid inputs).
+inline int build_c1_two_step_lookahead_toks4(
+    const int32_t* slot_ids,
+    const int32_t* token_ids,
+    const int32_t* positions,
+    int M,
+    const int64_t* batch_toks4,
+    const int32_t* slot_hist,
+    size_t slot_hist_len,
+    const DsparkStreamMailbox* mb,
+    bool mask_vision_boundary,
+    int64_t* out_toks4
+) noexcept {
+    if (!slot_ids || !token_ids || !positions || !batch_toks4 || !out_toks4) return 0;
+    if (M < 1 || M > kTwoStepMaxBatchM) return 0;
+
+    const int32_t primary_slot = slot_ids[0];
+    const int32_t base = positions[0];
+    if (primary_slot < 0 || base < 1) return 0;
+
+    // Identify the contiguous primary run [0..P) and verify any trailing rows are
+    // strictly fork branches of this same C=1 request (never a C>=2 multi-slot batch).
+    int P = 0;
+    while (P < M && slot_ids[P] == primary_slot && positions[P] == base + P) {
+        ++P;
+    }
+    if (P <= 0) return 0;
+
+    int32_t fork_slots[4]{};
+    int n_fork_slots = 0;
+    for (int i = P; i < M; ++i) {
+        const int32_t s = slot_ids[i];
+        const int32_t p = positions[i];
+        if (s < 0 || s == primary_slot || p <= base || p > base + P) return 0;
+        bool seen = false;
+        for (int f = 0; f < n_fork_slots; ++f) {
+            if (fork_slots[f] == s) { seen = true; break; }
+        }
+        if (!seen) {
+            if (n_fork_slots >= 4) return 0;
+            fork_slots[n_fork_slots++] = s;
+        }
+    }
+
+    int out_n = 0;
+    auto valid_tok = [&](int64_t t) noexcept -> bool {
+        if (t < 0 || t >= static_cast<int64_t>(ds41::kVocabSize)) return false;
+        if (mask_vision_boundary && t == static_cast<int64_t>(ds41::kImageTokenId)) return false;
+        return true;
+    };
+    auto equal4 = [](const int64_t* a, const int64_t* b) noexcept -> bool {
+        return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3];
+    };
+    auto push_unique = [&](const int64_t cand[4]) noexcept {
+        if (out_n >= kTwoStepLookaheadMaxCands) return;
+        if (!valid_tok(cand[0])) return;
+        for (int r = 0; r < M; ++r) {
+            if (equal4(cand, batch_toks4 + static_cast<size_t>(r) * 4u)) return;
+        }
+        for (int k = 0; k < out_n; ++k) {
+            if (equal4(cand, out_toks4 + static_cast<size_t>(k) * 4u)) return;
+        }
+        int64_t* dst = out_toks4 + static_cast<size_t>(out_n++) * 4u;
+        dst[0] = cand[0];
+        dst[1] = cand[1];
+        dst[2] = cand[2];
+        dst[3] = cand[3];
+    };
+
+    // Priority 1: Bounded reverse 4-gram suffix continuation from committed slot history.
+    const int64_t* tail = batch_toks4 + static_cast<size_t>(P - 1) * 4u;
+    if (slot_hist && base >= 4 && slot_hist_len >= 5u &&
+        valid_tok(tail[0]) && valid_tok(tail[1]) && valid_tok(tail[2]) && valid_tok(tail[3])) {
+        const size_t search_end = (slot_hist_len < static_cast<size_t>(base))
+            ? slot_hist_len : static_cast<size_t>(base);
+        if (search_end >= 5u) {
+            const size_t i_hi = search_end - 2u; // guarantees at least 1 continuation token at i+1
+            const size_t i_lo = (i_hi > kTwoStepHistScanLimit + 3u) ? (i_hi - kTwoStepHistScanLimit) : 3u;
+            for (size_t i = i_hi; ; --i) {
+                if (static_cast<int64_t>(slot_hist[i])     == tail[0] &&
+                    static_cast<int64_t>(slot_hist[i - 1]) == tail[1] &&
+                    static_cast<int64_t>(slot_hist[i - 2]) == tail[2] &&
+                    static_cast<int64_t>(slot_hist[i - 3]) == tail[3]) {
+                    int64_t win[4] = {tail[0], tail[1], tail[2], tail[3]};
+                    for (int c = 1; c <= kTwoStepHistContMax && (i + static_cast<size_t>(c)) < search_end; ++c) {
+                        const int64_t nxt = static_cast<int64_t>(slot_hist[i + static_cast<size_t>(c)]);
+                        if (!valid_tok(nxt)) break;
+                        const int64_t next_win[4] = {nxt, win[0], win[1], win[2]};
+                        push_unique(next_win);
+                        win[0] = next_win[0];
+                        win[1] = next_win[1];
+                        win[2] = next_win[2];
+                        win[3] = next_win[3];
+                        if (out_n >= kTwoStepLookaheadMaxCands) break;
+                    }
+                    break;
+                }
+                if (i == i_lo) break;
+            }
+        }
+    }
+
+    // Priority 2 & 3: Fresh DSpark mailbox candidates (pruned primary continuation + unforked runner-ups).
+    if (mb && mb->B == 1 && out_n < kTwoStepLookaheadMaxCands) {
+        const int max_k = (mb->K < kMaxDraftDepth) ? mb->K : kMaxDraftDepth;
+        const uint32_t raw_pub = mb->load_published_acquire();
+        const int pub = (max_k > 0 && raw_pub > 0u)
+            ? ((static_cast<int>(raw_pub) < max_k) ? static_cast<int>(raw_pub) : max_k)
+            : 0;
+        bool mb_ok = (pub > 0);
+        const int check_n = ((P - 1) < pub) ? (P - 1) : pub;
+        for (int d = 0; mb_ok && d < check_n; ++d) {
+            if (mb->tokens[d] != token_ids[d + 1]) mb_ok = false;
+        }
+        if (mb_ok) {
+            auto make_next_win = [&](int64_t tok, const int64_t ctx[4], int64_t dst[4]) noexcept {
+                dst[0] = tok;
+                if (mask_vision_boundary && ctx[0] == static_cast<int64_t>(ds41::kImageTokenId)) {
+                    dst[1] = ds41::kEngramPadTokenId;
+                    dst[2] = ds41::kEngramPadTokenId;
+                    dst[3] = ds41::kEngramPadTokenId;
+                } else {
+                    dst[1] = ctx[0];
+                    dst[2] = ctx[1];
+                    dst[3] = ctx[2];
+                }
+            };
+
+            // Priority 2: Pruned primary continuation drafts at d = P-1 .. min(pub-1, P).
+            int64_t win[4] = {tail[0], tail[1], tail[2], tail[3]};
+            for (int d = P - 1; d < pub && d <= P && out_n < kTwoStepLookaheadMaxCands; ++d) {
+                const int64_t tok = static_cast<int64_t>(mb->tokens[d]);
+                if (!valid_tok(tok)) break;
+                int64_t next_win[4];
+                make_next_win(tok, win, next_win);
+                push_unique(next_win);
+                win[0] = next_win[0];
+                win[1] = next_win[1];
+                win[2] = next_win[2];
+                win[3] = next_win[3];
+            }
+
+            // Priority 3: Unforked DSpark runner-ups (alt_tokens[d], then alt2_tokens[d]) at d = 0..min(P, pub)-1.
+            const int alt_n = (P < pub) ? P : pub;
+            for (int pass = 0; pass < 2 && out_n < kTwoStepLookaheadMaxCands; ++pass) {
+                const int32_t* alts = (pass == 0) ? mb->alt_tokens : mb->alt2_tokens;
+                for (int d = 0; d < alt_n && out_n < kTwoStepLookaheadMaxCands; ++d) {
+                    const int64_t tok = static_cast<int64_t>(alts[d]);
+                    if (!valid_tok(tok)) continue;
+                    int64_t next_win[4];
+                    make_next_win(tok, batch_toks4 + static_cast<size_t>(d) * 4u, next_win);
+                    push_unique(next_win);
+                }
+            }
+        }
+    }
+
+    return out_n;
 }
 
 } // namespace ds41::engram_dpf

@@ -41,12 +41,24 @@ inline constexpr uint32_t kVisionAlignerInDim    = kVisionHidden * kVisionDownsa
 inline constexpr uint32_t kVisionMaxTokens       = 1024u;
 inline constexpr uint32_t kVisionMaxVitDim       = kVisionMaxTokens * kVisionDownsampleRatio; // 3072 (covers 1x16384..16384x1)
 inline constexpr uint32_t kVisionMaxPatches      = 16384u; // actual max over all span<=1024 grids is 9189 (3x3063)
-inline constexpr uint32_t kVisionMaxImagesPerReq = 128u;
-inline constexpr uint64_t kVisionMaxOutstandingSlabBytes = 256ULL * 1024ULL * 1024ULL; // 256 MiB aggregate VL slab cap
-// 26,214: all image rows of a request fit in the slab cap, also with no cached prefix. A chunk never sends more than
-// kVisionRoceMaxRows of them to the other ranks.
-inline constexpr uint32_t kVisionMaxTokensPerReq =
-    static_cast<uint32_t>(kVisionMaxOutstandingSlabBytes / (static_cast<uint64_t>(ds41::kHiddenSize) * 2u));
+inline constexpr uint32_t kVisionMaxImagesPerReq = 1024u;
+// The rows of encoded images that wait for their prefill, all requests together. Only rank 0 has them all, a chunk never sends
+// more than kVisionRoceMaxRows to the other ranks. 256 MiB, or more if the RAM allows it (vision_row_limit).
+inline constexpr uint64_t kVisionMinRowLimitBytes  = 256ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kVisionMaxRowLimitBytes  = 2048ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kVisionRowLimitUnitBytes = 64ULL * 1024ULL * 1024ULL; // ds41_engine_info_t::vision_row_limit_units
+// So many images can lie behind the reused prefix. Images inside the prefix need no rows and do not count.
+inline constexpr uint32_t kVisionMaxNewImages    = 128u;
+constexpr uint32_t vision_tokens_in(uint64_t row_bytes) noexcept {
+    return static_cast<uint32_t>(row_bytes / (static_cast<uint64_t>(ds41::kHiddenSize) * 2u));
+}
+inline constexpr uint32_t kVisionMaxTokensPerReq = vision_tokens_in(kVisionMinRowLimitBytes); // 26,214
+// Set once, `free_mib` above the floor is what the start left. A submit wants four times its rows free, and the server holds them
+// once more. That is 5/8 of the free RAM at most, so a request below the limit always fits when nobody else is there.
+constexpr uint64_t vision_row_limit(uint64_t free_mib) noexcept {
+    const uint64_t bytes = (free_mib << 20) / 8u / kVisionRowLimitUnitBytes * kVisionRowLimitUnitBytes;
+    return bytes < kVisionMinRowLimitBytes ? kVisionMinRowLimitBytes : bytes > kVisionMaxRowLimitBytes ? kVisionMaxRowLimitBytes : bytes;
+}
 inline constexpr uint32_t kVisionMinPixels       = 295936u; // 544 * 544
 inline constexpr uint32_t kVisionTextHidden      = static_cast<uint32_t>(ds41::kHiddenSize); // 5120
 inline constexpr uint32_t kVisionPlaceholderId   = static_cast<uint32_t>(ds41::kImageTokenId); // 129264
@@ -170,7 +182,50 @@ struct ImageSpanMeta {
     uint32_t span_len   = 0u;
 };
 
-// Fail-closed validation of all image spans against prompt_tokens.
+// The images of a request behind some position of its prompt. `patches`: of those that need pixels. `missing`: images that came
+// with neither pixels nor rows.
+struct NewImages {
+    uint64_t images = 0u, rows = 0u, patches = 0u, missing = 0u;
+    // Otherwise only a longer cached prefix helps.
+    constexpr bool allowed(uint64_t max_rows = kVisionMaxTokensPerReq) const noexcept { return images <= kVisionMaxNewImages && rows <= max_rows; }
+    // Can the request bring them at once, with `host_mib` MiB of pixels at most (ds41_submit_opts_t)?
+    constexpr bool fit_at_once(uint32_t host_mib, uint64_t max_rows = kVisionMaxTokensPerReq) const noexcept {
+        return allowed(max_rows) && (missing == 0u || patches * kVisionPatchDim * sizeof(float) <= (host_mib != 0u ? uint64_t{host_mib} : 256ULL) << 20);
+    }
+};
+
+// Pre-admission decision for images behind a planned prefix start, evaluated BEFORE checking
+// live MemAvailable or evicting parked conversations: a request that can never fit at once
+// must return DS41_ERR_IMAGE_DATA (for the frontend's 400) without dropping stored chats.
+enum class AdmitPrecheck : uint8_t {
+    kOk            = 0,
+    kTooManyOrRows = 1,
+    kPixelsExceedCap = 2,
+};
+
+constexpr AdmitPrecheck precheck_new_images(
+    const NewImages& n,
+    uint32_t host_mib,
+    uint64_t max_rows = kVisionMaxTokensPerReq
+) noexcept {
+    if (!n.allowed(max_rows)) return AdmitPrecheck::kTooManyOrRows;
+    if (!n.fit_at_once(host_mib, max_rows)) return AdmitPrecheck::kPixelsExceedCap;
+    return AdmitPrecheck::kOk;
+}
+
+// Counts whether an image's patch bytes must fit inside the frontend host pixel budget on the
+// next submission: always when patches are already present, always in sync mode when unencoded,
+// and in async mode when a deferred cache verification will carry patches back for comparison.
+constexpr bool image_counts_toward_host_pixels(
+    bool has_patches,
+    bool has_features,
+    bool async_enabled,
+    bool verify_flag
+) noexcept {
+    return has_patches || (!has_features && (!async_enabled || verify_flag));
+}
+
+// Fail-closed validation of all image spans against prompt_tokens. How many rows of them are needed is not known here.
 inline bool validate_vl_image_spans(
     const int32_t* prompt_tokens,
     size_t prompt_len,
@@ -184,7 +239,6 @@ inline bool validate_vl_image_spans(
         return false;
     }
     uint64_t prev_end = 0ULL;
-    uint64_t total_span_tokens = 0ULL;
     if (num_spans > kVisionMaxImagesPerReq) {
         if (err_out) *err_out = "too many image spans in request";
         return false;
@@ -206,11 +260,6 @@ inline bool validate_vl_image_spans(
         const uint32_t exp_len = num_image_tokens(s.n_llm_h, s.n_llm_w);
         if (exp_len > kVisionMaxTokens || s.span_len != exp_len) {
             if (err_out) *err_out = "image span_len mismatch or exceeds max_image_tokens";
-            return false;
-        }
-        total_span_tokens += static_cast<uint64_t>(exp_len);
-        if (total_span_tokens > kVisionMaxTokensPerReq) {
-            if (err_out) *err_out = "total image span tokens exceeds per-request limit (" + std::to_string(kVisionMaxTokensPerReq) + ")";
             return false;
         }
         const uint64_t st = static_cast<uint64_t>(s.span_start);

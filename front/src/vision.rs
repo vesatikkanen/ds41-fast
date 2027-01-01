@@ -1,7 +1,9 @@
 //! Clean-room image decoding and DeepSeek-V4.1-Flash-1214 vision preprocessing.
 //!
-//! Zero external crates: uses vendored `stb_image.h` (PNG + JPEG only, bounded
-//! memory allocator via `img/decode.c`) and pure-Rust base64 + PIL-compatible
+//! Zero external crates: uses vendored `stb_image.h` (PNG + JPEG) and a
+//! vendored single-file libwebp decoder (`img/vendor/webpdec.h`, WebP lossy,
+//! lossless, alpha and first-frame animation), both behind the bounded-memory
+//! allocator of `img/decode.c`, plus pure-Rust base64 and PIL-compatible
 //! antialiased bicubic resize (`ImageOps.pad(..., method=BICUBIC)`).
 
 use crate::ffi;
@@ -21,16 +23,19 @@ pub const VISION_MAX_VIT_DIM: u32 = VISION_MAX_IMAGE_TOKENS * VISION_DOWNSAMPLE_
 pub const VISION_MAX_PATCHES: u64 = 16_384;
 pub const VISION_MIN_PIXELS: u32 = 295_936; // 544 * 544
 
-pub const MAX_IMAGES_PER_REQUEST: usize = 128;
-/// Rows of 10 KiB in the 256 MiB that the engine has for them, and as many as the feature cache holds.
-pub const MAX_VISION_TOKENS_PER_REQUEST: u32 = 26_214;
+pub const MAX_IMAGES_PER_REQUEST: usize = 1024;
+/// Of them so many can lie behind the reused prefix, with `limits::new_vision_tokens` together.
+pub const MAX_NEW_IMAGES: usize = 128;
+/// Wire limit of `CMD_VISION_ENCODE_DP` (`ds41::vision::kVisionMaxTokensPerReq`).
+pub const MAX_DP_IMAGE_TOKENS_PER_REQ: u64 = 26_214;
 pub const MAX_CONCURRENT_IMAGE_DECODES: usize = 2;
-pub const MAX_OUTSTANDING_VISION_HOST_BYTES: usize = 256 * 1024 * 1024; // 256 MiB aggregate cap
 pub const MAX_BASE64_BYTES: usize = 24 * 1024 * 1024; // 24 MiB base64 (~18 MiB raw)
 pub const MAX_RAW_IMAGE_BYTES: usize = 18 * 1024 * 1024;
 pub const MAX_IMAGE_DIM: u32 = 16_384;
 pub const MAX_IMAGE_PIXELS: u64 = 32_000_000;
 const DECODE_MEM_BUDGET: usize = 192 * 1024 * 1024;
+/// What all decoders together take for a moment, whatever the format: 568 MiB. What goes above the default limits leaves them room.
+pub const DECODING_BYTES: usize = MAX_CONCURRENT_IMAGE_DECODES * (DECODE_MEM_BUDGET + 3 * MAX_IMAGE_PIXELS as usize);
 
 extern "C" {
     fn ds41_img_info(
@@ -49,11 +54,28 @@ extern "C" {
         expected_h: c_int,
         budget: usize,
     ) -> c_int;
+
+    fn ds41_webp_info(
+        data: *const c_uchar,
+        len: c_int,
+        w: *mut c_int,
+        h: *mut c_int,
+        budget: usize,
+    ) -> c_int;
+
+    fn ds41_webp_decode_rgb(
+        data: *const c_uchar,
+        len: c_int,
+        dst_rgb: *mut c_uchar,
+        expected_w: c_int,
+        expected_h: c_int,
+        budget: usize,
+    ) -> c_int;
 }
 
 // ============================================================================
 // Watchdog-safe Decode Concurrency Semaphore (max 2 concurrent C decodes, 6 looks into the cache)
-// and Aggregate Outstanding Host Patch Slab Reservation (<= 256 MiB)
+// and Aggregate Outstanding Host Patch Slab Reservation (<= limits::host_patch_bytes, 256 MiB by default)
 // ============================================================================
 
 struct DecodeSemaphore {
@@ -72,16 +94,60 @@ struct DecodePermit(&'static DecodeSemaphore);
 
 /// Front end only: the images of one request alone need more than the budget. This number minus the MiB is the error code.
 const IMAGES_NEVER_FIT: i32 = -1_000_000;
+/// The same: more images behind the reused prefix than the engine takes.
+const TOO_MANY_NEW: i32 = -10_000_000;
+
+/// Can the engine take these images, those behind the reused prefix, at all? If not, the code for `never_fit_text`.
+pub fn new_can_fit<'a>(images: impl Iterator<Item = &'a PreparedImage>) -> Result<(), i32> {
+    let (count, tokens) = images.fold((0, 0), |(n, t), i| (n + 1, t + i.span_tokens));
+    if count > MAX_NEW_IMAGES || tokens > crate::limits::new_vision_tokens() { Err(TOO_MANY_NEW) } else { Ok(()) }
+}
+
+/// Prepares the images of a request. `files`: their base64 texts in the order of the prompt. The last one comes first, because only
+/// the last images can be new if the request is to go through: MAX_NEW_IMAGES with `limits::new_vision_tokens` together. The ones before
+/// them need only their size and identity. So a request never holds more than one with nothing but new images, and no more images
+/// are decoded. An error comes with the index of the image.
+pub fn prepare_images(files: &[&str], cache: &FeatureCache, request: &Preparing) -> Result<Vec<PreparedImage>, (usize, String)> {
+    let (mut images, mut tokens, mut can_be_new) = (Vec::with_capacity(files.len()), 0, true);
+    for (i, file) in files.iter().enumerate().rev() {
+        can_be_new &= images.len() < MAX_NEW_IMAGES;
+        let mut prepare = || {
+            request.check()?;
+            let mut img = if can_be_new { resolve_image_until(file, cache, request)? } else { resolve_size(file, cache, request)? };
+            tokens += img.span_tokens;
+            if can_be_new && tokens > crate::limits::new_vision_tokens() {
+                can_be_new = false;
+                img = PreparedImage::from_grid(img.grid(), img.source_id, None, Vec::new())?;
+            }
+            Ok(img)
+        };
+        images.push(prepare().map_err(|err| (i, err))?);
+    }
+    images.reverse();
+    Ok(images)
+}
 
 /// Do the pixels of these images fit into the budget at all? If not, the code for `never_fit_text`.
 pub fn pixels_can_fit<'a>(images: impl Iterator<Item = &'a PreparedImage>) -> Result<(), i32> {
     let bytes: usize = images.map(|i| i.n_vit_h as usize * i.n_vit_w as usize * VISION_PATCH_DIM * 4).sum();
-    if bytes > MAX_OUTSTANDING_VISION_HOST_BYTES { Err(IMAGES_NEVER_FIT - bytes.div_ceil(1 << 20) as i32) } else { Ok(()) }
+    if bytes > crate::limits::host_patch_bytes() { Err(IMAGES_NEVER_FIT - bytes.div_ceil(1 << 20) as i32) } else { Ok(()) }
+}
+
+/// The same for the next submit, by what the engine said to this one: only images that it did not skip, because those in the reused
+/// prefix need no pixels. With encoder jobs only cached images that are to be compared bring any.
+fn next_pixels_can_fit(images: &[PreparedImage], jobs: bool) -> Result<(), i32> {
+    pixels_can_fit(images.iter().filter(|i| i.result != ffi::DS41_IMAGE_SKIPPED).filter(|i| {
+        (!jobs || i.features.is_some()) && (!i.patches_f32.is_empty() || i.result == ffi::DS41_IMAGE_NEEDED)
+    }))
 }
 
 pub fn never_fit_text(rc: i32) -> Option<String> {
-    let (need, cap) = (IMAGES_NEVER_FIT.saturating_sub(rc), MAX_OUTSTANDING_VISION_HOST_BYTES >> 20);
-    (need > 0).then(|| format!("the pixels of the images in this request need {need} MiB, the server takes {cap} MiB at a time: send fewer or smaller ones"))
+    let old = "Old images of the conversation count again if it is no longer cached, for example after a restart of the server: remove some of them or start a new conversation";
+    if rc == TOO_MANY_NEW {
+        return Some(format!("too many new images for one request: the server reads up to {MAX_NEW_IMAGES} at a time, with {} tokens together. Send new images over several turns. {old}", crate::limits::new_vision_tokens()));
+    }
+    let (need, cap) = (IMAGES_NEVER_FIT.saturating_sub(rc), crate::limits::host_patch_bytes() >> 20);
+    (need > 0).then(|| format!("the pixels of the images in this request need {need} MiB, the server takes {cap} MiB at a time: send fewer or smaller ones, or raise DS41_VISION_HOST_MIB on the server. {old}"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,7 +306,8 @@ impl<'a> VisionHostGuard<'a> {
 
 impl VisionHostReservation {
     pub fn try_reserve(bytes: usize) -> Result<Self, String> {
-        Self::try_reserve_in(&OUTSTANDING_HOST_PATCH_BYTES, bytes, MAX_OUTSTANDING_VISION_HOST_BYTES)
+        let held = OUTSTANDING_HOST_PATCH_BYTES.load(Ordering::Acquire);
+        Self::try_reserve_in(&OUTSTANDING_HOST_PATCH_BYTES, bytes, free_ram_limit(held, bytes, crate::limits::host_patch_bytes()))
     }
 }
 
@@ -271,9 +338,18 @@ const MAX_PREPARING_BYTES: usize = 2 << 30;
 static PREPARING_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 /// The limit while `held` bytes are kept: with them MemAvailable stays above `floor`.
-fn kept_file_limit(held: usize, available: Option<u64>, floor: u64, max: usize) -> usize {
+pub(crate) fn kept_file_limit(held: usize, available: Option<u64>, floor: u64, max: usize) -> usize {
     let bytes = available.map_or(0, |a| (held as u64).saturating_add(a).saturating_sub(floor));
     (bytes as usize).clamp(MIN_KEPT_FILE_BYTES, max)
+}
+
+/// The limit for `need` more bytes. Up to 256 MiB, the default of the limits, no look at the free RAM is needed.
+pub fn free_ram_limit(held: usize, need: usize, max: usize) -> usize {
+    if held.saturating_add(need) <= MIN_KEPT_FILE_BYTES {
+        MIN_KEPT_FILE_BYTES
+    } else {
+        kept_file_limit(held, crate::vision_cache::mem_available(), crate::vision_cache::min_free_bytes() + DECODING_BYTES as u64, max)
+    }
 }
 
 /// Room for `need` bytes that a request keeps while it waits. The room is given back when the guard is dropped.
@@ -327,7 +403,7 @@ pub fn count_kept(bytes: usize) -> VisionHostReservation {
     VisionHostGuard { counter: &KEPT_FILE_BYTES, bytes }
 }
 
-/// Bytes of a PNG or JPEG whose pixels the engine may ask for later. They count until they are dropped.
+/// Bytes of a picture file whose pixels the engine may ask for later. They count until they are dropped.
 #[derive(Debug)]
 struct KeptFile {
     bytes: Vec<u8>,
@@ -375,6 +451,13 @@ pub struct ImageGridPlan {
     pub span_tokens: u32,
 }
 
+impl ImageGridPlan {
+    fn grid(&self) -> Grid {
+        let ImageGridPlan { n_vit_h, n_vit_w, n_llm_h, n_llm_w, span_tokens, .. } = *self;
+        Grid { n_vit_h, n_vit_w, n_llm_h, n_llm_w, span_tokens }
+    }
+}
+
 #[derive(Debug)]
 pub struct PreparedImage {
     /// Empty when `features` are cached or `raw` is kept for a decode on demand.
@@ -404,6 +487,12 @@ pub struct PreparedImage {
 }
 
 impl PreparedImage {
+    /// Bytes that stay in memory for this request: pixels, file and rows. The cache can let go of its rows meanwhile, so they count.
+    pub fn held_bytes(&self) -> usize {
+        let rows = [self.features.as_deref(), self.features_out.as_ref()].into_iter().flatten().map(|f| f.bytes() as usize);
+        std::mem::size_of_val(self.patches_f32.as_slice()) + self.raw.bytes.len() + rows.sum::<usize>()
+    }
+
     fn grid(&self) -> Grid {
         Grid {
             n_vit_h: self.n_vit_h,
@@ -434,8 +523,17 @@ impl PreparedImage {
         })
     }
 
+    pub fn prepare_submit(&mut self, cache: &FeatureCache, jobs: bool) {
+        self.withhold_patches = jobs && self.features.is_none();
+        if self.withhold_patches {
+            self.features_out = None;
+        } else if !self.patches_f32.is_empty() && self.features.is_none() && self.features_out.is_none() {
+            self.features_out = cache.output_buffer(self.span_tokens);
+        }
+    }
+
     /// Hands the patches over to an encoder job.
-    fn take_encode_input(&mut self) -> Result<EncodeInput, SubmitResolveError> {
+    pub fn take_encode_input(&mut self) -> Result<EncodeInput, SubmitResolveError> {
         let rows = FeatureBuf::zeroed(self.span_tokens as usize * FEATURE_DIM)
             .ok_or(SubmitResolveError::Engine(ffi::DS41_ERR_OOM_FLOOR))?;
         let none = VisionHostReservation::try_reserve(0).map_err(|_| SubmitResolveError::Engine(ffi::DS41_ERR_OOM_FLOOR))?;
@@ -511,7 +609,7 @@ impl PreparedImage {
             n_llm_w: self.n_llm_w,
             span_start: self.span_start,
             span_len: self.span_tokens,
-            flags: if verify { ffi::DS41_IMAGE_FLAG_VERIFY } else { 0 },
+            flags: if verify && self.features.is_some() { ffi::DS41_IMAGE_FLAG_VERIFY } else { 0 },
             result: 0,
         }
     }
@@ -599,6 +697,21 @@ pub fn resolve_image_until(base64: &str, cache: &FeatureCache, request: &Prepari
     }
 }
 
+/// The size and identity of an image, without rows, pixels or file. Of a new one only the header is read.
+fn resolve_size(base64: &str, cache: &FeatureCache, request: &Preparing) -> Result<PreparedImage, String> {
+    let look = request.place(&LOOKS)?;
+    let raw = look.file(base64)?;
+    let id = if cache.is_active() { cache.source_id(&raw) } else { [0; 32] };
+    let grid = match cache.lookup(&id) {
+        Lookup::Hit(grid, _) | Lookup::Known(grid) => grid,
+        Lookup::Unknown => {
+            let (w, h) = image_size(&raw)?;
+            plan_image_grid_1214(w, h)?.grid()
+        }
+    };
+    PreparedImage::from_grid(grid, id, None, Vec::new())
+}
+
 #[cfg(test)]
 pub fn resolve_image(raw: Vec<u8>, cache: &FeatureCache) -> Result<PreparedImage, String> {
     resolve_image_until(&crate::tests::to_base64(&raw), cache, &Preparing::new(&|| false, 0))
@@ -623,6 +736,8 @@ pub struct EncodeRequest {
     pub deadline: Option<std::time::Instant>,
     /// Set by the waiting thread when it gives up.
     pub cancelled: Arc<AtomicBool>,
+    /// The answer if the server stops.
+    pub stopped_rc: i32,
     pub reply: SyncSender<Result<FeatureBuf, SubmitResolveError>>,
 }
 
@@ -643,8 +758,16 @@ impl EncodeQueue {
         self.waiting.push_back(req);
     }
 
+    /// The last job that the engine does not have yet and somebody still waits for.
+    pub fn take_back(&mut self) -> Option<EncodeRequest> {
+        self.waiting.retain(|req| !req.cancelled.load(Ordering::Acquire));
+        self.waiting.pop_back()
+    }
+
     /// Give up cancelled jobs, answer finished ones and start waiting ones. Call it before every step.
-    pub fn service(&mut self, engine: &ffi::LoadedEngine) {
+    /// Returns DS41_ERR_INTERNAL if the engine was lost while it started a job.
+    pub fn service(&mut self, engine: &ffi::LoadedEngine) -> Option<i32> {
+        let mut lost = None;
         let now = std::time::Instant::now();
         for (job, mut req) in std::mem::take(&mut self.running) {
             let done = if req.cancelled.load(Ordering::Acquire) {
@@ -708,25 +831,31 @@ impl EncodeQueue {
                     break;
                 }
                 Err(rc) => {
+                    lost = lost.or((rc == ffi::DS41_ERR_INTERNAL).then_some(rc));
                     let _ = req.reply.send(Err(SubmitResolveError::Engine(rc)));
                 }
             }
         }
+        lost
     }
 
     /// Answer everyone with `rc` without calling the engine (it has failed, or abort_all follows).
     pub fn fail_all(&mut self, rc: i32) {
+        self.fail_each(|_| rc);
+    }
+
+    fn fail_each(&mut self, rc: impl Fn(&EncodeRequest) -> i32) {
         for req in self.waiting.drain(..).chain(self.running.drain(..).map(|(_, r)| r)) {
-            let _ = req.reply.send(Err(SubmitResolveError::Engine(rc)));
+            let _ = req.reply.send(Err(SubmitResolveError::Engine(rc(&req))));
         }
     }
 
     /// Shutdown: also end the jobs in the engine.
-    pub fn shut_down(&mut self, engine: &ffi::LoadedEngine, rc: i32) {
+    pub fn shut_down(&mut self, engine: &ffi::LoadedEngine) {
         for (job, _) in &self.running {
             let _ = engine.vision_cancel(*job);
         }
-        self.fail_all(rc);
+        self.fail_each(|req| req.stopped_rc);
     }
 }
 
@@ -757,8 +886,8 @@ pub fn submit_resolving_until<T>(
 /// images). If the engine needs pixels of a deferred image (DS41_ERR_IMAGE_DATA: it is not
 /// inside the reused prefix), decode it here, on the HTTP thread, and submit again.
 ///
-/// With `encode` (DS41_VISION_ASYNC=1) no submit carries patches to encode: the images the engine asks
-/// for go through `encode` first, one after the other, and are submitted as features.
+/// With `encode` the driver may let ready patches through. Images the engine asks for go
+/// through `encode` one after the other and are submitted as features.
 pub fn submit_resolving_with<T>(
     cache: &FeatureCache,
     mut prompt: Vec<i32>,
@@ -768,16 +897,11 @@ pub fn submit_resolving_with<T>(
     mut encode: Option<&mut EncodeFn>,
     mut submit: impl FnMut(Vec<i32>, Vec<PreparedImage>) -> (i32, T, Vec<i32>, Vec<PreparedImage>),
 ) -> Result<T, SubmitResolveError> {
-    // Every failed attempt gets pixels for at least one more image.
-    for _ in 0..=images.len() {
+    let mut attempts = images.len() + 1;
+    while attempts > 0 {
+        attempts -= 1;
         for img in &mut images {
-            img.withhold_patches = encode.is_some() && img.features.is_none();
-            if img.withhold_patches {
-                continue;
-            }
-            if !img.patches_f32.is_empty() && img.features.is_none() && img.features_out.is_none() {
-                img.features_out = cache.output_buffer(img.span_tokens);
-            }
+            img.prepare_submit(cache, encode.is_some());
         }
         let (rc, out, p, imgs) = submit(prompt, images);
         prompt = p;
@@ -798,15 +922,17 @@ pub fn submit_resolving_with<T>(
             }
             return Ok(out);
         }
+        // The engine looks at the free RAM before it asks for pixels. Without encoder jobs, pixels that never fit are the better
+        // reason: no other time helps. An image that the engine said nothing about has 0 and counts only with pixels it already has.
+        if rc == ffi::DS41_ERR_OOM_FLOOR && encode.is_none() {
+            next_pixels_can_fit(&images, false).map_err(SubmitResolveError::Engine)?;
+        }
         if rc != ffi::DS41_ERR_IMAGE_DATA {
             return Err(SubmitResolveError::Engine(rc));
         }
-        // The pixels that the next submit needs: with encoder jobs only those of cached images to compare. Never those of
-        // images in the reused prefix.
-        let carried = images.iter().filter(|i| i.result != ffi::DS41_IMAGE_SKIPPED).filter(|i| {
-            (encode.is_none() || i.features.is_some()) && (!i.patches_f32.is_empty() || i.result == ffi::DS41_IMAGE_NEEDED)
-        });
-        pixels_can_fit(carried).map_err(SubmitResolveError::Engine)?;
+        // Nothing to decode if the images behind the reused prefix are too many.
+        new_can_fit(images.iter().filter(|i| i.result != ffi::DS41_IMAGE_SKIPPED)).map_err(SubmitResolveError::Engine)?;
+        next_pixels_can_fit(&images, encode.is_some()).map_err(SubmitResolveError::Engine)?;
         // An image gave its pixels to another one (`make_room` below), and now the engine does not use the prefix after all.
         // Nothing can bring them back, so no decode or encoder job starts any more. The client can try again.
         if images.iter().any(|i| i.result == ffi::DS41_IMAGE_NEEDED && i.patches_f32.is_empty() && i.raw.bytes.is_empty()) {
@@ -840,6 +966,12 @@ pub fn submit_resolving_with<T>(
                     next.map(|i| i.release_pixels()).is_some()
                 };
                 img.materialize_until(deadline, disconnected, &mut make_room)?;
+                if encode.is_some() && !img.withhold_patches && img.features.is_none() {
+                    // A lone deferred picture can now submit directly. Allow a job if the encoder
+                    // got busy during decode. Materializing it consumed its only file.
+                    attempts += 1;
+                    continue;
+                }
             }
             if img.features.is_some() {
                 continue; // the engine encodes it again and compares
@@ -1013,18 +1145,18 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Validate supported image media types (`image/png`, `image/jpeg`, `image/jpg`).
+/// Validate supported image media types (`image/png`, `image/jpeg`, `image/jpg`, `image/webp`).
 pub fn is_supported_media_type(mt: &str) -> bool {
     let norm = mt.trim().to_ascii_lowercase();
-    matches!(norm.as_str(), "image/png" | "image/jpeg" | "image/jpg")
+    matches!(norm.as_str(), "image/png" | "image/jpeg" | "image/jpg" | "image/webp")
 }
 
-/// The base64 text in an OpenAI `image_url` string. Strictly allows only `data:image/(png|jpeg|jpg);base64,...`.
+/// The base64 text in an OpenAI `image_url` string. Strictly allows only `data:image/(png|jpeg|jpg|webp);base64,...`.
 pub fn data_url_payload(url: &str) -> Result<&str, String> {
     let trimmed = url.trim();
     if !trimmed.starts_with("data:") {
         return Err(
-            "only inline data:image/(png|jpeg);base64,... URLs are supported (remote/file URLs are disabled)"
+            "only inline data:image/(png|jpeg|webp);base64,... URLs are supported (remote/file URLs are disabled)"
                 .to_string(),
         );
     }
@@ -1036,7 +1168,7 @@ pub fn data_url_payload(url: &str) -> Result<&str, String> {
     let media_type = parts.next().unwrap_or("");
     if !is_supported_media_type(media_type) {
         return Err(format!(
-            "unsupported image media type '{media_type}' (expected image/png or image/jpeg)"
+            "unsupported image media type '{media_type}' (expected image/png, image/jpeg or image/webp)"
         ));
     }
     let has_base64 = parts.any(|p| p.trim().eq_ignore_ascii_case("base64"));
@@ -1051,32 +1183,62 @@ pub fn parse_data_image_url(url: &str) -> Result<Vec<u8>, String> {
     decode_base64(data_url_payload(url)?)
 }
 
-/// Check PNG or JPEG magic bytes before invoking C decoder.
+/// Check PNG or JPEG magic bytes before invoking the C decoder.
 fn has_valid_png_or_jpeg_magic(raw: &[u8]) -> bool {
     let is_png = raw.len() >= 8 && raw[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
     let is_jpeg = raw.len() >= 3 && raw[0] == 0xFF && raw[1] == 0xD8 && raw[2] == 0xFF;
     is_png || is_jpeg
 }
 
-/// Decode raw PNG/JPEG bytes to RGB24 `(width, height, rgb_bytes)`.
-/// Production callers hold a `DecodePermit` across decode + resize.
-pub fn decode_png_or_jpeg_rgb(raw: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+/// Check WebP magic bytes: a RIFF container whose four-cc at offset 8 is `WEBP`.
+fn is_webp_magic(raw: &[u8]) -> bool {
+    raw.len() >= 12 && &raw[..4] == b"RIFF" && &raw[8..12] == b"WEBP"
+}
+
+/// Colour channels that the frame header of a JPEG names. Only for the message about a picture that the decoder refused.
+fn jpeg_channels(raw: &[u8]) -> Option<u8> {
+    let mut i = 2;
+    while raw.starts_with(&[0xFF, 0xD8]) && *raw.get(i)? == 0xFF {
+        match *raw.get(i + 1)? {
+            0xFF => i += 1, // a fill byte
+            m @ 0xC0..=0xCF if !matches!(m, 0xC4 | 0xC8 | 0xCC) => return raw.get(i + 9).copied(),
+            0x01 | 0xD0..=0xDA => return None, // the pixels begin, or a marker that has no place here
+            _ => i += 2 + jpeg_segment_len(raw, i)?,
+        }
+    }
+    None
+}
+
+fn jpeg_segment_len(raw: &[u8], i: usize) -> Option<usize> {
+    Some(usize::from(u16::from_be_bytes([*raw.get(i + 2)?, *raw.get(i + 3)?])))
+}
+
+/// Width and height of PNG/JPEG/WebP bytes, within the limits. Only the header is read.
+fn image_size(raw: &[u8]) -> Result<(u32, u32), String> {
     if raw.is_empty() {
         return Err("empty image data".to_string());
     }
     if raw.len() > MAX_RAW_IMAGE_BYTES || raw.len() > i32::MAX as usize {
         return Err("image payload too large".to_string());
     }
-    if !has_valid_png_or_jpeg_magic(raw) {
-        return Err("image bytes are neither valid PNG nor valid JPEG".to_string());
+    let webp = is_webp_magic(raw);
+    if !webp && !has_valid_png_or_jpeg_magic(raw) {
+        return Err("image bytes are neither valid PNG, valid JPEG nor valid WebP".to_string());
     }
     let mut w: c_int = 0;
     let mut h: c_int = 0;
     let info_ok = unsafe {
-        ds41_img_info(raw.as_ptr(), raw.len() as c_int, &mut w, &mut h, 2 * 1024 * 1024)
+        if webp {
+            ds41_webp_info(raw.as_ptr(), raw.len() as c_int, &mut w, &mut h, 2 * 1024 * 1024)
+        } else {
+            ds41_img_info(raw.as_ptr(), raw.len() as c_int, &mut w, &mut h, 2 * 1024 * 1024)
+        }
     };
     if info_ok == 0 || w <= 0 || h <= 0 {
-        return Err("failed to parse PNG/JPEG header".to_string());
+        if jpeg_channels(raw) == Some(4) {
+            return Err("JPEG with four colour channels (CMYK) is not supported, save the picture as RGB".to_string());
+        }
+        return Err(if webp { "failed to parse WebP header" } else { "failed to parse PNG/JPEG header" }.to_string());
     }
     let wu = w as u32;
     let hu = h as u32;
@@ -1087,22 +1249,49 @@ pub fn decode_png_or_jpeg_rgb(raw: &[u8]) -> Result<(u32, u32, Vec<u8>), String>
     if pixels == 0 || pixels > MAX_IMAGE_PIXELS {
         return Err(format!("image pixel count {pixels} exceeds max {MAX_IMAGE_PIXELS}"));
     }
-    let rgb_len = (pixels as usize)
+    Ok((wu, hu))
+}
+
+/// Decode raw PNG/JPEG/WebP bytes to RGB24 `(width, height, rgb_bytes)`.
+/// WebP (lossy, lossless, with or without alpha; animated files as their first
+/// frame, the frame Pillow returns) goes through the vendored single-file
+/// libwebp decoder behind the same bounded-memory allocator as stb_image.
+/// Production callers hold a `DecodePermit` across decode + resize.
+pub fn decode_image_rgb(raw: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let (wu, hu) = image_size(raw)?;
+    let (w, h, webp) = (wu as c_int, hu as c_int, is_webp_magic(raw));
+    let rgb_len = (wu as usize * hu as usize)
         .checked_mul(3)
         .ok_or_else(|| "image RGB buffer size overflow".to_string())?;
     let mut rgb = vec![0u8; rgb_len];
     let dec_ok = unsafe {
-        ds41_img_decode_rgb(
-            raw.as_ptr(),
-            raw.len() as c_int,
-            rgb.as_mut_ptr(),
-            w,
-            h,
-            DECODE_MEM_BUDGET,
-        )
+        if webp {
+            ds41_webp_decode_rgb(
+                raw.as_ptr(),
+                raw.len() as c_int,
+                rgb.as_mut_ptr(),
+                w,
+                h,
+                DECODE_MEM_BUDGET,
+            )
+        } else {
+            ds41_img_decode_rgb(
+                raw.as_ptr(),
+                raw.len() as c_int,
+                rgb.as_mut_ptr(),
+                w,
+                h,
+                DECODE_MEM_BUDGET,
+            )
+        }
     };
     if dec_ok == 0 {
-        return Err("failed to decode PNG/JPEG pixel data (corrupted or exceeded memory budget)".to_string());
+        return Err(if webp {
+            "failed to decode WebP pixel data (corrupted or exceeded memory budget)"
+        } else {
+            "failed to decode PNG/JPEG pixel data (corrupted or exceeded memory budget)"
+        }
+        .to_string());
     }
     Ok((wu, hu, rgb))
 }
@@ -1178,6 +1367,84 @@ fn pil_precompute_bicubic_coeffs(src_len: u32, dst_len: u32) -> ResampleCoeffs1D
     ResampleCoeffs1D { ksize, bounds, kk }
 }
 
+const VISION_PARALLEL_PIXEL_THRESHOLD: usize = 262_144;
+const VISION_PARALLEL_MAX_WORKERS: usize = 4;
+
+fn vision_preprocess_workers(work_units: usize, min_units: usize) -> usize {
+    if work_units < min_units {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, VISION_PARALLEL_MAX_WORKERS)
+}
+
+fn pil_resample_horiz_rows(
+    src: &[u8],
+    dst: &mut [u8],
+    sw: usize,
+    dw: usize,
+    cx: &ResampleCoeffs1D,
+) {
+    let src_stride = sw * 3;
+    let dst_stride = dw * 3;
+    let rows = dst.len() / dst_stride;
+    for y in 0..rows {
+        let src_row = &src[y * src_stride..(y + 1) * src_stride];
+        let dst_row = &mut dst[y * dst_stride..(y + 1) * dst_stride];
+        for xx in 0..dw {
+            let (xmin, count) = cx.bounds[xx];
+            let k = &cx.kk[xx * cx.ksize..xx * cx.ksize + count];
+            let mut s0 = 0.0f64;
+            let mut s1 = 0.0f64;
+            let mut s2 = 0.0f64;
+            for x in 0..count {
+                let w = k[x];
+                let idx = (xmin + x) * 3;
+                s0 += w * (src_row[idx] as f64);
+                s1 += w * (src_row[idx + 1] as f64);
+                s2 += w * (src_row[idx + 2] as f64);
+            }
+            let o = xx * 3;
+            dst_row[o] = s0.clamp(0.0, 255.0).round() as u8;
+            dst_row[o + 1] = s1.clamp(0.0, 255.0).round() as u8;
+            dst_row[o + 2] = s2.clamp(0.0, 255.0).round() as u8;
+        }
+    }
+}
+
+fn pil_resample_vert_rows(
+    horiz: &[u8],
+    dst: &mut [u8],
+    y_start: usize,
+    row_stride: usize,
+    cy: &ResampleCoeffs1D,
+) {
+    let rows = dst.len() / row_stride;
+    // Row-major accumulation adds the exact same f64 terms in the exact same sequential tap
+    // order `y = 0..count` as column-major, producing 0-ULP bit-identical output while streaming
+    // linearly through L1 cache.
+    let mut acc = vec![0.0f64; row_stride];
+    for local_y in 0..rows {
+        let yy = y_start + local_y;
+        let (ymin, count) = cy.bounds[yy];
+        let k = &cy.kk[yy * cy.ksize..yy * cy.ksize + count];
+        acc.fill(0.0);
+        for y in 0..count {
+            let w = k[y];
+            let src_row = &horiz[(ymin + y) * row_stride..(ymin + y + 1) * row_stride];
+            for (a, &p) in acc.iter_mut().zip(src_row.iter()) {
+                *a += w * (p as f64);
+            }
+        }
+        let dst_row = &mut dst[local_y * row_stride..(local_y + 1) * row_stride];
+        for (d, &a) in dst_row.iter_mut().zip(acc.iter()) {
+            *d = a.clamp(0.0, 255.0).round() as u8;
+        }
+    }
+}
+
 /// Pillow-compatible separable antialiased bicubic resize (`u8 -> u8` horizontal, then vertical).
 /// Uses `f64` weights and rounding (`clamp(0.0, 255.0).round() as u8`), matching Pillow's 2-pass
 /// `ImagingResampleHorizontal` + `ImagingResampleVertical` within `<= 1` LSB (`91.69 dB` PSNR).
@@ -1196,27 +1463,24 @@ fn pil_resize_bicubic_rgb(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h:
     } else {
         let cx = pil_precompute_bicubic_coeffs(src_w, dst_w);
         let mut tmp = vec![0u8; sh * dw * 3];
-        for y in 0..sh {
-            let src_row = &src[y * sw * 3..(y + 1) * sw * 3];
-            let dst_row = &mut tmp[y * dw * 3..(y + 1) * dw * 3];
-            for xx in 0..dw {
-                let (xmin, count) = cx.bounds[xx];
-                let k = &cx.kk[xx * cx.ksize..xx * cx.ksize + count];
-                let mut s0 = 0.0f64;
-                let mut s1 = 0.0f64;
-                let mut s2 = 0.0f64;
-                for x in 0..count {
-                    let w = k[x];
-                    let idx = (xmin + x) * 3;
-                    s0 += w * (src_row[idx] as f64);
-                    s1 += w * (src_row[idx + 1] as f64);
-                    s2 += w * (src_row[idx + 2] as f64);
+        let workers = vision_preprocess_workers(sh.saturating_mul(dw), VISION_PARALLEL_PIXEL_THRESHOLD).min(sh.max(1));
+        if workers <= 1 {
+            pil_resample_horiz_rows(src, &mut tmp, sw, dw, &cx);
+        } else {
+            let rows_per_chunk = (sh + workers - 1) / workers;
+            let src_chunk_bytes = rows_per_chunk * sw * 3;
+            let dst_chunk_bytes = rows_per_chunk * dw * 3;
+            std::thread::scope(|s| {
+                for (chunk_idx, dst_chunk) in tmp.chunks_mut(dst_chunk_bytes).enumerate() {
+                    let src_start = chunk_idx * src_chunk_bytes;
+                    let chunk_rows = dst_chunk.len() / (dw * 3);
+                    let src_chunk = &src[src_start..src_start + chunk_rows * sw * 3];
+                    let cx_ref = &cx;
+                    s.spawn(move || {
+                        pil_resample_horiz_rows(src_chunk, dst_chunk, sw, dw, cx_ref);
+                    });
                 }
-                let o = xx * 3;
-                dst_row[o] = s0.clamp(0.0, 255.0).round() as u8;
-                dst_row[o + 1] = s1.clamp(0.0, 255.0).round() as u8;
-                dst_row[o + 2] = s2.clamp(0.0, 255.0).round() as u8;
-            }
+            });
         }
         tmp
     };
@@ -1229,26 +1493,22 @@ fn pil_resize_bicubic_rgb(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h:
     let cy = pil_precompute_bicubic_coeffs(src_h, dst_h);
     let mut out = vec![0u8; dh * dw * 3];
     let row_stride = dw * 3;
-    for yy in 0..dh {
-        let (ymin, count) = cy.bounds[yy];
-        let k = &cy.kk[yy * cy.ksize..yy * cy.ksize + count];
-        let dst_row = &mut out[yy * row_stride..(yy + 1) * row_stride];
-        for xx in 0..dw {
-            let c_off = xx * 3;
-            let mut s0 = 0.0f64;
-            let mut s1 = 0.0f64;
-            let mut s2 = 0.0f64;
-            for y in 0..count {
-                let w = k[y];
-                let idx = (ymin + y) * row_stride + c_off;
-                s0 += w * (horiz[idx] as f64);
-                s1 += w * (horiz[idx + 1] as f64);
-                s2 += w * (horiz[idx + 2] as f64);
+    let workers = vision_preprocess_workers(dh.saturating_mul(dw), VISION_PARALLEL_PIXEL_THRESHOLD).min(dh.max(1));
+    if workers <= 1 {
+        pil_resample_vert_rows(&horiz, &mut out, 0, row_stride, &cy);
+    } else {
+        let rows_per_chunk = (dh + workers - 1) / workers;
+        let dst_chunk_bytes = rows_per_chunk * row_stride;
+        std::thread::scope(|s| {
+            for (chunk_idx, dst_chunk) in out.chunks_mut(dst_chunk_bytes).enumerate() {
+                let y_start = chunk_idx * rows_per_chunk;
+                let horiz_ref = &horiz;
+                let cy_ref = &cy;
+                s.spawn(move || {
+                    pil_resample_vert_rows(horiz_ref, dst_chunk, y_start, row_stride, cy_ref);
+                });
             }
-            dst_row[c_off] = s0.clamp(0.0, 255.0).round() as u8;
-            dst_row[c_off + 1] = s1.clamp(0.0, 255.0).round() as u8;
-            dst_row[c_off + 2] = s2.clamp(0.0, 255.0).round() as u8;
-        }
+        });
     }
     out
 }
@@ -1299,33 +1559,73 @@ pub fn resize_and_pad_rgb(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h:
     canvas
 }
 
-/// Convert RGB24 `[best_h, best_w, 3]` into normalized `[-1, 1]` patches `[n_vit_h * n_vit_w, 3, 14, 14]`.
-fn pack_patches_f32(rgb: &[u8], best_w: u32, best_h: u32, n_vit_h: u32, n_vit_w: u32) -> Vec<f32> {
+fn pack_patch_rows_f32(
+    rgb: &[u8],
+    out: &mut [f32],
+    bw: usize,
+    pr_start: usize,
+    n_vit_w: usize,
+    lut: &[f32; 256],
+) {
     let p = VISION_PATCH_SIZE as usize;
-    let total_patches = (n_vit_h as usize) * (n_vit_w as usize);
-    let mut out = vec![0.0f32; total_patches * VISION_PATCH_DIM];
-    let bw = best_w as usize;
-    let _ = best_h;
-    for pr in 0..(n_vit_h as usize) {
-        for pc in 0..(n_vit_w as usize) {
-            let patch_base = (pr * (n_vit_w as usize) + pc) * VISION_PATCH_DIM;
-            for ch in 0..3usize {
-                let ch_base = patch_base + ch * p * p;
-                for py in 0..p {
-                    let y = pr * p + py;
-                    for px in 0..p {
-                        let x = pc * p + px;
-                        let pix = rgb[(y * bw + x) * 3 + ch] as f32;
-                        out[ch_base + py * p + px] = (pix / 255.0 - 0.5) / 0.5;
-                    }
+    let pp = p * p;
+    let row_patches = n_vit_w;
+    let patch_rows = out.len() / (row_patches * VISION_PATCH_DIM);
+    for local_pr in 0..patch_rows {
+        let pr = pr_start + local_pr;
+        for pc in 0..row_patches {
+            let patch_base = (local_pr * row_patches + pc) * VISION_PATCH_DIM;
+            let x0 = pc * p;
+            for py in 0..p {
+                let y = pr * p + py;
+                let src_row_off = (y * bw + x0) * 3;
+                let dst_y_off = patch_base + py * p;
+                for px in 0..p {
+                    let s = src_row_off + px * 3;
+                    out[dst_y_off + px] = lut[rgb[s] as usize];
+                    out[dst_y_off + pp + px] = lut[rgb[s + 1] as usize];
+                    out[dst_y_off + 2 * pp + px] = lut[rgb[s + 2] as usize];
                 }
             }
         }
     }
+}
+
+/// Convert RGB24 `[best_h, best_w, 3]` into normalized `[-1, 1]` patches `[n_vit_h * n_vit_w, 3, 14, 14]`.
+fn pack_patches_f32(rgb: &[u8], best_w: u32, best_h: u32, n_vit_h: u32, n_vit_w: u32) -> Vec<f32> {
+    let mut lut = [0.0f32; 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        *slot = ((i as f32) / 255.0 - 0.5) / 0.5;
+    }
+    let vh = n_vit_h as usize;
+    let vw = n_vit_w as usize;
+    let total_patches = vh * vw;
+    let mut out = vec![0.0f32; total_patches * VISION_PATCH_DIM];
+    let bw = best_w as usize;
+    let _ = best_h;
+    if total_patches == 0 {
+        return out;
+    }
+    let workers = vision_preprocess_workers(total_patches, 512).min(vh.max(1));
+    if workers <= 1 {
+        pack_patch_rows_f32(rgb, &mut out, bw, 0, vw, &lut);
+    } else {
+        let pr_per_chunk = (vh + workers - 1) / workers;
+        let floats_per_chunk = pr_per_chunk * vw * VISION_PATCH_DIM;
+        std::thread::scope(|s| {
+            for (chunk_idx, out_chunk) in out.chunks_mut(floats_per_chunk).enumerate() {
+                let pr_start = chunk_idx * pr_per_chunk;
+                let lut_ref = &lut;
+                s.spawn(move || {
+                    pack_patch_rows_f32(rgb, out_chunk, bw, pr_start, vw, lut_ref);
+                });
+            }
+        });
+    }
     out
 }
 
-/// Full end-to-end preprocessing from raw PNG/JPEG bytes to `PreparedImage`.
+/// Full end-to-end preprocessing from raw PNG/JPEG/WebP bytes to `PreparedImage`.
 #[cfg(test)]
 pub fn prepare_image_from_bytes(raw: &[u8]) -> Result<PreparedImage, String> {
     prepare_image_from_bytes_with_permit(raw.to_vec(), DecodePermit::acquire_until(None, &|| false).unwrap())
@@ -1365,7 +1665,7 @@ fn prepare_image_from_bytes_until(
             ffi::DS41_ERR_INVALID_ARG
         })
     };
-    let (w, h, rgb) = decode_png_or_jpeg_rgb(raw).map_err(map_err)?;
+    let (w, h, rgb) = decode_image_rgb(raw).map_err(map_err)?;
     check_resolve_budget(deadline, disconnected)?;
     let plan = plan_image_grid_1214(w, h).map_err(map_err)?;
     let patch_bytes = (plan.n_vit_h as usize)
@@ -1404,7 +1704,7 @@ fn prepare_image_from_bytes_until(
 }
 
 fn prepare_image_from_bytes_with_permit(raw: Vec<u8>, decode_permit: DecodePermit) -> Result<PreparedImage, String> {
-    let (w, h, rgb) = decode_png_or_jpeg_rgb(&raw)?;
+    let (w, h, rgb) = decode_image_rgb(&raw)?;
     let plan = plan_image_grid_1214(w, h)?;
     let patch_bytes = (plan.n_vit_h as usize)
         .checked_mul(plan.n_vit_w as usize)
@@ -1413,8 +1713,7 @@ fn prepare_image_from_bytes_with_permit(raw: Vec<u8>, decode_permit: DecodePermi
         .ok_or_else(|| "patch buffer size overflow".to_string())?;
     let Ok(host_reservation) = VisionHostReservation::try_reserve(patch_bytes) else {
         // No room now: treated like an image seen before, so submit_resolving_with sees all that the request needs.
-        let ImageGridPlan { n_vit_h, n_vit_w, n_llm_h, n_llm_w, span_tokens, .. } = plan;
-        return PreparedImage::from_grid(Grid { n_vit_h, n_vit_w, n_llm_h, n_llm_w, span_tokens }, [0; 32], None, raw);
+        return PreparedImage::from_grid(plan.grid(), [0; 32], None, raw);
     };
     drop(raw);
     let padded = resize_and_pad_rgb(&rgb, w, h, plan.best_width, plan.best_height);
@@ -1496,6 +1795,108 @@ mod tests {
             assert_eq!(decode_base64(&s).unwrap(), raw[..n]);
             assert_eq!(decode_base64(&wrapped).unwrap(), raw[..n]);
         }
+    }
+
+    #[test]
+    fn webp_media_types_and_data_urls() {
+        assert!(is_supported_media_type("image/webp"));
+        assert!(is_supported_media_type(" IMAGE/WEBP "));
+        assert!(!is_supported_media_type("image/webp2"));
+        assert!(!is_supported_media_type("image/gif"));
+        let b64 = crate::tests::webp_lossless_base64();
+        let raw = parse_data_image_url(&format!("data:image/webp;base64,{b64}")).expect("webp data URL");
+        assert_eq!(&raw[..4], b"RIFF");
+        assert_eq!(&raw[8..12], b"WEBP");
+        // The rejection of an unsupported type names the formats now accepted.
+        let err = parse_data_image_url(&format!("data:image/gif;base64,{b64}")).unwrap_err();
+        assert_eq!(err, "unsupported image media type 'image/gif' (expected image/png, image/jpeg or image/webp)");
+        assert!(parse_data_image_url("data:image/webp,notbase64").is_err());
+    }
+
+    #[test]
+    fn webp_decode_lossy_lossless_alpha_and_first_frame() {
+        // Lossless: exact pixels of the reference decode (fixed gradient).
+        let (w, h, rgb) = decode_image_rgb(&crate::tests::webp_lossless_bytes()).expect("lossless WebP decode");
+        assert_eq!((w, h, rgb.len()), (64, 48, 64 * 48 * 3));
+        let px = |x: usize, y: usize| rgb[(y * 64 + x) * 3..(y * 64 + x) * 3 + 3].to_vec();
+        assert_eq!(px(0, 0), vec![0, 0, 0]);
+        assert_eq!(px(63, 0), vec![255, 0, 146]);
+        assert_eq!(px(0, 47), vec![0, 255, 108]);
+        assert_eq!(px(63, 47), vec![255, 255, 255]);
+        assert_eq!(px(32, 24), vec![129, 130, 129]);
+
+        // Lossy: dimensions and the exact pixels the reference decoder produces.
+        let (wy, hy, rgby) = decode_image_rgb(&crate::tests::webp_lossy_bytes()).expect("lossy WebP decode");
+        assert_eq!((wy, hy, rgby.len()), (64, 48, 64 * 48 * 3));
+        let pxy = |x: usize, y: usize| rgby[(y * 64 + x) * 3..(y * 64 + x) * 3 + 3].to_vec();
+        assert_eq!(pxy(0, 0), vec![4, 0, 8]);
+        assert_eq!(pxy(63, 47), vec![255, 255, 251]);
+
+        // Lossy with alpha: alpha is dropped, RGB matches the reference convert('RGB').
+        let (wa, ha, rgba) = decode_image_rgb(&crate::tests::webp_alpha_bytes()).expect("alpha WebP decode");
+        assert_eq!((wa, ha, rgba.len()), (48, 32, 48 * 32 * 3));
+        let pxa = |x: usize, y: usize| rgba[(y * 48 + x) * 3..(y * 48 + x) * 3 + 3].to_vec();
+        assert_eq!(pxa(0, 0), vec![11, 3, 6]);
+        assert_eq!(pxa(47, 31), vec![234, 230, 227]);
+
+        // Animated: frame 1 composited on the canvas, as Pillow returns it.
+        let (wn, hn, rgbn) = decode_image_rgb(&crate::tests::webp_anim_bytes()).expect("animated WebP decode");
+        assert_eq!((wn, hn, rgbn.len()), (40, 30, 40 * 30 * 3));
+        let pxn = |x: usize, y: usize| rgbn[(y * 40 + x) * 3..(y * 40 + x) * 3 + 3].to_vec();
+        assert_eq!(pxn(0, 0), vec![6, 0, 1]);
+        assert_eq!(pxn(39, 29), vec![252, 251, 254]);
+    }
+
+    #[test]
+    fn webp_first_frame_in_its_place_and_largest_picture() {
+        // 4x4 pixels, two frames. The first is 2x2 at (2, 2) with alpha 255, 128, 0 and 255, the file names a background color.
+        let raw = decode_base64("UklGRp4AAABXRUJQVlA4WAoAAAASAAAAAwAAAwAAQU5JTQYAAAAA/wD/AABBTk1GQgAAAAEAAAEAAAEAAAEAACgAAABWUDhMKgAAAC8BQAAQHyAWTEMS3YNNLJj8QQw28nsICgiK6ywvCow+kA1QpgqziP7HDkFOTUYoAAAAAAAAAAAAAwAAAwAAKAAAAFZQOEwPAAAALwPAAAAHEP2P/gciov8BAA==").unwrap();
+        let mut want = vec![0u8; 48]; // what Pillow gives for it
+        want[30..36].copy_from_slice(&[10, 20, 30, 40, 50, 60]);
+        want[42..].copy_from_slice(&[70, 80, 90, 200, 210, 220]);
+        assert_eq!(decode_image_rgb(&raw).unwrap(), (4, 4, want));
+        // 32 bytes with 8000x4000 lossless pixels of one color: 123 MiB for the pixels. The code tables of a file come on top, up to
+        // about 50 MiB more with those that libwebp's own encoder writes.
+        let (w, h, rgb) = decode_image_rgb(&decode_base64("UklGRhgAAABXRUJQVlA4TAwAAAAvP9/nA6hIGYrT/wA=").unwrap()).unwrap();
+        assert!((w, h) == (8000, 4000) && rgb.chunks_exact(3).all(|p| p == [12, 34, 56]));
+        // One column more is refused before anything is decoded.
+        let wider = decode_base64("UklGRhgAAABXRUJQVlA4TAwAAAAvQN/nA6hIGYrT/wA=").unwrap();
+        assert!(decode_image_rgb(&wider).unwrap_err().contains("pixel count 32004000 exceeds"));
+        // Alpha is not even read, because decoding it could take more memory than the picture.
+        let mut alpha = crate::tests::webp_alpha_bytes();
+        let want = decode_image_rgb(&alpha).unwrap();
+        let at = alpha.windows(4).position(|w| w == b"ALPH").unwrap();
+        alpha[at + 8] = 0xff; // a compression that does not exist
+        assert_eq!(decode_image_rgb(&alpha).unwrap(), want);
+    }
+
+    #[test]
+    fn webp_magic_truncation_and_content_dispatch() {
+        let good = crate::tests::webp_lossless_bytes();
+        assert!(is_webp_magic(&good));
+        // RIFF without the WEBP four-cc is not a WebP file.
+        let mut riff_only = good.clone();
+        riff_only[8..12].copy_from_slice(b"WAVE");
+        assert!(!is_webp_magic(&riff_only));
+        assert!(decode_image_rgb(&riff_only).is_err());
+        assert!(!is_webp_magic(b"RIFF"));
+        assert!(!is_webp_magic(b"RIFF\x00\x00\x00\x00WEB")); // 11 bytes, one short
+        // Truncated files fail cleanly (verified boundary points of the fixture).
+        for cut in [56usize, 227] {
+            assert!(decode_image_rgb(&good[..cut]).is_err(), "truncated at {cut}");
+        }
+        // The decoder dispatches on the actual bytes, not the declared media type: a PNG-labelled data URL carrying WebP
+        // bytes decodes as WebP, and a WebP-labelled one carrying PNG bytes as PNG.
+        let b64 = crate::tests::webp_lossless_base64();
+        for mt in ["image/png", "image/jpeg", "image/webp"] {
+            let raw = parse_data_image_url(&format!("data:{mt};base64,{b64}")).expect("media type valid");
+            let (w, h, _) = decode_image_rgb(&raw).expect("content-based dispatch decodes WebP bytes");
+            assert_eq!((w, h), (64, 48));
+        }
+        let png = crate::tests::tiny_valid_png_base64();
+        let raw = parse_data_image_url(&format!("data:image/webp;base64,{png}")).expect("media type valid");
+        let (w, h, _) = decode_image_rgb(&raw).expect("content-based dispatch decodes PNG bytes");
+        assert_eq!((w, h), (2, 2));
     }
 
     #[test]
@@ -1603,6 +2004,39 @@ mod tests {
         assert_eq!(*sem3.active.lock().unwrap(), 0);
     }
 
+    /// However many images a request has, it holds what one with 128 images and 26,214 tokens may hold: rows, pixels and files.
+    #[test]
+    fn a_long_conversation_holds_no_more_than_a_request_could_before() {
+        let cache = FeatureCache::new(u64::MAX, 0, false, Box::new(|| None));
+        cache.activate(b"w");
+        // Images that the server has seen, with rows or without. Their files can be anything, because nothing is decoded here.
+        let file = |h: u32, w: u32, rows: bool, i: usize| {
+            let raw = format!("{h} {w} {rows} {i}").into_bytes();
+            let grid = Grid { n_vit_h: h * 3, n_vit_w: w * 3, n_llm_h: h, n_llm_w: w, span_tokens: num_image_tokens(h, w) };
+            let rows = rows.then(|| FeatureBuf::zeroed(grid.span_tokens as usize * FEATURE_DIM).unwrap());
+            cache.admit(cache.source_id(&raw), grid, rows);
+            crate::tests::to_base64(&raw)
+        };
+        let holds = |i: &PreparedImage| i.features.is_some() || !i.raw.bytes.is_empty() || !i.patches_f32.is_empty();
+        // 1,024 small images, 60 of full HD, and both kinds in turns.
+        for (n, shapes, last) in [(1024, [(13, 13); 2], 128), (60, [(23, 41); 2], 27), (300, [(13, 13), (23, 41)], 44)] {
+            for rows in [[false; 2], [n == 60; 2], [false, n == 60]] {
+                let files: Vec<_> = (0..n).map(|i| file(shapes[i % 2].0, shapes[i % 2].1, rows[usize::from(i >= n / 2)], i)).collect();
+                let files: Vec<_> = files.iter().map(String::as_str).collect();
+                let images = prepare_images(&files, &cache, &Preparing::new(&|| false, 0)).unwrap();
+                let ids: Vec<_> = files.iter().map(|f| cache.source_id(&decode_base64(f).unwrap())).collect();
+                assert_eq!(images.iter().map(|i| i.source_id).collect::<Vec<_>>(), ids, "same order");
+                let first = images.iter().position(holds).unwrap();
+                assert!(images[first..].iter().all(holds) && n - first == last, "{n}: from {first}");
+                assert!(new_can_fit(images[first..].iter()).is_ok() && new_can_fit(images[first - 1..].iter()).is_err());
+            }
+        }
+        // An error comes with the place of the image.
+        let bad = [file(13, 13, false, 0), "AAAA".to_string(), file(13, 13, false, 1)];
+        let bad: Vec<_> = bad.iter().map(String::as_str).collect();
+        assert_eq!(prepare_images(&bad, &cache, &Preparing::new(&|| false, 0)).unwrap_err().0, 1);
+    }
+
     #[test]
     fn submit_resolving_until_aborts_before_deferred_decode_on_timeout_or_disconnect() {
         let cache = FeatureCache::new(0, 0, false, Box::new(|| None));
@@ -1681,6 +2115,29 @@ mod tests {
     }
 
     #[test]
+    fn cmyk_jpeg_is_named_in_the_error() {
+        // The start of a JPEG as Pillow writes it in CMYK (320x200): Adobe segment, one quantization table, frame header.
+        let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xEE, 0, 14];
+        jpg.extend_from_slice(b"Adobe\0d\0\0\0\0\0"); // transform 0: CMYK
+        jpg.extend_from_slice(&[0xFF, 0xDB, 0, 67, 0]);
+        jpg.extend_from_slice(&[1; 64]);
+        let frame = jpg.len();
+        jpg.extend_from_slice(&[0xFF, 0xFF, 0xC0, 0, 20, 8, 0, 200, 1, 64, 4]);
+        jpg.extend_from_slice(&[b'C', 0x11, 0, b'M', 0x11, 0, b'Y', 0x11, 0, b'K', 0x11, 0]);
+        assert_eq!(jpeg_channels(&jpg), Some(4));
+        assert!(decode_image_rgb(&jpg).unwrap_err().contains("CMYK"));
+        for cut in 0..jpg.len() {
+            assert!(!matches!(jpeg_channels(&jpg[..cut]), Some(n) if n != 4), "cut at {cut}");
+            assert!(decode_image_rgb(&jpg[..cut]).is_err());
+        }
+        jpg.truncate(frame); // without a frame header the old message stays
+        assert_eq!(jpeg_channels(&jpg), None);
+        assert_eq!(decode_image_rgb(&jpg).unwrap_err(), "failed to parse PNG/JPEG header");
+        assert_eq!(jpeg_channels(&[0xFF, 0xD8, 0xFF, 0xE0, 0, 0]), None); // a length of 0 cannot keep the loop in place
+        assert_eq!(jpeg_channels(b"\x89PNG\r\n\x1a\n"), None);
+    }
+
+    #[test]
     fn rattle_stb_jpeg_256_huff_png_palette_and_fixed_blocks() {
         // #31: Crafted JPEG with 256-symbol Huffman table (255 8-bit codes + 1 9-bit code)
         // previously triggered fast-table sentinel 255 collision and aborted the server!
@@ -1717,7 +2174,7 @@ mod tests {
         jpg.extend_from_slice(&[0x7F, 0x80, 0x00, 0x00]);
         jpg.extend_from_slice(&[0xFF, 0xD9]); // EOI
         assert!(
-            decode_png_or_jpeg_rgb(&jpg).is_err(),
+            decode_image_rgb(&jpg).is_err(),
             "#31 crafted 256-code <=9-bit JPEG must fail cleanly without aborting"
         );
 
@@ -1736,7 +2193,7 @@ mod tests {
         push_png_chunk(&mut png_pal, b"IDAT", &z_pal);
         push_png_chunk(&mut png_pal, b"IEND", &[]);
         for _ in 0..8 {
-            let (w, h, rgb) = decode_png_or_jpeg_rgb(&png_pal).expect("paletted PNG decode");
+            let (w, h, rgb) = decode_image_rgb(&png_pal).expect("paletted PNG decode");
             assert_eq!((w, h), (2, 1));
             assert_eq!(rgb, vec![255, 0, 0, 0, 0, 0], "#32 out-of-range palette index must be deterministic zero");
         }
@@ -1774,7 +2231,7 @@ mod tests {
         push_png_chunk(&mut png_many, b"IDAT", &z_many);
         push_png_chunk(&mut png_many, b"IEND", &[]);
         let t0 = Instant::now();
-        let (w, h, rgb) = decode_png_or_jpeg_rgb(&png_many).expect("50k fixed-block PNG decode");
+        let (w, h, rgb) = decode_image_rgb(&png_many).expect("50k fixed-block PNG decode");
         let elapsed = t0.elapsed();
         assert_eq!((w, h), (1, 1));
         assert_eq!(rgb, vec![12, 34, 56]);
@@ -1782,5 +2239,134 @@ mod tests {
             elapsed < Duration::from_millis(500),
             "#33 50k empty fixed-Huffman blocks took {elapsed:?} (fixed table not reused)"
         );
+    }
+
+    #[test]
+    fn ffi_ref_marks_verify_only_for_cached_images() {
+        let grid = Grid { n_vit_h: 6, n_vit_w: 6, n_llm_h: 2, n_llm_w: 2, span_tokens: 7 };
+        let mut uncached = PreparedImage::from_grid(grid, [1u8; 32], None, Vec::new()).unwrap();
+        assert_eq!(uncached.ffi_ref(true).flags & ffi::DS41_IMAGE_FLAG_VERIFY, 0);
+        assert_eq!(uncached.ffi_ref(false).flags & ffi::DS41_IMAGE_FLAG_VERIFY, 0);
+
+        let feat = Arc::new(FeatureBuf::zeroed(7 * 5120).unwrap());
+        let mut cached = PreparedImage::from_grid(grid, [2u8; 32], Some(feat), Vec::new()).unwrap();
+        assert_ne!(cached.ffi_ref(true).flags & ffi::DS41_IMAGE_FLAG_VERIFY, 0);
+        assert_eq!(cached.ffi_ref(false).flags & ffi::DS41_IMAGE_FLAG_VERIFY, 0);
+    }
+
+    fn pil_resize_bicubic_rgb_scalar_ref(
+        src: &[u8],
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> Vec<u8> {
+        if src_w == dst_w && src_h == dst_h {
+            return src.to_vec();
+        }
+        let sw = src_w as usize;
+        let sh = src_h as usize;
+        let dw = dst_w as usize;
+        let dh = dst_h as usize;
+        let horiz: Vec<u8> = if sw == dw {
+            src.to_vec()
+        } else {
+            let cx = pil_precompute_bicubic_coeffs(src_w, dst_w);
+            let mut tmp = vec![0u8; sh * dw * 3];
+            for y in 0..sh {
+                let src_row = &src[y * sw * 3..(y + 1) * sw * 3];
+                let dst_row = &mut tmp[y * dw * 3..(y + 1) * dw * 3];
+                for xx in 0..dw {
+                    let (xmin, count) = cx.bounds[xx];
+                    let k = &cx.kk[xx * cx.ksize..xx * cx.ksize + count];
+                    let (mut s0, mut s1, mut s2) = (0.0f64, 0.0f64, 0.0f64);
+                    for x in 0..count {
+                        let w = k[x];
+                        let idx = (xmin + x) * 3;
+                        s0 += w * (src_row[idx] as f64);
+                        s1 += w * (src_row[idx + 1] as f64);
+                        s2 += w * (src_row[idx + 2] as f64);
+                    }
+                    let o = xx * 3;
+                    dst_row[o] = s0.clamp(0.0, 255.0).round() as u8;
+                    dst_row[o + 1] = s1.clamp(0.0, 255.0).round() as u8;
+                    dst_row[o + 2] = s2.clamp(0.0, 255.0).round() as u8;
+                }
+            }
+            tmp
+        };
+        if sh == dh {
+            return horiz;
+        }
+        let cy = pil_precompute_bicubic_coeffs(src_h, dst_h);
+        let mut out = vec![0u8; dh * dw * 3];
+        let row_stride = dw * 3;
+        for yy in 0..dh {
+            let (ymin, count) = cy.bounds[yy];
+            let k = &cy.kk[yy * cy.ksize..yy * cy.ksize + count];
+            let dst_row = &mut out[yy * row_stride..(yy + 1) * row_stride];
+            for xx in 0..dw {
+                let c_off = xx * 3;
+                let (mut s0, mut s1, mut s2) = (0.0f64, 0.0f64, 0.0f64);
+                for y in 0..count {
+                    let w = k[y];
+                    let idx = (ymin + y) * row_stride + c_off;
+                    s0 += w * (horiz[idx] as f64);
+                    s1 += w * (horiz[idx + 1] as f64);
+                    s2 += w * (horiz[idx + 2] as f64);
+                }
+                dst_row[c_off] = s0.clamp(0.0, 255.0).round() as u8;
+                dst_row[c_off + 1] = s1.clamp(0.0, 255.0).round() as u8;
+                dst_row[c_off + 2] = s2.clamp(0.0, 255.0).round() as u8;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn parallel_bicubic_resize_and_patch_pack_are_zero_ulp_identical() {
+        let cases = [
+            (17u32, 13u32, 5u32, 7u32),
+            (300, 200, 900, 600),
+            (1024, 1200, 1024, 600),
+            (1200, 1024, 600, 1024),
+            (1920, 1080, 1344, 756),
+        ];
+        for (sw, sh, dw, dh) in cases {
+            let mut src = vec![0u8; (sw as usize) * (sh as usize) * 3];
+            for (i, b) in src.iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(37).wrapping_add(i >> 7)) & 0xFF) as u8;
+            }
+            let got = pil_resize_bicubic_rgb(&src, sw, sh, dw, dh);
+            let want = pil_resize_bicubic_rgb_scalar_ref(&src, sw, sh, dw, dh);
+            assert_eq!(got, want, "bicubic resize must be 0-LSB identical for {sw}x{sh}->{dw}x{dh}");
+        }
+
+        // Verify pack_patches_f32 bit-for-bit equality (f32::to_bits) on parallel grid (>= 512 patches).
+        let (vh, vw) = (32u32, 32u32);
+        let (bw, bh) = (vw * VISION_PATCH_SIZE, vh * VISION_PATCH_SIZE);
+        let mut rgb = vec![0u8; (bw as usize) * (bh as usize) * 3];
+        for (i, b) in rgb.iter_mut().enumerate() {
+            *b = (i % 256) as u8;
+        }
+        let got = pack_patches_f32(&rgb, bw, bh, vh, vw);
+        let p = VISION_PATCH_SIZE as usize;
+        for pr in 0..(vh as usize) {
+            for pc in 0..(vw as usize) {
+                let patch_base = (pr * (vw as usize) + pc) * VISION_PATCH_DIM;
+                for ch in 0..3usize {
+                    let ch_base = patch_base + ch * p * p;
+                    for py in 0..p {
+                        let y = pr * p + py;
+                        for px in 0..p {
+                            let x = pc * p + px;
+                            let pix = rgb[(y * (bw as usize) + x) * 3 + ch] as f32;
+                            let ref_val = (pix / 255.0 - 0.5) / 0.5;
+                            assert_eq!(got[ch_base + py * p + px].to_bits(), ref_val.to_bits());
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <new>
+#include <optional>
 #include <vector>
 
 namespace ds41::tp2_idle {
@@ -68,12 +69,16 @@ public:
     // A new request waits until the call that runs has ended. A read that hangs ends at the timeout of the ring, 15 s.
     //
     // Milliseconds until the next call, 0 = load now. `passes` changes with every forward pass, so each pause loads once.
-    uint32_t wait_ms(uint64_t passes, uint64_t now_ns) noexcept {
+    // `idle_ns`: when the last work ended (nothing: there was no work yet, then the pause begins now). The first call of a pause can come
+    // a second later, because the server waits as long as the last call of the pause before told it.
+    uint32_t wait_ms(uint64_t passes, uint64_t now_ns, std::optional<uint64_t> idle_ns = std::nullopt) noexcept {
         if (passes != passes_) {
             passes_ = passes;
-            since_  = now_ns;
+            since_  = std::min(idle_ns.value_or(now_ns), now_ns);
             layer_  = seen_ ? 0u : tp2::kNumLayers;
             left_   = per_layer_;
+        } else if (idle_ns) {
+            since_ = std::max(since_, std::min(*idle_ns, now_ns)); // an answer without a pass: pause again, then go on
         }
         if (done()) return kPauseMs;
         const uint64_t ms = (now_ns - since_) / 1000000ULL;

@@ -118,8 +118,8 @@ double time_w1w3(World& W, const std::string& path, int reps) {
 
 // --------------------------------- single chunks -------------------------------
 
-constexpr int kSingleParityRows[] = {14336, 14337, 15463, 16383, 16384};
-constexpr int kSingleRows[] = {14336, 15463, 16384};   // silicon-verified crossover across CUDA 13.0 and 13.5
+constexpr int kSingleParityRows[] = {10240, 10241, 12288, 14336, 14337, 15463, 16383, 16384};
+constexpr int kSingleRows[] = {10240, 12288, 14336, 15463, 16384};   // silicon-verified crossover under CUDA 13.5
 constexpr int kSingleGateRows = 15463;
 constexpr double kSingleTargetMs = 8.0;
 

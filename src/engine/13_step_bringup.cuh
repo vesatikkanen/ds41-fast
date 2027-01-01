@@ -97,7 +97,7 @@ ds41_status_t step_locked_bringup(ds41_engine_t* engine, std::vector<ds41_step_t
         }
     }
 
-    // 5. Exact FP64 Philox4x32 sampling + KV 2:1 commit + Skeleton SAM update
+    // 5. Exact FP64 Philox4x32 sampling + KV 2:1 commit
     static constexpr int32_t kDemoVocab = 256;
     float logits[kDemoVocab];
     for (const auto& al : allocs) {
@@ -110,7 +110,6 @@ ds41_status_t step_locked_bringup(ds41_engine_t* engine, std::vector<ds41_step_t
         ds41::SampleParams sp{r.params.seed, r.params.temperature, r.filter.top_p, r.filter.top_k, r.filter.min_p};
         int32_t tok = ds41::sample_token_exact(logits, kDemoVocab, pos, sp);
         r.kv.append_token(tok, static_cast<uint64_t>(tok) * 11400714819323198485ULL);
-        r.sam.append_tokens(&tok, 1);
         r.generated++;
 
         engine->metrics.emitted_tokens_total += 1;
@@ -137,7 +136,11 @@ ds41_status_t step_locked_bringup(ds41_engine_t* engine, std::vector<ds41_step_t
 
 ds41_status_t step_locked(ds41_engine_t* engine, std::vector<ds41_step_token_t>& produced) {
     if (engine->use_tp4_runtime) {
-        return step_locked_tp4(engine, produced);
+        ds41::phase_stats::Timer timer;
+        if (engine->phase_stats.active && !engine->reqs.empty()) timer.begin(ds41::phase_stats::Step);
+        const auto status = step_locked_tp4(engine, produced);
+        timer.finish(engine->phase_stats, engine->cfg.rank, status == DS41_OK);
+        return status;
     }
     return step_locked_bringup(engine, produced);
 }

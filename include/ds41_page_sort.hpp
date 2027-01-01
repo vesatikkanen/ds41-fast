@@ -32,9 +32,8 @@
 // With `known` pages of an earlier call there is no step 2, and the kinds get the same numbers as there.
 //
 // PageSorter has no CUDA in it, `make test-page-sort-host` runs it on simulated memory.
-// `make bench-page-sort-gpu` compares it with a slow measurement on a GB10.
-//
-// Found by agent `scales` in tests/bench_memory_units_gpu.cu, the slow way.
+// `make bench-page-sort-gpu` compares it with a slow measurement and the independent `read_units`
+// bandwidth check (`tests/page_sort_bench.cuh`) on a GB10.
 // ============================================================================
 
 #include <algorithm>
@@ -44,7 +43,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <limits>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace ds41::page_sort {
@@ -54,6 +56,8 @@ inline constexpr uint8_t kUnknown   = 0;
 
 inline constexpr int kSeedA      = 32;    // 32 x 64 pairs, about 35 ms
 inline constexpr int kSeedB      = 64;
+inline constexpr int kPauses     = 2;     // looks for the first references after a pause
+inline constexpr double kPauseMs = 300.0; // that long, for a disturbance to pass
 inline constexpr int kMinPages   = 1024;  // below that sorting is not worth it
 inline constexpr int kMinRefs    = 8;     // of a kind. 8 pairs of pages are 32 MiB, more than the L2 holds
 inline constexpr int kMinKnown   = 16;    // of a kind, known pages of an earlier call
@@ -71,7 +75,8 @@ inline constexpr double kSure      = 0.9998; // a page above this and with kFast
 inline constexpr int kFastReads    = 2;
 inline constexpr double kFastOdds  = 2.0;   // log odds of a reading that counts as fast
 inline constexpr double kAccept    = 0.95;  // below this it stays kUnknown
-inline constexpr int kControls     = 128;   // pages of each kind that are certain, read again with every later pass
+inline constexpr double kProbable  = 3.0;   // log odds of a page that may be a control before enough pages are certain
+inline constexpr int kControls     = 128;   // pages of each kind, certain or probable, read again with every later pass
 
 // Pages of kind 1 and of kind 2 from an earlier call, mapped anywhere on a 2 MiB border, 64 of each are good. At least
 // kMinKnown of each, all different.
@@ -86,6 +91,7 @@ struct Report {
     double      ms        = 0.0;
     int         tests     = 0;
     int         again     = 0;            // tests after the first pass
+    int         pauses    = 0;            // before the first references were found, or not
     bool        one_kind  = false;        // practically all pages are of one kind, nothing to sort
     bool        broken    = false;        // the GPU did not say that it is done with the pages, or did not take memory back: end the process, do not unmap or free the pages
     const char* why       = "";           // why there are no kinds, empty if there are
@@ -178,14 +184,15 @@ inline TwoHumps fit_two_humps(const std::vector<float>& x) {
 
 // `measure(pages, tests, pages_per_test, us)`: reads the pages of each test together, writes its time and
 // returns false after an error. `elapsed_ms()`: time since the start. The limit is looked at between launches of 4,096
-// tests, about 70 ms each, so a call can end that much later.
+// tests, about 70 ms each, so a call can end that much later. `pause(ms)` waits, tests put their own clock there.
 template <class Measure, class Elapsed>
 class PageSorter {
 public:
     // known[k]: numbers of pages of kind k + 1. A known page that is one of the n_pages has the number that it has there, others
     // have numbers from n_pages on, and only `measure` knows where they are.
-    PageSorter(Measure& measure, Elapsed& elapsed_ms, size_t n_pages, double limit_ms, const std::vector<uint32_t>* known = nullptr, uint64_t seed = 0)
-        : measure_(measure), elapsed_(elapsed_ms), n_(n_pages), limit_(limit_ms - kCheckMs), known_(known != nullptr) {
+    PageSorter(Measure& measure, Elapsed& elapsed_ms, size_t n_pages, double limit_ms, const std::vector<uint32_t>* known = nullptr, uint64_t seed = 0,
+               std::function<void(double)> pause = [](double ms) { std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(ms)); })
+        : measure_(measure), elapsed_(elapsed_ms), pause_(std::move(pause)), n_(n_pages), limit_(limit_ms - kCheckMs), known_(known != nullptr) {
         state_ += seed * 2; // stays odd
         if (known) for (int k = 0; k < 2; ++k) ref_[k] = known[k];
     }
@@ -194,7 +201,7 @@ public:
         bool ok = sort(kinds, r);
         if (!ok) {
             std::fill(kinds, kinds + n_, kUnknown);
-            if (!error_ && !known_ && elapsed_() < limit_ + kCheckMs && one_kind(r)) { std::fill(kinds, kinds + n_, uint8_t(1)); ok = true; }
+            if (r.one_kind || (!error_ && !known_ && elapsed_() < limit_ + kCheckMs && one_kind(r))) { std::fill(kinds, kinds + n_, uint8_t(1)); ok = true; }
         }
         r.pages[0] = r.pages[1] = r.pages[2] = 0;
         for (size_t i = 0; i < n_; ++i) ++r.pages[kinds[i]];
@@ -415,7 +422,7 @@ private:
             return k < 0 || k >= n || k / kPassTests != i / kPassTests ? 0.0 : slow[static_cast<size_t>(k)];
         };
         for (int round = 0; round < 6 && (round < 2 || elapsed_() < limit_); ++round) {
-            if (done >= 32 * refs) {
+            if (round > 0 && done >= 32 * refs) { // not before the humps are known: the slow controls of one kind share their references
                 std::vector<int> count(refs, 0);
                 std::fill(per_ref.begin(), per_ref.end(), 0.0);
                 for (size_t i = 0; i < done; ++i) if (good[i]) { per_ref[static_cast<size_t>(used[i])] += y[i] - known[i]; ++count[static_cast<size_t>(used[i])]; }
@@ -488,7 +495,15 @@ private:
         } else {
             const char* why = find_references(r);
             if (why && !error_ && elapsed_() < limit_) why = find_references(r); // once more with other pages, the first ones may have been read at a bad moment
-            if (why) return fail(r, why);
+            // Twice nothing: one kind only, or something disturbs the memory for longer than two looks take (0.1 s). Seen in 2 of 58 starts.
+            while (why && !error_ && r.pauses < kPauses && elapsed_() + kPauseMs < limit_) {
+                if (one_kind(r)) return false; // run() takes that answer
+                if (error_) break;
+                pause_(kPauseMs);
+                ++r.pauses;
+                why = find_references(r);
+            }
+            if (why) return fail(r, error_ ? "a kernel failed" : why);
             if (ref_[0].size() < ref_[1].size()) std::swap(ref_[0], ref_[1]); // kind 1 is the one with more references
         }
         std::vector<double> odds(n_, 0.0);                                             // log of (kind 1 : kind 2)
@@ -497,30 +512,71 @@ private:
         const auto certain = [&](size_t p) { return std::fabs(odds[p]) >= sure && fast[odds[p] < 0.0][p] >= kFastReads; };
         std::vector<uint32_t> todo(n_);
         for (size_t i = 0; i < n_; ++i) todo[i] = static_cast<uint32_t>(i);
+        std::vector<int> last_read(n_, -2); // the pass that read the page last
+        std::vector<char> is_ref(n_, 0); // read all the time: never a control
+        for (const auto& v : ref_) for (const uint32_t p : v) if (p < n_) is_ref[p] = 1;
+        // Random order, and nearly the same one in every pass: so all pages were last read about one pass ago. New neighbours come
+        // from the shaking.
+        std::vector<uint32_t> place(n_);
+        for (uint32_t& p : place) p = random(1u << 30);
+        std::vector<std::pair<uint32_t, size_t>> order;
         std::vector<float> x;
         int lost = 0; // passes in a row that taught nothing
         for (int turn = 0; turn < kMaxPasses && lost < 3 && !todo.empty() && elapsed_() < limit_; ++turn) {
             std::vector<Test> list;
-            for (const uint32_t p : todo) {
-                const char with = turn > 0 && odds[p] < 0.0;
-                list.push_back({p, with, 0, (with ? -1.0 : 1.0) * odds[p]});
-            }
+            std::vector<char> is_control(n_, 0);
+            bool apart = true; // no page twice in this pass
             // Controls: pages of known kind, so that a pass has both humps even if all others are equal tests by now, and a
             // disturbed pass is noticed.
             if (turn > 0 || known_) {
+                // Some machines read a page 1 us faster if it was read within the last 6,000 tests. That is as much as the kinds make.
+                // So controls are pages that were last read as long ago as the pages to sort, in the pass before, and none comes twice
+                // in a pass as long as there are enough. The references come back every 100 tests: beside each other a slow pair of them looks fast there.
+                const size_t slow_ones = (turn == 0 ? todo.size() / 5 : todo.size() / 8) + kControls, need = slow_ones / 2 + kControls;
                 std::vector<uint32_t> sample[2];
-                for (size_t p = 0; p < n_; ++p) if (certain(p)) sample[odds[p] < 0.0].push_back(static_cast<uint32_t>(p));
-                for (int k = 0; k < 2; ++k) if (sample[k].size() < static_cast<size_t>(kControls)) sample[k] = ref_[k];
+                bool few[2];
+                for (int k = 0; k < 2; ++k) {
+                    const auto add = [&](bool sure_ones, bool lately) {
+                        if (sample[k].size() >= need) return;
+                        for (size_t p = 0; p < n_; ++p) {
+                            if (is_ref[p]) continue;
+                            const bool is_sure = certain(p) && (odds[p] < 0.0) == (k == 1), once = !is_sure && fast[k][p] > 0 && (k ? -odds[p] : odds[p]) >= kProbable;
+                            if ((sure_ones ? is_sure : once) && (last_read[p] == turn - 1) == lately) sample[k].push_back(static_cast<uint32_t>(p));
+                        }
+                    };
+                    add(true, true); add(false, true); add(true, false); // in the first passes no page is certain: once fast beside its own kind has to do
+                    few[k] = sample[k].size() < static_cast<size_t>(kControls);
+                }
+                // A kind without pages: only the other one. Both without: the references.
+                for (int k = 0; k < 2; ++k) if (few[k]) sample[k] = few[1 - k] ? ref_[k] : std::vector<uint32_t>();
+                apart = !(few[0] && few[1]);
+                size_t next[2] = {0, 0};
+                const auto draw = [&](int k) {
+                    std::vector<uint32_t>& s = sample[k];
+                    const size_t i = next[k]++ % s.size();
+                    std::swap(s[i], s[i + random(static_cast<uint32_t>(s.size() - i))]);
+                    if (apart) is_control[s[i]] = 1;
+                    return s[i];
+                };
                 for (const char what : {char(1), char(2)})
-                    for (size_t i = 0; i < (turn == 0 ? todo.size() / 5 : what == 2 ? todo.size() / 8 : 0) + kControls; ++i) {
-                        const int k = static_cast<int>(i & 1);
-                        list.push_back({sample[k][random(static_cast<uint32_t>(sample[k].size()))], static_cast<char>(what == 1 ? k : 1 - k), what, what == 1 ? sure : -sure});
+                    for (size_t i = 0; i < (what == 2 || turn == 0 ? slow_ones : static_cast<size_t>(kControls)); ++i) {
+                        const int k = sample[0].empty() ? 1 : sample[1].empty() ? 0 : static_cast<int>(i & 1);
+                        list.push_back({draw(k), static_cast<char>(what == 1 ? k : 1 - k), what, what == 1 ? sure : -sure});
                     }
             }
-            for (size_t i = list.size() - 1; i > 0; --i) std::swap(list[i], list[random(static_cast<uint32_t>(i + 1))]);
+            for (const uint32_t p : todo) {
+                if (is_control[p]) continue; // its turn comes with the next pass
+                const char with = turn > 0 && odds[p] < 0.0;
+                list.push_back({p, with, 0, (with ? -1.0 : 1.0) * odds[p]});
+            }
+            order.clear();
+            for (size_t i = 0; i < list.size(); ++i) order.emplace_back((list[i].page < n_ && (apart || !list[i].control) ? place[list[i].page] : random(1u << 30)) + random(1u << 27), i);
+            std::sort(order.begin(), order.end());
+            { std::vector<Test> shaken; shaken.reserve(list.size()); for (const auto& o : order) shaken.push_back(list[o.second]); list.swap(shaken); }
             size_t done = 0;
             if (!pass(list, x, done, r)) return fail(r, "a kernel failed");
             if (done == 0) break; // the time ran out in between
+            for (size_t i = 0; i < done; ++i) if (list[i].page < n_) last_read[list[i].page] = turn;
             const TwoHumps h = fit_two_humps(x);
             if (turn == 0) {
                 r.humps = h.apart();
@@ -638,6 +694,7 @@ private:
 
     Measure& measure_;
     Elapsed& elapsed_;
+    std::function<void(double)> pause_;
     size_t   n_;
     double   limit_;
     bool     known_;

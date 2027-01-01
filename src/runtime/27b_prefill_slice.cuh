@@ -49,10 +49,15 @@ bool Ds41Tp4Runtime::ced_cyclic4_on() const noexcept {
     return ds41::cyclic4_ced::cyclic_tail_on(sp_ranks(), cfg_.max_batch_tokens);
 }
 
-bool Ds41Tp4Runtime::sp_prefill_eligible_for_rows(int rows) const noexcept {
+bool Ds41Tp4Runtime::sp_prefill_eligible_for_rows(int rows, bool include_short_split) const noexcept {
     const char* sp_e = std::getenv("DS41_SP_PREFILL");
     const bool sp_env_on = (!sp_e || sp_e[0] == '\0') ? true : (std::atoi(sp_e) != 0);
-    const int sp_min_m = ds41::prefix_resume::sp_min_rows_from_env(env_batch_invariant_exact() > 0, sp_ranks());
+    const int store_min = ds41::prefix_resume::sp_min_rows_from_env(env_batch_invariant_exact() > 0, sp_ranks());
+    const bool short_split = include_short_split &&
+                             (short_prefill_mask_ & ds41::cyclic4_ced::kSplit256) != 0 &&
+                             store_min == ds41::prefix_resume::kSpMinRows;
+    const int sp_min_m = ds41::tp2_ws::sp_claim_min_rows(
+        store_min, short_split, ds41::force_prefill_fast::kSp256MinRows);
     return sp_env_on && comm_.sp_prefill_enabled && sp_world_ok() &&
            static_cast<bool>(comm_.reducescatter_f32_to_bf16) &&
            static_cast<bool>(comm_.allgather_bytes) &&
@@ -119,9 +124,8 @@ bool Ds41Tp4Runtime::pp_transport_eligible() const noexcept {
 }
 
 bool Ds41Tp4Runtime::prefill_slice_supported(int rows) const noexcept {
-    // The queued C1 pipeline keeps a draft in flight across forwards; it is off by default.
     if (!initialized_ || !sp_world_ok() ||
-        cfg_.start_layer != 0 || cfg_.end_layer != kNumLayers || h_c1_ != nullptr || op_prof_ != nullptr ||
+        cfg_.start_layer != 0 || cfg_.end_layer != kNumLayers || op_prof_ != nullptr ||
         d_h4_b_ == nullptr || rows > cfg_.max_batch_tokens || !env_prefill_mhc_skip_h4b() ||
         !sp_prefill_eligible_for_rows(rows) ||
         !ds41::prefill_slice::parking_fits(
@@ -216,11 +220,9 @@ ds41::prefill_slice::ExecCapabilities Ds41Tp4Runtime::prefill_slice_exec_caps() 
     caps.graph_ring_argmax         = env_graph_ring_argmax();
     caps.defer_dspark_seed         = defer_dspark_seed_enabled();
     caps.dspark_mtp2_demand_prune  = env_dspark_mtp2_demand_prune();
-    caps.dspark_mk_shortlist_1ag   = ds41::dspark_diet_p20a::env_dspark_mk_shortlist_1ag();
     caps.cqsp64_all_chunks          = ds41::prefill_cqsp64::env_cqsp64_all_chunks();
     caps.dspark_direct_mr           = ds41::dspark_diet_p20a::env_dspark_direct_mr();
     caps.graph_engram_split         = graph_engram_split_enabled();
-    caps.dspark_dense_fp4           = ds41::dspark_diet_p20a::env_dspark_dense_fp4();
     caps.dspark_fast_p17f           = ds41::dspark_p17f::env_dspark_fast_p17f();
     caps.cuda_graph                 = cuda_graph_enabled();
     caps.dspark_graph               = env_dspark_graph();
@@ -530,6 +532,8 @@ bool Ds41Tp4Runtime::prefill_slice_point(
     const auto  s_agreed_w2    = pp_agreed_w2_plan_;
     const int   s_pf_end       = tp2_pf_end_layer_; // with 40 from a decode step, layer 19 would read ahead for nothing
     const size_t s_l2_pin      = l2_persist_cur_bytes_;
+    const int   s_last_batch_m = dspark_last_batch_m_;
+    const auto  s_row_validity = batch_row_validity_;
     const bool  s_snapshot     = kv_pool_.has_any_spec_snapshot();
     const bool  s_fork         = kv_pool_.has_active_fork();
     inline_win_p0_    = -1;
@@ -569,6 +573,10 @@ bool Ds41Tp4Runtime::prefill_slice_point(
     // deferred before this chunk reuses the taps and scratch they are read from (excluded from park_ms).
     InflightDsparkWinGuard inflight_win_guard{this, true};
     if (has_pending_dspark_seed() && !flush_pending_dspark_seed(err_out)) return false;
+    // Restore the suspended pass's pre-publish batch row state (invalidating any interleaved decode's
+    // batch rows before this resumed pass overwrites scratch/taps).
+    dspark_last_batch_m_ = s_last_batch_m;
+    batch_row_validity_  = s_row_validity;
     if (hfd_upd_pending_ && ev_hfd_upd_done_ != nullptr) {
         if (!check_cuda(cudaStreamWaitEvent(stream_, ev_hfd_upd_done_, 0),
                         "wait HFD before prefill slice resume", err_out)) {
@@ -593,6 +601,7 @@ bool Ds41Tp4Runtime::prefill_slice_point(
         return false;
     }
     if (!copy_overlap(false)) return false;
+    cqsp64_inv_rope_cache_.bump_epoch();
     if (time_restore && !check_cuda(cudaEventRecord(ev_slice_restore_end_, stream_), "record restore end", err_out)) {
         return false;
     }

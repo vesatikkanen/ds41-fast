@@ -250,7 +250,7 @@ void check_projection() {
 // physical rows on both sides of page and graph boundaries, including a tie at 512.
 void check_short_search(std::mt19937& rng) {
     for (const char* bad : {"", "4", "03", "1x", "-1", " 2"}) assert(!kv_search_mode(bad, 4));
-    for (int world = 1; world <= 4; ++world) assert(kv_search_mode(nullptr, world) == (world == 4 ? 3u : 0u));
+    for (int world = 1; world <= 4; ++world) assert(kv_search_mode(nullptr, world) == ((world == 3 || world == 4) ? 3u : 0u));
     for (unsigned mode = 0; mode <= 3; ++mode) {
         char setting[] = {char('0' + mode), 0};
         assert(kv_search_mode(setting, 3) == mode && kv_search_mode(setting, 4) == mode);

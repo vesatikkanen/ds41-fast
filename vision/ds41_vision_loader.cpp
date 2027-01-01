@@ -802,13 +802,12 @@ bool load_vision_weights_from_offload_manager(
                 return set_err(serr, "vision offload chunk out of bounds for: " + nm);
             }
             uint8_t* dst = c->d_slab + (*c->slab_offs)[idx] + tensor_byte_off;
+            // `host_ptr` resides in pageable `posix_memalign` memory, so CUDA stages the buffer
+            // before `cudaMemcpyAsync` returns; synchronize `stream` once after all chunks complete
+            // rather than stalling the GPU 266 times mid-reload.
             const cudaError_t mc = cudaMemcpyAsync(dst, host_ptr, chunk_bytes, cudaMemcpyHostToDevice, c->stream);
             if (mc != cudaSuccess) {
                 return set_err(serr, std::string("cudaMemcpyAsync lazy vision chunk failed: ") + cudaGetErrorString(mc));
-            }
-            const cudaError_t sc = cudaStreamSynchronize(c->stream);
-            if (sc != cudaSuccess) {
-                return set_err(serr, std::string("cudaStreamSynchronize lazy vision chunk failed: ") + cudaGetErrorString(sc));
             }
             c->copied_bytes += static_cast<uint64_t>(chunk_bytes);
             return true;
@@ -818,10 +817,15 @@ bool load_vision_weights_from_offload_manager(
     };
 
     uint64_t streamed_bytes = 0ULL;
-    if (!mgr.stream_verified_slices(
-            &streamed_bytes, sink, &sctx,
-            ds41::vision_offload::VisionNvmeOffloadManager::Clock::now(), err_out)) {
+    const bool stream_ok = mgr.stream_verified_slices(
+        &streamed_bytes, sink, &sctx,
+        ds41::vision_offload::VisionNvmeOffloadManager::Clock::now(), err_out);
+    const cudaError_t sc = cudaStreamSynchronize(stream);
+    if (!stream_ok) {
         return false;
+    }
+    if (sc != cudaSuccess) {
+        return set_err(err_out, std::string("cudaStreamSynchronize lazy vision slab failed: ") + cudaGetErrorString(sc));
     }
     if (streamed_bytes != expected_total_bytes || sctx.copied_bytes != expected_total_bytes) {
         return set_err(err_out, "vision offload streamed byte count mismatch");

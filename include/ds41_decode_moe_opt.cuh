@@ -2581,61 +2581,102 @@ __device__ __forceinline__ RouterVec router_load32(const uint8_t* p) {
     return {__ldg(q), __ldg(q + 1)};
 }
 
+template<int M_TILE = 8>
 struct RouterStage {
-    uint4 a[8][32], b[8][32];
-    uint8_t sa[8][16], sb[16];
+    uint4 a[M_TILE][32], b[8][32];
+    uint8_t sa[M_TILE][16], sb[16];
 };
 
-// Both MMAs consume 32 bytes per K iteration. Each CTA stages 8 rows
-// of 512 bytes per operand, one aligned sector per thread. The two
-// stages alternate so a single CTA barrier per iteration suffices.
-template<bool Router, bool PDL>
-__device__ __forceinline__ float2 router_tile(
-    RouterStage (&sm)[2], const uint8_t* a, const uint8_t* b,
+// Both MMAs consume 32 bytes per K iteration. Each CTA stages 8 (or 16 when
+// M16=true) activation rows and 8 weight rows of 512 bytes, one aligned sector
+// per thread. The two stages alternate so a single CTA barrier per iteration
+// suffices. When M16=false (M <= 8), no extra loads, fences, or shared memory
+// are added to the 8-row kernel.
+template<bool Router, bool PDL, bool M16 = false>
+__device__ __forceinline__ auto router_tile(
+    RouterStage<M16 ? 16 : 8> (&sm)[2], const uint8_t* a, const uint8_t* b,
     const uint8_t* sa, const uint8_t* sb, int m) {
     constexpr int stride = kHiddenSize * (Router ? 2 : 1);
     constexpr int steps = stride / 512;
     static_assert(stride % 512 == 0);
+    static_assert(steps >= 2 && (steps % 2) == 0);
     const int tid = threadIdx.x, row = tid >> 4, col = tid & 15;
     const int swz = (col * 2) ^ row;
     const int offset = row * stride + col * 32;
     const int g = tid >> 2;
     float d0 = 0, d1 = 0, d2 = 0, d3 = 0;
-    RouterVec w = router_load32(b + offset);
-    pdl_wait<PDL>();
-    #pragma unroll 1
-    for (int step = 0; step < steps; ++step) {
+    auto run_step = [&](int step, RouterVec& w, bool load_next, int next_step) {
         auto& dst = sm[step & 1];
         const RouterVec x = row < m ? router_load32(a + step * 512 + offset) : RouterVec{};
         if constexpr (!Router) {
             dst.sa[row][col] = row < m ? __ldg(sa + row * (stride / 32) + step * 16 + col) : 127;
+            if constexpr (M16) {
+                dst.sa[row + 8][col] = (row + 8 < m) ? __ldg(sa + (row + 8) * (stride / 32) + step * 16 + col) : 127;
+            }
             if (row == 0) dst.sb[col] = __ldg(sb + step * 16 + col);
         }
         dst.b[row][swz] = w.lo;
         dst.b[row][swz ^ 1] = w.hi;
-        if (step + 1 < steps) w = router_load32(b + (step + 1) * 512 + offset);
+        if (load_next) w = router_load32(b + next_step * 512 + offset);
         dst.a[row][swz] = x.lo;
         dst.a[row][swz ^ 1] = x.hi;
+        if constexpr (M16) {
+            const RouterVec x1 = (row + 8 < m)
+                ? router_load32(a + static_cast<size_t>(step * 512 + offset) + static_cast<size_t>(8 * stride))
+                : RouterVec{};
+            dst.a[row + 8][swz] = x1.lo;
+            dst.a[row + 8][swz ^ 1] = x1.hi;
+        }
         __syncthreads();
         if (tid < 32) {
             #pragma unroll
             for (int j = 0; j < 16; ++j) {
                 const int r = tid & 7, c = (2 * j + ((tid >> 3) & 1)) ^ r;
-                uint32_t a0, a2, b0, b1;
-                ldmatrix_x2(a0, a2, &dst.a[r][c]);
-                ldmatrix_x2(b0, b1, &dst.b[r][c]);
-                if constexpr (Router)
-                    mma_m16n8k16_bf16(d0, d1, d2, d3, a0, 0, a2, 0, b0, b1);
-                else
-                    mma_m16n8k32_e4m3_e4m3(d0, d1, d2, d3, a0, 0, a2, 0, b0, b1,
-                                            dst.sa[g][j], dst.sb[j]);
+                if constexpr (M16) {
+                    const int ar = tid & 15, ac = (2 * j + (tid >> 4)) ^ (ar & 7);
+                    const int sfa_row = g + ((tid & 1) ? 8 : 0);
+                    uint32_t a0, a1, a2, a3, b0, b1;
+                    ldmatrix_x4(a0, a1, a2, a3, &dst.a[ar][ac]);
+                    ldmatrix_x2(b0, b1, &dst.b[r][c]);
+                    if constexpr (Router)
+                        mma_m16n8k16_bf16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+                    else
+                        mma_m16n8k32_e4m3_e4m3(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1,
+                                                dst.sa[sfa_row][j], dst.sb[j]);
+                } else {
+                    uint32_t a0, a2, b0, b1;
+                    ldmatrix_x2(a0, a2, &dst.a[r][c]);
+                    ldmatrix_x2(b0, b1, &dst.b[r][c]);
+                    if constexpr (Router)
+                        mma_m16n8k16_bf16(d0, d1, d2, d3, a0, 0, a2, 0, b0, b1);
+                    else
+                        mma_m16n8k32_e4m3_e4m3(d0, d1, d2, d3, a0, 0, a2, 0, b0, b1,
+                                                dst.sa[g][j], dst.sb[j]);
+                }
             }
         }
+    };
+    RouterVec w = router_load32(b + offset);
+    if constexpr (PDL && Router) {
+        RouterVec second = router_load32(b + offset + 512);
+        pdl_wait<PDL>();
+        #pragma unroll 1
+        for (int step = 0; step < steps; step += 2) {
+            run_step(step, w, step + 2 < steps, step + 2);
+            run_step(step + 1, second, step + 3 < steps, step + 3);
+        }
+    } else {
+        pdl_wait<PDL>();
+        #pragma unroll 1
+        for (int step = 0; step < steps; ++step) {
+            run_step(step, w, step + 1 < steps, step + 1);
+        }
     }
-    return make_float2(d0, d1);
+    if constexpr (M16) return make_float4(d0, d1, d2, d3);
+    else return make_float2(d0, d1);
 }
 
-template<bool PDL>
+template<bool PDL, bool M16 = false>
 __global__ __launch_bounds__(128, 4)
 void router_shared_ldg256(const uint8_t* a, const uint8_t* sa,
                           const uint8_t* w1, const uint8_t* s1,
@@ -2644,29 +2685,48 @@ void router_shared_ldg256(const uint8_t* a, const uint8_t* sa,
                           const __nv_bfloat16* x, const __nv_bfloat16* gate,
                           float* raw, int m) {
     constexpr int I = kMoeInterPerRank, H = kHiddenSize;
-    __shared__ RouterStage sm[2];
+    __shared__ RouterStage<M16 ? 16 : 8> sm[2];
     __shared__ int last;
     const int bid = blockIdx.x, tid = threadIdx.x, row = tid >> 2, pair = 2 * (tid & 3);
     if (bid < p20bd::kRouterBlocks) {
         const int n = bid * 8;
-        const float2 v = router_tile<true, PDL>(sm, reinterpret_cast<const uint8_t*>(x),
+        const auto v = router_tile<true, PDL, M16>(sm, reinterpret_cast<const uint8_t*>(x),
             reinterpret_cast<const uint8_t*>(gate + n * H), nullptr, nullptr, m);
-        if (row < m) {
-            float* dst = raw + row * kNumRoutedExperts + n + pair;
-            dst[0] = p20bd::router_epilogue_f32(v.x);
-            dst[1] = p20bd::router_epilogue_f32(v.y);
+        if (!M16 || tid < 32) {
+            if (row < m) {
+                float* dst = raw + row * kNumRoutedExperts + n + pair;
+                dst[0] = p20bd::router_epilogue_f32(v.x);
+                dst[1] = p20bd::router_epilogue_f32(v.y);
+            }
+            if constexpr (M16) {
+                if (row + 8 < m) {
+                    float* dst = raw + (row + 8) * kNumRoutedExperts + n + pair;
+                    dst[0] = p20bd::router_epilogue_f32(v.z);
+                    dst[1] = p20bd::router_epilogue_f32(v.w);
+                }
+            }
         }
     } else {
         const int tile = bid - p20bd::kRouterBlocks;
         const bool up = tile >= p20bd::kSharedBlocks;
         const int n = (tile - int(up) * p20bd::kSharedBlocks) * 8, group = n >> 5;
-        const float2 v = router_tile<false, PDL>(sm, a, (up ? w3 : w1) + n * H, sa,
+        const auto v = router_tile<false, PDL, M16>(sm, a, (up ? w3 : w1) + n * H, sa,
             (up ? s3 : s1) + group * (H / 32), m);
-        if (row < m) {
-            float* dst = gu + (int(up) * m + row) * I + n + pair;
-            dst[0] = v.x;
-            dst[1] = v.y;
+        if (!M16 || tid < 32) {
+            if (row < m) {
+                float* dst = gu + (int(up) * m + row) * I + n + pair;
+                dst[0] = v.x;
+                dst[1] = v.y;
+            }
+            if constexpr (M16) {
+                if (row + 8 < m) {
+                    float* dst = gu + (int(up) * m + row + 8) * I + n + pair;
+                    dst[0] = v.z;
+                    dst[1] = v.w;
+                }
+            }
         }
+        if constexpr (M16) __threadfence();
         __syncthreads();
         if (tid == 0) last = last_arrival(arrive + group, 8);
         __syncthreads();
@@ -2706,11 +2766,14 @@ inline cudaError_t launch_binv_cosched_shared_w1w3_plus_router_gemv_p17e(
         return launch_binv_cosched_shared_w1w3_plus_router_gemv_p17e(
             static_cast<const uint8_t*>(a), sa, w1, s1, w3, s3, gu, arrive, out, scales,
             intermediate, x, gate, raw, m, k, stream, pdl_override);
-    auto launch = [&](auto flag) {
-        constexpr bool pdl = decltype(flag)::value;
+    auto launch = [&](auto pdl_tag, auto m16_tag) {
+        constexpr bool pdl = decltype(pdl_tag)::value;
+        constexpr bool m16 = decltype(m16_tag)::value;
         return detail::launch_pdl_kernel<pdl>(dim3(p20bd::kFusedBlocks), dim3(128), 0, stream,
-            detail::router_shared_ldg256<pdl>, a, sa, w1, s1, w3, s3, gu, arrive, out, scales, x, gate, raw, m);
+            detail::router_shared_ldg256<pdl, m16>, a, sa, w1, s1, w3, s3, gu, arrive, out, scales, x, gate, raw, m);
     };
-    return decode_pdl_enabled(m, pdl_override) ? launch(std::true_type{}) : launch(std::false_type{});
+    const bool use_pdl = decode_pdl_enabled(m, pdl_override);
+    if (m <= 8) return use_pdl ? launch(std::true_type{}, std::false_type{}) : launch(std::false_type{}, std::false_type{});
+    return use_pdl ? launch(std::true_type{}, std::true_type{}) : launch(std::false_type{}, std::true_type{});
 }
 } // namespace ds41::decode_fused

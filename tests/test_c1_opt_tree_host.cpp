@@ -94,10 +94,15 @@ void test_flag_and_digest() {
         CHECK(OptTreeConfig::from_env().digest_u64() == 0ULL, "off leaves the startup digest unchanged");
     }
     setenv("DS41_C1_OPT_TREE", "1", 1);
+    unsetenv("DS41_GREEDY_TREE_V2");
     const OptTreeConfig on = OptTreeConfig::from_env();
     unsetenv("DS41_C1_OPT_TREE");
-    CHECK(on.enabled && on.digest_u64() != 0ULL, "enabled digest is nonzero");
-    CHECK(on.digest_u64() == OptTreeConfig{true}.digest_u64(), "digest is stable");
+    CHECK(on.enabled && on.greedy_tree_v2 && on.digest_u64() != 0ULL, "enabled W=4 digest is nonzero");
+    const OptTreeConfig want_w4{true, false, true, true};
+    CHECK(on.digest_u64() == want_w4.digest_u64(), "W=4 default digest is stable");
+    setenv("DS41_GREEDY_TREE_V2", "0", 1);
+    CHECK(OptTreeConfig::from_env(4).digest_u64() == OptTreeConfig{true}.digest_u64(), "V2=0 legacy digest is stable");
+    unsetenv("DS41_GREEDY_TREE_V2");
 
     const auto rank = [](uint64_t digest) {
         ds41::StartupAgreement a{};
@@ -292,13 +297,16 @@ void test_lossless_and_request_local() {
 // DS41_GREEDY_LONG_DRAFTS: more drafts of the same block behind a plan that takes the first five.
 void test_long_drafts() {
     using ds41::c1::extend_full_draft;
+    unsetenv("DS41_GREEDY_TREE_V2");
     for (const int world : {1, 2, 3, 4}) {
+        const bool resident = (world == 3 || world == 4);
+        const OptTreeConfig base_w{true, false, world >= 2, resident};
         for (const char* v : {"", "0", "2", "true", "1"}) {
             setenv("DS41_GREEDY_LONG_DRAFTS", v, 1);
             const auto cfg = OptTreeConfig::from_env(world);
             const bool want = world <= 2 && (!*v || std::string(v) == "1");
             CHECK(cfg.long_drafts == want, "on with one and two ranks");
-            CHECK((cfg.digest_u64() != OptTreeConfig{true}.digest_u64()) == want, "off leaves the startup digest unchanged");
+            CHECK((cfg.digest_u64() != base_w.digest_u64()) == want, "off leaves the startup digest unchanged");
         }
     }
     CHECK(!OptTreeConfig::from_env().long_drafts, "never without a rank count");
@@ -516,6 +524,230 @@ void test_structured_keeps_shipped_plan() {
     CHECK(prose > 0.02 && prose > 0.9 * prose_free, "prose keeps at least 90% of its gain");
 }
 
+void test_v2_max_fork_boundary() {
+    const TreeCostV2Config cost = cost_on();
+    float  conf[kN]{};
+    double p1[kN]{}, p2[kN]{}, p3[kN]{};
+    bool   ok2[kN]{}, ok3[kN]{};
+    for (int j = 0; j < 5; ++j) {
+        conf[j] = 0.55f;
+        p1[j]   = 0.55;
+        p2[j]   = 0.30;
+        p3[j]   = 0.12;
+        ok2[j]  = true;
+        ok3[j]  = true;
+    }
+    ds41::c1::OptTreeV2Options opt{};
+    opt.p3 = p3;
+    opt.alt2_ok = ok3;
+    // Exercise fork_cap == kMaxForks and > kMaxForks with ample row_cap to verify safe clamping.
+    for (int fcap : {0, 1, OptTreePlan::kMaxForks, OptTreePlan::kMaxForks + 4}) {
+        const auto p = ds41::c1::plan_opt_tree_v2(
+            5, conf, p1, p2, ok2, fcap, 12, 85.0, cost, 0.0,
+            nullptr, ds41::c1::kOptTreeWeights, 0, opt);
+        CHECK(p.valid, "v2 max-fork boundary produces a valid plan");
+        CHECK(p.num_forks >= 0 && p.num_forks <= OptTreePlan::kMaxForks, "num_forks clamped to kMaxForks");
+        CHECK(p.num_forks <= fcap, "num_forks respects fork_cap");
+        for (int i = 0; i < OptTreePlan::kMaxForks; ++i) {
+            if (i < p.num_forks) {
+                CHECK(p.fork_depth[i] >= 0 && p.fork_depth[i] < p.k, "selected fork depth in bounds");
+                CHECK(p.fork_rank[i] == 1 || p.fork_rank[i] == 2, "selected fork rank valid");
+            } else {
+                CHECK(p.fork_depth[i] == -1, "unused fork slot cleared");
+            }
+        }
+    }
+}
+
+void test_t0_ycont_exact_lossless_and_topology_scaling() {
+    using ds41::c1::OptTreeYContInput;
+    const TreeCostV2Config cost = cost_on();
+    std::mt19937_64 g(20261230u);
+    std::uniform_real_distribution<double> u(0.0, 1.0);
+
+    // 1. Exhaustive enumeration parity with in-graph d=0 alt1 continuation (L_fork0 in {1,2,3}, M <= 8).
+    int len2_cnt = 0, len3_cnt = 0, multi_with_y = 0;
+    for (int it = 0; it < 10000; ++it) {
+        Draft d = random_draft(g);
+        if (d.k < 2) d.k = 2;
+        if (it % 3 == 0) {
+            // Stress 50/50 root branch points with confident alt1 continuations.
+            d.p1[0] = 0.25 + 0.30 * u(g);
+            d.p2[0] = (1.0 - d.p1[0]) * (0.55 + 0.40 * u(g));
+            d.conf[0] = static_cast<float>(d.p1[0]);
+            d.ok[0] = true;
+        }
+        OptTreeYContInput yc{};
+        yc.count = static_cast<int>(g() % 3u);
+        for (int c = 0; c < yc.count; ++c) {
+            yc.p1[c]   = 0.45 + 0.54 * u(g);
+            yc.conf[c] = static_cast<float>(0.45 + 0.54 * u(g));
+        }
+        const int max_forks = static_cast<int>(g() % 5u);
+        const int max_rows  = 1 + static_cast<int>(g() % 9u);
+        const double tps    = 25.0 + static_cast<double>(g() % 1400u) * 0.1;
+        const double kv     = static_cast<double>(g() % 4u);
+
+        const OptTreePlan p = plan_opt_tree(
+            d.k, d.conf, d.p1, d.p2, d.ok, max_forks, max_rows, tps, cost, kv,
+            nullptr, ds41::c1::kOptTreeWeights, 0, &yc);
+        if (!p.valid) { CHECK(false, "valid ycont inputs produce a valid plan"); return; }
+
+        const double lam = tps * 0.001;
+        const int rows = std::min(max_rows, OptTreePlan::kMaxM);
+        double best = -1e300;
+        for (int k = 0; k <= std::min(d.k, OptTreePlan::kMaxTreeK); ++k) {
+            for (unsigned mask = 0; mask < (1u << k); ++mask) {
+                double reach = 1.0, e = 1.0;
+                int f = 0;
+                bool legal = true;
+                for (int j = 0; j < k; ++j) {
+                    if (mask & (1u << j)) { e += reach * p.s[j]; ++f; legal = legal && d.ok[j]; }
+                    reach *= p.q[j];
+                    e += reach;
+                }
+                if (!legal || f > max_forks) continue;
+                const int max_c = ((mask & 1u) && yc.count > 0 && p.s[0] > 0.0) ? yc.count : 0;
+                double hit_c = p.s[0];
+                double add_c = 0.0;
+                for (int c = 0; c <= max_c; ++c) {
+                    if (c > 0) { hit_c *= p.q_cont[c - 1]; add_c += hit_c; }
+                    if (1 + k + f + c > rows) break;
+                    const double ms = cost.step_ms[1 + k] + kv + f * cost.sibling_ms + c * cost.cont_ms;
+                    best = std::max(best, (e + add_c) - lam * ms);
+                }
+            }
+        }
+        const double got = p.expected_emit - lam * p.expected_ms;
+        if (std::fabs(got - best) > 1e-9) {
+            std::fprintf(stderr, "ycont case %d: plan %.12f, enum %.12f\n", it, got, best);
+            CHECK(false, "plan_opt_tree with ycont matches exhaustive enumeration");
+            return;
+        }
+        int frows = 0;
+        for (int fi = 0; fi < p.num_forks; ++fi) {
+            CHECK(p.fork_len[fi] >= 1 && p.fork_len[fi] <= (fi == 0 ? 3 : 1), "valid fork_len bounds");
+            frows += p.fork_len[fi];
+        }
+        CHECK(frows == p.total_fork_rows && 1 + p.k + p.total_fork_rows <= rows, "total_fork_rows exact & <= M=8");
+        if (p.num_forks > 0 && p.fork_len[0] > 1) {
+            CHECK(p.fork_depth[0] == 0 && p.fork_rank[0] == 1, "continuation pinned to d=0 alt1 at fork 0");
+            if (p.fork_len[0] == 2) ++len2_cnt;
+            if (p.fork_len[0] == 3) ++len3_cnt;
+            if (p.num_forks >= 2) ++multi_with_y;
+        }
+    }
+    CHECK(len2_cnt > 50 && len3_cnt > 50 && multi_with_y > 20,
+          "enumeration exercised L_fork0=2, L_fork0=3, and multi-fork + continuation");
+
+    // 2. Empty or invalid ycont falls back bit-identically to ycont == nullptr.
+    {
+        Draft d = random_draft(g);
+        d.k = 5;
+        for (int j = 0; j < 5; ++j) { d.conf[j] = 0.55f; d.p1[j] = 0.50; d.p2[j] = 0.35; d.ok[j] = true; }
+        const OptTreePlan base = plan_opt_tree(d.k, d.conf, d.p1, d.p2, d.ok, 2, 8, 80.0, cost);
+        OptTreeYContInput empty{};
+        const OptTreePlan p0 = plan_opt_tree(d.k, d.conf, d.p1, d.p2, d.ok, 2, 8, 80.0, cost,
+                                             0.0, nullptr, ds41::c1::kOptTreeWeights, 0, &empty);
+        OptTreeYContInput bad{};
+        bad.count = 2;
+        bad.conf[0] = -1.0f; // missing confidence head sentinel
+        bad.p1[0] = 0.90;
+        bad.conf[1] = 0.90f;
+        bad.p1[1] = 0.90;
+        const OptTreePlan pbad = plan_opt_tree(d.k, d.conf, d.p1, d.p2, d.ok, 2, 8, 80.0, cost,
+                                               0.0, nullptr, ds41::c1::kOptTreeWeights, 0, &bad);
+        CHECK(same(base, p0) && same(base, pbad) && pbad.fork_len[0] <= 1,
+              "empty or invalid ycont is bit-identical to no continuation");
+    }
+
+    // 3. 0-ULP lossless greedy decoding simulation with fork_len[0] in {1, 2, 3}.
+    {
+        int cont1_hits = 0, cont2_hits = 0;
+        for (uint64_t req = 100; req < 140; ++req) {
+            std::vector<int32_t> plain;
+            for (int i = 0, prev = 1; i < 300; ++i) plain.push_back(prev = target_next(req, i, prev));
+
+            TreeRenewalState st{};
+            st.reset(cost);
+            std::vector<int32_t> out;
+            int32_t last = 1;
+            while (out.size() < plain.size()) {
+                Draft d{};
+                d.k = 5;
+                int32_t prim[kN]{}, sib[kN]{}, ctok[2]{};
+                int32_t prev = last;
+                const int base = static_cast<int>(out.size());
+                for (int j = 0; j < d.k; ++j) {
+                    const int32_t t = target_next(req, base + j, prev);
+                    const unsigned r = static_cast<unsigned>(g() % 10u);
+                    prim[j] = (r < 4u) ? t : (t + 1) % 50000;
+                    sib[j]  = (r < 4u) ? (t + 2) % 50000 : ((r < 9u) ? t : (t + 3) % 50000);
+                    d.p1[j] = (j == 0) ? 0.42 : 0.65;
+                    d.p2[j] = (j == 0) ? 0.46 : 0.20;
+                    d.conf[j] = static_cast<float>(d.p1[j]);
+                    d.ok[j] = true;
+                    prev = prim[j];
+                }
+                // Continuation history rooted at sib[0] (d=0 alt1).
+                const int32_t t_c0 = target_next(req, base + 1, sib[0]);
+                ctok[0] = (g() % 10u < 9u) ? t_c0 : (t_c0 + 5) % 50000;
+                const int32_t t_c1 = target_next(req, base + 2, ctok[0]);
+                ctok[1] = (g() % 10u < 9u) ? t_c1 : (t_c1 + 7) % 50000;
+                OptTreeYContInput yc{};
+                yc.count = 2;
+                yc.conf[0] = 0.94f; yc.p1[0] = 0.95;
+                yc.conf[1] = 0.93f; yc.p1[1] = 0.94;
+
+                const OptTreePlan p = plan_opt_tree(
+                    d.k, d.conf, d.p1, d.p2, d.ok, 2, 8, st.current_hurdle_tps(cost), cost,
+                    0.0, nullptr, ds41::c1::kOptTreeWeights, 0, &yc);
+                int emitted = 0;
+                bool stop = false;
+                for (int j = 0; j <= p.k && !stop; ++j) {
+                    const int32_t t = target_next(req, base + j, last);
+                    out.push_back(t);
+                    ++emitted;
+                    last = t;
+                    stop = (j == p.k) || (prim[j] != t);
+                    if (stop && j < p.k) {
+                        for (int fi = 0; fi < p.num_forks; ++fi) {
+                            if (p.fork_depth[fi] == j && sib[j] == t) {
+                                const int flen = (fi == 0 && p.fork_len[0] >= 1) ? p.fork_len[0] : 1;
+                                for (int fj = 0; fj < flen; ++fj) {
+                                    const int32_t y_f = target_next(req, base + j + 1 + fj, last);
+                                    out.push_back(y_f);
+                                    ++emitted;
+                                    last = y_f;
+                                    if (fj + 1 >= flen) break;
+                                    if (y_f != ctok[fj]) break;
+                                    if (fj == 0) ++cont1_hits;
+                                    if (fj == 1) ++cont2_hits;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                st.observe_step(cost, emitted, p.expected_emit, p.expected_ms, false);
+            }
+            out.resize(plain.size());
+            CHECK(out == plain, "T=0 Y-tree continuation emits bit-identical plain greedy tokens");
+        }
+        CHECK(cont1_hits > 100 && cont2_hits > 50, "lossless T=0 simulation exercised cont0 and cont1 hits");
+    }
+
+    // 4. Topology-aware cost.cont_ms scaling (W=1/2 NVMe offload prices continuation honestly, not 1.89 ms).
+    {
+        const TreeCostV2Config c_w4 = TreeCostV2Config::from_env({}, 4);
+        const auto s_w2 = ds41::tp3_cost::scale_at(ds41::tp3_cost::stream_scale(2), 0.35);
+        const TreeCostV2Config c_w2 = TreeCostV2Config::from_env(s_w2, 2);
+        const TreeCostV2Config c_w3 = TreeCostV2Config::from_env({}, 3);
+        CHECK(c_w4.cont_ms > 1.80 && c_w3.cont_ms > c_w4.cont_ms && c_w2.cont_ms > c_w3.cont_ms,
+              "cost.cont_ms scales monotonically from TP4 to TP3 to TP2 offload");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -526,6 +758,8 @@ int main() {
     test_long_drafts();
     test_monte_carlo_gain();
     test_structured_keeps_shipped_plan();
+    test_v2_max_fork_boundary();
+    test_t0_ycont_exact_lossless_and_topology_scaling();
     if (g_failures) {
         std::fprintf(stderr, "test_c1_opt_tree_host: %d FAILED\n", g_failures);
         return 1;

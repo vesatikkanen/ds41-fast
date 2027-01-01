@@ -11,6 +11,9 @@
 //     Sketch admission filter, bit-63 advisory lookahead pinning.
 //   - MiaAI-Lab (`0046`, `0048`, `0051`):
 //     zero-tombstone backward-shift hash map & demand-preemptible lookahead.
+//   - `@tu95` (`tu95/sparking`, commit `b3d2ecf7`, MIT):
+//     `madvise(MADV_DONTNEED)` physical reclaim of Engram row-cache pages under
+//     memory pressure inspired the bounded tail discard here (independent implementation).
 //
 // Architectural & 0-ULP Lossless Invariants:
 //   - Stores exact 264 B `DS41ENG2` rows (256 B FP8 + 8 B inline UE8M0 scale)
@@ -36,6 +39,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -43,18 +47,35 @@
 #include <functional>
 #include <limits>
 #include <mutex>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <vector>
+
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS MAP_ANON
+#endif
 
 namespace ds41 {
 namespace engram {
 
 // Canonical TP=2 Engram RowCache budget defaults (256-512 MiB configurable, default 384 MiB).
-inline constexpr size_t kTp2RowCacheMinBudgetBytes     = 256ULL * 1024ULL * 1024ULL; // 256 MiB
-inline constexpr size_t kTp2RowCacheDefaultBudgetBytes = 384ULL * 1024ULL * 1024ULL; // 384 MiB
-inline constexpr size_t kTp2RowCacheMaxBudgetBytes     = 512ULL * 1024ULL * 1024ULL; // 512 MiB
-inline constexpr size_t kRowCacheWays                  = 4u;
-inline constexpr size_t kRowCacheLineBytes             = 64u;
-inline constexpr size_t kRowCachePhysicalRowBytes      = 264u; // 256 B FP8 + 8 B inline UE8M0 scale
+inline constexpr size_t kTp2RowCacheMinBudgetBytes          = 256ULL * 1024ULL * 1024ULL; // 256 MiB
+inline constexpr size_t kTp2RowCacheDefaultBudgetBytes      = 384ULL * 1024ULL * 1024ULL; // 384 MiB
+inline constexpr size_t kTp2RowCacheMaxBudgetBytes          = 512ULL * 1024ULL * 1024ULL; // 512 MiB
+inline constexpr size_t kRowCachePressureTrimMaxBudgetBytes = kTp2RowCacheDefaultBudgetBytes; // 384 MiB pilot ceiling
+inline constexpr size_t kRowCacheWays                       = 4u;
+inline constexpr size_t kRowCacheLineBytes                  = 64u;
+inline constexpr size_t kRowCachePhysicalRowBytes           = 264u; // 256 B FP8 + 8 B inline UE8M0 scale
+
+// Opt-in physical Engram row-cache reclaim on idle rank-0 vision admission shortage.
+// Strict `1` only: unset, `0`, or malformed values keep the default vector path unchanged.
+inline bool parse_engram_pressure_trim_env(const char* v) noexcept {
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
+inline bool engram_pressure_trim_enabled_from_env() noexcept {
+    return parse_engram_pressure_trim_env(std::getenv("DS41_ENGRAM_PRESSURE_TRIM"));
+}
 
 // Bit-63 advisory lookahead pin & bit-62 valid bit inside EntrySet::tags[way].
 inline constexpr uint64_t kRowTagPinBit   = (1ULL << 63u);
@@ -116,6 +137,32 @@ inline size_t next_pow2_size(size_t v) noexcept {
     size_t p = 1u;
     while (p < v && p <= (std::numeric_limits<size_t>::max() >> 1u)) p <<= 1u;
     return p;
+}
+
+inline bool checked_mul_size(size_t a, size_t b, size_t& out) noexcept {
+    if (a != 0u && b > (std::numeric_limits<size_t>::max() / a)) return false;
+    out = a * b;
+    return true;
+}
+
+inline constexpr bool is_pow2_size(size_t v) noexcept {
+    return v != 0u && (v & (v - 1u)) == 0u;
+}
+
+inline size_t gcd_size(size_t a, size_t b) noexcept {
+    while (b != 0u) {
+        const size_t t = a % b;
+        a = b;
+        b = t;
+    }
+    return a;
+}
+
+inline size_t os_page_size_bytes() noexcept {
+    const long ps = ::sysconf(_SC_PAGESIZE);
+    if (ps < 4096L) return 0u;
+    const size_t u = static_cast<size_t>(ps);
+    return is_pow2_size(u) ? u : 0u;
 }
 
 inline void prefetch_l1_read(const void* ptr) noexcept {
@@ -433,25 +480,174 @@ static_assert(std::is_trivially_copyable<RowCacheEntrySet>::value,
               "RowCacheEntrySet must be trivially copyable");
 
 struct RowCacheConfig {
-    size_t budget_bytes             = kTp2RowCacheDefaultBudgetBytes; // 384 MiB default on TP=2
-    size_t row_bytes                = kRowCachePhysicalRowBytes;      // 264 B (256 FP8 + 8 UE8M0 inline)
-    bool   enable_cms_admission     = true;                           // TinyLFU 4-hash CMS filter
-    size_t cms_budget_divisor       = 64u;                            // 1/64 of total budget (4-8 MiB)
+    size_t budget_bytes              = kTp2RowCacheDefaultBudgetBytes; // 384 MiB default on TP=2
+    size_t row_bytes                 = kRowCachePhysicalRowBytes;      // 264 B (256 FP8 + 8 UE8M0 inline)
+    bool   enable_cms_admission      = true;                           // TinyLFU 4-hash CMS filter
+    size_t cms_budget_divisor        = 64u;                            // 1/64 of total budget (4-8 MiB)
+    bool   enable_pressure_trim_mmap = false;                          // Dedicated anonymous mmap for row payload only
+};
+
+enum class RowCacheTrimReason : uint8_t {
+    kOk = 0,
+    kZeroNeed,
+    kNotCapable,
+    kAlreadyTrimmed,
+    kContended,
+    kBusy,
+    kPinnedRows,
+    kGapExceedsMax,
+    kAdviseFailed,
+};
+
+inline const char* rowcache_trim_reason_name(RowCacheTrimReason r) noexcept {
+    switch (r) {
+        case RowCacheTrimReason::kOk:             return "ok";
+        case RowCacheTrimReason::kZeroNeed:       return "zero_need";
+        case RowCacheTrimReason::kNotCapable:     return "not_capable";
+        case RowCacheTrimReason::kAlreadyTrimmed: return "already_trimmed";
+        case RowCacheTrimReason::kContended:      return "contended";
+        case RowCacheTrimReason::kBusy:           return "busy";
+        case RowCacheTrimReason::kPinnedRows:     return "pinned_rows";
+        case RowCacheTrimReason::kGapExceedsMax:  return "gap_exceeds_max";
+        case RowCacheTrimReason::kAdviseFailed:   return "advise_failed";
+    }
+    return "unknown";
+}
+
+struct RowCacheTrimCandidate {
+    bool   valid           = false;
+    size_t new_active_sets = 0u;
+    size_t start_byte      = 0u;
+    size_t reclaim_bytes   = 0u;
+};
+
+struct RowCacheTrimCandidates {
+    RowCacheTrimCandidate half{};
+    RowCacheTrimCandidate full{};
+};
+
+struct RowCacheTrimResult {
+    RowCacheTrimReason reason          = RowCacheTrimReason::kNotCapable;
+    size_t             old_active_sets = 0u;
+    size_t             new_active_sets = 0u;
+    uint64_t           cleared_rows    = 0ULL;
+    size_t             disabled_bytes  = 0u;
+    size_t             reclaimed_bytes = 0u;
+    int                advise_errno    = 0;
+
+    bool ok() const noexcept { return reason == RowCacheTrimReason::kOk && reclaimed_bytes > 0u; }
+};
+
+// Move-only RAII owner for row payloads: uses std::vector when pressure trim is off (zero change),
+// or a dedicated private anonymous mmap when opted in (never touching malloc arenas or metadata).
+class RowPayload {
+public:
+    RowPayload() = default;
+    ~RowPayload() { reset(); }
+
+    RowPayload(const RowPayload&)            = delete;
+    RowPayload& operator=(const RowPayload&) = delete;
+
+    RowPayload(RowPayload&& o) noexcept
+        : vec_(std::move(o.vec_)),
+          mmap_ptr_(o.mmap_ptr_),
+          logical_bytes_(o.logical_bytes_),
+          map_bytes_(o.map_bytes_),
+          page_size_(o.page_size_) {
+        o.mmap_ptr_      = nullptr;
+        o.logical_bytes_ = 0u;
+        o.map_bytes_     = 0u;
+        o.page_size_     = 0u;
+    }
+
+    RowPayload& operator=(RowPayload&& o) noexcept {
+        if (this != &o) {
+            reset();
+            vec_             = std::move(o.vec_);
+            mmap_ptr_        = o.mmap_ptr_;
+            logical_bytes_   = o.logical_bytes_;
+            map_bytes_       = o.map_bytes_;
+            page_size_       = o.page_size_;
+            o.mmap_ptr_      = nullptr;
+            o.logical_bytes_ = 0u;
+            o.map_bytes_     = 0u;
+            o.page_size_     = 0u;
+        }
+        return *this;
+    }
+
+    void reset() noexcept {
+        if (mmap_ptr_) {
+            (void)::munmap(mmap_ptr_, map_bytes_);
+            mmap_ptr_ = nullptr;
+        }
+        vec_.clear();
+        vec_.shrink_to_fit();
+        logical_bytes_ = 0u;
+        map_bytes_     = 0u;
+        page_size_     = 0u;
+    }
+
+    void init_vector(size_t logical_bytes) {
+        reset();
+        vec_.assign(logical_bytes, 0u);
+        logical_bytes_ = logical_bytes;
+    }
+
+    // Allocates private anonymous RW pages rounded up to OS page size and eagerly writes each page
+    // before boot checks. Leaves object empty and returns false on overflow or mmap failure.
+    bool init_mmap(size_t logical_bytes) noexcept {
+        reset();
+        if (logical_bytes == 0u) return false;
+        const size_t ps = rowcache_detail::os_page_size_bytes();
+        if (ps == 0u) return false;
+        if (logical_bytes > (std::numeric_limits<size_t>::max() - (ps - 1u))) return false;
+        const size_t map_bytes = ((logical_bytes + ps - 1u) / ps) * ps;
+        void* p = ::mmap(nullptr, map_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED || p == nullptr) return false;
+        volatile uint8_t* vp = static_cast<volatile uint8_t*>(p);
+        for (size_t off = 0u; off < map_bytes; off += ps) {
+            vp[off] = 0u;
+        }
+        mmap_ptr_      = static_cast<uint8_t*>(p);
+        logical_bytes_ = logical_bytes;
+        map_bytes_     = map_bytes;
+        page_size_     = ps;
+        return true;
+    }
+
+    uint8_t*       data() noexcept                { return mmap_ptr_ ? mmap_ptr_ : vec_.data(); }
+    const uint8_t* data() const noexcept          { return mmap_ptr_ ? mmap_ptr_ : vec_.data(); }
+    size_t         logical_bytes() const noexcept { return logical_bytes_; }
+    size_t         mapping_bytes() const noexcept { return map_bytes_; }
+    size_t         page_size() const noexcept     { return page_size_; }
+    bool           uses_mmap() const noexcept     { return mmap_ptr_ != nullptr; }
+
+private:
+    std::vector<uint8_t> vec_;
+    uint8_t*             mmap_ptr_      = nullptr;
+    size_t               logical_bytes_ = 0u;
+    size_t               map_bytes_     = 0u;
+    size_t               page_size_     = 0u;
 };
 
 struct RowCacheStats {
-    uint64_t lookups            = 0ULL;
-    uint64_t hits               = 0ULL;
-    uint64_t misses             = 0ULL;
-    uint64_t inserts            = 0ULL;
-    uint64_t cms_rejections     = 0ULL;
-    uint64_t evictions          = 0ULL;
-    uint64_t advisory_pins      = 0ULL;
-    uint64_t advisory_inserts   = 0ULL;
-    uint64_t pin_evict_skips    = 0ULL;
-    uint64_t pin_full_rejects   = 0ULL;
-    uint64_t pin_consumptions   = 0ULL;
-    uint64_t cms_halvings       = 0ULL;
+    uint64_t lookups              = 0ULL;
+    uint64_t hits                 = 0ULL;
+    uint64_t misses               = 0ULL;
+    uint64_t inserts              = 0ULL;
+    uint64_t cms_rejections       = 0ULL;
+    uint64_t evictions            = 0ULL;
+    uint64_t advisory_pins        = 0ULL;
+    uint64_t advisory_inserts     = 0ULL;
+    uint64_t pin_evict_skips      = 0ULL;
+    uint64_t pin_full_rejects     = 0ULL;
+    uint64_t pin_consumptions     = 0ULL;
+    uint64_t cms_halvings         = 0ULL;
+    uint64_t trim_attempts        = 0ULL;
+    uint64_t trim_succeeded       = 0ULL;
+    uint64_t trim_bytes_disabled  = 0ULL;
+    uint64_t trim_disabled_misses = 0ULL;
 };
 
 class EngramRowCache4Way {
@@ -467,6 +663,50 @@ public:
     // Exact per-set memory cost: EntrySet (64 B) + 4 x RowCacheKey (64 B) + 4 x row_bytes (1,056 B @ 264 B)
     static constexpr size_t bytes_per_set(size_t row_bytes) noexcept {
         return sizeof(RowCacheEntrySet) + kRowCacheWays * sizeof(RowCacheKey) + kRowCacheWays * row_bytes;
+    }
+
+    // Pure bounded tail-discard geometry: computes half-cut and full-cut candidates aligned to BOTH
+    // a full set boundary and `page_size` (start rounded inward, end rounded down to `page_size`).
+    static RowCacheTrimCandidates compute_trim_candidates(
+        size_t num_sets,
+        size_t row_bytes,
+        size_t page_size
+    ) noexcept {
+        RowCacheTrimCandidates out{};
+        if (num_sets == 0u || row_bytes == 0u || page_size < 4096u || !rowcache_detail::is_pow2_size(page_size)) {
+            return out;
+        }
+        size_t set_payload_bytes = 0u;
+        size_t logical_end = 0u;
+        if (!rowcache_detail::checked_mul_size(kRowCacheWays, row_bytes, set_payload_bytes) ||
+            !rowcache_detail::checked_mul_size(num_sets, set_payload_bytes, logical_end)) {
+            return out;
+        }
+        const size_t end_byte = (logical_end / page_size) * page_size;
+        if (end_byte == 0u) return out;
+        const size_t g = rowcache_detail::gcd_size(set_payload_bytes, page_size);
+        if (g == 0u) return out;
+        const size_t set_stride = page_size / g;
+        if (set_stride == 0u) return out;
+
+        const auto make_cand = [&](size_t target_active_sets) noexcept -> RowCacheTrimCandidate {
+            RowCacheTrimCandidate c{};
+            if (target_active_sets > (std::numeric_limits<size_t>::max() - (set_stride - 1u))) return c;
+            const size_t aligned_sets = ((target_active_sets + set_stride - 1u) / set_stride) * set_stride;
+            if (aligned_sets >= num_sets) return c;
+            size_t start_byte = 0u;
+            if (!rowcache_detail::checked_mul_size(aligned_sets, set_payload_bytes, start_byte)) return c;
+            if ((start_byte % page_size) != 0u || start_byte >= end_byte) return c;
+            c.valid           = true;
+            c.new_active_sets = aligned_sets;
+            c.start_byte      = start_byte;
+            c.reclaim_bytes   = end_byte - start_byte;
+            return c;
+        };
+
+        out.half = make_cand(num_sets / 2u);
+        out.full = make_cand(0u);
+        return out;
     }
 
     bool init(const RowCacheConfig& cfg = RowCacheConfig{}) {
@@ -493,32 +733,51 @@ public:
         const size_t num_sets = rowcache_detail::prev_pow2_size(max_sets);
         if (num_sets == 0u) return false;
 
+        size_t sets_alloc_bytes = 0u;
+        size_t total_ways = 0u;
+        size_t payload_bytes = 0u;
+        if (!rowcache_detail::checked_mul_size(num_sets, sizeof(RowCacheEntrySet), sets_alloc_bytes) ||
+            !rowcache_detail::checked_mul_size(num_sets, kRowCacheWays, total_ways) ||
+            !rowcache_detail::checked_mul_size(total_ways, cfg.row_bytes, payload_bytes)) {
+            reset_locked();
+            return false;
+        }
+
         // Allocate 64B-aligned EntrySet array
         void* raw_sets = nullptr;
-        const size_t sets_alloc_bytes = num_sets * sizeof(RowCacheEntrySet);
         if (::posix_memalign(&raw_sets, kRowCacheLineBytes, sets_alloc_bytes) != 0 || !raw_sets) {
             reset_locked();
             return false;
         }
         std::memset(raw_sets, 0, sets_alloc_bytes);
 
+        bool mmap_ok = false;
         try {
-            keys_.assign(num_sets * kRowCacheWays, RowCacheKey{});
-            payloads_.assign(num_sets * kRowCacheWays * cfg.row_bytes, 0u);
+            keys_.assign(total_ways, RowCacheKey{});
+            if (cfg.enable_pressure_trim_mmap && payloads_.init_mmap(payload_bytes)) {
+                mmap_ok = true;
+            } else {
+                payloads_.init_vector(payload_bytes);
+            }
         } catch (...) {
             std::free(raw_sets);
             reset_locked();
             return false;
         }
 
-        sets_          = static_cast<RowCacheEntrySet*>(raw_sets);
-        num_sets_      = num_sets;
-        set_mask_      = num_sets - 1u;
-        row_bytes_     = cfg.row_bytes;
-        budget_bytes_  = cfg.budget_bytes;
-        cms_enabled_   = cfg.enable_cms_admission && (cms_bytes >= 256u);
+        sets_                  = static_cast<RowCacheEntrySet*>(raw_sets);
+        num_sets_              = num_sets;
+        active_sets_           = num_sets;
+        set_mask_              = num_sets - 1u;
+        row_bytes_             = cfg.row_bytes;
+        budget_bytes_          = cfg.budget_bytes;
+        cms_enabled_           = cfg.enable_cms_admission && (cms_bytes >= 256u);
+        pressure_trim_capable_ = mmap_ok;
+        pressure_trimmed_      = false;
+        ++init_gen_;
+        active_sets_snapshot_.store(active_sets_, std::memory_order_release);
         if (cms_enabled_) {
-            (void)cms_.init(cms_bytes, num_sets * kRowCacheWays);
+            (void)cms_.init(cms_bytes, total_ways);
         }
         reset_stats_locked();
         initialized_ = true;
@@ -573,6 +832,12 @@ public:
         }
 
         std::lock_guard<std::mutex> lk(stripes_[set_idx & (kNumStripes - 1u)].mu);
+        if (set_idx >= active_sets_) {
+            stats_lookups_.fetch_add(1ULL, std::memory_order_relaxed);
+            stats_misses_.fetch_add(1ULL, std::memory_order_relaxed);
+            stats_trim_disabled_misses_.fetch_add(1ULL, std::memory_order_relaxed);
+            return false;
+        }
         RowCacheEntrySet& set = sets_[set_idx];
         const size_t base_way = set_idx * kRowCacheWays;
         for (size_t w = 0u; w < kRowCacheWays; ++w) {
@@ -608,6 +873,7 @@ public:
         const size_t set_idx = static_cast<size_t>(h) & set_mask_;
 
         std::lock_guard<std::mutex> lk(stripes_[set_idx & (kNumStripes - 1u)].mu);
+        if (set_idx >= active_sets_) return false;
         RowCacheEntrySet& set = sets_[set_idx];
         const size_t base_way = set_idx * kRowCacheWays;
         for (size_t w = 0u; w < kRowCacheWays; ++w) {
@@ -635,6 +901,7 @@ public:
         const size_t set_idx = static_cast<size_t>(h) & set_mask_;
 
         std::lock_guard<std::mutex> lk(stripes_[set_idx & (kNumStripes - 1u)].mu);
+        if (set_idx >= active_sets_) return false;
         RowCacheEntrySet& set = sets_[set_idx];
         const size_t base_way = set_idx * kRowCacheWays;
         for (size_t w = 0u; w < kRowCacheWays; ++w) {
@@ -660,6 +927,7 @@ public:
         const size_t set_idx = static_cast<size_t>(h) & set_mask_;
 
         std::lock_guard<std::mutex> lk(stripes_[set_idx & (kNumStripes - 1u)].mu);
+        if (set_idx >= active_sets_) return false;
         const RowCacheEntrySet& set = sets_[set_idx];
         const size_t base_way = set_idx * kRowCacheWays;
         for (size_t w = 0u; w < kRowCacheWays; ++w) {
@@ -679,6 +947,7 @@ public:
         const size_t set_idx = static_cast<size_t>(h) & set_mask_;
 
         std::lock_guard<std::mutex> lk(stripes_[set_idx & (kNumStripes - 1u)].mu);
+        if (set_idx >= active_sets_) return false;
         const RowCacheEntrySet& set = sets_[set_idx];
         const size_t base_way = set_idx * kRowCacheWays;
         for (size_t w = 0u; w < kRowCacheWays; ++w) {
@@ -703,11 +972,155 @@ public:
         return insert_impl(key, src_buf, src_len, /*advisory_pin=*/true);
     }
 
-    bool   is_initialized() const noexcept { return initialized_; }
-    size_t num_sets() const noexcept       { return num_sets_; }
-    size_t capacity_rows() const noexcept  { return num_sets_ * kRowCacheWays; }
-    size_t row_bytes() const noexcept      { return row_bytes_; }
-    size_t budget_bytes() const noexcept   { return budget_bytes_; }
+    bool   is_initialized() const noexcept          { return initialized_; }
+    size_t num_sets() const noexcept                { return num_sets_; }
+    size_t active_sets() const noexcept             { return active_sets_snapshot_.load(std::memory_order_acquire); }
+    size_t capacity_rows() const noexcept           { return num_sets_ * kRowCacheWays; }
+    size_t row_bytes() const noexcept               { return row_bytes_; }
+    size_t budget_bytes() const noexcept            { return budget_bytes_; }
+    bool   pressure_trim_capable() const noexcept   { return initialized_ && pressure_trim_capable_ && payloads_.uses_mmap(); }
+    size_t pressure_trim_max_reclaim_bytes() const noexcept {
+        if (!pressure_trim_capable() || active_sets() != num_sets_) return 0u;
+        const auto plan = compute_trim_candidates(num_sets_, row_bytes_, payloads_.page_size());
+        return plan.full.valid ? plan.full.reclaim_bytes : 0u;
+    }
+    bool   payload_uses_mmap() const noexcept       { return payloads_.uses_mmap(); }
+    size_t payload_page_size() const noexcept       { return payloads_.page_size(); }
+    size_t payload_logical_bytes() const noexcept   { return payloads_.logical_bytes(); }
+    size_t payload_mapping_bytes() const noexcept   { return payloads_.mapping_bytes(); }
+    const uint8_t* payload_data() const noexcept    { return payloads_.data(); }
+
+    // One-shot bounded tail discard with injected advise/page-size ops (used by both production and host tests).
+    // Acquires all 256 stripes in ascending order via try_lock, rejects if any pin exists or if neither the
+    // half-cut nor full-cut covers `min_reclaim_bytes`, invalidates tags and lowers `active_sets_` BEFORE
+    // advising the dedicated payload tail, and never restores validity bits if advise fails.
+    template <typename AdviseFn>
+    RowCacheTrimResult try_trim_tail_with_ops(
+        size_t min_reclaim_bytes,
+        size_t page_size_override,
+        AdviseFn&& advise_fn
+    ) noexcept {
+        RowCacheTrimResult res{};
+        stats_trim_attempts_.fetch_add(1ULL, std::memory_order_relaxed);
+        if (min_reclaim_bytes == 0u) {
+            res.reason = RowCacheTrimReason::kZeroNeed;
+            return res;
+        }
+
+        std::array<std::unique_lock<std::mutex>, kNumStripes> locks;
+        for (size_t s = 0u; s < kNumStripes; ++s) {
+            locks[s] = std::unique_lock<std::mutex>(stripes_[s].mu, std::try_to_lock);
+            if (!locks[s].owns_lock()) {
+                res.reason = RowCacheTrimReason::kContended;
+                return res;
+            }
+        }
+
+        res.old_active_sets = active_sets_;
+        res.new_active_sets = active_sets_;
+        if (!initialized_ || !pressure_trim_capable_ || !payloads_.uses_mmap() || !sets_) {
+            res.reason = RowCacheTrimReason::kNotCapable;
+            return res;
+        }
+        if (pressure_trimmed_ || active_sets_ != num_sets_) {
+            res.reason = RowCacheTrimReason::kAlreadyTrimmed;
+            return res;
+        }
+        if (pinned_rows_.load(std::memory_order_relaxed) != 0ULL) {
+            res.reason = RowCacheTrimReason::kPinnedRows;
+            return res;
+        }
+        for (size_t i = 0u; i < num_sets_; ++i) {
+            if (sets_[i].pin_mask != 0u) {
+                res.reason = RowCacheTrimReason::kPinnedRows;
+                return res;
+            }
+            for (size_t w = 0u; w < kRowCacheWays; ++w) {
+                if ((sets_[i].tags[w] & kRowTagPinBit) != 0ULL) {
+                    res.reason = RowCacheTrimReason::kPinnedRows;
+                    return res;
+                }
+            }
+        }
+
+        const size_t eff_ps = (page_size_override > 0u) ? page_size_override : payloads_.page_size();
+        const RowCacheTrimCandidates cands = compute_trim_candidates(num_sets_, row_bytes_, eff_ps);
+        RowCacheTrimCandidate chosen{};
+        if (cands.half.valid && cands.half.reclaim_bytes >= min_reclaim_bytes) {
+            chosen = cands.half;
+        } else if (cands.full.valid && cands.full.reclaim_bytes >= min_reclaim_bytes) {
+            chosen = cands.full;
+        } else {
+            res.reason = RowCacheTrimReason::kGapExceedsMax;
+            return res;
+        }
+
+        if (chosen.start_byte > payloads_.logical_bytes() ||
+            chosen.reclaim_bytes > (payloads_.logical_bytes() - chosen.start_byte) ||
+            (chosen.start_byte % eff_ps) != 0u || (chosen.reclaim_bytes % eff_ps) != 0u) {
+            res.reason = RowCacheTrimReason::kNotCapable;
+            return res;
+        }
+
+        // Invalidate every set in the retired tail and update `active_sets_` BEFORE advising pages.
+        uint64_t cleared = 0ULL;
+        for (size_t i = chosen.new_active_sets; i < num_sets_; ++i) {
+            for (size_t w = 0u; w < kRowCacheWays; ++w) {
+                if ((sets_[i].tags[w] & kRowTagValidBit) != 0ULL) ++cleared;
+            }
+            std::memset(&sets_[i], 0, sizeof(RowCacheEntrySet));
+        }
+        if (cleared > 0ULL) {
+            uint64_t cur = occupied_rows_.load(std::memory_order_relaxed);
+            while (cur > 0ULL) {
+                const uint64_t next = (cur > cleared) ? (cur - cleared) : 0ULL;
+                if (occupied_rows_.compare_exchange_weak(cur, next, std::memory_order_relaxed)) break;
+            }
+        }
+
+        active_sets_      = chosen.new_active_sets;
+        pressure_trimmed_ = true;
+        active_sets_snapshot_.store(active_sets_, std::memory_order_release);
+
+        res.new_active_sets = active_sets_;
+        res.cleared_rows    = cleared;
+        res.disabled_bytes  = chosen.reclaim_bytes;
+
+        const int adv_err = advise_fn(payloads_.data() + chosen.start_byte, chosen.reclaim_bytes);
+        if (adv_err != 0) {
+            // Never restore validity bits or active_sets_: some pages may already have been discarded.
+            res.advise_errno    = adv_err;
+            res.reclaimed_bytes = 0u;
+            res.reason          = RowCacheTrimReason::kAdviseFailed;
+            return res;
+        }
+
+        res.reclaimed_bytes = chosen.reclaim_bytes;
+        res.reason          = RowCacheTrimReason::kOk;
+        stats_trim_succeeded_.fetch_add(1ULL, std::memory_order_relaxed);
+        stats_trim_bytes_disabled_.fetch_add(static_cast<uint64_t>(chosen.reclaim_bytes), std::memory_order_relaxed);
+        return res;
+    }
+
+    // Production entry point: advises the aligned payload tail back to Linux with MADV_DONTNEED.
+    RowCacheTrimResult try_trim_tail(size_t min_reclaim_bytes) noexcept {
+        return try_trim_tail_with_ops(
+            min_reclaim_bytes,
+            0u,
+            [](void* addr, size_t len) noexcept -> int {
+#if defined(__linux__)
+                if (::madvise(addr, len, MADV_DONTNEED) != 0) {
+                    const int e = errno;
+                    return e != 0 ? e : EIO;
+                }
+                return 0;
+#else
+                (void)addr;
+                (void)len;
+                return ENOSYS;
+#endif
+            });
+    }
     // For a batch that several threads insert: lane_of() gives every row to one thread, which then owns the whole sets of its
     // lane. First all rows are recorded, then record_done() with their number, then each lane inserts its rows in order.
     static constexpr size_t kLanes = 8u;
@@ -747,8 +1160,12 @@ public:
         s.advisory_inserts = stats_advisory_inserts_.load(std::memory_order_relaxed);
         s.pin_evict_skips  = stats_pin_evict_skips_.load(std::memory_order_relaxed);
         s.pin_full_rejects = stats_pin_full_rejects_.load(std::memory_order_relaxed);
-        s.pin_consumptions = stats_pin_consumptions_.load(std::memory_order_relaxed);
-        s.cms_halvings     = cms_enabled_ ? cms_.halving_count() : 0ULL;
+        s.pin_consumptions     = stats_pin_consumptions_.load(std::memory_order_relaxed);
+        s.cms_halvings         = cms_enabled_ ? cms_.halving_count() : 0ULL;
+        s.trim_attempts        = stats_trim_attempts_.load(std::memory_order_relaxed);
+        s.trim_succeeded       = stats_trim_succeeded_.load(std::memory_order_relaxed);
+        s.trim_bytes_disabled  = stats_trim_bytes_disabled_.load(std::memory_order_relaxed);
+        s.trim_disabled_misses = stats_trim_disabled_misses_.load(std::memory_order_relaxed);
         return s;
     }
 
@@ -771,6 +1188,7 @@ private:
         const uint8_t cand_freq = !cms_enabled_ ? uint8_t{255u} : recorded ? cms_.estimate(h) : cms_.record_and_estimate(h);
 
         std::lock_guard<std::mutex> lk(stripes_[set_idx & (kNumStripes - 1u)].mu);
+        if (set_idx >= active_sets_) return false;
         RowCacheEntrySet& set = sets_[set_idx];
         const size_t base_way = set_idx * kRowCacheWays;
 
@@ -872,6 +1290,10 @@ private:
         stats_pin_evict_skips_.store(0ULL, std::memory_order_relaxed);
         stats_pin_full_rejects_.store(0ULL, std::memory_order_relaxed);
         stats_pin_consumptions_.store(0ULL, std::memory_order_relaxed);
+        stats_trim_attempts_.store(0ULL, std::memory_order_relaxed);
+        stats_trim_succeeded_.store(0ULL, std::memory_order_relaxed);
+        stats_trim_bytes_disabled_.store(0ULL, std::memory_order_relaxed);
+        stats_trim_disabled_misses_.store(0ULL, std::memory_order_relaxed);
     }
 
     void reset_locked() noexcept {
@@ -881,32 +1303,41 @@ private:
         }
         keys_.clear();
         keys_.shrink_to_fit();
-        payloads_.clear();
-        payloads_.shrink_to_fit();
+        payloads_.reset();
         cms_.reset();
-        num_sets_     = 0u;
-        set_mask_     = 0u;
-        row_bytes_    = 0u;
-        budget_bytes_ = 0u;
-        cms_enabled_  = false;
-        initialized_  = false;
+        num_sets_              = 0u;
+        active_sets_           = 0u;
+        set_mask_              = 0u;
+        row_bytes_             = 0u;
+        budget_bytes_          = 0u;
+        cms_enabled_           = false;
+        initialized_           = false;
+        pressure_trim_capable_ = false;
+        pressure_trimmed_      = false;
+        ++init_gen_;
+        active_sets_snapshot_.store(0u, std::memory_order_release);
         occupied_rows_.store(0ULL, std::memory_order_relaxed);
         pinned_rows_.store(0ULL, std::memory_order_relaxed);
         reset_stats_locked();
     }
 
     std::array<LockStripe, kNumStripes> stripes_{};
-    RowCacheEntrySet*                   sets_         = nullptr;
+    RowCacheEntrySet*                   sets_                  = nullptr;
     std::vector<RowCacheKey>            keys_;
-    std::vector<uint8_t>                payloads_;
+    RowPayload                          payloads_;
     DecayingCountMinSketch4             cms_;
-    size_t                              num_sets_     = 0u;
-    size_t                              set_mask_     = 0u;
-    size_t                              row_bytes_    = 0u;
-    size_t                              budget_bytes_ = 0u;
-    bool                                cms_enabled_  = false;
-    bool                                initialized_  = false;
+    size_t                              num_sets_              = 0u;
+    size_t                              active_sets_           = 0u;
+    size_t                              set_mask_              = 0u;
+    size_t                              row_bytes_             = 0u;
+    size_t                              budget_bytes_          = 0u;
+    uint64_t                            init_gen_              = 0ULL;
+    bool                                cms_enabled_           = false;
+    bool                                initialized_           = false;
+    bool                                pressure_trim_capable_ = false;
+    bool                                pressure_trimmed_      = false;
 
+    std::atomic<size_t>   active_sets_snapshot_{0u};
     std::atomic<uint64_t> occupied_rows_{0ULL};
     std::atomic<uint64_t> pinned_rows_{0ULL};
     std::atomic<uint64_t> stats_lookups_{0ULL};
@@ -920,6 +1351,10 @@ private:
     std::atomic<uint64_t> stats_pin_evict_skips_{0ULL};
     std::atomic<uint64_t> stats_pin_full_rejects_{0ULL};
     std::atomic<uint64_t> stats_pin_consumptions_{0ULL};
+    std::atomic<uint64_t> stats_trim_attempts_{0ULL};
+    std::atomic<uint64_t> stats_trim_succeeded_{0ULL};
+    std::atomic<uint64_t> stats_trim_bytes_disabled_{0ULL};
+    std::atomic<uint64_t> stats_trim_disabled_misses_{0ULL};
 };
 
 // ============================================================================

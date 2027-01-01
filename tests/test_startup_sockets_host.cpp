@@ -12,7 +12,8 @@
 #define _DARWIN_C_SOURCE 1
 #endif
 
-#include "ds41_c1_gpu_pipeline.cuh"
+#include <fstream>
+#include <iterator>
 #include "ds41_config.h"
 #include "ds41_ctrl_fastpath.hpp"
 #include "ds41_fork_wire.hpp"
@@ -101,6 +102,7 @@ struct Mesh {
     bool connected_ = false;
     bool poisoned_ = false;
     bool ctrl_spin_enabled_ = false;
+    bool link_guard_ = false;
     int ctrl_spin_us_ = 0;
     int rank0_ctrl_fd_ = -1;
     std::array<int, ds41::kWorldSize> worker_ctrl_fds_{{-1, -1, -1, -1}};
@@ -207,6 +209,89 @@ bool connect_rank(Mesh& m, int base, int layers = 43, CtrlTransport tr = CtrlTra
     if (!m.connect_control_sockets(m.rank_, m.world_size_, peers_at(m.world_size_, base), base, layers, tr)) return false;
     m.connected_ = true;
     return true;
+}
+
+void test_idle_control() {
+    for (int world : {1, 2, 3, 4}) {
+        Cluster c(world);
+        auto& root = *c.mesh[0];
+        for (int r = 1; r < world; ++r) {
+            int fds[2];
+            CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+            root.worker_ctrl_fds_[r] = fds[0];
+            c.mesh[r]->rank0_ctrl_fd_ = fds[1];
+        }
+        for (int missing = 0; missing <= world; ++missing) {
+            const bool on = missing == world;
+            c.run([&](Mesh& m) {
+                m.connected_ = true;
+                int32_t rows = 8192 - m.rank_;
+                int whose = -1;
+                return m.agree_on_smallest(rows, whose, "chunk", m.rank_ != missing) &&
+                       rows == 8192 - (world - 1) && whose == world - 1;
+            });
+            CHECK(c.all_ok());
+            for (auto& m : c.mesh) CHECK(m->link_guard_ == on);
+            uint32_t ms = 0;
+            CHECK(root.idle_control_ok(&ms) && ms == (on && world > 1 ? 1000u : 0u));
+        }
+        if (world == 1) continue;
+        CHECK(!control_keepalive(root.worker_ctrl_fds_[1])); // no TCP options on a local socket
+        uint32_t ms = 1;
+        CHECK(send_all(c.mesh[1]->rank0_ctrl_fd_, "x", 1));
+        CHECK(root.idle_control_ok(&ms) && ms == 1);
+        char ch = 0;
+        CHECK(::recv(root.worker_ctrl_fds_[1], &ch, 1, MSG_DONTWAIT) == 1 && ch == 'x');
+        c.mesh.back()->close_all();
+        CHECK(!root.idle_control_ok(&ms));
+
+        // No listener or traffic needed to read the options back.
+        for (auto& m : c.mesh) m->close_all();
+        for (int r = 1; r < world; ++r) {
+            root.worker_ctrl_fds_[r] = loopback_socket();
+            c.mesh[r]->rank0_ctrl_fd_ = loopback_socket();
+        }
+        for (auto& m : c.mesh) CHECK(m->enable_link_guard());
+        for (int r = 1; r < world; ++r) {
+            for (int fd : {c.mesh[0]->worker_ctrl_fds_[r], c.mesh[r]->rank0_ctrl_fd_}) {
+                const auto option = [&](int level, int name) {
+                    int value = 0;
+                    socklen_t len = sizeof(value);
+                    CHECK(::getsockopt(fd, level, name, &value, &len) == 0);
+                    return value;
+                };
+                CHECK(option(SOL_SOCKET, SO_KEEPALIVE) != 0);
+#ifdef __APPLE__
+                CHECK(option(IPPROTO_TCP, TCP_KEEPALIVE) == 180);
+#else
+                CHECK(option(IPPROTO_TCP, TCP_KEEPIDLE) == 180);
+#endif
+                CHECK(option(IPPROTO_TCP, TCP_KEEPINTVL) == 15);
+                CHECK(option(IPPROTO_TCP, TCP_KEEPCNT) == 6);
+            }
+        }
+    }
+    // DS41_LINK_GUARD default-ON parser and 14_c_api.cuh wiring
+    CHECK(ds41::ctrl::parse_link_guard_str(nullptr));
+    CHECK(ds41::ctrl::parse_link_guard_str(""));
+    CHECK(ds41::ctrl::parse_link_guard_str("1"));
+    CHECK(ds41::ctrl::parse_link_guard_str("on"));
+    CHECK(ds41::ctrl::parse_link_guard_str("ON"));
+    CHECK(ds41::ctrl::parse_link_guard_str("true"));
+    CHECK(ds41::ctrl::parse_link_guard_str("TRUE"));
+    CHECK(!ds41::ctrl::parse_link_guard_str("0"));
+    CHECK(!ds41::ctrl::parse_link_guard_str("off"));
+    CHECK(!ds41::ctrl::parse_link_guard_str("OFF"));
+    CHECK(!ds41::ctrl::parse_link_guard_str("false"));
+    CHECK(!ds41::ctrl::parse_link_guard_str("FALSE"));
+    CHECK(!ds41::ctrl::parse_link_guard_str("invalid"));
+    {
+        std::ifstream api("src/engine/14_c_api.cuh");
+        CHECK(api.is_open());
+        const std::string src((std::istreambuf_iterator<char>(api)), std::istreambuf_iterator<char>());
+        CHECK(src.find("const bool want_guard = ds41::ctrl::link_guard_enabled_from_env();") != std::string::npos);
+    }
+    std::puts("[PASS] idle controls, unanimous guard, unread data, missing last worker");
 }
 
 void test_plain_start() {
@@ -534,10 +619,12 @@ void engine::test_peer_list() {
     std::printf("[PASS] the list of ranks takes whole port numbers only\n");
 }
 
-int main() {
+int main(int argc, char** argv) {
     using namespace engine;
     test_peer_list();
     std::signal(SIGPIPE, SIG_IGN);
+    test_idle_control();
+    if (argc == 2 && std::strcmp(argv[1], "--idle-only") == 0) return 0;
     (void)::setenv("DS41_RDMA_SETUP_TIMEOUT_MS", "1000", 1);
     test_plain_start();
     test_strangers_do_not_take_a_port();

@@ -7,6 +7,7 @@
 #include "ds41_kv_vmm.hpp"
 #include "ds41_nvme_kv_tier.hpp"
 #include "ds41_prefix_resume.hpp"
+#include "ds41_sched.hpp"
 #include "ds41_spec.hpp"
 
 #include <algorithm>
@@ -460,6 +461,8 @@ static void test_zero_heap_allocations_on_hot_tx_path() {
         // Lineage-aware LRU eviction selection MUST perform 0 heap allocations!
         const int32_t victim = pm.select_lru_evict_slot(/*exclude=*/-1);
         REQ_CHECK(victim == 3); // lineage {1,2} touched at tick 4 > slot 3 at tick 3!
+        pm.set_branches(true); // DS41_PREFIX_BRANCHES: neither does the other choice
+        REQ_CHECK(pm.select_lru_evict_slot(-1) >= 0);
 
         REQ_CHECK(guard.count() == 0ULL);
     }
@@ -828,14 +831,15 @@ static void test_hot_cache_leaves_the_startup_buffers() {
     std::ifstream in("src/engine/14_c_api.cuh");
     std::string api((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     api.erase(std::remove_if(api.begin(), api.end(), [](char c) { return c == ' ' || c == '\n'; }), api.end());
-    const std::string rows = "(std::max(eng->max_prefill_chunk,eng->prefill_chunks.long_rows))";
+    const std::string rows = "(std::max({eng->max_prefill_chunk,eng->prefill_chunks.long_rows,fcfg.max_batch_tokens}))";
     const auto has = [&](const std::string& text) { return api.find(text) != std::string::npos; };
     REQ_CHECK(has("kv_pending_reserve_mib=std::min<size_t>(unmapped_mib,vcfg.engram_reserve_mib);"));
     REQ_CHECK(has("compute_vmm_engram_hard_cap_mib(boot_avail_mib,has_boot_avail,eff_min_free_mib,kv_pending_reserve_mib);"));
     REQ_CHECK(has("behindthecache.kv_pending_reserve_mib=(eng->engram_store.startup_bytes" + rows + "+1048575u)/1048576u;}"));
     REQ_CHECK(has("init_hot_cache(/*kv_budget_mib=*/kv_pending_reserve_mib,"));
     REQ_CHECK(has("engram_hard_cap_mib,/*vmm_enforce_floor=*/true,/*vmm_hard_floor_mib=*/eff_min_free_mib);"));
-    REQ_CHECK(has("eng->engram_store.pretouch_for_max_batch" + rows + ";"));
+    REQ_CHECK(has("constint32_tpretouch_rows=std::max({eng->max_prefill_chunk,eng->prefill_chunks.long_rows,fcfg.max_batch_tokens});"
+                  "constsize_tengram_touched_bytes=eng->engram_store.pretouch_for_max_batch(pretouch_rows);"));
     REQ_CHECK(has("beforeemittingREADY!{size_tready_avail_mib=0u;"));
 }
 
@@ -1761,11 +1765,121 @@ static void test_make_room_idle() {
     // Enough, but not the whole spare: every parked prompt goes, and the request is tried again.
     { Box b{4597u, 0u, {45u, 45u, 45u}}; REQ_CHECK(run(b, 4682u, 100u) == MakeRoom::kEnough && b.parked.empty()); }
     { Box b{4700u, 0u, {45u, 45u, 45u}}; REQ_CHECK(run(b, 4682u, 50u) == MakeRoom::kEnough && b.evicts == 1); }
+    { // Three and four ranks: parked chats have filled the RAM up to one slab above the floor, an image needs 90 MiB there.
+        // New chats fill it again between the images, and none of these is refused.
+        constexpr uint64_t kFloor = 3584u, kNeed = kFloor + 90u, kSlab = 45u;
+        Box b{kFloor + 37u, 0u, std::vector<uint64_t>(34u, 2u * kSlab)};
+        for (int image = 0; image < 50; ++image) {
+            const int before = b.evicts;
+            REQ_CHECK(run(b, kNeed, 3u * kSlab + 32u) == MakeRoom::kEnough && b.evicts - before <= 3 && b.free >= kNeed);
+            while (b.free >= kFloor + 2u * kSlab) { b.free -= 2u * kSlab; b.parked.push_back(2u * kSlab); }
+            REQ_CHECK(b.free < kNeed);
+        }
+    }
+    { // A request that maps more context memory than the headroom takes the room of its image again. The second time room for
+        // both is made (`submit_images_make_room`).
+        constexpr uint64_t kFloor = 3584u, kNeed = kFloor + 90u, kSlab = 45u;
+        for (const uint64_t own : {1u, 4u, 5u, 7u, 40u}) {
+            Box b{kFloor + 37u, 0u, std::vector<uint64_t>(34u, 2u * kSlab)};
+            int rounds = 0;
+            for (bool fits = false; !fits; ++rounds) {
+                REQ_CHECK(rounds < 2);
+                const uint64_t spare = ds41::kv_vmm::spare_slabs(2, rounds == 0 ? 0 : static_cast<int>(own) * 2048, 2048);
+                REQ_CHECK(run(b, kNeed, spare * kSlab + 32u) == MakeRoom::kEnough);
+                fits = b.free >= kNeed + own * kSlab;
+                if (!fits) { b.free -= own * kSlab; b.empty += own * kSlab; } // refused, and what it mapped is empty again
+            }
+            REQ_CHECK(rounds == (own <= 4u ? 1 : 2)); // prompts of two slabs go one by one, so there is a little more
+        }
+        REQ_CHECK(ds41::kv_vmm::spare_slabs(2, 1, 2048) == 4u && ds41::kv_vmm::spare_slabs(0, 2049, 2048) == 3u);
+    }
     // Nothing is dropped when it cannot help.
     { Box b{4000u, 90u, {300u}}; REQ_CHECK(run(b, 4682u, 0u) == MakeRoom::kShort && b.shrinks == 0 && b.evicts == 0); }
     { Box b{4597u, 0u, {45u, 45u}}; REQ_CHECK(run(b, 4682u, 0u, /*known=*/false) == MakeRoom::kShort && b.shrinks == 0); }
     { Box b{4597u, 0u, {45u, 45u}}; REQ_CHECK(run(b, 4682u, 0u, true, /*fatal_evict=*/1) == MakeRoom::kFatal); }
     { Box b{4597u, 0u, {45u, 45u}}; REQ_CHECK(run(b, 4682u, 0u, true, -2, /*fatal_shrink=*/true) == MakeRoom::kFatal); }
+}
+
+static void test_engram_trim_fallback() {
+    using ds41::kv_vmm::MakeRoom;
+    using ds41::kv_vmm::try_engram_trim_fallback;
+
+    // 1. Zero need or unknown availability never invokes trim.
+    {
+        int calls = 0;
+        uint64_t avail = 3500u;
+        REQ_CHECK(try_engram_trim_fallback(0u, [&](uint64_t& m) { m = avail; return true; },
+                                           [&](size_t) { ++calls; return true; }) == MakeRoom::kShort && calls == 0);
+        REQ_CHECK(try_engram_trim_fallback(4000u, [&](uint64_t&) { return false; },
+                                           [&](size_t) { ++calls; return true; }) == MakeRoom::kShort && calls == 0);
+    }
+    // 2. Already enough MemAvailable -> returns kEnough without invoking trim.
+    {
+        int calls = 0;
+        uint64_t before = 0u, after = 0u;
+        REQ_CHECK(try_engram_trim_fallback(4000u, [](uint64_t& m) { m = 4050u; return true; },
+                                           [&](size_t) { ++calls; return true; }, &before, &after) == MakeRoom::kEnough);
+        REQ_CHECK(calls == 0 && before == 4050u && after == 4050u);
+    }
+    // 3. Deficits 1, 132, 133, 264, 265 MiB against a one-shot 132/264 MiB trimmer.
+    constexpr size_t kHalf = 132ULL << 20;
+    constexpr size_t kFull = 264ULL << 20;
+    for (const uint64_t gap : {uint64_t{1u}, uint64_t{132u}, uint64_t{133u}, uint64_t{264u}, uint64_t{265u}}) {
+        uint64_t avail = 3600u;
+        const uint64_t need = avail + gap;
+        bool trimmed = false;
+        size_t cut_bytes = 0u;
+        auto do_trim = [&](size_t req_bytes) -> bool {
+            if (trimmed) return false;
+            if (req_bytes <= kHalf) {
+                trimmed = true;
+                cut_bytes = kHalf;
+                avail += 132u;
+                return true;
+            }
+            if (req_bytes <= kFull) {
+                trimmed = true;
+                cut_bytes = kFull;
+                avail += 264u;
+                return true;
+            }
+            return false;
+        };
+        uint64_t before = 0u, after = 0u;
+        const MakeRoom r = try_engram_trim_fallback(need, [&](uint64_t& m) { m = avail; return true; },
+                                                    do_trim, &before, &after);
+        if (gap <= 132u) {
+            REQ_CHECK(r == MakeRoom::kEnough && trimmed && cut_bytes == kHalf && before == 3600u && after == 3732u);
+            // Second attempt is rejected (one-shot) when a fresh deficit appears.
+            REQ_CHECK(try_engram_trim_fallback(after + 10u, [&](uint64_t& m) { m = avail; return true; },
+                                               do_trim) == MakeRoom::kShort);
+        } else if (gap <= 264u) {
+            REQ_CHECK(r == MakeRoom::kEnough && trimmed && cut_bytes == kFull && before == 3600u && after == 3864u);
+        } else {
+            REQ_CHECK(r == MakeRoom::kShort && !trimmed && cut_bytes == 0u);
+        }
+    }
+    // 4. Trim succeeds logically, but post-sample stays unchanged, falls, or is unknown -> kShort.
+    {
+        int reads = 0;
+        uint64_t before = 0u, after = 0u;
+        const MakeRoom r_unchanged = try_engram_trim_fallback(
+            4000u, [&](uint64_t& m) { ++reads; m = 3950u; return true; },
+            [](size_t) { return true; }, &before, &after);
+        REQ_CHECK(r_unchanged == MakeRoom::kShort && reads == 2 && before == 3950u && after == 3950u);
+
+        reads = 0;
+        const MakeRoom r_falling = try_engram_trim_fallback(
+            4000u, [&](uint64_t& m) { m = (reads++ == 0) ? 3950u : 3900u; return true; },
+            [](size_t) { return true; }, &before, &after);
+        REQ_CHECK(r_falling == MakeRoom::kShort && before == 3950u && after == 3900u);
+
+        reads = 0;
+        const MakeRoom r_post_unknown = try_engram_trim_fallback(
+            4000u, [&](uint64_t& m) { if (reads++ == 0) { m = 3950u; return true; } return false; },
+            [](size_t) { return true; });
+        REQ_CHECK(r_post_unknown == MakeRoom::kShort);
+    }
 }
 
 // The probe while a request runs: four ranks, two votes each.
@@ -1935,6 +2049,702 @@ static void test_teardown_quarantine_and_transfer_buffer_preservation() {
     }
 }
 
+static void test_map_diag_reasons() {
+    REQ_CHECK(std::strcmp(map_reject_reason_str(MapRejectReason::kNone), "none") == 0);
+    REQ_CHECK(std::strcmp(map_reject_reason_str(MapRejectReason::kOk), "ok") == 0);
+    REQ_CHECK(std::strcmp(map_reject_reason_str(MapRejectReason::kFaulted), "faulted") == 0);
+    REQ_CHECK(std::strcmp(map_reject_reason_str(MapRejectReason::kMeminfoUnreadable), "meminfo_unreadable") == 0);
+    REQ_CHECK(std::strcmp(map_reject_reason_str(MapRejectReason::kPreFloor), "pre_floor") == 0);
+    REQ_CHECK(std::strcmp(map_reject_reason_str(MapRejectReason::kMapTimeout), "map_timeout") == 0);
+    REQ_CHECK(std::strcmp(map_reject_reason_str(MapRejectReason::kMapRejected), "map_rejected") == 0);
+    REQ_CHECK(std::strcmp(map_reject_reason_str(MapRejectReason::kMapFatal), "map_fatal") == 0);
+    REQ_CHECK(std::strcmp(map_reject_reason_str(MapRejectReason::kPostFloor), "post_floor") == 0);
+    REQ_CHECK(std::strcmp(map_reject_reason_str(MapRejectReason::kUnmapFatal), "unmap_fatal") == 0);
+
+    constexpr size_t kGran = size_t{2} << 20;
+    const size_t pbytes[1] = {size_t{2} << 20};
+    ElasticKvVmm vmm;
+    REQ_CHECK(vmm.init(8, 2, kGran, 1, pbytes)); // 4 slabs, 4 MiB each
+
+    struct SlowRollbackBackend final : FakeVmmBackend {
+        int unmap_sleep_ms = 0;
+        bool unmap_granule(int b, size_t g, size_t gran_bytes) override {
+            if (unmap_sleep_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(unmap_sleep_ms));
+            return FakeVmmBackend::unmap_granule(b, g, gran_bytes);
+        }
+    };
+    SlowRollbackBackend be;
+    be.init_from(vmm);
+
+    MapDiag diag{};
+    int drops = 0;
+    const auto drop_ok = [&]() { ++drops; return true; };
+    const auto unmap_ok = [&](const std::vector<int32_t>& s) { return vmm.unmap_slabs(s, be); };
+    const auto far = std::chrono::steady_clock::time_point::max();
+
+    // 1. Pre-map meminfo unreadable
+    {
+        auto mr = map_slabs_with_diag(vmm, be, {0}, 0u, 3584u, far,
+                                      [](uint64_t&) { return false; }, drop_ok, [&] { return unmap_ok({0}); }, diag);
+        REQ_CHECK(mr == MapResult::kRejectedClean);
+        REQ_CHECK(diag.reason == MapRejectReason::kMeminfoUnreadable && !diag.has_before && !diag.has_after && diag.need_mib > 0u);
+    }
+    // 2. Pre-map below floor
+    {
+        auto mr = map_slabs_with_diag(vmm, be, {0}, 0u, 3584u, far,
+                                      [](uint64_t& m) { m = 3586u; return true; }, drop_ok, [&] { return unmap_ok({0}); }, diag);
+        REQ_CHECK(mr == MapResult::kRejectedClean);
+        REQ_CHECK(diag.reason == MapRejectReason::kPreFloor && diag.has_before && diag.avail_before_mib == 3586u && !diag.has_after);
+    }
+    // 3. CUDA rejects BEFORE deadline, rollback finishes AFTER deadline -> MUST report kMapRejected (not kMapTimeout!)
+    {
+        be.fail_map_clean_after = be.map_calls + 1;
+        be.unmap_sleep_ms = 25;
+        const auto tight = std::chrono::steady_clock::now() + std::chrono::milliseconds(10);
+        const int drops_before = drops;
+        auto mr = map_slabs_with_diag(vmm, be, {0}, 0u, 3584u, tight,
+                                      [](uint64_t& m) { m = 10000u; return true; }, drop_ok, [&] { return unmap_ok({0}); }, diag);
+        be.fail_map_clean_after = -1;
+        be.unmap_sleep_ms = 0;
+        REQ_CHECK(mr == MapResult::kRejectedClean);
+        REQ_CHECK(diag.reason == MapRejectReason::kMapRejected && drops == drops_before + 1);
+    }
+    // 4. Genuine deadline expiration -> reports kMapTimeout and keeps held pages (does not call drop_ok)
+    {
+        const auto expired = std::chrono::steady_clock::now() - std::chrono::milliseconds(1);
+        const int drops_before = drops;
+        auto mr = map_slabs_with_diag(vmm, be, {0}, 0u, 3584u, expired,
+                                      [](uint64_t& m) { m = 10000u; return true; }, drop_ok, [&] { return unmap_ok({0}); }, diag);
+        REQ_CHECK(mr == MapResult::kRejectedClean);
+        REQ_CHECK(diag.reason == MapRejectReason::kMapTimeout && drops == drops_before);
+    }
+    // 5. Post-map MemAvailable drops below floor -> rolls back cleanly and preserves low mapped avail_after_mib
+    {
+        int reads = 0;
+        auto mr = map_slabs_with_diag(vmm, be, {0}, 0u, 3584u, far,
+                                      [&](uint64_t& m) { m = (reads++ == 0) ? 10000u : 3200u; return true; },
+                                      drop_ok, [&] { return unmap_ok({0}); }, diag);
+        REQ_CHECK(mr == MapResult::kRejectedClean && vmm.mapped_slabs() == 0);
+        REQ_CHECK(diag.reason == MapRejectReason::kPostFloor && diag.has_before && diag.avail_before_mib == 10000u &&
+                  diag.has_after && diag.avail_after_mib == 3200u);
+    }
+    // 6. Consecutive successful mapping clears stale failure reason & updates avail_after_mib cleanly
+    {
+        int reads = 0;
+        auto mr = map_slabs_with_diag(vmm, be, {0}, 0u, 3584u, far,
+                                      [&](uint64_t& m) { m = (reads++ == 0) ? 9000u : 8995u; return true; },
+                                      drop_ok, [&] { return unmap_ok({0}); }, diag);
+        REQ_CHECK(mr == MapResult::kOk && vmm.mapped_slabs() == 1);
+        REQ_CHECK(diag.reason == MapRejectReason::kOk && diag.has_before && diag.avail_before_mib == 9000u &&
+                  diag.has_after && diag.avail_after_mib == 8995u);
+    }
+    // 7. Subsequent pre-floor failure clears stale has_after / avail_after_mib from prior success!
+    {
+        auto mr = map_slabs_with_diag(vmm, be, {1}, 0u, 3584u, far,
+                                      [](uint64_t& m) { m = 3000u; return true; }, drop_ok, [&] { return unmap_ok({1}); }, diag);
+        REQ_CHECK(mr == MapResult::kRejectedClean);
+        REQ_CHECK(diag.reason == MapRejectReason::kPreFloor && !diag.has_after && diag.avail_after_mib == 0u);
+    }
+}
+
+static void test_lazy_decode_cushion_and_decode_time_vmm_growth() {
+    // 1. Exact long-prompt + large max_tokens admission scenario:
+    //    prompt_len=410,254, max_tokens=131,072 (541,326 combined) on 1M KV pool.
+    //    Eager physical reservation demanded 21,149 pages (+10 slabs = 467 MiB from 1 mapped slab),
+    //    which fails when a rank has 459 MiB above floor; lazy 4,096-token decode cushion demands
+    //    16,188 pages (+7 slabs ~= 327 MiB <= 459 MiB) while logical budget STILL checks 541,326!
+    struct MockPool {
+        int total = 0;
+        int used = 0;
+        int slot_len[8]{};
+        int total_pages() const noexcept { return total; }
+        int used_pages() const noexcept { return used; }
+        int slot_comp_len(int slot, int src) const noexcept {
+            if (slot < 0 || slot >= 8) return 0;
+            return slot_len[slot] / ds41::kKvCompressRatios[src];
+        }
+    };
+    const auto lay = ds41::kv_layout::kv_pool_layout(16, 1048576, 40, 1048576, /*packed_only=*/true);
+    MockPool pool{};
+    pool.total = lay.pages;
+    {
+        ds41::KvAdmissionBudget b;
+        b.reserve(&pool, -1, 410254ULL, 131072ULL, /*track_slot_progress=*/false);
+        REQ_CHECK(b.tokens == 541326ULL);
+        REQ_CHECK(b.pages == 21149);
+        REQ_CHECK(b.vmm_pages == 16189);
+        REQ_CHECK(b.fits(&pool, 1048576ULL, 0ULL));
+
+        // Verify slab count & MiB against 1 mapped slab (2,048 free pages) and 459 MiB above floor.
+        const size_t pbytes[2] = {18432u, 4352u};
+        ElasticKvVmm vmm;
+        FakeVmmBackend be;
+        REQ_CHECK(vmm.init(lay.pages, kDefaultSlabPages, 2u << 20, 2, pbytes));
+        be.init_from(vmm);
+        REQ_CHECK(vmm.map_slabs({0}, be) == MapResult::kOk);
+        std::vector<int32_t> eager_slabs, lazy_slabs;
+        vmm.select_slabs_to_map(b.pages, 0, eager_slabs);
+        vmm.select_slabs_to_map(b.vmm_pages, 0, lazy_slabs);
+        REQ_CHECK(eager_slabs.size() == 10u);
+        REQ_CHECK(lazy_slabs.size() == 7u);
+        const uint64_t eager_mib = estimate_required_mem_mib(vmm.estimate_map_additional_bytes(eager_slabs));
+        const uint64_t lazy_mib  = estimate_required_mem_mib(vmm.estimate_map_additional_bytes(lazy_slabs));
+        REQ_CHECK(eager_mib > 459ULL);
+        REQ_CHECK(lazy_mib < 459ULL);
+    }
+
+    // 2. Small max_tokens <= 4,096 is 100% identical (`vmm_pages == pages`).
+    {
+        ds41::KvAdmissionBudget b;
+        b.reserve(&pool, -1, 410254ULL, 4096ULL, false);
+        REQ_CHECK(b.vmm_pages == b.pages);
+        ds41::KvAdmissionBudget b2;
+        b2.reserve(&pool, -1, 1000ULL, 512ULL, false);
+        REQ_CHECK(b2.vmm_pages == b2.pages);
+    }
+
+    // 3. Consuming adoption (`track_slot_progress=false`) when parked donor is longer than prompt
+    //    must NOT overcharge pages above donor_len, while active decode (`track_slot_progress=true`)
+    //    tracks live progress monotonically up to full_end.
+    {
+        pool.slot_len[0] = 500000;
+        ds41::KvAdmissionBudget adopt_b;
+        adopt_b.reserve(&pool, 0, 410254ULL, 131072ULL, /*track_slot_progress=*/false);
+        REQ_CHECK(adopt_b.vmm_pages == 0);
+        REQ_CHECK(adopt_b.pages > 0); // logical budget still checks 541,326 - 500,000
+
+        ds41::KvAdmissionBudget active_b;
+        active_b.reserve(&pool, 0, 410254ULL, 131072ULL, /*track_slot_progress=*/true);
+        // Active slot at 500,000 -> vmm target is 500,000 + 4,096 = 504,096 (~160 pages).
+        const int expect_504k = ds41::kv_growth_pages(pool, 0, 504096);
+        REQ_CHECK(active_b.vmm_pages == expect_504k && active_b.vmm_pages > 0 && active_b.vmm_pages < 170);
+
+        // Near max_tokens end: clamped to full_end (541,326).
+        pool.slot_len[0] = 540000;
+        ds41::KvAdmissionBudget tail_b;
+        tail_b.reserve(&pool, 0, 410254ULL, 131072ULL, /*track_slot_progress=*/true);
+        REQ_CHECK(tail_b.vmm_pages == tail_b.pages);
+        pool.slot_len[0] = 0;
+    }
+
+    // 4. ensure_decode_vmm_pages state machine: fast path, flush-recovery, lockstep grow,
+    //    prefill-protection, wide->ordinary->K=0->victim-finish escalation, and fatal propagation!
+    struct SimDecodeOps {
+        int free_pg = 0;
+        int prefill_pg = 0;
+        int cushion_pg = 0;
+        int flush_freed_pg = 0;
+        bool flush_ok = true;
+        int grow_can_add_pg = 0;
+        bool grow_fatal = false;
+        int flush_calls = 0;
+        int grow_calls = 0;
+        int last_grow_hard = -1;
+        int last_grow_extra = -1;
+        bool victim_fatal = false;
+        struct Slot {
+            uint64_t id;
+            int generated;
+            int owned_pages;
+            int need_wide;
+            int need_ord;
+            int need_k0;
+        };
+        std::vector<Slot> slots;
+        std::vector<uint64_t> finished_ids;
+
+        int free_mapped() const { return free_pg; }
+        int prefill_reserved() const { return prefill_pg; }
+        int decode_step_pages(int cap) const {
+            int s = 0;
+            for (const auto& r : slots) {
+                if (cap <= 1) s += r.need_k0;
+                else if (cap <= kDecodeVmmOrdinaryStepRows) s += r.need_ord;
+                else s += r.need_wide;
+            }
+            return s;
+        }
+        int cushion_pages() const { return cushion_pg; }
+        bool flush_before_sync() {
+            ++flush_calls;
+            if (!flush_ok) return false;
+            free_pg += flush_freed_pg;
+            flush_freed_pg = 0;
+            return true;
+        }
+        Ensure grow(int hard, int extra) {
+            ++grow_calls;
+            last_grow_hard = hard;
+            last_grow_extra = extra;
+            if (grow_fatal) return Ensure::kFatal;
+            if (free_pg >= hard) return Ensure::kOk;
+            const int deficit = hard - free_pg;
+            if (deficit > grow_can_add_pg) return Ensure::kShort;
+            const int add = std::min(grow_can_add_pg, deficit + std::max(0, extra));
+            free_pg += add;
+            grow_can_add_pg -= add;
+            return Ensure::kOk;
+        }
+        int finish_one_victim() {
+            if (victim_fatal) return -1;
+            size_t best = slots.size();
+            for (size_t i = 0; i < slots.size(); ++i) {
+                if (slots[i].need_k0 <= 0) continue;
+                if (best == slots.size() || slots[i].generated > slots[best].generated ||
+                    (slots[i].generated == slots[best].generated && slots[i].id > slots[best].id)) {
+                    best = i;
+                }
+            }
+            if (best == slots.size()) return 0;
+            free_pg += slots[best].owned_pages;
+            finished_ids.push_back(slots[best].id);
+            slots.erase(slots.begin() + static_cast<std::ptrdiff_t>(best));
+            return 1;
+        }
+    };
+
+    // 4a. Fast path: zero flushes, zero grows.
+    {
+        SimDecodeOps ops;
+        ops.free_pg = 500;
+        ops.prefill_pg = 400;
+        ops.slots = {{1, 100, 100, 84, 4, 4}};
+        const auto p = ensure_decode_vmm_pages(ops, 2048, 32);
+        REQ_CHECK(p.outcome == DecodeVmmOutcome::kOk && !p.grew_path && ops.flush_calls == 0 && ops.grow_calls == 0);
+    }
+    // 4b. Pending truncate flush alone frees enough pages -> zero VMM grow RPCs!
+    {
+        SimDecodeOps ops;
+        ops.free_pg = 10;
+        ops.prefill_pg = 10;
+        ops.flush_freed_pg = 20;
+        ops.slots = {{1, 100, 100, 8, 8, 4}};
+        const auto p = ensure_decode_vmm_pages(ops, 32, 32);
+        REQ_CHECK(p.outcome == DecodeVmmOutcome::kOk && p.grew_path && ops.flush_calls == 1 && ops.grow_calls == 0);
+    }
+    // 4c. Decode crosses slab boundary with active prefill prompt -> grows with cushion + fork reserve,
+    //     never stealing prefill_reserved pages!
+    {
+        SimDecodeOps ops;
+        ops.free_pg = 300;
+        ops.prefill_pg = 300;
+        ops.cushion_pg = 460;
+        ops.grow_can_add_pg = 2048;
+        ops.slots = {{1, 4096, 16200, 4, 4, 4}};
+        const auto p = ensure_decode_vmm_pages(ops, 32, 32);
+        REQ_CHECK(p.outcome == DecodeVmmOutcome::kOk && p.grew_path && ops.grow_calls == 1);
+        REQ_CHECK(ops.last_grow_hard == 304 && ops.last_grow_extra == (460 - 304) + kForkReservePages);
+        REQ_CHECK(ops.free_pg >= ops.prefill_pg + 4);
+    }
+    // 4d. Tight RAM Level 2: wide_verify needs 84 pages (fails), ordinary needs 4 pages (fits without growing!).
+    {
+        SimDecodeOps ops;
+        ops.free_pg = 20;
+        ops.prefill_pg = 10;
+        ops.grow_can_add_pg = 0;
+        ops.slots = {{1, 5000, 16000, 84, 4, 0}};
+        const auto p = ensure_decode_vmm_pages(ops, 2048, 32);
+        REQ_CHECK(p.outcome == DecodeVmmOutcome::kNoWide && p.no_wide() && !p.force_k0() && p.finished == 0);
+    }
+    // 4e. Tight RAM Level 3: ordinary needs 4 pages (fails), K=0 needs 0 pages (mid-page owned) -> finishes page cleanly!
+    {
+        SimDecodeOps ops;
+        ops.free_pg = 10;
+        ops.prefill_pg = 10;
+        ops.grow_can_add_pg = 0;
+        ops.slots = {{1, 5000, 16000, 84, 4, 0}};
+        const auto p = ensure_decode_vmm_pages(ops, 2048, 32);
+        REQ_CHECK(p.outcome == DecodeVmmOutcome::kForceK0 && p.no_wide() && p.force_k0() && p.finished == 0);
+    }
+    // 4f. Tight RAM Level 4: multi-stream floor hit -> finishes highest-generated needing victim, frees its
+    //     pages in lockstep, and lets the other concurrent stream continue cleanly!
+    {
+        SimDecodeOps ops;
+        ops.free_pg = 10;
+        ops.prefill_pg = 10;
+        ops.grow_can_add_pg = 0;
+        ops.slots = {
+            {10, 200,  500,  4, 4, 4},
+            {20, 9000, 8000, 4, 4, 4}, // highest generated -> picked first!
+            {30, 50,   200,  0, 0, 0}, // needs 0 pages -> untouched
+        };
+        const auto p = ensure_decode_vmm_pages(ops, 32, 32);
+        REQ_CHECK(p.outcome == DecodeVmmOutcome::kForceK0 && p.finished == 1);
+        REQ_CHECK(ops.finished_ids.size() == 1u && ops.finished_ids[0] == 20ULL);
+        REQ_CHECK(ops.slots.size() == 2u && ops.free_pg == 8010);
+        REQ_CHECK(ops.free_pg >= ops.prefill_pg + ops.decode_step_pages(1));
+    }
+    // 4g. Fatal error propagation: flush failure, grow fatal, and victim-finish fatal all return kFatal!
+    {
+        SimDecodeOps ops;
+        ops.free_pg = 0;
+        ops.flush_ok = false;
+        ops.slots = {{1, 10, 10, 4, 4, 4}};
+        REQ_CHECK(ensure_decode_vmm_pages(ops, 32, 32).outcome == DecodeVmmOutcome::kFatal);
+    }
+    {
+        SimDecodeOps ops;
+        ops.free_pg = 0;
+        ops.grow_fatal = true;
+        ops.slots = {{1, 10, 10, 4, 4, 4}};
+        REQ_CHECK(ensure_decode_vmm_pages(ops, 32, 32).outcome == DecodeVmmOutcome::kFatal);
+    }
+    {
+        SimDecodeOps ops;
+        ops.free_pg = 0;
+        ops.grow_can_add_pg = 0;
+        ops.victim_fatal = true;
+        ops.slots = {{1, 10, 10, 4, 4, 4}};
+        REQ_CHECK(ensure_decode_vmm_pages(ops, 32, 32).outcome == DecodeVmmOutcome::kFatal);
+    }
+
+    // 5. End-to-end 4-rank lockstep decode growth across multiple slab boundaries + floor stop!
+    {
+        FourRankCluster cl;
+        cl.init(/*total_pages=*/8192, /*slab_pages=*/2048); // 4 slabs total
+        // Start with 1 mapped slab on all 4 ranks (2,048 free pages).
+        for (int r = 0; r < 4; ++r) REQ_CHECK(cl.vmm[r].map_slabs({0}, cl.be[r]) == MapResult::kOk);
+        // Simulate 1 active request occupying 2,046 pages -> only 2 free pages left; crossing into slab 1.
+        for (int r = 0; r < 4; ++r) {
+            for (int p = 0; p < 2046; ++p) REQ_CHECK(cl.vmm[r].alloc_page() >= 0);
+        }
+        std::vector<int32_t> to_map;
+        cl.vmm[0].select_slabs_to_map(/*need_free=*/4, /*headroom=*/0, to_map);
+        REQ_CHECK(to_map.size() == 1u && to_map[0] == 1);
+        // Execute lockstep ring grow across all 4 ranks.
+        RingVote ring(4);
+        TxOutcome outs[4]{};
+        std::thread th[4];
+        for (int r = 0; r < 4; ++r) {
+            th[r] = std::thread([&, r] {
+                outs[r] = run_ring_grow(
+                    []() noexcept { return false; },
+                    [&]() noexcept { return cl.vmm[r].map_slabs(to_map, cl.be[r]); },
+                    [&]() noexcept { return cl.vmm[r].unmap_slabs(to_map, cl.be[r]); },
+                    RingVote::Rank{ring, r});
+            });
+        }
+        for (auto& t : th) t.join();
+        for (int r = 0; r < 4; ++r) {
+            REQ_CHECK(outs[r] == TxOutcome::kCommitted);
+            REQ_CHECK(cl.vmm[r].mapped_slabs() == 2 && cl.vmm[r].free_pages() == 2050);
+        }
+    }
+
+    // 6. Source wiring contract: submit, nvme_kv restore, shrink, and step_tp4 all wire vmm_pages
+    //    and ensure_decode_vmm_pages cleanly!
+    auto slurp_compact = [](const char* path) {
+        std::ifstream in(path);
+        std::string s((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        s.erase(std::remove_if(s.begin(), s.end(), [](char c) { return c == ' ' || c == '\n' || c == '\r' || c == '\t'; }), s.end());
+        return s;
+    };
+    const std::string api = slurp_compact("src/engine/14_c_api.cuh");
+    REQ_CHECK(api.find("ensure_kv_vmm_pages_lockstep_locked(engine,budget.vmm_pages,ds41::kv_vmm::kForkReservePages") != std::string::npos);
+    REQ_CHECK(api.find("b.vmm_pages-=shared;") != std::string::npos);
+    REQ_CHECK(api.find("ds41::kv_vmm::vmm_physical_target_end(prompt_len") != std::string::npos);
+    const std::string common = slurp_compact("src/engine/10_step_common.cuh");
+    REQ_CHECK(common.find("reserved_free_pages=active_b.vmm_pages+ds41::kv_vmm::kForkReservePages;") != std::string::npos);
+    const std::string nvme = slurp_compact("src/engine/10b_nvme_kv.cuh");
+    REQ_CHECK(nvme.find("ensure_kv_vmm_pages_lockstep_locked(engine,b.vmm_pages,ds41::kv_vmm::kForkReservePages") != std::string::npos);
+    const std::string step = slurp_compact("src/engine/12_step_tp4.cuh");
+    REQ_CHECK(step.find("ds41::kv_vmm::ensure_decode_vmm_pages(vmm_ops,init_rows_cap,ord_rows_cap)") != std::string::npos);
+    REQ_CHECK(step.find("decode_vmm_prefill_reserved+growth+private_pages<=pool.free_mapped_pages()") != std::string::npos);
+    REQ_CHECK(step.find("!vmm_tight_no_wide&&engine->wide_verify_cfg.enabled()") != std::string::npos);
+    REQ_CHECK(step.find("!vmm_tight_force_k0") != std::string::npos);
+}
+
+void test_lazy_vision_kv_reserve_and_combined_make_room() {
+    // 1. Lazy-vision reserve helpers: 0 when off or already loaded, 1280 MiB when lazy & unloaded.
+    REQ_CHECK(lazy_vision_kv_reserve_mib(false, false) == 0ULL);
+    REQ_CHECK(lazy_vision_kv_reserve_mib(false, true) == 0ULL);
+    REQ_CHECK(lazy_vision_kv_reserve_mib(true, true) == 0ULL);
+    REQ_CHECK(lazy_vision_kv_reserve_mib(true, false) == kLazyVisionKvReserveMiB);
+    REQ_CHECK(kLazyVisionKvReserveMiB == 1280ULL);
+
+    // 2. Pressure margin & threshold: raises empty-slab shrink threshold above unloaded lazy Vision
+    //    need WITHOUT double-counting when cmd.floor_mib already includes the lazy Vision reserve.
+    REQ_CHECK(effective_kv_pressure_margin_mib(1024ULL, 0ULL) == 1024ULL);
+    REQ_CHECK(effective_kv_pressure_margin_mib(1024ULL, kLazyVisionKvReserveMiB) == 1280ULL);
+    REQ_CHECK(effective_kv_pressure_margin_mib(2048ULL, kLazyVisionKvReserveMiB) == 2048ULL);
+    REQ_CHECK(effective_kv_pressure_threshold_mib(3584ULL, 3584ULL, 1024ULL, 0ULL) == 4608ULL);
+    REQ_CHECK(effective_kv_pressure_threshold_mib(4864ULL, 3584ULL, 1024ULL, 0ULL) == 4864ULL);
+    REQ_CHECK(effective_kv_pressure_threshold_mib(4864ULL, 3584ULL, 1024ULL, kLazyVisionKvReserveMiB) == 4864ULL);
+    REQ_CHECK(effective_kv_pressure_threshold_mib(0ULL, 3584ULL, 1024ULL, kLazyVisionKvReserveMiB) == 4864ULL);
+    REQ_CHECK(effective_kv_pressure_threshold_mib(3584ULL, 4096ULL, 1024ULL, 0ULL) == 5120ULL);
+
+    // 2b. W=2 run_ring_grow worker pressure vote with raised cmd.floor_mib = 4864 (3584 + 1280):
+    //     avail=4900, 5500, 6100 must commit with worker_press=false (never double-count to 6144!);
+    //     avail=4800 (< 4864) must report worker_press=true.
+    for (uint64_t worker_avail : {4900ULL, 5500ULL, 6100ULL, 4800ULL}) {
+        const uint64_t eff_floor = 4864ULL;
+        const uint64_t local_floor = 3584ULL;
+        const uint64_t thresh = effective_kv_pressure_threshold_mib(
+            eff_floor, local_floor, kDefaultPressureMarginMiB, kLazyVisionKvReserveMiB);
+        RingVote ring(2);
+        TxOutcome outs[2]{};
+        bool wpress[2]{};
+        std::thread th[2];
+        for (int r = 0; r < 2; ++r) {
+            th[r] = std::thread([&, r] {
+                outs[r] = run_ring_grow(
+                    [&, r]() noexcept { return r != 0 && worker_avail < thresh; },
+                    []() noexcept { return MapResult::kOk; },
+                    []() noexcept { return true; },
+                    RingVote::Rank{ring, r}, &wpress[r]);
+            });
+        }
+        for (auto& t : th) t.join();
+        REQ_CHECK(outs[0] == TxOutcome::kCommitted && outs[1] == TxOutcome::kCommitted);
+        REQ_CHECK(wpress[0] == (worker_avail < 4864ULL));
+    }
+
+    // 3. Grow floor protects unloaded lazy Vision against soft/headroom and while parked prompts
+    //    can be evicted, while still allowing hard active-request growth down to base_floor_mib.
+    REQ_CHECK(effective_kv_grow_floor_mib(3584ULL, 0ULL, true) == 3584ULL);
+    REQ_CHECK(effective_kv_grow_floor_mib(3584ULL, kLazyVisionKvReserveMiB, false) == 3584ULL);
+    REQ_CHECK(effective_kv_grow_floor_mib(3584ULL, kLazyVisionKvReserveMiB, true) == 4864ULL);
+    REQ_CHECK(effective_kv_grow_floor_mib(std::numeric_limits<uint64_t>::max() - 10ULL,
+                                          kLazyVisionKvReserveMiB, true) ==
+              std::numeric_limits<uint64_t>::max());
+
+    // 3b. Two-rank L5-Rebal asymmetric lazy-Vision reserves (Rank 0 = 0 MiB, Rank 1 = 1,280 MiB):
+    //     Wire flag propagates `protect_lazy_vision` so Rank 1 enforces its own 1,280 MiB reserve
+    //     during soft/evictable KV growth, without double-counting when Rank 0 holds the reserve.
+    {
+        // W=1 / non-L5-Rebal Rank 0: cmd_floor already includes +1280 -> no double-counting.
+        REQ_CHECK(effective_kv_rank_grow_floor_mib(4864ULL, 3584ULL, kLazyVisionKvReserveMiB, true) == 4864ULL);
+        // L5-Rebal Rank 0 (reserve=0) vs Rank 1 (reserve=1280):
+        REQ_CHECK(effective_kv_rank_grow_floor_mib(3584ULL, 3584ULL, 0ULL, true) == 3584ULL);
+        REQ_CHECK(effective_kv_rank_grow_floor_mib(3584ULL, 3584ULL, kLazyVisionKvReserveMiB, true) == 4864ULL);
+        REQ_CHECK(effective_kv_rank_grow_floor_mib(3584ULL, 3584ULL, kLazyVisionKvReserveMiB, false) == 3584ULL);
+
+        // 2-rank ring grow simulation with reserves (0, 1280), base_floor=3584, slab_cost=45 MiB:
+        // Rank 0 has plenty of RAM (8000 MiB), Rank 1 has 4700 MiB (above base 3584+45, below 4864+45).
+        // - Soft/evictable grow (`protect=true`): Rank 1 rejects -> BOTH ranks roll back cleanly.
+        // - Hard active-only grow (`protect=false`): BOTH ranks commit.
+        const uint64_t reserves[2] = {0ULL, kLazyVisionKvReserveMiB};
+        const uint64_t avails[2]   = {8000ULL, 4700ULL};
+        for (const bool protect : {true, false}) {
+            const uint64_t cmd_floor = effective_kv_grow_floor_mib(3584ULL, reserves[0], protect);
+            REQ_CHECK(cmd_floor == 3584ULL);
+            RingVote ring(2);
+            TxOutcome outs[2]{};
+            int unmapped[2] = {0, 0};
+            std::thread th[2];
+            for (int r = 0; r < 2; ++r) {
+                th[r] = std::thread([&, r] {
+                    const uint64_t rf = effective_kv_rank_grow_floor_mib(
+                        cmd_floor, 3584ULL, reserves[r], protect);
+                    outs[r] = run_ring_grow(
+                        []() noexcept { return false; },
+                        [&, rf]() noexcept {
+                            return (avails[r] >= rf + 45ULL) ? MapResult::kOk : MapResult::kRejectedClean;
+                        },
+                        [&, r]() noexcept { ++unmapped[r]; return true; },
+                        RingVote::Rank{ring, r});
+                });
+            }
+            for (auto& t : th) t.join();
+            if (protect) {
+                REQ_CHECK(outs[0] == TxOutcome::kRejected && outs[1] == TxOutcome::kRejected);
+                REQ_CHECK(unmapped[0] == 1 && unmapped[1] == 0);
+            } else {
+                REQ_CHECK(outs[0] == TxOutcome::kCommitted && outs[1] == TxOutcome::kCommitted);
+                REQ_CHECK(unmapped[0] == 0 && unmapped[1] == 0);
+            }
+        }
+    }
+
+    // 4. Exact non-truncated reclaimable MiB across 16 slabs (~44.5 MiB/slab -> 667 MiB vs 660 MiB).
+    const size_t bytes_16_slabs = size_t{16} * 46661632ULL;
+    REQ_CHECK(kv_vmm_reclaimable_mib(bytes_16_slabs, 16, 1) == 667ULL);
+    REQ_CHECK(kv_vmm_reclaimable_mib(bytes_16_slabs, 16, 16) == 0ULL);
+    REQ_CHECK(kv_vmm_reclaimable_mib(bytes_16_slabs, 0, 1) == 0ULL);
+    REQ_CHECK(kv_vmm_reclaimable_mib(0u, 16, 1) == 0ULL);
+
+    // 5. End-to-end ensure_free_pages with unloaded lazy Vision (floor=3584, reserve=1280 -> 4864):
+    //    (a) With a stale parked prompt (e.g. pre-compaction 169K slot) and MemAvailable=4700 MiB,
+    //        KV VMM refuses to map new slabs into lazy Vision headroom and evicts the parked prompt
+    //        to reuse its already-mapped pages -> MemAvailable stays 4700 MiB (0 new slabs mapped!).
+    {
+        struct LazyVisOps {
+            int free_pg = 1000;
+            int total_free_pg = 10000;
+            int parked_slots = 1;
+            int parked_pages = 6602;
+            uint64_t avail_mib = 4700ULL;
+            uint64_t base_floor = 3584ULL;
+            uint64_t lazy_res = kLazyVisionKvReserveMiB;
+            int hard_need = 2000;
+            int slabs_mapped = 0;
+            int evictions = 0;
+            GrowPace::TimePoint now() const { return GrowPace::TimePoint{}; }
+            int free_mapped() const { return free_pg; }
+            int free_total() const { return total_free_pg; }
+            GrowTry grow(int pages, int headroom) {
+                const bool is_soft = (pages > hard_need) || (headroom > 0);
+                const bool has_evictable = (parked_slots > 0);
+                const uint64_t eff_floor = effective_kv_grow_floor_mib(
+                    base_floor, lazy_res, is_soft || has_evictable);
+                const int need_slabs = std::max(1, (pages - free_pg + 2047) / 2048) + headroom;
+                const uint64_t need_mib = static_cast<uint64_t>(need_slabs) * 45ULL;
+                if (avail_mib < eff_floor + need_mib) return GrowTry::kRefused;
+                avail_mib -= need_mib;
+                free_pg += need_slabs * 2048;
+                slabs_mapped += need_slabs;
+                return GrowTry::kCommitted;
+            }
+            void slow_refusal(GrowPace::TimePoint) const {}
+            bool release() { return true; }
+            int evict() {
+                if (parked_slots <= 0) return 0;
+                --parked_slots;
+                ++evictions;
+                free_pg += parked_pages;
+                return 1;
+            }
+        } ops;
+        GrowPace pace{};
+        REQ_CHECK(ensure_free_pages(ops, pace, /*hard=*/2000, /*reserve=*/64, /*headroom=*/2) == Ensure::kOk);
+        REQ_CHECK(ops.evictions == 1 && ops.slabs_mapped == 0 && ops.avail_mib == 4700ULL);
+    }
+
+    //    (b) With ZERO evictable parked slots and MemAvailable=4400 MiB (between 3584 and 4864),
+    //        a large active text request still grows its required hard pages down to 3584 MiB,
+    //        while soft reserve and warm headroom slabs never dip below 4864 MiB!
+    {
+        struct ActiveOnlyOps {
+            int free_pg = 500;
+            int total_free_pg = 10000;
+            uint64_t avail_mib = 4400ULL;
+            uint64_t base_floor = 3584ULL;
+            uint64_t lazy_res = kLazyVisionKvReserveMiB;
+            int hard_need = 4000;
+            int slabs_mapped = 0;
+            int soft_refusals = 0;
+            GrowPace::TimePoint now() const { return GrowPace::TimePoint{}; }
+            int free_mapped() const { return free_pg; }
+            int free_total() const { return total_free_pg; }
+            GrowTry grow(int pages, int headroom) {
+                const bool is_soft = (pages > hard_need) || (headroom > 0);
+                const uint64_t eff_floor = effective_kv_grow_floor_mib(base_floor, lazy_res, is_soft);
+                const int need_slabs = std::max(1, (pages - free_pg + 2047) / 2048) + headroom;
+                const uint64_t need_mib = static_cast<uint64_t>(need_slabs) * 45ULL;
+                if (avail_mib < eff_floor + need_mib) {
+                    if (is_soft) ++soft_refusals;
+                    return GrowTry::kRefused;
+                }
+                avail_mib -= need_mib;
+                free_pg += need_slabs * 2048;
+                slabs_mapped += need_slabs;
+                return GrowTry::kCommitted;
+            }
+            void slow_refusal(GrowPace::TimePoint) const {}
+            bool release() { return true; }
+            int evict() { return 0; }
+        } ops;
+        GrowPace pace{};
+        REQ_CHECK(ensure_free_pages(ops, pace, /*hard=*/4000, /*reserve=*/64, /*headroom=*/2) == Ensure::kOk);
+        REQ_CHECK(ops.slabs_mapped == 2 && ops.free_pg == 4596 && ops.soft_refusals >= 2);
+        REQ_CHECK(ops.avail_mib == 4310ULL); // only hard 2 slabs (90 MiB), zero headroom slabs
+    }
+
+    // 6. Combined KV + Engram make_room_idle:
+    //    (a) MemAvailable=3960, need=4787 (deficit=827), reclaimable KV=667 (< 827),
+    //        Engram pressure trim=264 -> combined 667+264=931 >= 827!
+    {
+        uint64_t avail = 3960ULL;
+        int evictions = 0;
+        // Without extra_reclaimable_mib (Engram trim off): short-circuits, drops 0 parked prompts.
+        REQ_CHECK(make_room_idle(
+            /*need=*/4787ULL, /*spare=*/164ULL, /*reclaimable=*/667ULL,
+            [&](uint64_t& m) { m = avail; return true; },
+            [&] { return true; },
+            [&] { ++evictions; avail += 667ULL; return 1; },
+            /*extra_reclaimable_mib=*/0ULL) == MakeRoom::kShort);
+        REQ_CHECK(evictions == 0 && avail == 3960ULL);
+
+        // With extra_reclaimable_mib=264: stops evicting as soon as avail + 264 >= 4787 (i.e. >= 4523),
+        // keeping the remaining parked prompt instead of draining all 667 MiB!
+        int remaining_prompts = 3; // 3 x 222 MiB = 666 MiB (actually 667)
+        const uint64_t chunk_mib[3] = {280ULL, 290ULL, 97ULL};
+        const MakeRoom r_kv = make_room_idle(
+            /*need=*/4787ULL, /*spare=*/164ULL, /*reclaimable=*/667ULL,
+            [&](uint64_t& m) { m = avail; return true; },
+            [&] { return true; },
+            [&] {
+                if (remaining_prompts <= 0) return 0;
+                const int idx = 3 - remaining_prompts;
+                --remaining_prompts;
+                ++evictions;
+                avail += chunk_mib[idx];
+                return 1;
+            },
+            /*extra_reclaimable_mib=*/264ULL);
+        // After 2 evictions: 3960 + 280 + 290 = 4530 >= 4523 (= 4787 - 264), stops with 1 prompt kept!
+        REQ_CHECK(r_kv == MakeRoom::kShort && evictions == 2 && remaining_prompts == 1 && avail == 4530ULL);
+        size_t trim_gap = 0u;
+        const MakeRoom r_eng = try_engram_trim_fallback(
+            /*need=*/4787ULL,
+            [&](uint64_t& m) { m = avail; return true; },
+            [&](size_t gap_bytes) {
+                trim_gap = gap_bytes;
+                if (gap_bytes > (size_t{264} << 20u)) return false;
+                avail += 264ULL;
+                return true;
+            });
+        REQ_CHECK(r_eng == MakeRoom::kEnough && trim_gap == (size_t{257} << 20u) && avail == 4794ULL);
+    }
+
+    //    (b) Engram alone covers deficit (deficit=260, KV=250 < 260, Engram=264 >= 260):
+    //        make_room_idle MUST return kShort with ZERO evictions so all parked prompts stay intact!
+    {
+        uint64_t avail = 4527ULL;
+        int evictions = 0;
+        REQ_CHECK(make_room_idle(
+            /*need=*/4787ULL, /*spare=*/164ULL, /*reclaimable=*/250ULL,
+            [&](uint64_t& m) { m = avail; return true; },
+            [&] { return true; },
+            [&] { ++evictions; avail += 150ULL; return 1; },
+            /*extra_reclaimable_mib=*/264ULL) == MakeRoom::kShort);
+        REQ_CHECK(evictions == 0 && avail == 4527ULL);
+    }
+
+    //    (c) KV alone covers deficit (deficit=500, KV=667 >= 500, Engram=264):
+    //        make_room_idle completes via KV alone (kEnough) without burning one-shot Engram trim!
+    {
+        uint64_t avail = 4287ULL;
+        int evictions = 0;
+        REQ_CHECK(make_room_idle(
+            /*need=*/4787ULL, /*spare=*/100ULL, /*reclaimable=*/667ULL,
+            [&](uint64_t& m) { m = avail; return true; },
+            [&] { return true; },
+            [&] {
+                if (evictions >= 2) return 0;
+                ++evictions;
+                avail += 333ULL;
+                return 1;
+            },
+            /*extra_reclaimable_mib=*/264ULL) == MakeRoom::kEnough);
+        REQ_CHECK(evictions == 2 && avail == 4953ULL);
+    }
+
+    // 7. Source wiring contract in src/engine/10_step_common.cuh
+    std::ifstream in("src/engine/10_step_common.cuh");
+    std::string common((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    REQ_CHECK(common.find("kv_vmm_lazy_vision_reserve_mib") != std::string::npos);
+    REQ_CHECK(common.find("effective_kv_pressure_margin_mib") != std::string::npos);
+    REQ_CHECK(common.find("effective_kv_pressure_threshold_mib") != std::string::npos);
+    REQ_CHECK(common.find("effective_kv_grow_floor_mib") != std::string::npos);
+    REQ_CHECK(common.find("effective_kv_rank_grow_floor_mib") != std::string::npos);
+    REQ_CHECK(common.find("kKvVmmFlagProtectLazyVision") != std::string::npos);
+    REQ_CHECK(common.find("kv_vmm_trim_host_heap_best_effort") != std::string::npos);
+    REQ_CHECK(common.find("kv_vmm_reclaimable_mib") != std::string::npos);
+    REQ_CHECK(common.find("pressure_trim_max_reclaim_bytes") != std::string::npos);
+    REQ_CHECK(common.find("run_kv_make_room(0ULL)") != std::string::npos);
+}
+
 } // namespace
 
 int main() {
@@ -1954,9 +2764,13 @@ int main() {
     test_ring_waits_for_a_slow_rank();
     test_control_channel_and_nvme_faults();
     test_make_room_idle();
+    test_engram_trim_fallback();
     test_ring_probe_votes();
     test_shrink_policy_pressure_and_active_reserve();
     test_teardown_quarantine_and_transfer_buffer_preservation();
+    test_map_diag_reasons();
+    test_lazy_decode_cushion_and_decode_time_vmm_growth();
+    test_lazy_vision_kv_reserve_and_combined_make_room();
     std::printf("PASS test_kv_vmm_host (%d checks)\n", g_checks);
     return 0;
 }

@@ -1,3 +1,4 @@
+#include "ds41_sched_fifo_guard.hpp"
 #include "ds41_tp2_nvme_uring.hpp"
 
 #include <cerrno>
@@ -33,7 +34,7 @@ namespace ds41::tp2 {
 
 bool pin_io_thread(int cpu_id, int sched_fifo_prio) noexcept {
 #if defined(__linux__)
-    if (cpu_id < 0) return false;
+    if (cpu_id < 0 || cpu_id >= CPU_SETSIZE) return false;
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
     CPU_SET(cpu_id, &cpuset);
@@ -41,9 +42,8 @@ bool pin_io_thread(int cpu_id, int sched_fifo_prio) noexcept {
         return false;
     }
     if (sched_fifo_prio > 0) {
-        struct sched_param sp{};
-        sp.sched_priority = sched_fifo_prio;
-        (void)::pthread_setschedparam(::pthread_self(), SCHED_FIFO, &sp);
+        (void)ds41::sched_guard::elevate_current_thread_sched_fifo_guarded(
+            "ds41_tp2", cpu_id, sched_fifo_prio);
     }
     return true;
 #else
@@ -139,29 +139,33 @@ Tp2HostNumaSlab::Tp2HostNumaSlab(Tp2HostNumaSlab&& other) noexcept
       req_bytes_(other.req_bytes_),
       alloc_bytes_(other.alloc_bytes_),
       vmm_handle_(other.vmm_handle_),
+      vmm_mapped_(other.vmm_mapped_),
       is_cuda_vmm_(other.is_cuda_vmm_),
       quarantined_(other.quarantined_) {
     other.ptr_         = nullptr;
     other.req_bytes_   = 0u;
     other.alloc_bytes_ = 0u;
     other.vmm_handle_  = 0ULL;
+    other.vmm_mapped_  = false;
     other.is_cuda_vmm_ = false;
     other.quarantined_ = false;
 }
 
 Tp2HostNumaSlab& Tp2HostNumaSlab::operator=(Tp2HostNumaSlab&& other) noexcept {
     if (this != &other) {
-        free();
+        (void)free();
         ptr_               = other.ptr_;
         req_bytes_         = other.req_bytes_;
         alloc_bytes_       = other.alloc_bytes_;
         vmm_handle_        = other.vmm_handle_;
+        vmm_mapped_        = other.vmm_mapped_;
         is_cuda_vmm_       = other.is_cuda_vmm_;
         quarantined_       = other.quarantined_;
         other.ptr_         = nullptr;
         other.req_bytes_   = 0u;
         other.alloc_bytes_ = 0u;
         other.vmm_handle_  = 0ULL;
+        other.vmm_mapped_  = false;
         other.is_cuda_vmm_ = false;
         other.quarantined_ = false;
     }
@@ -169,7 +173,7 @@ Tp2HostNumaSlab& Tp2HostNumaSlab::operator=(Tp2HostNumaSlab&& other) noexcept {
 }
 
 bool Tp2HostNumaSlab::alloc(size_t req_bytes, bool zero_init, bool for_uring_register) noexcept {
-    free();
+    if (!free()) return false;
     if (req_bytes == 0u) return false;
 
 #if defined(DS41_ENABLE_CUDA_VMM)
@@ -210,21 +214,6 @@ bool Tp2HostNumaSlab::alloc(size_t req_bytes, bool zero_init, bool for_uring_reg
         return false;
     }
 
-    CUdeviceptr dptr = 0;
-    CUmemGenericAllocationHandle handle = 0;
-    if (api.addr_res(&dptr, aligned, gran, 0, 0ULL) != CUDA_SUCCESS || dptr == 0) {
-        return false;
-    }
-    if (api.create(&handle, aligned, &prop, 0ULL) != CUDA_SUCCESS) {
-        (void)api.addr_free(dptr, aligned);
-        return false;
-    }
-    if (api.map(dptr, aligned, 0u, handle, 0ULL) != CUDA_SUCCESS) {
-        (void)api.release(handle);
-        (void)api.addr_free(dptr, aligned);
-        return false;
-    }
-
     CUmemAccessDesc access[2]{};
     access[0].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     access[0].location.id   = static_cast<int>(dev);
@@ -232,17 +221,57 @@ bool Tp2HostNumaSlab::alloc(size_t req_bytes, bool zero_init, bool for_uring_reg
     access[1].location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA;
     access[1].location.id   = numa_id;
     access[1].flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    if (api.set_acc(dptr, aligned, access, 2u) != CUDA_SUCCESS) {
-        (void)api.unmap(dptr, aligned);
-        (void)api.release(handle);
-        (void)api.addr_free(dptr, aligned);
+
+    struct VmmAllocOps {
+        const CudaVmmDriverApi& api;
+        const CUmemAllocationProp& prop;
+        const CUmemAccessDesc* access;
+        bool addr_res(uint64_t* out, size_t n, size_t g) const noexcept {
+            CUdeviceptr d = 0;
+            if (api.addr_res(&d, n, g, 0, 0ULL) != CUDA_SUCCESS) return false;
+            *out = static_cast<uint64_t>(d);
+            return true;
+        }
+        bool create(uint64_t* out, size_t n) const noexcept {
+            CUmemGenericAllocationHandle h = 0;
+            if (api.create(&h, n, &prop, 0ULL) != CUDA_SUCCESS) return false;
+            *out = static_cast<uint64_t>(h);
+            return true;
+        }
+        bool map(uint64_t d, size_t n, uint64_t h) const noexcept {
+            return api.map(static_cast<CUdeviceptr>(d), n, 0u, static_cast<CUmemGenericAllocationHandle>(h), 0ULL) == CUDA_SUCCESS;
+        }
+        bool set_acc(uint64_t d, size_t n) const noexcept {
+            return api.set_acc(static_cast<CUdeviceptr>(d), n, access, 2u) == CUDA_SUCCESS;
+        }
+        bool unmap(uint64_t d, size_t n) const noexcept {
+            return api.unmap(static_cast<CUdeviceptr>(d), n) == CUDA_SUCCESS;
+        }
+        bool release(uint64_t h) const noexcept {
+            return api.release(static_cast<CUmemGenericAllocationHandle>(h)) == CUDA_SUCCESS;
+        }
+        bool addr_free(uint64_t d, size_t n) const noexcept {
+            return api.addr_free(static_cast<CUdeviceptr>(d), n) == CUDA_SUCCESS;
+        }
+    };
+
+    VmmSlabState st{};
+    if (!vmm_slab_alloc(st, aligned, gran, VmmAllocOps{api, prop, access})) {
+        ptr_         = reinterpret_cast<void*>(static_cast<uintptr_t>(st.dptr));
+        req_bytes_   = 0u;
+        alloc_bytes_ = st.alloc_bytes;
+        vmm_handle_  = st.handle;
+        vmm_mapped_  = st.mapped;
+        is_cuda_vmm_ = st.quarantined;
+        quarantined_ = st.quarantined;
         return false;
     }
 
-    ptr_         = reinterpret_cast<void*>(dptr);
+    ptr_         = reinterpret_cast<void*>(static_cast<uintptr_t>(st.dptr));
     req_bytes_   = req_bytes;
-    alloc_bytes_ = aligned;
-    vmm_handle_  = static_cast<uint64_t>(handle);
+    alloc_bytes_ = st.alloc_bytes;
+    vmm_handle_  = st.handle;
+    vmm_mapped_  = st.mapped;
     is_cuda_vmm_ = true;
     quarantined_ = false;
     if (zero_init) std::memset(ptr_, 0, aligned);
@@ -261,45 +290,55 @@ bool Tp2HostNumaSlab::alloc(size_t req_bytes, bool zero_init, bool for_uring_reg
     req_bytes_   = req_bytes;
     alloc_bytes_ = aligned;
     vmm_handle_  = 0ULL;
+    vmm_mapped_  = false;
     is_cuda_vmm_ = false;
     quarantined_ = false;
     return true;
 #endif
 }
 
-void Tp2HostNumaSlab::free() noexcept {
-    if (!ptr_) {
-        quarantined_ = false;
-        return;
-    }
+bool Tp2HostNumaSlab::free() noexcept {
     if (quarantined_) {
-        // Intentionally leak quarantined backing allocation so in-flight kernel DMA cannot UAF.
-        ptr_         = nullptr;
-        req_bytes_   = 0u;
-        alloc_bytes_ = 0u;
-        vmm_handle_  = 0ULL;
-        is_cuda_vmm_ = false;
-        quarantined_ = false;
-        return;
+        // Intentionally retain quarantined backing allocation so in-flight DMA or failed VMM cleanup cannot UAF.
+        return false;
+    }
+    if (!ptr_ && vmm_handle_ == 0ULL) {
+        return true;
     }
 #if defined(DS41_ENABLE_CUDA_VMM)
     if (is_cuda_vmm_) {
         const auto& api = CudaVmmDriverApi::get();
-        if (api.ready) {
-            const CUdeviceptr dptr = reinterpret_cast<CUdeviceptr>(ptr_);
-            (void)api.unmap(dptr, alloc_bytes_);
-            if (vmm_handle_ != 0ULL) {
-                (void)api.release(static_cast<CUmemGenericAllocationHandle>(vmm_handle_));
+        VmmSlabState st{
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr_)),
+            alloc_bytes_,
+            vmm_handle_,
+            vmm_mapped_,
+            quarantined_,
+        };
+        struct VmmFreeOps {
+            const CudaVmmDriverApi& api;
+            bool ready() const noexcept { return api.ready; }
+            bool unmap(uint64_t d, size_t n) const noexcept {
+                return api.unmap(static_cast<CUdeviceptr>(d), n) == CUDA_SUCCESS;
             }
-            (void)api.addr_free(dptr, alloc_bytes_);
+            bool release(uint64_t h) const noexcept {
+                return api.release(static_cast<CUmemGenericAllocationHandle>(h)) == CUDA_SUCCESS;
+            }
+            bool addr_free(uint64_t d, size_t n) const noexcept {
+                return api.addr_free(static_cast<CUdeviceptr>(d), n) == CUDA_SUCCESS;
+            }
+        };
+        const bool ok = vmm_slab_free(st, VmmFreeOps{api});
+        ptr_         = reinterpret_cast<void*>(static_cast<uintptr_t>(st.dptr));
+        alloc_bytes_ = st.alloc_bytes;
+        vmm_handle_  = st.handle;
+        vmm_mapped_  = st.mapped;
+        quarantined_ = st.quarantined;
+        if (ok) {
+            req_bytes_   = 0u;
+            is_cuda_vmm_ = false;
         }
-        ptr_         = nullptr;
-        req_bytes_   = 0u;
-        alloc_bytes_ = 0u;
-        vmm_handle_  = 0ULL;
-        is_cuda_vmm_ = false;
-        quarantined_ = false;
-        return;
+        return ok;
     }
 #endif
     std::free(ptr_);
@@ -307,8 +346,10 @@ void Tp2HostNumaSlab::free() noexcept {
     req_bytes_   = 0u;
     alloc_bytes_ = 0u;
     vmm_handle_  = 0ULL;
+    vmm_mapped_  = false;
     is_cuda_vmm_ = false;
     quarantined_ = false;
+    return true;
 }
 
 // ============================================================================

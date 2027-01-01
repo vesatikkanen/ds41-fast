@@ -246,8 +246,8 @@ __global__ void rt_moe_pack_csr_hist_ab_packed_kernel(
         const int tok = i / ds41::kTopK;
         const int slot = i - tok * ds41::kTopK;
         const int32_t* ep = reinterpret_cast<const int32_t*>(ag_a + static_cast<size_t>(tok) * row_bytes + eids_off);
-        const int e = __ldg(ep + slot);
-        if (e >= 0 && e < ds41::kNumRoutedExperts) atomicAdd(&sm_a[e], 1);
+        bool ok;
+        atomicAdd(&sm_a[ds41::router_guard::ring_row_expert(ep, tok, slot, ok)], 1);
     }
 
     const int chunk_b = (n_pairs_b + kP16aCsrBlocks - 1) / kP16aCsrBlocks;
@@ -257,14 +257,49 @@ __global__ void rt_moe_pack_csr_hist_ab_packed_kernel(
         const int tok = i / ds41::kTopK;
         const int slot = i - tok * ds41::kTopK;
         const int32_t* ep = reinterpret_cast<const int32_t*>(ag_b + static_cast<size_t>(tok) * row_bytes + eids_off);
-        const int e = __ldg(ep + slot);
-        if (e >= 0 && e < ds41::kNumRoutedExperts) atomicAdd(&sm_b[e], 1);
+        bool ok;
+        atomicAdd(&sm_b[ds41::router_guard::ring_row_expert(ep, tok, slot, ok)], 1);
     }
     __syncthreads();
 
     for (int e = tid; e < ds41::kNumRoutedExperts; e += 256) {
         blk_cnt_a[b * ds41::kNumRoutedExperts + e] = sm_a[e];
         blk_cnt_b[b * ds41::kNumRoutedExperts + e] = sm_b[e];
+    }
+}
+
+// Single-half packed CSR histogram: bit-for-bit identical per-block counts to one
+// half of rt_moe_pack_csr_hist_ab_packed_kernel, allowing Half-A's histogram to
+// overlap COMM6 (B sp_moe_ag) before Half-B arrives.
+__global__ void rt_moe_pack_csr_hist_one_packed_kernel(
+    const uint8_t* __restrict__ ag, // [M_half, row_bytes]
+    int n_pairs,
+    int row_bytes,
+    int eids_off,
+    int32_t* __restrict__ blk_cnt   // [48, 384]
+) {
+    const int b = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    __shared__ int32_t sm[ds41::kNumRoutedExperts];
+    for (int e = tid; e < ds41::kNumRoutedExperts; e += 256) {
+        sm[e] = 0;
+    }
+    __syncthreads();
+
+    const int chunk = (n_pairs + kP16aCsrBlocks - 1) / kP16aCsrBlocks;
+    const int i0 = b * chunk;
+    const int i1 = min(n_pairs, i0 + chunk);
+    for (int i = i0 + tid; i < i1; i += 256) {
+        const int tok = i / ds41::kTopK;
+        const int slot = i - tok * ds41::kTopK;
+        const int32_t* ep = reinterpret_cast<const int32_t*>(ag + static_cast<size_t>(tok) * row_bytes + eids_off);
+        bool ok;
+        atomicAdd(&sm[ds41::router_guard::ring_row_expert(ep, tok, slot, ok)], 1);
+    }
+    __syncthreads();
+
+    for (int e = tid; e < ds41::kNumRoutedExperts; e += 256) {
+        blk_cnt[b * ds41::kNumRoutedExperts + e] = sm[e];
     }
 }
 
@@ -301,14 +336,13 @@ __global__ void rt_moe_pack_csr_scatter_ab_packed_kernel(
         const int tok = i / ds41::kTopK;
         const int slot = i - tok * ds41::kTopK;
         const uint8_t* row_p = ag_a + static_cast<size_t>(tok) * row_bytes;
-        const int e = __ldg(reinterpret_cast<const int32_t*>(row_p + eids_off) + slot);
-        if (e >= 0 && e < ds41::kNumRoutedExperts) {
-            const int dst = atomicAdd(&sm_cur_a[e], 1);
-            expert_rows[dst] = tok;
-            pair_rw[dst] = __ldg(reinterpret_cast<const float*>(row_p + rw_off) + slot);
-            if (tok_to_pairs) tok_to_pairs[i] = dst;
-            if (pair_slot) pair_slot[dst] = static_cast<uint8_t>(slot);
-        }
+        bool ok;
+        const int e = ds41::router_guard::ring_row_expert(reinterpret_cast<const int32_t*>(row_p + eids_off), tok, slot, ok);
+        const int dst = atomicAdd(&sm_cur_a[e], 1);
+        expert_rows[dst] = tok;
+        pair_rw[dst] = ok ? __ldg(reinterpret_cast<const float*>(row_p + rw_off) + slot) : 0.0f;
+        if (tok_to_pairs) tok_to_pairs[i] = dst;
+        if (pair_slot) pair_slot[dst] = static_cast<uint8_t>(slot);
     }
 
     const int chunk_b = (n_pairs_b + kP16aCsrBlocks - 1) / kP16aCsrBlocks;
@@ -318,14 +352,13 @@ __global__ void rt_moe_pack_csr_scatter_ab_packed_kernel(
         const int tok_b = i / ds41::kTopK;
         const int slot = i - tok_b * ds41::kTopK;
         const uint8_t* row_p = ag_b + static_cast<size_t>(tok_b) * row_bytes;
-        const int e = __ldg(reinterpret_cast<const int32_t*>(row_p + eids_off) + slot);
-        if (e >= 0 && e < ds41::kNumRoutedExperts) {
-            const int dst = atomicAdd(&sm_cur_b[e], 1);
-            expert_rows[dst] = tok_offset_b + tok_b;
-            pair_rw[dst] = __ldg(reinterpret_cast<const float*>(row_p + rw_off) + slot);
-            if (tok_to_pairs) tok_to_pairs[n_pairs_a + i] = dst;
-            if (pair_slot) pair_slot[dst] = static_cast<uint8_t>(slot);
-        }
+        bool ok;
+        const int e = ds41::router_guard::ring_row_expert(reinterpret_cast<const int32_t*>(row_p + eids_off), tok_b, slot, ok);
+        const int dst = atomicAdd(&sm_cur_b[e], 1);
+        expert_rows[dst] = tok_offset_b + tok_b;
+        pair_rw[dst] = ok ? __ldg(reinterpret_cast<const float*>(row_p + rw_off) + slot) : 0.0f;
+        if (tok_to_pairs) tok_to_pairs[n_pairs_a + i] = dst;
+        if (pair_slot) pair_slot[dst] = static_cast<uint8_t>(slot);
     }
 }
 
@@ -361,8 +394,8 @@ __global__ void rt_moe_pack_csr_hist_ab4_packed_kernel(
             const int tok = i / ds41::kTopK;
             const int slot = i - tok * ds41::kTopK;
             const int32_t* ep = reinterpret_cast<const int32_t*>(ag + static_cast<size_t>(tok) * row_bytes + eids_off);
-            const int e = __ldg(ep + slot);
-            if (e >= 0 && e < ds41::kNumRoutedExperts) atomicAdd(&sm_cnt[h][e], 1);
+            bool ok;
+            atomicAdd(&sm_cnt[h][ds41::router_guard::ring_row_expert(ep, tok, slot, ok)], 1);
         }
     };
     count_half(0, ag_a1, n_pairs_a1);
@@ -416,13 +449,12 @@ __global__ void rt_moe_pack_csr_scatter_ab4_packed_kernel(
             const int tok = i / ds41::kTopK;
             const int slot = i - tok * ds41::kTopK;
             const uint8_t* row_p = ag + static_cast<size_t>(tok) * row_bytes;
-            const int e = __ldg(reinterpret_cast<const int32_t*>(row_p + eids_off) + slot);
-            if (e >= 0 && e < ds41::kNumRoutedExperts) {
-                const int dst = atomicAdd(&sm_cur[h][e], 1);
-                expert_rows[dst] = tok_off + tok;
-                pair_rw[dst] = __ldg(reinterpret_cast<const float*>(row_p + rw_off) + slot);
-                if (pair_slot) pair_slot[dst] = static_cast<uint8_t>(slot);
-            }
+            bool ok;
+            const int e = ds41::router_guard::ring_row_expert(reinterpret_cast<const int32_t*>(row_p + eids_off), tok, slot, ok);
+            const int dst = atomicAdd(&sm_cur[h][e], 1);
+            expert_rows[dst] = tok_off + tok;
+            pair_rw[dst] = ok ? __ldg(reinterpret_cast<const float*>(row_p + rw_off) + slot) : 0.0f;
+            if (pair_slot) pair_slot[dst] = static_cast<uint8_t>(slot);
         }
     };
     scatter_half(0, ag_a1, n_pairs_a1, tok_off_a1);

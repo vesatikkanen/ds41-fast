@@ -148,6 +148,11 @@ struct SlabMemory {
     bool     experts       = false; // tell `alloc` where the experts are, too
 };
 
+struct PackLoadTimes {
+    double setup = 0, read = 0, wait = 0, verify = 0;
+    size_t ahead = 0, fallback = 0;
+};
+
 struct PackLoadOptions {
     bool     use_o_direct          = true;
     uint32_t skip_section_mask     = 0u;   // bit (1u << SectionKind) to skip from slab_
@@ -155,6 +160,8 @@ struct PackLoadOptions {
     ExternalTensorSink* external_sink = nullptr; // single tensors to keep out of slab_
     TensorBlock (*block_of)(const TensorEntry& e, int rank, int world) noexcept = nullptr; // the part to keep in slab_
     SlabMemory slab_memory{};
+    bool read_ahead = false;
+    PackLoadTimes* times = nullptr;
 };
 
 struct SectionSummary {

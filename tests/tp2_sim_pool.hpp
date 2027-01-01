@@ -172,9 +172,17 @@ inline bool slot_matches_blob(const uint8_t* ref, const Blob& blob) {
 }
 
 // ----------------------------------------------------------------------------
-// Simulated NVMe over a 40 x 384 experts file whose blob `gidx` is `blobs[gidx % n]`.
+// Simulated NVMe over a 40 x 384 experts file. Use real packed blobs for format tests, or
+// generate every 8-byte word from its absolute file position so every layer, expert, and offset is unique.
 // ----------------------------------------------------------------------------
 struct SimFile {
+    uint64_t data_offset      = kTmaAlignBytes;
+    uint64_t generated_stride = 0u;
+    // Bijection over 64-bit word indices: no two 8-byte words in the entire payload are equal.
+    static uint64_t word(uint64_t index) noexcept {
+        const uint64_t v = (index + 1u) * 0x9E3779B97F4A7C15ULL;
+        return v ^ (v >> 32);
+    }
     std::vector<Blob> blobs;  // raw, for comparisons
     std::vector<Blob> stored; // the same experts in the form of the file
     std::function<void(uint64_t off, uint32_t len)> on_read; // Optional observer
@@ -183,14 +191,22 @@ struct SimFile {
         stored.push_back(compact ? compact_blob(raw) : raw);
         blobs.push_back(std::move(raw));
     }
-    ds41::tp::ExpertBlobForm form() const { return ds41::tp::expert_blob_form(stored[0].size()); }
+    ds41::tp::ExpertBlobForm form() const { return ds41::tp::expert_blob_form(generated_stride ? generated_stride : stored[0].size()); }
     const Blob& stored_of(uint32_t layer, uint32_t slot) const { return stored[(layer * kNumExperts + slot) % stored.size()]; }
     const Blob& of(uint32_t layer, uint32_t slot) const { return blobs[(layer * kNumExperts + slot) % blobs.size()]; }
     bool read(uint64_t off, void* dst, uint32_t len) const {
-        if (off < kTmaAlignBytes) return false;
+        if (off < data_offset) return false;
         if (on_read) on_read(off, len);
         if (fail) return false;
-        off -= kTmaAlignBytes;
+        off -= data_offset;
+        if (generated_stride) {
+            if (((off | len) % 8u) != 0u || off + len > uint64_t{kNumLayers} * kNumExperts * generated_stride) return false;
+            for (uint32_t i = 0u; i < len; i += 8u) {
+                const uint64_t v = word((off + i) / 8u);
+                std::memcpy(static_cast<uint8_t*>(dst) + i, &v, sizeof(v));
+            }
+            return true;
+        }
         const uint64_t slot = stored[0].size();
         auto* p = static_cast<uint8_t*>(dst);
         while (len > 0u) {
@@ -211,70 +227,123 @@ struct SimFile {
 struct SimPool {
     static constexpr uint32_t kLayer = 16u;
     static constexpr uint32_t kCap   = 4u;
+    static constexpr uint32_t kPromptShift = 2u; // the ring for prompts has so many buffers of its own in front of the others
     struct Options {
         uint32_t num_layers     = 1u;
-        uint32_t num_blobs      = 3u; // Different experts of the file
+        uint32_t num_blobs      = 3u; // 0 generates unique bytes per layer, expert, and offset
+        uint32_t cap            = kCap; // places of a layer, and the most experts of a request
         uint32_t staging_slots  = 8u;
-        uint32_t overflow_slots = 0u; // Compute-only staging beyond `staging_slots`
+        uint32_t overflow_slots = 0u; // Compute-only staging beyond `staging_slots`, in each of `overflow_banks`
+        uint32_t overflow_banks = 1u;
         bool     probation      = false;
         bool     compact_file   = false; // needs a compact pool
         CompactSlotLayout layout = kLayoutW2; // expert width
+        uint32_t writable       = 0u;    // DS41_TP1_ROTATE_SLOTS: of the slots of a layer. Needs a compact file.
+        bool     defer_ring     = false; // caller opens both decode and prompt rings via open_rings_with_cells()
+        std::function<std::unique_ptr<INvmeUringBackend>(std::unique_ptr<INvmeUringBackend>)> wrap_drive; // Optional
     };
 
     SimFile             file;
     Options             opt;
-    Tp2HostNumaSlab     staging, pad, resident, scrap, overflow, probation;
+    Tp2HostNumaSlab     staging, pad, resident, scrap, overflow, probation, writable, none;
+    DriveCells          cells;
     NvmeArbiter         arbiter;
     Tp2NvmeUringEngine  engine;
     Tp2PoolBacking      backing;
+    std::vector<RegisteredBufDesc> bufs; // of `engine`
+    size_t              bufs_without = 0u; // DS41_TP1_ROTATE_SLOTS: those behind them are the memory of the slots
+    // The same for the ring for prompts, which knows each buffer under another number: its own ones, then the memory of the slots and of
+    // read-ahead. A test opens that ring itself.
+    std::vector<RegisteredBufDesc> prompt_own, prompt_memory;
 
     explicit SimPool(bool compact) : SimPool(compact, Options{}) {}
     SimPool(bool compact, const Options& options) : opt(options) {
         for (uint32_t s = 0u; s < opt.num_blobs; ++s) {
             file.add(make_blob(100u + s, opt.layout), opt.compact_file);
         }
-        const size_t blob_bytes        = file.stored[0].size();
+        if (opt.num_blobs == 0u) {
+            file.generated_stride = opt.compact_file ? opt.layout.stride_bytes : opt.layout.raw.slot_bytes;
+            file.data_offset      = 1u << 20; // 1 MiB header of 40 x 384 table
+        }
+        const size_t blob_bytes        = static_cast<size_t>(file.form().slot_bytes);
+        backing.file_data_offset       = file.data_offset;
         backing.slot_bytes             = blob_bytes;
         backing.resident_compact       = compact;
         backing.resident_is_device_mem = false;
         const size_t stride = static_cast<size_t>(backing.resident_slot_stride());
         CHECK(staging.alloc(opt.staging_slots * blob_bytes, false, true));
         CHECK(pad.alloc(kPageBytes, true, true));
-        CHECK(resident.alloc(opt.num_layers * kCap * stride, true));
+        CHECK(resident.alloc(opt.num_layers * opt.cap * stride, true));
         CHECK(scrap.alloc(stride, true));
         for (uint32_t l = 0u; l < kNumLayers; ++l) {
             backing.resident_layer_bases[l] =
-                has_slots(l) ? resident.bytes_ptr() + (l - kLayer) * kCap * stride : scrap.bytes_ptr();
+                has_slots(l) ? resident.bytes_ptr() + (l - kLayer) * opt.cap * stride : scrap.bytes_ptr();
         }
         backing.demand_staging_base  = staging.bytes_ptr();
         backing.demand_staging_slots = opt.staging_slots;
-        std::vector<RegisteredBufDesc> bufs;
         CHECK(sa::build_mode_a_registered_buffers(staging, pad, bufs));
         if (opt.overflow_slots > 0u) {
-            CHECK(overflow.alloc(opt.overflow_slots * blob_bytes, true, true));
-            backing.overflow_staging_bases[0]          = overflow.bytes_ptr();
-            backing.overflow_staging_slots_per_bank[0] = opt.overflow_slots;
-            backing.overflow_staging_buf_idxs[0]       = static_cast<uint16_t>(bufs.size());
-            backing.overflow_staging_total_slots       = opt.overflow_slots;
-            bufs.push_back({overflow.bytes_ptr(), overflow.requested_bytes()});
+            CHECK(overflow.alloc(opt.overflow_banks * opt.overflow_slots * blob_bytes, true, true));
+            for (uint32_t b = 0u; b < opt.overflow_banks; ++b) {
+                backing.overflow_staging_bases[b]          = overflow.bytes_ptr() + b * opt.overflow_slots * blob_bytes;
+                backing.overflow_staging_slots_per_bank[b] = opt.overflow_slots;
+                backing.overflow_staging_buf_idxs[b]       = static_cast<uint16_t>(bufs.size());
+                bufs.push_back({backing.overflow_staging_bases[b], opt.overflow_slots * blob_bytes});
+            }
+            backing.overflow_staging_total_slots = opt.overflow_banks * opt.overflow_slots;
+        }
+        if (opt.writable > 0u) {
+            CHECK(none.alloc(kPromptShift * kPageBytes, true, true));
+            for (uint32_t i = 0u; i < kPromptShift; ++i) prompt_own.push_back({none.bytes_ptr() + i * kPageBytes, kPageBytes});
+            prompt_own.insert(prompt_own.end(), bufs.begin(), bufs.end());
         }
         if (opt.probation) {
             CHECK(probation.alloc(kProbationSlots * blob_bytes, true, true));
             sa::attach_probation_slab(probation, bufs, backing);
         }
-        Tp2NvmeEngineConfig cfg{};
-        cfg.enable_apst_keepalive = false;
-        CHECK(engine.init(cfg,
-                          std::make_unique<SimUringBackend>(
-                              [this](uint64_t off, void* dst, uint32_t len) { return file.read(off, dst, len); }),
-                          bufs, sa::kModeAPadBufIdx, pad.data(), -1, -1, &arbiter));
+        if (opt.writable > 0u) {
+            CHECK(writable.alloc(opt.num_layers * opt.writable * blob_bytes, true, true));
+            std::vector<DriveCell> all;
+            const auto cell = [](uint8_t* at, size_t buf, size_t prompt_buf) { return DriveCell{at, static_cast<uint16_t>(buf), static_cast<uint16_t>(prompt_buf)}; };
+            const size_t at_writable = bufs.size(), prompt_writable = prompt_own.size(); // each time the scrap behind it
+            for (uint32_t l = 0u; l < kNumLayers; ++l) {
+                for (uint32_t d = 0u; d < opt.writable; ++d) {
+                    all.push_back(has_slots(l) ? cell(writable.bytes_ptr() + ((l - kLayer) * opt.writable + d) * blob_bytes, at_writable, prompt_writable)
+                                               : cell(scrap.bytes_ptr(), at_writable + 1u, prompt_writable + 1u));
+                }
+            }
+            for (uint32_t i = 0u; i < opt.staging_slots; ++i) all.push_back(cell(staging.bytes_ptr() + i * blob_bytes, sa::kModeAStagingBufIdx, sa::kModeAStagingBufIdx + kPromptShift));
+            for (uint32_t i = 0u; i < backing.probation_slots; ++i) all.push_back(cell(probation.bytes_ptr() + i * blob_bytes, backing.probation_buf_idx, prompt_writable + 2u));
+            bufs_without = bufs.size();
+            CHECK(at_writable != prompt_writable); // a number of the wrong ring is another buffer
+            bufs.push_back({writable.bytes_ptr(), writable.requested_bytes()});
+            bufs.push_back({scrap.bytes_ptr(), scrap.requested_bytes()}); // the start reads into these slots, too
+            prompt_memory.assign(bufs.end() - 2, bufs.end());
+            if (opt.probation) prompt_memory.push_back({probation.bytes_ptr(), probation.requested_bytes()});
+            CHECK(cells.init(opt.writable, opt.staging_slots, backing.probation_slots, std::move(all)));
+            backing.cells = &cells;
+        }
+        if (!opt.defer_ring) {
+            CHECK(open_ring_with_cells(cells, bufs, opt.writable > 0u ? bufs_without : bufs.size(), [&] {
+                return open_decode_engine();
+            }));
+        }
     }
     ~SimPool() { engine.shutdown(); }
+
+    bool open_decode_engine() {
+        Tp2NvmeEngineConfig cfg{};
+        cfg.enable_apst_keepalive = false;
+        std::unique_ptr<INvmeUringBackend> drive = std::make_unique<SimUringBackend>(
+            [this](uint64_t off, void* dst, uint32_t len) { return file.read(off, dst, len); });
+        if (opt.wrap_drive) drive = opt.wrap_drive(std::move(drive));
+        return engine.init(cfg, std::move(drive), bufs, sa::kModeAPadBufIdx, pad.data(), -1, -1, &arbiter);
+    }
 
     bool has_slots(uint32_t l) const { return l >= kLayer && l < kLayer + opt.num_layers; }
     std::array<uint32_t, kNumLayers> caps() const {
         std::array<uint32_t, kNumLayers> c{};
-        for (uint32_t l = 0u; l < kNumLayers; ++l) c[l] = has_slots(l) ? kCap : 1u;
+        for (uint32_t l = 0u; l < kNumLayers; ++l) c[l] = has_slots(l) ? opt.cap : std::max(1u, opt.writable);
         return c;
     }
 };
@@ -306,14 +375,15 @@ inline Ds41ExpbIndex make_flat_index(uint32_t n, const CompactSlotLayout& l = kL
     return idx;
 }
 
-inline Ds41ExpbIndex make_full_index(const CompactSlotLayout& l = kLayoutW2, bool compact_file = false) {
+inline Ds41ExpbIndex make_full_index(const CompactSlotLayout& l = kLayoutW2, bool compact_file = false,
+                                     uint64_t data_offset = kTmaAlignBytes) {
     Ds41ExpbIndex idx = make_flat_index(kNumExperts, l);
     if (compact_file) {
         idx.hdr.flags |= kExpbFlagCompact;
         idx.hdr.blob_stride_bytes = l.stride_bytes;
     }
     idx.hdr.num_layers  = kNumLayers;
-    idx.hdr.data_offset = kTmaAlignBytes;
+    idx.hdr.data_offset = data_offset;
     idx.entries.clear();
     for (uint32_t layer = 0u; layer < kNumLayers; ++layer) {
         idx.layer_ids.push_back(layer);
@@ -324,7 +394,7 @@ inline Ds41ExpbIndex make_full_index(const CompactSlotLayout& l = kLayoutW2, boo
             e.layer_id    = layer;
             e.expert_id   = s;
             e.disk_slot   = s;
-            e.byte_offset = kTmaAlignBytes + (uint64_t(layer) * kNumExperts + s) * idx.hdr.blob_stride_bytes;
+            e.byte_offset = data_offset + (uint64_t(layer) * kNumExperts + s) * idx.hdr.blob_stride_bytes;
             idx.entries.push_back(e);
             idx.disk_slot_of[layer][s]     = static_cast<uint16_t>(s);
             idx.eid_of_disk_slot[layer][s] = static_cast<uint16_t>(s);

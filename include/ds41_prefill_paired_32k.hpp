@@ -48,7 +48,65 @@ namespace ds41::paired_32k {
 inline constexpr int32_t  kFullChunkTokens          = 16384;
 inline constexpr int32_t  kMinSecondChunkTokens     = ds41::pingpong::kHybrid16kMinTokens; // 8193
 inline constexpr int32_t  kMaxPairedTokens          = 2 * kFullChunkTokens;                // 32768
+inline constexpr int32_t  kMaxTailAbsorbTokens      = 256;                                 // Max final-chunk remainder r absorbed into C1 on TP4
+inline constexpr int32_t  kTailAbsorbWorldSize      = kWorldSize;                          // 4 (TP4)
+inline constexpr int32_t  kTailAbsorbAlign          = kTailAbsorbWorldSize;                // 4 (zero W2 padding, W2_GROUP & Direct-MR clean)
+inline constexpr int32_t  kMaxChunk1Tokens          = kFullChunkTokens + kMaxTailAbsorbTokens; // 16640
+inline constexpr int32_t  kMaxPairedTokensWithTail  = kFullChunkTokens + kMaxChunk1Tokens;     // 33024
 inline constexpr int32_t  kEngramHeadsPerLayer      = 24; // Exact DS-4.1 kEngramRowsPerLayer (3 n-grams x 8 heads)
+
+// Maximum absorbed remainder r (multiple of 4, <= 256) supported on this cluster configuration.
+inline constexpr int32_t tail_absorb_cap(int32_t max_batch_tokens, int32_t world_size) noexcept {
+    if (world_size != kTailAbsorbWorldSize || max_batch_tokens <= kFullChunkTokens) return 0;
+    const int32_t extra = std::min<int32_t>(max_batch_tokens - kFullChunkTokens, kMaxTailAbsorbTokens);
+    return (extra / kTailAbsorbAlign) * kTailAbsorbAlign;
+}
+
+inline constexpr int32_t max_chunk1_tokens(int32_t max_batch_tokens, int32_t world_size) noexcept {
+    return kFullChunkTokens + tail_absorb_cap(max_batch_tokens, world_size);
+}
+
+// Candidate Chunk-1 token count for a paired step given remaining tokens after Chunk 0 (`rem_after_c0`).
+// Absorbs a final trailing remainder r in (0, cap] with r % 4 == 0 on TP4 into Chunk 1 so prompts like
+// 131,124 (8 * 16,384 + 52) finish on the final pair without a standalone 40-layer tail forward.
+inline constexpr int32_t candidate_chunk1_tokens(
+    int32_t rem_after_c0,
+    int32_t max_batch_tokens,
+    int32_t world_size
+) noexcept {
+    if (rem_after_c0 <= 0) return 0;
+    if (rem_after_c0 <= kFullChunkTokens) return rem_after_c0;
+    const int32_t cap = tail_absorb_cap(max_batch_tokens, world_size);
+    const int32_t rem_tail = rem_after_c0 - kFullChunkTokens;
+    if (cap > 0 && rem_tail <= cap && (rem_tail % kTailAbsorbAlign) == 0) {
+        return rem_after_c0;
+    }
+    return kFullChunkTokens;
+}
+
+// Boot-time physical batch target for TP4 tail absorption (0 = keep stock 16,384 physical cap).
+// Participates in the existing single `agree_on_smallest` collective with zero extra rounds.
+inline constexpr int32_t tail_absorb_boot_rows(
+    int32_t  world_size,
+    int32_t  env_chunk,
+    int32_t  long_rows,
+    int32_t  max_model_len,
+    bool     full_layers,
+    bool     sp_prefill_enabled,
+    bool     paired_32k_enabled,
+    bool     avail_known,
+    uint64_t avail_mib,
+    uint64_t eff_min_free_mib,
+    uint64_t tail_need_mib
+) noexcept {
+    if (world_size != kTailAbsorbWorldSize || env_chunk != kFullChunkTokens || long_rows != 0 ||
+        max_model_len < kMaxChunk1Tokens || !full_layers || !sp_prefill_enabled ||
+        !paired_32k_enabled || !avail_known) {
+        return 0;
+    }
+    if (avail_mib < eff_min_free_mib + tail_need_mib) return 0;
+    return kMaxChunk1Tokens;
+}
 inline constexpr uint64_t kHardMinFreeRamMiB           = 3072ULL; // Hard free RAM floor: >= 3,072 MiB/rank
 inline constexpr uint64_t kMaxExtraScratchBudgetMiB    = 200ULL;  // Hard upper bound on steady extra scratch per rank (W=4/W=3)
 inline constexpr uint64_t kMaxExtraScratchBudgetTp2MiB = 280ULL;  // Hard upper bound at W=2 (inter_rank=1152 -> ~250-269 MiB steady)
@@ -157,6 +215,14 @@ struct Paired32kScratchBytes {
     }
 };
 
+// Exact padded row count matching `d_pre_mix_a_` in `22_init_lifecycle.cuh` so
+// O(1) L20 pointer swap (`d_pre_mix_a_ <-> d_p32k_pre_mix_a_`) never under-allocates
+// on non-cyclic tail gather (`DS41_CED_CYCLIC4_SP=0`) for TP3 or TP4.
+inline constexpr size_t pre_mix_a_alloc_rows(int32_t max_batch_tokens, int32_t world) noexcept {
+    const int64_t alloc = tp::sp_alloc_rows(max_batch_tokens, tp::sp_layout_world(world));
+    return static_cast<size_t>(((alloc + 3) / 4) * 4);
+}
+
 inline Paired32kScratchBytes compute_scratch_bytes(
     int32_t max_batch_tokens     = kFullChunkTokens,
     int32_t inter_rank           = kMoeInterPerRank,
@@ -168,6 +234,7 @@ inline Paired32kScratchBytes compute_scratch_bytes(
 
     const size_t max_m      = static_cast<size_t>(max_batch_tokens);
     const size_t max_m_pad  = static_cast<size_t>(tp::sp_pad_rows(max_batch_tokens, tp::sp_layout_world(world)));
+    const size_t pm_a_rows  = pre_mix_a_alloc_rows(max_batch_tokens, world);
     const size_t max_m_sp   = static_cast<size_t>(tp::sp_stride(max_batch_tokens, tp::sp_layout_world(world)));
     const size_t max_pairs  = max_m * static_cast<size_t>(kTopK);
     const size_t i_rank     = static_cast<size_t>(inter_rank);
@@ -182,7 +249,7 @@ inline Paired32kScratchBytes compute_scratch_bytes(
     s.moe_act_sc_extra  = old_act_sc;
     s.csr_extra         = old_csr_arr + 3u * static_cast<size_t>(kNumRoutedExperts + 1) * sizeof(int32_t);
     s.shared_act_extra  = max_m * (i_sh + (i_sh / 32u));
-    s.mhc_state_extra   = max_m_pad * static_cast<size_t>(kHcMult) * sizeof(float)
+    s.mhc_state_extra   = pm_a_rows * static_cast<size_t>(kHcMult) * sizeof(float)
                         + max_m * static_cast<size_t>(kHcMult + kHcMult + 16) * sizeof(float);
     s.idx_topk_extra    = max_m_sp * static_cast<size_t>(kIndexTopK) * sizeof(int32_t)
                         + max_m_sp * sizeof(int32_t);
@@ -296,6 +363,7 @@ struct Paired32kPlanInput {
     int32_t world_size            = kWorldSize;
     bool    sp_prefill_enabled    = true;
     int32_t max_prefill_chunk     = kFullChunkTokens;
+    int32_t max_batch_tokens      = kFullChunkTokens; // Physical runtime capacity (16384, or up to kMaxChunk1Tokens on TP4)
     int32_t resident_decoders     = 0;
     bool    slice_active          = false;
     bool    has_vision_chunk0     = false;
@@ -318,6 +386,7 @@ struct Paired32kPlan {
     int32_t     chunk0_tokens   = 0;
     int32_t     chunk1_tokens   = 0;
     int32_t     total_tokens    = 0;
+    int32_t     tail_absorbed   = 0;
     bool        chunk1_is_final = false;
     const char* reject_reason   = "ineligible";
 };
@@ -350,7 +419,7 @@ inline Paired32kPlan plan_paired_32k(const Paired32kPlanInput& in) noexcept {
         return out;
     }
     const int32_t rem_after_c0 = in.prompt_len - (in.prefill_done + kFullChunkTokens);
-    const int32_t c1 = std::min<int32_t>(rem_after_c0, kFullChunkTokens);
+    const int32_t c1 = candidate_chunk1_tokens(rem_after_c0, in.max_batch_tokens, in.world_size);
     const int32_t min_c1 = std::max<int32_t>(
         kMinSecondChunkTokens,
         std::max<int32_t>(in.hybrid_min_rows, in.pingpong_min_rows));
@@ -367,6 +436,7 @@ inline Paired32kPlan plan_paired_32k(const Paired32kPlanInput& in) noexcept {
     out.chunk0_tokens   = kFullChunkTokens;
     out.chunk1_tokens   = c1;
     out.total_tokens    = kFullChunkTokens + c1;
+    out.tail_absorbed   = (c1 > kFullChunkTokens) ? (c1 - kFullChunkTokens) : 0;
     out.chunk1_is_final = (in.prefill_done + out.total_tokens >= in.prompt_len);
     out.reject_reason   = "ok";
     return out;
@@ -400,11 +470,15 @@ struct Paired32kEngramSplit {
     int32_t ma2 = 0;
     int32_t world = kWorldSize;
 
-    constexpr bool valid() const noexcept {
+    constexpr bool valid(int32_t max_chunk1 = kFullChunkTokens) const noexcept {
         const int32_t align = tp::sp_half_align(world);
+        const int32_t c1_cap = max_chunk1_tokens(max_chunk1, world);
+        const bool m2_tail_ok =
+            (m2 <= kFullChunkTokens) ||
+            (world == kTailAbsorbWorldSize && ((m2 - kFullChunkTokens) % kTailAbsorbAlign) == 0);
         return tp::sp_capable(world) && m1 == kFullChunkTokens &&
                ma1 > 0 && ma1 < m1 && (ma1 % align) == 0 &&
-               m2 >= kMinSecondChunkTokens && m2 <= kFullChunkTokens &&
+               m2 >= kMinSecondChunkTokens && m2 <= c1_cap && m2_tail_ok &&
                ma2 > 0 && ma2 < m2 && (ma2 % align) == 0;
     }
 

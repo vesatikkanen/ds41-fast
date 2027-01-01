@@ -706,14 +706,14 @@ __global__ __launch_bounds__(256, 2) void rt_csa2_swa_flash_attn_tc_kernel(
             const bool vld = (sm_kv_valid[j] != 0u);
             const float logit = vld ? (dot * softmax_scale) : -CUDART_INF_F;
 
-            // 16-lane butterfly max within half-warp
-            float tmax = logit;
+            // 16-lane butterfly max within half-warp. Only the lane that writes sm_max reads it, the others get it here.
+            const float m_old = (j == 0) ? sm_max[h] : -CUDART_INF_F;
+            float tmax = fmaxf(logit, m_old);
             #pragma unroll
             for (int off = 8; off > 0; off >>= 1) {
                 tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, off));
             }
-            const float m_old = sm_max[h];
-            const float new_max = fmaxf(m_old, tmax);
+            const float new_max = tmax;
             const float exp_old = (m_old == -CUDART_INF_F || new_max == -CUDART_INF_F) ? 0.0f : expf(m_old - new_max);
             const float p_val = (vld && new_max > -CUDART_INF_F) ? expf(logit - new_max) : 0.0f;
             const __nv_bfloat16 p_hi = __float2bfloat16(p_val);

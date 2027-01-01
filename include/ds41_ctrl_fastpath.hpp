@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ds41_config.h"
+
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
@@ -65,6 +67,15 @@ inline bool parse_rdma_ctrl_str(const char* raw) noexcept {
 
 inline bool rdma_ctrl_enabled_from_env() noexcept {
     return parse_rdma_ctrl_str(std::getenv("DS41_RDMA_CTRL"));
+}
+
+// DS41_LINK_GUARD: default ON (1) across all topologies; explicit 0/off/false disables.
+inline bool parse_link_guard_str(const char* raw) noexcept {
+    return parse_rdma_ctrl_str(raw);
+}
+
+inline bool link_guard_enabled_from_env() noexcept {
+    return parse_link_guard_str(std::getenv("DS41_LINK_GUARD"));
 }
 
 inline uint32_t rdma_ctrl_slot_index(uint32_t seq) noexcept {
@@ -789,6 +800,276 @@ struct CoalescedTruncateState {
         }
         return true;
     }
+};
+
+// ============================================================================
+// Active Request Capacity (`DS41_MAX_ACTIVE_REQUESTS`) & Exact 2-Packet
+// Wire Fragmentation (`CMD_DRAFT_PART_V2`) for Active Concurrency > 64
+//
+// Design invariants:
+//   - When `DS41_MAX_ACTIVE_REQUESTS` is unset or `0`, active request capacity
+//     couples automatically to `cfg_max_slots` (capped at `kMaxSlots = 128`):
+//       * Default `max_slots = 64` keeps the legacy 64-active cap, 0 extra
+//         bytes allocated, bit-identical startup digest, and single-packet
+//         `CMD_DRAFT_DSPARK` wire format.
+//       * `DS41_MAX_SLOTS = 128` enables 128 active requests and wide decode
+//         (`decode_max_m = 512`) out of the box with no extra env var.
+//   - An explicit positive `DS41_MAX_ACTIVE_REQUESTS` (`1..128`) caps active
+//     concurrency below `cfg_max_slots` (e.g. `DS41_MAX_SLOTS=128` +
+//     `DS41_MAX_ACTIVE_REQUESTS=64` keeps 64 running + 64 parked prefixes).
+//   - Every fitting command (`<= kRdmaCtrlMaxPayloadBytes = 327,664 B`, including
+//     ALL `B <= 64` traffic and `B = 65..128` without heavy optional tables) is
+//     sent byte-for-byte identically without fragmentation.
+//   - Only oversized `CMD_DRAFT_DSPARK` commands (`B = 65..128` with heavy per-slot
+//     tables, worst case 594,064 B) are split once at `kDraftPartV2SplitBytes`
+//     (300,000 body bytes) into two `CMD_DRAFT_PART_V2` packets (300,036 B and
+//     <= 294,080 B), both fitting inside one 320 KiB RDMA control ring slot.
+// ============================================================================
+
+inline int parse_max_active_requests_override(const char* raw) noexcept {
+    if (!raw || raw[0] == '\0') return 0;
+    char* end = nullptr;
+    const long val = std::strtol(raw, &end, 10);
+    if (!end || end == raw || *end != '\0') return 0;
+    if (val <= 0L) return 0;
+    if (val > static_cast<long>(ds41::kMaxSlots)) return ds41::kMaxSlots;
+    return static_cast<int>(val);
+}
+
+inline int env_max_active_requests_override() noexcept {
+    return parse_max_active_requests_override(std::getenv("DS41_MAX_ACTIVE_REQUESTS"));
+}
+
+inline uint32_t resolve_max_active_requests(
+    uint32_t cfg_max_slots,
+    int env_override,
+    int /*world_size*/ = ds41::kWorldSize
+) noexcept {
+    const uint32_t slots = (cfg_max_slots > static_cast<uint32_t>(ds41::kMaxSlots))
+        ? static_cast<uint32_t>(ds41::kMaxSlots)
+        : cfg_max_slots;
+    if (env_override <= 0) return slots;
+    const uint32_t target = (env_override > ds41::kMaxSlots)
+        ? static_cast<uint32_t>(ds41::kMaxSlots)
+        : static_cast<uint32_t>(env_override);
+    return (slots < target) ? slots : target;
+}
+
+inline constexpr uint32_t kDraftPartV2Op             = 27u;
+inline constexpr size_t   kDraftPartV2HdrBytes       = 20u;
+inline constexpr size_t   kDraftPartV2ExtBytes       = 16u;
+inline constexpr size_t   kDraftPartV2SplitBytes     = 300000u;
+inline constexpr size_t   kDraftPartV2MaxBodyBytes   = 600000u;
+inline constexpr size_t   kDraftPartV2MaxPacketBytes =
+    kDraftPartV2HdrBytes + kDraftPartV2ExtBytes + kDraftPartV2SplitBytes;
+
+static_assert(kDraftPartV2MaxPacketBytes <= kRdmaCtrlMaxPayloadBytes,
+              "CMD_DRAFT_PART_V2 fragment 0 must fit in one 320 KiB RDMA ctrl slot");
+static_assert(kDraftPartV2HdrBytes + kDraftPartV2ExtBytes +
+                  (kDraftPartV2MaxBodyBytes - kDraftPartV2SplitBytes) <= kRdmaCtrlMaxPayloadBytes,
+              "CMD_DRAFT_PART_V2 fragment 1 must fit in one 320 KiB RDMA ctrl slot");
+static_assert(kDraftPartV2SplitBytes < (kRdmaCtrlMaxPayloadBytes - kDraftPartV2HdrBytes),
+              "Fragmentation only triggers above kDraftPartV2SplitBytes so both parts are non-empty");
+
+struct DraftPartV2Ext {
+    uint64_t txn_seq        = 0ULL;
+    uint32_t total_body_len = 0u;
+    uint32_t byte_offset    = 0u;
+};
+
+inline void encode_draft_part_v2_ext(uint8_t out[kDraftPartV2ExtBytes], const DraftPartV2Ext& ext) noexcept {
+    for (size_t i = 0u; i < 8u; ++i) {
+        out[i] = static_cast<uint8_t>((ext.txn_seq >> (8u * i)) & 0xFFu);
+    }
+    for (size_t i = 0u; i < 4u; ++i) {
+        out[8u + i]  = static_cast<uint8_t>((ext.total_body_len >> (8u * i)) & 0xFFu);
+        out[12u + i] = static_cast<uint8_t>((ext.byte_offset >> (8u * i)) & 0xFFu);
+    }
+}
+
+inline DraftPartV2Ext decode_draft_part_v2_ext(const uint8_t in[kDraftPartV2ExtBytes]) noexcept {
+    DraftPartV2Ext ext{};
+    uint64_t seq = 0ULL;
+    for (size_t i = 0u; i < 8u; ++i) {
+        seq |= static_cast<uint64_t>(in[i]) << (8u * i);
+    }
+    uint32_t tot = 0u;
+    uint32_t off = 0u;
+    for (size_t i = 0u; i < 4u; ++i) {
+        tot |= static_cast<uint32_t>(in[8u + i]) << (8u * i);
+        off |= static_cast<uint32_t>(in[12u + i]) << (8u * i);
+    }
+    ext.txn_seq = seq;
+    ext.total_body_len = tot;
+    ext.byte_offset = off;
+    return ext;
+}
+
+inline constexpr bool needs_draft_part_v2(
+    size_t single_pkt_bytes,
+    size_t max_payload_bytes = kRdmaCtrlMaxPayloadBytes
+) noexcept {
+    return single_pkt_bytes > max_payload_bytes;
+}
+
+// Serializes one fragment (part_idx == 0 or 1) of an oversized CMD_DRAFT_DSPARK SoA body
+// into `out_pkt` as: [20B StepCmdHeader (op=CMD_DRAFT_PART_V2)] [16B LE DraftPartV2Ext] [chunk].
+inline bool build_draft_part_v2_packet(
+    uint32_t magic,
+    uint32_t count,
+    uint32_t flags,
+    uint32_t prompt_total_len,
+    uint64_t txn_seq,
+    const uint8_t* body_data,
+    size_t body_len,
+    uint32_t part_idx,
+    std::vector<uint8_t>& out_pkt
+) {
+    if (!body_data || prompt_total_len != 0u || txn_seq == 0ULL || part_idx > 1u) return false;
+    if (body_len <= (kRdmaCtrlMaxPayloadBytes - kDraftPartV2HdrBytes) ||
+        body_len > kDraftPartV2MaxBodyBytes) {
+        return false;
+    }
+    const size_t byte_offset = (part_idx == 0u) ? 0u : kDraftPartV2SplitBytes;
+    const size_t chunk_len = (part_idx == 0u) ? kDraftPartV2SplitBytes : (body_len - kDraftPartV2SplitBytes);
+    if (chunk_len == 0u || chunk_len > kDraftPartV2SplitBytes) return false;
+    const size_t pkt_len = kDraftPartV2HdrBytes + kDraftPartV2ExtBytes + chunk_len;
+    if (pkt_len > kRdmaCtrlMaxPayloadBytes) return false;
+
+    out_pkt.resize(pkt_len);
+    const uint32_t hdr_words[5] = {magic, kDraftPartV2Op, count, flags, prompt_total_len};
+    std::memcpy(out_pkt.data(), hdr_words, kDraftPartV2HdrBytes);
+    const DraftPartV2Ext ext{txn_seq, static_cast<uint32_t>(body_len), static_cast<uint32_t>(byte_offset)};
+    encode_draft_part_v2_ext(out_pkt.data() + kDraftPartV2HdrBytes, ext);
+    std::memcpy(out_pkt.data() + kDraftPartV2HdrBytes + kDraftPartV2ExtBytes, body_data + byte_offset, chunk_len);
+    return true;
+}
+
+// Fail-closed 2-packet reassembler for CMD_DRAFT_PART_V2.
+// Allocates zero bytes until the first oversized draft packet arrives.
+class DraftPartV2Reassembler {
+public:
+    enum class Status {
+        NeedSecondPart,
+        Complete,
+        Error,
+    };
+
+    void reset() noexcept {
+        pending_ = false;
+        last_completed_txn_seq_ = 0ULL;
+        active_txn_seq_ = 0ULL;
+        active_count_ = 0u;
+        active_flags_ = 0u;
+        active_total_body_len_ = 0u;
+        deadline_ = {};
+        body_.clear();
+    }
+
+    bool has_pending() const noexcept { return pending_; }
+    std::chrono::steady_clock::time_point deadline() const noexcept { return deadline_; }
+    void set_deadline(std::chrono::steady_clock::time_point dl) noexcept { deadline_ = dl; }
+
+    bool timed_out(std::chrono::steady_clock::time_point now) noexcept {
+        if (!pending_) return false;
+        if (deadline_.time_since_epoch().count() != 0 && now >= deadline_) {
+            pending_ = false;
+            deadline_ = {};
+            return true;
+        }
+        return false;
+    }
+
+    // Call whenever any non-CMD_DRAFT_PART_V2 logical command arrives.
+    // Returns true (fail closed!) if a 2-part draft transaction was incomplete.
+    bool reject_intervening() noexcept {
+        if (!pending_) return false;
+        pending_ = false;
+        deadline_ = {};
+        return true;
+    }
+
+    const std::vector<uint8_t>& completed_body() const noexcept { return body_; }
+    uint32_t completed_count() const noexcept { return active_count_; }
+    uint32_t completed_flags() const noexcept { return active_flags_; }
+    uint64_t last_completed_txn_seq() const noexcept { return last_completed_txn_seq_; }
+
+    template <typename ReaderT>
+    Status accept_part(
+        uint32_t count,
+        uint32_t flags,
+        uint32_t prompt_total_len,
+        uint32_t max_active_b,
+        uint32_t max_spec_k,
+        uint32_t depth_mask,
+        ReaderT& reader,
+        bool require_exact_end
+    ) {
+        auto fail = [&]() noexcept -> Status {
+            pending_ = false;
+            deadline_ = {};
+            return Status::Error;
+        };
+
+        uint8_t ext_raw[kDraftPartV2ExtBytes]{};
+        if (!reader.read_exact(ext_raw, kDraftPartV2ExtBytes)) return fail();
+        const DraftPartV2Ext ext = decode_draft_part_v2_ext(ext_raw);
+
+        const uint32_t K = flags & depth_mask;
+        if (prompt_total_len != 0u ||
+            count == 0u || count > max_active_b ||
+            K == 0u || K > max_spec_k ||
+            ext.txn_seq == 0ULL || ext.txn_seq <= last_completed_txn_seq_ ||
+            ext.total_body_len <= (kRdmaCtrlMaxPayloadBytes - kDraftPartV2HdrBytes) ||
+            ext.total_body_len > kDraftPartV2MaxBodyBytes) {
+            return fail();
+        }
+
+        if (!pending_) {
+            if (ext.byte_offset != 0u) return fail();
+            const size_t chunk_len = kDraftPartV2SplitBytes;
+            if (static_cast<size_t>(ext.total_body_len) <= chunk_len) return fail();
+            body_.resize(static_cast<size_t>(ext.total_body_len));
+            if (!reader.read_exact(body_.data(), chunk_len)) return fail();
+            if (require_exact_end && !reader.exhausted()) return fail();
+            pending_ = true;
+            active_txn_seq_ = ext.txn_seq;
+            active_count_ = count;
+            active_flags_ = flags;
+            active_total_body_len_ = ext.total_body_len;
+            return Status::NeedSecondPart;
+        }
+
+        if (ext.byte_offset != kDraftPartV2SplitBytes ||
+            ext.txn_seq != active_txn_seq_ ||
+            count != active_count_ ||
+            flags != active_flags_ ||
+            ext.total_body_len != active_total_body_len_) {
+            return fail();
+        }
+        const size_t tail_len = static_cast<size_t>(active_total_body_len_) - kDraftPartV2SplitBytes;
+        if (tail_len == 0u || tail_len > kDraftPartV2SplitBytes ||
+            body_.size() != static_cast<size_t>(active_total_body_len_)) {
+            return fail();
+        }
+        if (!reader.read_exact(body_.data() + kDraftPartV2SplitBytes, tail_len)) return fail();
+        if (require_exact_end && !reader.exhausted()) return fail();
+
+        pending_ = false;
+        deadline_ = {};
+        last_completed_txn_seq_ = active_txn_seq_;
+        return Status::Complete;
+    }
+
+private:
+    bool                                  pending_ = false;
+    uint64_t                              last_completed_txn_seq_ = 0ULL;
+    uint64_t                              active_txn_seq_ = 0ULL;
+    uint32_t                              active_count_ = 0u;
+    uint32_t                              active_flags_ = 0u;
+    uint32_t                              active_total_body_len_ = 0u;
+    std::chrono::steady_clock::time_point deadline_{};
+    std::vector<uint8_t>                  body_;
 };
 
 } // namespace ds41::ctrl

@@ -35,7 +35,6 @@ static ds41::StartupAgreement make_valid_base(bool with_glp = true) {
     a.kv_pool_tokens    = 524288u;
     a.max_graph_m       = 64u;
     a.flags             = ds41::STARTUP_FLAG_REUSE_EXACT |
-                          ds41::STARTUP_FLAG_SKELETON_SAM |
                           ds41::STARTUP_FLAG_CONF_ALLOC |
                           ds41::STARTUP_FLAG_PREFILL_REPL |
                           ds41::STARTUP_FLAG_SHARDED_EMBED |
@@ -201,7 +200,6 @@ int main() {
     };
     const FlagCase kFlagCases[] = {
         {ds41::STARTUP_FLAG_REUSE_EXACT,      "reuse_exact"},
-        {ds41::STARTUP_FLAG_SKELETON_SAM,     "skeleton_sam"},
         {ds41::STARTUP_FLAG_CONF_ALLOC,       "conf_alloc"},
         {ds41::STARTUP_FLAG_PREFILL_REPL,     "prefill_repl"},
         {ds41::STARTUP_FLAG_SHARDED_EMBED,    "sharded_embed"},
@@ -255,9 +253,9 @@ int main() {
         for (auto& r : c) r.max_graph_m = 0u;
         assert_fails_with(c, "max_graph_m=0");
     }
-    {
+    for (const uint32_t bit : {1u << 1, 1u << 31}) { // no such option any more, and not yet
         auto c = make_cluster(true);
-        for (auto& r : c) r.flags |= (1u << 31);
+        for (auto& r : c) r.flags |= bit;
         assert_fails_with(c, "unknown flags bits");
     }
     {

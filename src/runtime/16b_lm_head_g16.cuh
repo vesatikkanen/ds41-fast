@@ -772,7 +772,7 @@ __global__ __launch_bounds__(256) void g16_exact_kernel(
 template <int SCORE_ROW>
 __global__ __launch_bounds__(256) void g16_final_kernel(
     const double* __restrict__ scores, const int32_t* __restrict__ ids, const int32_t* __restrict__ n_surv, Rows rows,
-    double* __restrict__ out_s, int32_t* __restrict__ out_id, int topk, int stride
+    double* __restrict__ out_s, int32_t* __restrict__ out_id, int topk, int stride, int row_base = 0
 ) {
     __shared__ Cand sm[8];
     prim::pdl_wait<true>();
@@ -786,9 +786,108 @@ __global__ __launch_bounds__(256) void g16_final_kernel(
         const bool ok   = norm_ok && (none || !ds41::numeric_guard::score_faulted(last.s));
         out_s[m * stride + i]  = ok ? last.s : ds41::numeric_guard::fault_score();
         out_id[m * stride + i] = none ? rows.vocab_off : last.id;
-        if (!ok) ds41::router_guard::report_head(m);
+        if (!ok) ds41::router_guard::report_head(row_base + m);
     }
     prim::pdl_launch_dependents<true>();
+}
+
+// The best tokens of the wanted rows of a finished pass (ds41_token_list.hpp), one CTA for each. Runs behind the pass and what
+// reduces its winners over the ranks: `winners` holds the score and token of the whole cluster. ub1 is still the one of stage 1:
+// in a wide pass the scores of the survivors lie on y1, and reach ub1 only with more than half of the vocabulary left.
+struct ListSmem {
+    ExactSmem<1> exact;
+    int32_t ids[token_list::kMaxRead];
+    float   logit[token_list::kMaxRead];
+    float   more_ub[256];  // one token behind the winner from each thread, the one with the best bound
+    int32_t more_id[256];
+    int     ahead, bad;
+};
+static_assert(sizeof(ListSmem) <= 99 * 1024);
+
+template <class... N>
+__global__ __launch_bounds__(256) void g16_token_list_kernel(
+    const uint4* __restrict__ X, const uint4* __restrict__ head, const float* __restrict__ ub1, Rows rows,
+    const DistributedArgmaxCandidate* __restrict__ winners, const int32_t* __restrict__ n_exact, uint64_t wanted,
+    token_list::List* __restrict__ out, N... vocab_rows
+) {
+    using namespace token_list;
+    const ShardRows<N...> V{vocab_rows...};
+    extern __shared__ __align__(16) uint8_t list_smem[];
+    ListSmem& sm = *reinterpret_cast<ListSmem*>(list_smem);
+    const int tid = threadIdx.x;
+    for (int i = blockIdx.x; i > 0; --i) wanted &= wanted - 1u;
+    const int m = __ffsll(static_cast<long long>(wanted)) - 1;
+    List& list = out[blockIdx.x];
+    const Row row(rows, m);
+    const double s = winners[m].score;
+    const int n_scores = *n_exact;
+    if (row.greedy || ds41::numeric_guard::score_faulted(s) || n_scores < 0 || n_scores > V / 2) {
+        if (tid == 0) list.n = list.ok = 0;
+        return;
+    }
+    // Not above the winner's logit / T: the score is one rounded sum of that and the noise, and so is this difference.
+    const double g = dev_philox_gumbel_f64(row.seed, row.pos, static_cast<uint32_t>(winners[m].token_id));
+    const float least = cert::d2f_rd((s - g) - (fabs(s) + fabs(g)) * 0x1p-50);
+    if (tid == 0) sm.ahead = sm.bad = 0;
+    __syncthreads();
+    float best_ub = -CUDART_INF_F;
+    int32_t best_id = -1;
+    for (int p = tid; p < V; p += 256) {
+        const int v = V.row(p);
+        float glb = 0.0f, gub = 0.0f;
+        cert::gumbel_bounds_from_bits52(cert::philox_bits52(row.seed, row.pos, static_cast<uint32_t>(rows.vocab_off + v)), glb, gub);
+        const float ub = cert::f32_add_ru(ub1[static_cast<size_t>(m) * V + p], -gub); // not below logit / T
+        if (!(ub < least)) {
+            const int at = atomicAdd(&sm.ahead, 1);
+            if (at < kMaxAhead) sm.ids[at] = v;
+        } else if (ub > best_ub) {
+            best_ub = ub;
+            best_id = v;
+        }
+    }
+    sm.more_ub[tid] = best_ub;
+    sm.more_id[tid] = best_id;
+    __syncthreads();
+    const int ahead = sm.ahead;
+    if (ahead > kMaxAhead) {
+        if (tid == 0) list.n = list.ok = 0;
+        return;
+    }
+    // Fill up to a multiple of 8, with the best of the others.
+    const int n = (ahead + kMinMore + 7) & ~7;
+    int place = 0;
+    for (int j = 0; j < 256; ++j) if (sm.more_ub[j] > best_ub || (sm.more_ub[j] == best_ub && j < tid)) ++place;
+    if (ahead + tid < n) sm.ids[ahead + tid] = -1;
+    __syncthreads();
+    if (best_id >= 0 && ahead + place < n) sm.ids[ahead + place] = best_id;
+    __syncthreads();
+    for (int first = 0; first < n; first += 8) {
+        if (tid < 8) sm.exact.id[tid] = sm.ids[first + tid];
+        __syncthreads();
+        float d[4];
+        exact_rows(X + static_cast<size_t>(m) * kXRow, 1, head, sm.exact, d);
+        if (tid < 4) {
+            #pragma unroll
+            for (int e = 0; e < 2; ++e) sm.logit[first + 2 * tid + e] = d[e];
+        }
+        __syncthreads();
+    }
+    // Each token counts the ones in front of it. The ids are all different.
+    if (tid < n && sm.ids[tid] >= 0) {
+        const float z = sm.logit[tid];
+        const int32_t id = sm.ids[tid];
+        int rank = 0;
+        for (int j = 0; j < n; ++j) if (sm.ids[j] >= 0 && (sm.logit[j] > z || (sm.logit[j] == z && sm.ids[j] < id))) ++rank;
+        if (!isfinite(z)) sm.bad = 1;
+        else if (rank < kSize) { list.logit[rank] = z; list.id[rank] = rows.vocab_off + id; }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int all = 0;
+        for (int j = 0; j < n; ++j) all += sm.ids[j] >= 0;
+        list.n  = min(all, kSize);
+        list.ok = sm.bad == 0;
+    }
 }
 
 // -------------------------------------------------------------------------------------- encoder
@@ -853,6 +952,7 @@ struct Pass { // everything one pass reads and writes, all on the device
     double* out_s = nullptr;              // [M, out_stride]
     int32_t* out_id = nullptr;
     int out_stride = 1;
+    int row_base = 0;                     // Batch-global row offset for multi-part fault diagnostics
     double* seed_scores = nullptr;        // [M, 8], optional
     float* y2 = nullptr;                  // [M, V], optional
 
@@ -918,6 +1018,8 @@ inline cudaError_t configure_shard(int max_rows) {
     set(g16_stage2_kernel<16, N...>, kXSmem<16>);
     if constexpr (sizeof...(N) != 0) { set(g16_stage2_kernel<8, RowOrder>, kXSmem<8>); set(g16_stage2_kernel<16, RowOrder>, kXSmem<16>); }
     set(g16_seed_kernel, sizeof(ExactSmem<1>));
+    set(g16_token_list_kernel<N...>, sizeof(ListSmem));
+    if constexpr (sizeof...(N) != 0) set(g16_token_list_kernel<RowOrder>, sizeof(ListSmem));
     set(g16_exact_kernel<16>, sizeof(ExactSmem<1>));
 #if defined(DS41_PACKED_BF16_HPP_INCLUDED)
     set(g16_seed_packed12_kernel, sizeof(ExactSmem<1>));
@@ -1013,7 +1115,7 @@ inline cudaError_t launch_rows(const Pass& p, int M, int topk, Exchange&& exchan
     }
     if (topk == 0) return cudaSuccess;
     return pdl(p.stream, M, 256, 0, g16_final_kernel<kScoreRow<MT>>, p.scores, p.ids2, p.n_surv + 1, p.rows(), p.out_s, p.out_id, topk,
-               p.out_stride);
+               p.out_stride, p.row_base);
 }
 
 template <class Exchange, class... N>
@@ -1023,6 +1125,20 @@ inline cudaError_t launch_shard(const Pass& p, int M, int topk, Exchange&& excha
     if (M <= 32) return launch_rows<32>(p, M, topk, exchange, upto, vocab_rows...);
     if (M <= 48) return launch_rows<48>(p, M, topk, exchange, upto, vocab_rows...);
     return launch_rows<64>(p, M, topk, exchange, upto, vocab_rows...);
+}
+
+// The lists of the wanted rows of the pass `p`, which is over: its M <= 64 rows were one launch. `out`: one per wanted row.
+inline cudaError_t launch_lists(const Pass& p, uint64_t wanted, const DistributedArgmaxCandidate* winners, token_list::List* out) {
+    const int V = p.planes.vocab_local, n = __builtin_popcountll(wanted);
+    if (n == 0 || !p.planes.valid() || !p.head || (V == g16::kVocabLocal && p.planes.row_ids)) return cudaErrorInvalidValue;
+    const auto run = [&](auto... rows_of_planes) {
+        // Not a member of the PDL chain: the winners must be final.
+        return ds41::pdl_epilogue::launch_pdl_kernel<false>(dim3(n), dim3(256), sizeof(ListSmem), p.stream,
+                   g16_token_list_kernel<decltype(rows_of_planes)...>, p.x4(), p.head4(), static_cast<const float*>(p.ub1), p.rows(),
+                   winners, static_cast<const int32_t*>(p.n_surv + 1), wanted, out, rows_of_planes...);
+    };
+    if (V == g16::kVocabLocal) return run();
+    return p.planes.row_ids ? run(RowOrder{V, p.planes.row_ids}) : run(V);
 }
 
 // exchange(own, all_ranks, bytes_per_rank) -> bool gathers the thresholds of p.ranks ranks in the stream, nullptr

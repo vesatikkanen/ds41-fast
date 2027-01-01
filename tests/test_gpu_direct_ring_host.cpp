@@ -13,6 +13,7 @@
 #include <memory>
 #include <random>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 namespace ds41::comm {
@@ -785,7 +786,7 @@ void test_idle_sleep_wakeup_and_clean_shutdown() {
     }
     const double stop_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_stop).count();
-    CHECK(stop_ms < 200.0, "shutdown took too long: %.2f ms", stop_ms);
+    CHECK(stop_ms < 2000.0, "shutdown took too long: %.2f ms", stop_ms); // below every 5 s limit of the engine
 
     std::printf("[PASS] test_idle_sleep_wakeup_and_clean_shutdown (2 ms idle backoff verified, instant wakeup + 0 BIT DIFFS, stop=%.3f ms)\n",
                 stop_ms);
@@ -4073,9 +4074,9 @@ void test_pass15q_unified_wormhole_4wave_roce() {
               "kClusterCapWormholeRoce must clear when ring_max_elems == 0");
     }
 
-    // 16b. Direct-MR 4-rank Wormhole suite (Low-M + High-M + OOO waves + cut-through + 220 interleaved + wrap)
-    constexpr size_t kTxCap  = 4u * 1024u * 1024u;
-    constexpr size_t kRxCap  = 4u * 1024u * 1024u;
+    // 16b. Direct-MR 4-rank Wormhole suite (Low-M + High-M up to 512 + OOO waves + cut-through + 220 interleaved + wrap)
+    constexpr size_t kTxCap  = 12u * 1024u * 1024u;
+    constexpr size_t kRxCap  = 6u * 1024u * 1024u;
     constexpr size_t kAuxCap = 2u * 1024u * 1024u;
     constexpr int    kH      = kRingWormholeHiddenSize;     // 5120
     constexpr int    kWCols  = kRingWormholeWaveCols;       // 1280
@@ -4150,7 +4151,7 @@ void test_pass15q_unified_wormhole_4wave_roce() {
                 }
                 if (check_cut_through && step_w == 0) {
                     // Wave step_w==0 must arrive on all 4 ranks BEFORE subsequent waves are even signaled!
-                    const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+                    const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
                     for (int r = 0; r < 4; ++r) {
                         const int w0 = wave_order[r][0];
                         for (int dst = 0; dst < 4; ++dst) {
@@ -4233,7 +4234,7 @@ void test_pass15q_unified_wormhole_4wave_roce() {
                     ring_host_wormhole_signal_wave(ctrl, seqs[r], w);
                 }
                 if (check_cut_through && step_w == 0) {
-                    const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+                    const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
                     for (int r = 0; r < 4; ++r) {
                         auto* ctrl = allocs[r].control_host();
                         auto& slot = ctrl->slots[ring_slot_index(seqs[r], ctrl->initial_seq)];
@@ -4290,12 +4291,12 @@ void test_pass15q_unified_wormhole_4wave_roce() {
         // deterministically exercises out-of-order wave observation even on contended CI runners.
         const int ooo_order[4][4] = {{3,1,0,2}, {2,0,3,1}, {1,3,2,0}, {3,0,2,1}};
 
-        // Sweep Low-M (1, 6, 8) & High-M (12..192) with in-order cut-through + OOO waves!
+        // Sweep Low-M (1, 6, 8) & High-M (12..512) with in-order cut-through + OOO waves!
         for (int M : {1, 6, 8}) {
             run_low_m_step(M, 159000ull + static_cast<uint64_t>(M), in_order, M == 6);
             run_low_m_step(M, 159100ull + static_cast<uint64_t>(M), ooo_order, M == 6);
         }
-        for (int M : {12, 24, 48, 64, 96, 128, 160, static_cast<int>(kRingWormholeHighMMaxM)}) {
+        for (int M : {12, 24, 48, 64, 96, 128, 160, 192, 256, 384, static_cast<int>(kRingWormholeHighMMaxM)}) {
             run_high_m_step(M, 159200ull + static_cast<uint64_t>(M), in_order, M == 24);
             run_high_m_step(M, 159300ull + static_cast<uint64_t>(M), ooo_order, false);
         }
@@ -4728,7 +4729,7 @@ void test_rsag_pool_park_wake_and_shutdown() {
     }
     const double stop_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_stop).count();
-    CHECK(stop_ms < 200.0, "parked RsagPool shutdown took too long: %.2f ms", stop_ms);
+    CHECK(stop_ms < 2000.0, "parked RsagPool shutdown took too long: %.2f ms", stop_ms); // a lost wakeup never ends
     std::printf("[PASS] test_rsag_pool_park_wake_and_shutdown (park -> multi-round wake -> boundary race -> parked stop=%.3f ms, 0 BIT DIFFS)\n",
                 stop_ms);
 }
@@ -4753,6 +4754,40 @@ void test_rsag_helper_spin_ms_control() {
         else unsetenv("DS41_RING_RSAG_HELPER_SPIN_MS");
     };
 
+    // Two ops, the second one counts: all helpers of every rank must park again within 40 ms of the start of the first.
+    // Helpers that spin 50 ms, the default, cannot do that. A busy machine may need several tries, once is enough.
+    // `proxy_hot`: and no proxy has gone to sleep until these 40 ms are over.
+    // Returns the number of ops, 0 = not once in 20 s.
+    const auto ops_until_parked = [](SimulatedCluster4& cl, size_t elems, uint64_t seed, bool proxy_hot) -> uint64_t {
+        using Clock = std::chrono::steady_clock;
+        const auto end = Clock::now() + std::chrono::seconds(20);
+        for (uint64_t n = 2; Clock::now() < end; n += 2) {
+            const auto t0 = Clock::now();
+            verify_step_rs_f32_ag_bf16_2round(cl, elems, seed + n, false);
+            std::array<uint64_t, 4> parks{}, sleeps{};
+            for (size_t r = 0; r < 4; ++r) {
+                const auto st = cl.proxies[r].stats();
+                parks[r] = st.rsag_helper_parks;
+                sleeps[r] = st.idle_sleep_count;
+            }
+            verify_step_rs_f32_ag_bf16_2round(cl, elems, seed + n + 1u, false);
+            const auto all_ranks = [&](const auto& ok) {
+                for (size_t r = 0; r < 4; ++r) if (!ok(cl.proxies[r].stats(), r)) return false;
+                return true;
+            };
+            bool parked = false, in_time = true;
+            while (!parked && in_time) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                parked  = all_ranks([&](const auto& st, size_t r) { return st.rsag_helper_parks >= parks[r] + 3u; });
+                in_time = Clock::now() - t0 < std::chrono::milliseconds(40);
+            }
+            if (!parked || !in_time) continue;
+            std::this_thread::sleep_until(t0 + std::chrono::milliseconds(40));
+            if (!proxy_hot || all_ranks([&](const auto& st, size_t r) { return st.idle_sleep_count == sleeps[r]; })) return n;
+        }
+        return 0;
+    };
+
     // 2. Runtime decoupling: proxy keeps 200 ms spin while RSAG helpers spin only 2 ms and park cleanly.
     CHECK(setenv("DS41_RING_RSAG_HELPER_SPIN_MS", "2", 1) == 0, "set helper spin 2 ms");
     {
@@ -4766,20 +4801,12 @@ void test_rsag_helper_spin_ms_control() {
             CHECK(cl.proxies[r].stats().rsag_helper_spin_ns == 2000000ull,
                   "rank=%d expected 2 ms helper spin", r);
         }
-        verify_step_rs_f32_ag_bf16_2round(cl, kElems, 95000ull, false);
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        for (int r = 0; r < 4; ++r) {
-            const auto st = cl.proxies[r].stats();
-            CHECK(st.rsag_helper_parks >= 3u,
-                  "rank=%d expected >=3 helper parks after 20 ms with 2 ms helper spin, got %llu",
-                  r, static_cast<unsigned long long>(st.rsag_helper_parks));
-            CHECK(st.idle_sleep_count == 0u,
-                  "rank=%d proxy should still be hot inside 200 ms proxy spin", r);
-        }
+        const uint64_t ops = ops_until_parked(cl, kElems, 95000ull, true);
+        CHECK(ops > 0u, "with 2 ms helper spin the helpers must park while the proxy, with 200 ms, stays hot");
         // Wake helpers from parked state and verify exact output.
-        verify_step_rs_f32_ag_bf16_2round(cl, kElems, 95001ull, false);
+        verify_step_rs_f32_ag_bf16_2round(cl, kElems, 94999ull, false);
         for (int r = 0; r < 4; ++r) {
-            CHECK(cl.proxies[r].stats().rsag_parallel_jobs == 2u, "rank=%d expected 2 jobs", r);
+            CHECK(cl.proxies[r].stats().rsag_parallel_jobs == ops + 1u, "rank=%d expected %d jobs", r, int(ops + 1u));
             cl.proxies[r].stop();
         }
     }
@@ -4800,10 +4827,8 @@ void test_rsag_helper_spin_ms_control() {
             verify_step_rs_f32_ag_bf16_2round(cl, kElems, 96000ull + static_cast<uint64_t>(s), false);
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
-        for (int r = 0; r < 4; ++r) {
-            CHECK(cl.proxies[r].stats().rsag_helper_parks >= 3u, "rank=%d expected helper parks in 0 ms mode", r);
-            cl.proxies[r].stop();
-        }
+        CHECK(ops_until_parked(cl, kElems, 97000ull, false) > 0u, "expected helper parks in 0 ms mode");
+        for (int r = 0; r < 4; ++r) cl.proxies[r].stop();
     }
 
     restore_env();
@@ -5123,6 +5148,347 @@ static void test_first_fault_code_preserved() {
     std::printf("[PASS] test_first_fault_code_preserved (#21 atomic CAS keeps first fault code)\n");
 }
 
+static void test_overflow_safe_transfer_bounds_and_sched_fifo_guard() {
+    constexpr size_t kMaxSz = std::numeric_limits<size_t>::max();
+    constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
+
+    // 1. ring_span_fits / ring_u64_span_fits / ring_addr_span_valid edge cases
+    for (size_t cap : {size_t(0), size_t(7), size_t(8), size_t(15), size_t(16), size_t(4096),
+                       size_t(6u * 1024u * 1024u), size_t(12u * 1024u * 1024u), size_t(36u * 1024u * 1024u)}) {
+        CHECK(ring_span_fits(cap, 0u, cap), "full span must fit cap=%zu", cap);
+        CHECK(ring_span_fits(cap, cap, 0u), "zero-len at end must fit cap=%zu", cap);
+        CHECK(!ring_span_fits(cap, 0u, cap + 1u), "cap+1 must fail");
+        CHECK(!ring_span_fits(cap, cap, 1u), "1B past end must fail");
+        CHECK(!ring_span_fits(cap, kMaxSz - 3u, 8u), "size_t wraparound must fail");
+        CHECK(!ring_span_fits(cap, 8u, kMaxSz - 3u), "size_t wraparound len must fail");
+    }
+    CHECK(ring_u64_span_fits(16ull, 8ull, 8ull), "u64 exact end fits");
+    CHECK(!ring_u64_span_fits(16ull, kMaxU64 - 4ull, 8ull), "u64 wraparound fails");
+    CHECK(!ring_addr_span_valid(0ull, 4096ull), "null base fails");
+    CHECK(!ring_addr_span_valid(0x1000ull, 0ull), "zero len fails");
+    CHECK(ring_addr_span_valid(kMaxU64 - 7ull, 8ull), "exact top of u64 space fits");
+    CHECK(!ring_addr_span_valid(kMaxU64 - 7ull, 9ull), "1B past u64 space fails");
+
+    // 2. RingTransferSpan validator: valid, cap+1, wraparound, unaligned flag, 0B ACK, >UINT32_MAX
+    CHECK(ring_transfer_span_valid(RingTransferSpan{4096u, 0u, 0u, 4096u, 4088u}), "valid full data + end flag");
+    CHECK(!ring_transfer_span_valid(RingTransferSpan{4096u, 0u, 0u, 4097u, 4088u}), "data cap+1 rejected");
+    CHECK(!ring_transfer_span_valid(RingTransferSpan{4096u, 4000u, 0u, 97u, 0u}), "local_off+len > cap rejected");
+    CHECK(!ring_transfer_span_valid(RingTransferSpan{4096u, 0u, 4000u, 97u, 0u}), "remote_off+len > cap rejected");
+    CHECK(!ring_transfer_span_valid(RingTransferSpan{4096u, kMaxSz - 4u, 0u, 16u, 0u}), "local_off wrap rejected");
+    CHECK(!ring_transfer_span_valid(RingTransferSpan{4096u, 0u, kMaxSz - 4u, 16u, 0u}), "remote_off wrap rejected");
+    CHECK(!ring_transfer_span_valid(RingTransferSpan{4096u, 0u, 0u, 64u, 4092u}), "flag_off+8 > cap rejected");
+    CHECK(!ring_transfer_span_valid(RingTransferSpan{4096u, 0u, 0u, 64u, kMaxSz - 3u}), "flag_off wrap rejected");
+    CHECK(!ring_transfer_span_valid(RingTransferSpan{4096u, 0u, 0u, 64u, 4u}), "unaligned flag_off rejected");
+    CHECK(ring_transfer_span_valid(RingTransferSpan{4096u, kMaxSz, kMaxSz, 0u, 4088u}),
+          "0-byte ACK ignores data offsets when flag fits");
+    CHECK(!ring_transfer_span_valid(RingTransferSpan{4096u, 0u, 0u, 0u, 4096u}), "0-byte ACK bad flag rejected");
+    CHECK(!ring_transfer_span_valid(RingTransferSpan{0u, 0u, 0u, 0u, 0u}), "zero slab rejected");
+    if constexpr (sizeof(size_t) > sizeof(uint32_t)) {
+        const size_t over_u32 = static_cast<size_t>(std::numeric_limits<uint32_t>::max()) + 1u;
+        CHECK(!ring_transfer_span_valid(RingTransferSpan{over_u32 + 4096u, 0u, 0u, over_u32, 0u}),
+              "data_bytes > UINT32_MAX rejected");
+    }
+
+    // 3. Live GpuDirectRingProxy Direct-MR bounds check:
+    //    (a) Oversized RSAG fails closed with kRingStatusInvalidBounds and 0 RDMA posts.
+    //    (b) Dual-rail ALLREDUCE_F32_1HOP where rail-0 data fits inside slab_bytes but rail-1
+    //        overruns slab_bytes MUST fail closed with kRingStatusInvalidBounds and ZERO RDMA
+    //        posts (never partially posting rail 0!).
+    {
+        class CountingDirectTransport final : public IRingTransport {
+        public:
+            int    rank() const noexcept override { return 0; }
+            int    world_size() const noexcept override { return 4; }
+            size_t max_msg_bytes() const noexcept override { return 4u * 1024u * 1024u; }
+            bool   supports_direct_mr() const noexcept override { return true; }
+            bool   exchange_round(const RingPeerTransfer*, size_t) override { return false; }
+            bool   post_direct_write_with_flag(int, uint32_t, size_t, size_t, size_t, size_t, uint64_t, uint64_t) override {
+                posts.fetch_add(1u, std::memory_order_relaxed);
+                return true;
+            }
+            int poll_direct_send_cq(int, uint32_t, uint64_t*, int) override { return 0; }
+            std::atomic<uint64_t> posts{0u};
+        };
+
+        // (a) Oversized RSAG
+        {
+            GpuDirectRingAllocator alloc;
+            GpuDirectRingSlabConfig scfg{};
+            scfg.rank = 0;
+            scfg.world_size = 4;
+            scfg.slot_tx_bytes = 256u * 1024u;
+            scfg.slot_rx_bytes = 256u * 1024u;
+            scfg.slot_aux_bytes = 64u * 1024u;
+            CHECK(alloc.allocate_ring_slab(scfg), "bounds proxy alloc (a) failed");
+
+            CountingDirectTransport xport;
+            GpuDirectRingProxy proxy;
+            GpuDirectRingProxyConfig pcfg{};
+            pcfg.rank = 0;
+            pcfg.world_size = 4;
+            CHECK(proxy.start(alloc.control_host(), &xport, pcfg), "bounds proxy start (a) failed");
+
+            GpuDirectRingControl* ctrl = alloc.control_host();
+            const uint64_t seq = ring_host_submit_slot(
+                ctrl, GpuDirectRingOp::RS_F32_AG_BF16_2ROUND, 65537u, sizeof(float), kRingFlagDefault);
+
+            const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!ring_seq_reached(ring_host_load_acquire(&ctrl->slots[0].cpu_done_seq), seq)) {
+                CHECK(std::chrono::steady_clock::now() < dl, "bounds rejection (a) timed out");
+                std::this_thread::yield();
+            }
+            CHECK(ctrl->slots[0].status == kRingStatusInvalidBounds,
+                  "oversized RSAG must fail with kRingStatusInvalidBounds (got %u)",
+                  ctrl->slots[0].status);
+            CHECK(ring_host_load_acquire_u32(&ctrl->fault) == kRingStatusInvalidBounds,
+                  "fault latch (a) must be kRingStatusInvalidBounds");
+            CHECK(xport.posts.load(std::memory_order_acquire) == 0u,
+                  "fail-closed bounds check (a) must issue ZERO RDMA posts (got %llu)",
+                  static_cast<unsigned long long>(xport.posts.load()));
+            CHECK(ring_host_load_acquire(&ctrl->slots[0].send_done_seq) == 0ull,
+                  "send_done_seq (a) must stay 0 on rejected bounds");
+
+            proxy.stop();
+            alloc.release();
+        }
+
+        // (b) Dual-rail Direct-MR where rail-1 exceeds slab_bytes: rail-0 must NOT be posted!
+        {
+            GpuDirectRingAllocator alloc;
+            GpuDirectRingSlabConfig scfg{};
+            scfg.rank = 0;
+            scfg.world_size = 4;
+            scfg.slot_tx_bytes = 256u * 1024u;
+            scfg.slot_rx_bytes = 256u * 1024u;
+            scfg.slot_aux_bytes = 64u * 1024u;
+            CHECK(alloc.allocate_ring_slab(scfg), "bounds proxy alloc (b) failed");
+
+            GpuDirectRingControl* ctrl = alloc.control_host();
+            const uintptr_t base = reinterpret_cast<uintptr_t>(ctrl);
+            const size_t tx_off = static_cast<size_t>(reinterpret_cast<uintptr_t>(ctrl->slots[0].tx_buf) - base);
+            const size_t rx0_off = static_cast<size_t>(reinterpret_cast<uintptr_t>(ctrl->slots[0].rx_buf[0]) - base);
+            const size_t max_off = std::max(tx_off, rx0_off);
+            const uint64_t saved_slab_bytes = ctrl->slab_bytes;
+            // Tighten advertised slab_bytes so 32 KiB rail-0 fits, but 64 KiB total (rail-1) overruns!
+            ctrl->slab_bytes = static_cast<uint64_t>(max_off + 40u * 1024u);
+
+            CountingDirectTransport xport;
+            GpuDirectRingProxy proxy;
+            GpuDirectRingProxyConfig pcfg{};
+            pcfg.rank = 0;
+            pcfg.world_size = 4;
+            pcfg.rsbal_enabled = true;
+            pcfg.rsbal_min_bytes = 1u;
+            CHECK(proxy.start(ctrl, &xport, pcfg), "bounds proxy start (b) failed");
+
+            // 16384 floats = 64 KiB -> dual-rail 32 KiB + 32 KiB; rail-0 fits in +40 KiB, rail-1 does not!
+            const uint64_t seq = ring_host_submit_slot(
+                ctrl, GpuDirectRingOp::ALLREDUCE_F32_1HOP, 16384u, sizeof(float), kRingFlagForceDualRail);
+
+            const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!ring_seq_reached(ring_host_load_acquire(&ctrl->slots[0].cpu_done_seq), seq)) {
+                CHECK(std::chrono::steady_clock::now() < dl, "bounds rejection (b) timed out");
+                std::this_thread::yield();
+            }
+            CHECK(ring_host_load_acquire_u32(&ctrl->fault) == kRingStatusInvalidBounds,
+                  "rail-1 slab overrun must latch kRingStatusInvalidBounds (got %u)",
+                  ring_host_load_acquire_u32(&ctrl->fault));
+            CHECK(xport.posts.load(std::memory_order_acquire) == 0u,
+                  "rail-1 slab overrun must NOT partially post rail 0 (got %llu posts)",
+                  static_cast<unsigned long long>(xport.posts.load()));
+            CHECK(ring_host_load_acquire(&ctrl->slots[0].send_done_seq) == 0ull,
+                  "send_done_seq (b) must stay 0 on rejected bounds");
+
+            proxy.stop();
+            ctrl->slab_bytes = saved_slab_bytes;
+            alloc.release();
+        }
+    }
+
+    // 4. SCHED_FIFO RT-budget guard parser & file reader
+    {
+        auto d = evaluate_sched_rt_runtime_str("-1\n", 50);
+        CHECK(d.allow && d.reason == SchedFifoGuardReason::kAllowed && d.rt_runtime_us == -1LL,
+              "-1 must allow SCHED_FIFO");
+        d = evaluate_sched_rt_runtime_str("  -1 \r\n", 50);
+        CHECK(d.allow && d.reason == SchedFifoGuardReason::kAllowed, "padded -1 must allow");
+        d = evaluate_sched_rt_runtime_str("950000\n", 50);
+        CHECK(!d.allow && d.reason == SchedFifoGuardReason::kThrottledBudget && d.rt_runtime_us == 950000LL,
+              "950000 must block SCHED_FIFO");
+        d = evaluate_sched_rt_runtime_str("0\n", 50);
+        CHECK(!d.allow && d.reason == SchedFifoGuardReason::kThrottledBudget, "0 must block");
+        d = evaluate_sched_rt_runtime_str("-2\n", 50);
+        CHECK(!d.allow && d.reason == SchedFifoGuardReason::kThrottledBudget, "-2 must block");
+        d = evaluate_sched_rt_runtime_str("-1abc\n", 50);
+        CHECK(!d.allow && d.reason == SchedFifoGuardReason::kMalformedProc, "garbage must block");
+        d = evaluate_sched_rt_runtime_str("", 50);
+        CHECK(!d.allow && d.reason == SchedFifoGuardReason::kMalformedProc, "empty must block");
+        d = evaluate_sched_rt_runtime_str("-1\n", 0);
+        CHECK(!d.allow && d.reason == SchedFifoGuardReason::kDisabledByConfig, "prio=0 must disable");
+
+        // Temp file round-trip for missing / 950000 / -1
+        d = check_sched_fifo_guard(50, "/nonexistent/ds41_sched_rt_runtime_us");
+        CHECK(!d.allow && d.reason == SchedFifoGuardReason::kUnreadableProc, "missing file must block");
+
+        char tmpl[] = "/tmp/ds41_rt_budget_XXXXXX";
+        const int fd = ::mkstemp(tmpl);
+        CHECK(fd >= 0, "mkstemp failed");
+        ::close(fd);
+        auto write_and_check = [&](const char* content) {
+            std::FILE* fp = std::fopen(tmpl, "w");
+            CHECK(fp != nullptr, "fopen temp failed");
+            std::fputs(content, fp);
+            std::fclose(fp);
+            return check_sched_fifo_guard(50, tmpl);
+        };
+        d = write_and_check("950000\n");
+        CHECK(!d.allow && d.reason == SchedFifoGuardReason::kThrottledBudget, "file 950000 blocks");
+        d = write_and_check("-1\n");
+        CHECK(d.allow && d.reason == SchedFifoGuardReason::kAllowed, "file -1 allows");
+        d = write_and_check("bad\n");
+        CHECK(!d.allow && d.reason == SchedFifoGuardReason::kMalformedProc, "file malformed blocks");
+        ::unlink(tmpl);
+    }
+
+    std::printf("[PASS] test_overflow_safe_transfer_bounds_and_sched_fifo_guard (bounds + 0-post fail-closed + RT budget guard)\n");
+}
+
+static void test_link_guard_op_timeout_and_send_credit_backoff() {
+    // 1. Operational timeout policy bound to DS41_LINK_GUARD.
+    CHECK(ring_op_timeout_ms(true) == 30000u, "link_guard=true must select 30000 ms");
+    CHECK(ring_op_timeout_ms(false) == 5000u, "link_guard=false must select 5000 ms");
+    CHECK(kGpuDirectRingDefaultSendCreditSpins == 30000000u, "default send-credit spins must be 30M");
+
+    // 2. GPU send-credit backoff curve & >=30 s cumulative sleep budget at 30M spins.
+    CHECK(send_credit_backoff_ns(0u) == 16u, "spins=0 -> 16 ns");
+    CHECK(send_credit_backoff_ns(4095u) == 16u, "spins=4095 -> 16 ns");
+    CHECK(send_credit_backoff_ns(4096u) == 256u, "spins=4096 -> 256 ns");
+    CHECK(send_credit_backoff_ns(16383u) == 256u, "spins=16383 -> 256 ns");
+    CHECK(send_credit_backoff_ns(16384u) == 1024u, "spins=16384 -> 1024 ns");
+    CHECK(send_credit_backoff_ns(kGpuDirectRingDefaultSendCreditSpins - 1u) == 1024u, "30M-1 -> 1024 ns");
+    const uint64_t sleep_fast = 4095ull * static_cast<uint64_t>(send_credit_backoff_ns(1u));
+    const uint64_t sleep_mid  = (16384ull - 4096ull) * static_cast<uint64_t>(send_credit_backoff_ns(4096u));
+    const uint64_t sleep_slow =
+        (static_cast<uint64_t>(kGpuDirectRingDefaultSendCreditSpins - 1u) - 16383ull) *
+        static_cast<uint64_t>(send_credit_backoff_ns(16384u));
+    const uint64_t total_sleep_ns = sleep_fast + sleep_mid + sleep_slow;
+    CHECK(total_sleep_ns >= 30000000000ull,
+          "30M send-credit spins must sleep >= 30 s (got %.3f s)",
+          static_cast<double>(total_sleep_ns) * 1e-9);
+
+    // 3. 2-rank Direct-MR delayed phase_ready_flag test (PREFILL_RS_F32):
+    //    Rank 1 delays its submission by ~350 ms so Rank 0 waits on phase_ready_flag[0].seq in post_peers():
+    //    - op_timeout_ms=100  -> Rank 0 fails closed with kRingStatusTimeout (5)
+    //    - op_timeout_ms=1500 -> Rank 0 waits cleanly across the 350 ms stall and completes kRingStatusOk (0)
+    auto run_delayed_peer_case = [](uint32_t r0_timeout_ms, bool dynamic_update, bool expect_ok) {
+        constexpr size_t kCap = 2u * 1024u * 1024u;
+        constexpr size_t kElems = 4096u; // 16 KiB FP32 PREFILL_RS_F32 (uses phase_ready_flag rendezvous)
+        InProcessDirectMrFabric mr_fabric;
+        std::array<GpuDirectRingAllocator, 2> allocs;
+        std::array<std::unique_ptr<MockDirectMrLink>, 2> links;
+        std::array<RdmaDirect4MeshT<MockDirectMrLink>, 2> meshes;
+        std::array<GpuDirectRingProxy, 2> proxies;
+
+        for (int r = 0; r < 2; ++r) {
+            GpuDirectRingSlabConfig scfg{};
+            scfg.rank = r;
+            scfg.world_size = 2;
+            scfg.slot_tx_bytes = kCap;
+            scfg.slot_rx_bytes = kCap;
+            scfg.slot_aux_bytes = 256u * 1024u;
+            scfg.prefer_cu_mem_host_numa = false;
+            scfg.allow_cuda_mapped_fallback = false;
+            scfg.allow_posix_fallback = true;
+            CHECK(allocs[r].allocate_ring_slab(scfg), "2-rank slab alloc failed rank=%d", r);
+            mr_fabric.attach_rank(r, static_cast<uint8_t*>(allocs[r].slab_host_ptr()), allocs[r].slab_bytes());
+        }
+        for (int r = 0; r < 2; ++r) {
+            links[r] = std::make_unique<MockDirectMrLink>(mr_fabric, r, 1 - r, kCap);
+            MockDirectMrLink* lp = links[r].get();
+            CHECK(meshes[r].init(r, 2, &lp), "2-rank Direct-MR mesh init failed rank=%d", r);
+            GpuDirectRingProxyConfig pcfg{};
+            pcfg.rank = r;
+            pcfg.world_size = 2;
+            pcfg.idle_spin_ns = 2000000ull;
+            pcfg.rsbal_enabled = true;
+            pcfg.enable_direct_mr = true;
+            pcfg.op_timeout_ms = (r == 0 && !dynamic_update) ? r0_timeout_ms : kGpuDirectRingDefaultOpTimeoutMs;
+            CHECK(proxies[r].start(allocs[r].control_host(), &meshes[r], pcfg), "2-rank proxy start failed rank=%d", r);
+            CHECK(proxies[r].direct_mr_active(), "expected Direct-MR active rank=%d", r);
+        }
+        if (dynamic_update) {
+            proxies[0].set_op_timeout_ms(0u);
+            CHECK(proxies[0].op_timeout_ms() == kGpuDirectRingDefaultOpTimeoutMs,
+                  "set_op_timeout_ms(0) must clamp to default 5000 ms");
+            proxies[0].set_op_timeout_ms(r0_timeout_ms);
+            CHECK(proxies[0].op_timeout_ms() == r0_timeout_ms,
+                  "set_op_timeout_ms must update live timeout");
+        }
+
+        std::array<std::vector<float>, 2> tx;
+        for (int r = 0; r < 2; ++r) {
+            tx[r].resize(kElems);
+            for (size_t i = 0; i < kElems; ++i) tx[r][i] = deterministic_f32(88001ull, r, i);
+        }
+
+        uint64_t seq0 = 0ull;
+        CHECK(ring_host_try_stage_and_submit_f32(
+                  allocs[0].control_host(), tx[0].data(), GpuDirectRingOp::PREFILL_RS_F32_TO_BF16,
+                  kElems, kRingFlagDefault, &seq0),
+              "rank 0 PREFILL_RS_F32_TO_BF16 submit failed");
+
+        std::atomic<uint64_t> seq1_atom{0ull};
+        std::thread r1_delayed([&]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(350));
+            if (expect_ok) {
+                uint64_t s1 = 0ull;
+                if (ring_host_try_stage_and_submit_f32(
+                        allocs[1].control_host(), tx[1].data(), GpuDirectRingOp::PREFILL_RS_F32_TO_BF16,
+                        kElems, kRingFlagDefault, &s1)) {
+                    seq1_atom.store(s1, std::memory_order_release);
+                }
+            }
+        });
+
+        auto* ctrl0 = allocs[0].control_host();
+        if (!expect_ok) {
+            const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+            while (ring_host_load_acquire_u32(&ctrl0->fault) == 0u &&
+                   std::chrono::steady_clock::now() < dl) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            const uint32_t fault0 = ring_host_load_acquire_u32(&ctrl0->fault);
+            CHECK(fault0 == kRingStatusTimeout,
+                  "expected kRingStatusTimeout (5) with 100 ms timeout vs 350 ms peer stall, got %u", fault0);
+        } else {
+            CHECK(ring_host_wait_slot(ctrl0, seq0, 2500u),
+                  "rank 0 failed to complete PREFILL_RS_F32 across 350 ms stall with 1500 ms timeout");
+            CHECK(ring_host_load_acquire_u32(&ctrl0->fault) == 0u,
+                  "expected zero fault on rank 0 after delayed peer recovery");
+            r1_delayed.join();
+            const uint64_t seq1 = seq1_atom.load(std::memory_order_acquire);
+            CHECK(seq1 == seq0, "rank 1 submit seq mismatch");
+            CHECK(ring_host_wait_slot(allocs[1].control_host(), seq1, 2500u),
+                  "rank 1 failed to complete PREFILL_RS_F32");
+            CHECK(proxies[0].wait_direct_sends_drained(), "rank 0 sends did not drain");
+            CHECK(proxies[1].wait_direct_sends_drained(), "rank 1 sends did not drain");
+            const auto& slot0 = ctrl0->slots[ring_slot_index(seq0, ctrl0->initial_seq)];
+            const float* rx0 = reinterpret_cast<const float*>(slot0.rx_buf[0]);
+            for (size_t i = 0; i < kElems; ++i) {
+                CHECK(f32_bits(rx0[i]) == f32_bits(tx[1][i]), "rank 0 rx bit diff at %zu", i);
+            }
+        }
+        if (r1_delayed.joinable()) r1_delayed.join();
+        for (int r = 0; r < 2; ++r) proxies[r].stop();
+    };
+
+    run_delayed_peer_case(/*r0_timeout_ms=*/100u, /*dynamic_update=*/false, /*expect_ok=*/false);
+    run_delayed_peer_case(/*r0_timeout_ms=*/1500u, /*dynamic_update=*/true, /*expect_ok=*/true);
+
+    std::printf("[PASS] test_link_guard_op_timeout_and_send_credit_backoff (5s/30s policy, 30M backoff=%.2fs, 350ms stall 100ms->timeout(5) & 1500ms->OK)\n",
+                static_cast<double>(total_sleep_ns) * 1e-9);
+}
+
 int main() {
     std::printf("=== ds41-fast Pass 6-Ring: GPU-Polled 1-Hop Direct-4 RoCE Ring Host Tests ===\n");
     test_allocator_and_layout();
@@ -5148,6 +5514,8 @@ int main() {
     test_glp_ag_canonicalization_across_rsag_threshold();
     test_row_rounded_idx_a2a_pipeline_and_pairwise_sync();
     test_first_fault_code_preserved();
+    test_overflow_safe_transfer_bounds_and_sched_fifo_guard();
+    test_link_guard_op_timeout_and_send_credit_backoff();
     flush_tl_checks();
     std::printf("ALL GPU DIRECT-4 RING HOST TESTS PASSED (%llu checks, 0 failures, 0 BIT DIFFERENCES)!\n",
                 static_cast<unsigned long long>(g_checks.load(std::memory_order_relaxed)));

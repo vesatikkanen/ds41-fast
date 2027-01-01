@@ -4,8 +4,8 @@
 // stock high side streams).
 //
 // Gate 1: Actual production Direct-MR kernels (4 x 30-CTA split30_dmr + 1-CTA
-//         dmr_rx_sinkhorn) == production split40<1,true,true> across EVERY
-//         M = 1, 2, 3, 4, 5, 6, 7, 8 x 80 cold FP32 matrices (0 bit diffs,
+//         dmr_rx_sinkhorn) == production split40 across EVERY
+//         M = 1..16 x 80 cold FP32 matrices (0 bit diffs,
 //         d_arrive == 0, d_grp_ctr == 0, wave_sync == 0).
 // Gate 1b: The same for three ranks (DS41_TP3_RANK2_BALANCE=1): 36, 36 and 48
 //         CTAs send 3, 3 and 4 whole sums, and all three receivers match.
@@ -17,9 +17,12 @@
 //   2b) CUDA graph capture & multi-replay across ring wraps (5 replays over 3
 //       slots) instantiated with cudaGraphInstantiateFlagUseNodePriority for
 //       M = 1, 3, 5, 7, 8 (0 bit diffs vs eager on every replay).
-//   2c) M = 9 fallback: can_shard(M=9) == false, 56-CTA QKV Direct-MR with
-//       extra_ctas=0 + unsharded split40<1,true> in both eager and graph replay
-//       (QKV TX intact, elem_count == 9*448, grp_ctr untouched, 0 bit diffs).
+//   2c) M = 9 rollback fallback (`DS41_MHC_SHARDED_M9=0`): `can_shard(M=9, m9_enabled=false) == false`,
+//       56-CTA QKV Direct-MR with extra_ctas=0 + unsharded split40<1,true> in both eager and graph
+//       replay (QKV TX intact, elem_count == 9*448, grp_ctr untouched, 0 bit diffs).
+//   2d) Default TP4 M = 9, 12, 16 sharded (`DS41_MHC_SHARDED_M9=1`): 86-CTA wave sync
+//       (56 QKV + 30 mHC, up to 18,944 B/rank at M=16) + 1-CTA RX Sinkhorn + 4x graph replay
+//       across ring wraps + M=17 policy fallback.
 // Gate 3: 40-layer cold-L2 decode CUDA graph comparing stock v0.8.0 (both off),
 //         prio_only, attn_sharded_noprio, and the RC (DS41_GRAPH_NODE_PRIO=1 +
 //         DS41_MHC_SHARDED=1 attention-only, stock high side streams) with
@@ -45,7 +48,7 @@ constexpr int kLayers   = kNumLayers;          // 40
 constexpr int kSub      = 2 * kNumLayers;      // 80
 constexpr int kWidth    = 4 * kHiddenSize;     // 20480
 constexpr int kWsize    = kWidth * 24;         // floats per hc_fn (1.966 MB)
-constexpr int kTestMaxM = 9;                   // M=1..8 sharded + M=9 fallback
+constexpr int kTestMaxM = 17;                  // M=1..16 sharded + M=17 fallback
 
 template <class T> struct Buf {
     T* p = nullptr;
@@ -167,7 +170,7 @@ void verify_ctr_zero(const uint32_t* d_ctr, int n, const char* tag) {
 }
 
 struct FakeRing4 {
-    static constexpr size_t kSlotBytes = 16384u;
+    static constexpr size_t kSlotBytes = 32768u;
     Buf<ds41::comm::GpuDirectRingControl> d_ctrl[4];
     Buf<ds41::comm::GpuRingDevState> d_ds[4];
     Buf<ds41::wormhole::WormholeSharedWaveSync> d_ws[4];
@@ -226,7 +229,7 @@ struct FakeRing4 {
     }
 };
 
-// Gate 1: Actual production Direct-MR kernels across EVERY M = 1..8 x 80 cold matrices.
+// Gate 1: Actual production Direct-MR kernels across EVERY M = 1..16 x 80 cold matrices.
 void run_gate1_bit_exact(const Buf<__nv_bfloat16>& d_h4, const Buf<float>& d_bank,
                          const Buf<float>& d_rsqrt, const Buf<float>& d_scale, const Buf<float>& d_bias) {
     namespace sh = ds41::mhc_sharded;
@@ -235,13 +238,13 @@ void run_gate1_bit_exact(const Buf<__nv_bfloat16>& d_h4, const Buf<float>& d_ban
     Buf<float> d_split(mhc_behind_ar::kMhcSplitScratchElems);
     Buf<uint32_t> d_arrive(32), d_grp_ctr(32);
     Buf<uint64_t> d_seq_out(4);
-    Buf<float> d_pre_ref(sh::kMaxRows * 4), d_post_ref(sh::kMaxRows * 4), d_comb_ref(sh::kMaxRows * 16);
-    Buf<float> d_pre_got(sh::kMaxRows * 4), d_post_got(sh::kMaxRows * 4), d_comb_got(sh::kMaxRows * 16);
+    Buf<float> d_pre_ref(sh::kMaxRowsTp4 * 4), d_post_ref(sh::kMaxRowsTp4 * 4), d_comb_ref(sh::kMaxRowsTp4 * 16);
+    Buf<float> d_pre_got(sh::kMaxRowsTp4 * 4), d_post_got(sh::kMaxRowsTp4 * 4), d_comb_got(sh::kMaxRowsTp4 * 16);
 
     constexpr int qkv_row_u16 = kQLoraRank / 4 + kHeadDim / 4; // 448
     uint64_t step_seq = ring.init_seq;
 
-    for (int m = 1; m <= sh::kMaxRows; ++m) {
+    for (int m = 1; m <= sh::kMaxRowsTp4; ++m) {
         const size_t byte_off    = mhc_shard_payload_byte_off(m, qkv_row_u16);
         const size_t total_elems = static_cast<size_t>(m) * (qkv_row_u16 + sh::kPayloadU16PerRow);
         const size_t pay_bytes   = static_cast<size_t>(m) * sh::kPayloadBytesPerRow;
@@ -250,17 +253,24 @@ void run_gate1_bit_exact(const Buf<__nv_bfloat16>& d_h4, const Buf<float>& d_ban
             const uint32_t sidx = ds41::comm::ring_slot_index(step_seq, ring.init_seq);
             const float* wl = d_bank.p + static_cast<size_t>(s) * kWsize;
 
-            rt_mhc_project_hilo_tc_split40_kernel<1, true, true><<<dim3(3, 1, 40), 128>>>(
-                d_h4.p, wl, d_split.p, m, kHiddenSize, d_arrive.p, d_rsqrt.p,
-                d_scale.p, pack::DTYPE_F32, d_bias.p, pack::DTYPE_F32,
-                d_pre_ref.p, d_post_ref.p, d_comb_ref.p);
+            if (m <= sh::kMaxRows) {
+                rt_mhc_project_hilo_tc_split40_kernel<1, true, true><<<dim3(3, 1, 40), 128>>>(
+                    d_h4.p, wl, d_split.p, m, kHiddenSize, d_arrive.p, d_rsqrt.p,
+                    d_scale.p, pack::DTYPE_F32, d_bias.p, pack::DTYPE_F32,
+                    d_pre_ref.p, d_post_ref.p, d_comb_ref.p);
+            } else {
+                rt_mhc_project_hilo_tc_split40_kernel<1, true, false><<<dim3(3, 1, 40), 128>>>(
+                    d_h4.p, wl, d_split.p, m, kHiddenSize, d_arrive.p, d_rsqrt.p,
+                    d_scale.p, pack::DTYPE_F32, d_bias.p, pack::DTYPE_F32,
+                    d_pre_ref.p, d_post_ref.p, d_comb_ref.p);
+            }
 
             for (int r = 0; r < 4; ++r) {
-                rt_mhc_shard_split30_dmr_kernel<<<dim3(sh::kShardGridX, 1, sh::kShardGridZ), 128>>>(
-                    d_h4.p, wl, d_split.p, d_grp_ctr.p, m, kHiddenSize, r,
+                launch_mhc_shard_tx(
+                    4, r, d_h4.p, wl, d_split.p, d_grp_ctr.p, m, kHiddenSize,
                     ring.d_ctrl[r].p, ring.d_ds[r].p, ring.d_ws[r].p, byte_off,
                     static_cast<uint32_t>(sh::kShardCtas), static_cast<uint64_t>(total_elems), 0u,
-                    d_seq_out.p + r);
+                    d_seq_out.p + r, 0);
             }
             CHECK_CUDA(cudaDeviceSynchronize());
 
@@ -295,7 +305,7 @@ void run_gate1_bit_exact(const Buf<__nv_bfloat16>& d_h4, const Buf<float>& d_ban
         verify_ctr_zero(d_arrive.p, 1, "gate1_arrive");
         verify_ctr_zero(d_grp_ctr.p, sh::kGroupCtrs, "gate1_grp_ctr");
     }
-    std::printf("PASS Gate 1: production Direct-MR split30 + rx_sinkhorn == split40, 0 bit diffs (EVERY M=1..8 x 80 cold matrices)\n");
+    std::printf("PASS Gate 1: production Direct-MR split30 + rx_sinkhorn == split40, 0 bit diffs (EVERY M=1..16 x 80 cold matrices)\n");
 }
 
 // Gate 1b: three ranks one after the other on one GPU, each as receiver too, against the unsharded kernel.
@@ -758,7 +768,208 @@ void run_gate2_dmr_transport(const Buf<__nv_bfloat16>& d_h4, const Buf<float>& d
         verify_ctr_zero(d_grp_ctr.p, sh::kGroupCtrs, "gate2c_grp_ctr");
         CHECK_CUDA(cudaGraphExecDestroy(exec));
     }
-    std::printf("PASS Gate 2c: M=9 fallback (eager + 4x graph replay across ring wrap), 0 bit diffs, grp_ctr untouched\n");
+    std::printf("PASS Gate 2c: M=9 rollback fallback (DS41_MHC_SHARDED_M9=0, eager + 4x graph replay across ring wrap), 0 bit diffs, grp_ctr untouched\n");
+
+    // --- 2d: Default TP4 M=9, 12, 16 sharded (DS41_MHC_SHARDED_M9=1): 86-CTA wave sync + 4x graph replay + M=17 policy fallback ---
+    {
+        sh::ShardPolicyInput pol{};
+        pol.enabled = true; pol.binv = true; pol.deferred = true; pol.onthefly_f32 = true;
+        pol.p41a_terms = false; pol.paired = true; pol.hidden = kHiddenSize;
+        pol.world = kWorldSize; pol.transport_ok = true; pol.m9_enabled = true;
+        for (int m_chk = 9; m_chk <= sh::kMaxRowsTp4; ++m_chk) {
+            pol.rows = m_chk;
+            if (!sh::can_shard(pol)) {
+                std::fprintf(stderr, "FAIL gate2d: can_shard(M=%d, m9_enabled=true) must be true!\n", m_chk);
+                std::exit(1);
+            }
+        }
+        pol.rows = sh::kMaxRowsTp4 + 1;
+        if (sh::can_shard(pol)) {
+            std::fprintf(stderr, "FAIL gate2d: can_shard(M=17, m9_enabled=true) must be false!\n");
+            std::exit(1);
+        }
+
+        uint64_t seq_base = 500ull;
+        for (int m : {9, 12, 16}) {
+            const float* wl = d_bank.p + static_cast<size_t>(m) * kWsize;
+            const size_t qkv_elems   = static_cast<size_t>(m) * qkv_row_u16;
+            const size_t total_elems = sh::shard_slot_elems(4, m, qkv_elems);
+            const size_t byte_off    = mhc_shard_payload_byte_off(m, qkv_row_u16);
+            const size_t exp_total   = static_cast<size_t>(m) * (qkv_row_u16 + sh::kPayloadU16PerRow);
+            const size_t exp_off     = qkv_elems * sizeof(uint16_t);
+            if (total_elems != exp_total || byte_off != exp_off || ((byte_off & 31u) != 0u)) {
+                std::fprintf(stderr, "FAIL gate2d: unexpected M=%d layout total_elems=%zu byte_off=%zu\n",
+                             m, total_elems, byte_off);
+                std::exit(1);
+            }
+
+            // Reference unsharded split40<1, true, false>
+            rt_mhc_project_hilo_tc_split40_kernel<1, true, false><<<dim3(3, 1, 40), 128, 0, s_main>>>(
+                d_h4.p, wl, d_split.p, m, kHiddenSize, d_arrive.p, d_rsqrt.p,
+                d_scale.p, pack::DTYPE_F32, d_bias.p, pack::DTYPE_F32,
+                d_pre_ref.p, d_post_ref.p, d_comb_ref.p);
+            CHECK_CUDA(cudaStreamSynchronize(s_main));
+            std::vector<float> ref(m * 24);
+            CHECK_CUDA(cudaMemcpy(ref.data(), d_pre_ref.p, m * 4 * sizeof(float), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(ref.data() + m * 4, d_post_ref.p, m * 4 * sizeof(float), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(ref.data() + m * 8, d_comb_ref.p, m * 16 * sizeof(float), cudaMemcpyDeviceToHost));
+
+            ring.reset(seq_base);
+            seq_base += 100ull;
+            const uint64_t expected_seq = ring.init_seq + 1ull;
+            const uint32_t sidx = ds41::comm::ring_slot_index(expected_seq, ring.init_seq);
+            for (int r = 0; r < 4; ++r) {
+                Buf<__nv_bfloat16> d_qkv_ref(qkv_elems);
+                CHECK_CUDA(ds41::decode_fused::launch_fused_qkv_shard_mxfp8_p12(
+                    d_act_fp8.p, d_act_sc.p, d_wqa.p, d_sqa.p, d_wkv.p, d_skv.p,
+                    d_qkv_ref.p, m, qr_local, kv_local, kHiddenSize, r * qr_local, r * kv_local, s_main));
+                CHECK_CUDA(cudaStreamSynchronize(s_main));
+
+                ds41::decode_fused::QkvDirectMrSink sink{};
+                sink.ring_ctrl           = ring.d_ctrl[r].p;
+                sink.ring_ds             = ring.d_ds[r].p;
+                sink.wave_sync           = ring.d_ws[r].p;
+                sink.flags               = 0u;
+                sink.extra_ctas          = static_cast<uint32_t>(sh::kShardCtas);
+                sink.elem_count_override = static_cast<uint64_t>(total_elems);
+                sink.seq_out             = d_seq_out.p + r;
+
+                CHECK_CUDA(cudaEventRecord(ev_fork, s_main));
+                CHECK_CUDA(cudaStreamWaitEvent(s_mhc, ev_fork, 0));
+                launch_mhc_shard_tx(
+                    4, r, d_h4.p, wl, d_split.p, d_grp_ctr.p, m, kHiddenSize,
+                    ring.d_ctrl[r].p, ring.d_ds[r].p, ring.d_ws[r].p, byte_off,
+                    56u + static_cast<uint32_t>(sh::kShardCtas), static_cast<uint64_t>(total_elems), 0u,
+                    d_seq_out.p + r, s_mhc);
+                CHECK_CUDA(cudaGetLastError());
+                CHECK_CUDA(cudaEventRecord(ev_tx, s_mhc));
+                CHECK_CUDA(ds41::decode_fused::launch_fused_qkv_shard_mxfp8_p12(
+                    d_act_fp8.p, d_act_sc.p, d_wqa.p, d_sqa.p, d_wkv.p, d_skv.p,
+                    d_qkv_dummy.p, m, qr_local, kv_local, kHiddenSize, r * qr_local, r * kv_local,
+                    s_main, -1, sink));
+                CHECK_CUDA(cudaStreamWaitEvent(s_main, ev_tx, 0));
+                CHECK_CUDA(cudaStreamSynchronize(s_main));
+
+                ds41::comm::GpuDirectRingControl h_ctrl{};
+                CHECK_CUDA(cudaMemcpy(&h_ctrl, ring.d_ctrl[r].p, sizeof(h_ctrl), cudaMemcpyDeviceToHost));
+                if (h_ctrl.slots[sidx].elem_count != total_elems) {
+                    std::fprintf(stderr, "FAIL gate2d M=%d rank=%d elems=%llu!=%zu\n",
+                                 m, r, (unsigned long long)h_ctrl.slots[sidx].elem_count, total_elems);
+                    std::exit(1);
+                }
+                ds41::wormhole::WormholeSharedWaveSync h_ws{};
+                CHECK_CUDA(cudaMemcpy(&h_ws, ring.d_ws[r].p, sizeof(h_ws), cudaMemcpyDeviceToHost));
+                if (h_ws.qkv_direct_mr_cta_done != 0u) {
+                    std::fprintf(stderr, "FAIL gate2d M=%d wave_sync leaked %u\n", m, h_ws.qkv_direct_mr_cta_done);
+                    std::exit(1);
+                }
+                verify_ctr_zero(d_grp_ctr.p, sh::kGroupCtrs, "gate2d_grp_ctr");
+
+                std::vector<uint8_t> h_qkv_ref(qkv_elems * 2), h_qkv_tx(qkv_elems * 2);
+                CHECK_CUDA(cudaMemcpy(h_qkv_ref.data(), d_qkv_ref.p, h_qkv_ref.size(), cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(h_qkv_tx.data(), ring.tx_ptr[r][sidx], h_qkv_tx.size(), cudaMemcpyDeviceToHost));
+                if (std::memcmp(h_qkv_ref.data(), h_qkv_tx.data(), h_qkv_ref.size()) != 0) {
+                    std::fprintf(stderr, "FAIL gate2d M=%d rank=%d QKV TX corrupted!\n", m, r);
+                    std::exit(1);
+                }
+            }
+            const size_t xfer_bytes = total_elems * sizeof(uint16_t);
+            for (int dst_r = 0; dst_r < 4; ++dst_r) {
+                for (int p = 0; p < 3; ++p) {
+                    const int src_r = ds41::comm::ring_peer_rank(dst_r, p);
+                    CHECK_CUDA(cudaMemcpy(ring.rx_ptr[dst_r][sidx][p], ring.tx_ptr[src_r][sidx],
+                                          xfer_bytes, cudaMemcpyDeviceToDevice));
+                }
+            }
+            for (int r = 0; r < 4; ++r) {
+                launch_mhc_shard_rx(
+                    4, ring.d_ds[r].p, d_seq_out.p + r, m, d_rsqrt.p,
+                    d_scale.p, pack::DTYPE_F32, d_bias.p, pack::DTYPE_F32,
+                    d_pre_got.p, d_post_got.p, d_comb_got.p, s_mhc);
+                CHECK_CUDA(cudaGetLastError());
+                CHECK_CUDA(cudaStreamSynchronize(s_mhc));
+                std::vector<float> got(m * 24);
+                CHECK_CUDA(cudaMemcpy(got.data(), d_pre_got.p, m * 4 * sizeof(float), cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(got.data() + m * 4, d_post_got.p, m * 4 * sizeof(float), cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(got.data() + m * 8, d_comb_got.p, m * 16 * sizeof(float), cudaMemcpyDeviceToHost));
+                char tag[64];
+                std::snprintf(tag, sizeof(tag), "gate2d_sharded_m%d_r%d", m, r);
+                if (!compare_bits(ref, got, tag)) std::exit(1);
+            }
+
+            // Graph capture + 4x ring-wrap replay for M sharded TX (rank 0, UseNodePriority), mirroring Gate 2b/2c.
+            std::vector<uint8_t> h_tx_ref(xfer_bytes);
+            CHECK_CUDA(cudaMemcpy(h_tx_ref.data(), ring.tx_ptr[0][sidx], xfer_bytes, cudaMemcpyDeviceToHost));
+            ring.reset(seq_base);
+            seq_base += 100ull;
+            auto run_sharded_tx_r0 = [&]() {
+                ds41::decode_fused::QkvDirectMrSink sink{};
+                sink.ring_ctrl           = ring.d_ctrl[0].p;
+                sink.ring_ds             = ring.d_ds[0].p;
+                sink.wave_sync           = ring.d_ws[0].p;
+                sink.flags               = 0u;
+                sink.extra_ctas          = static_cast<uint32_t>(sh::kShardCtas);
+                sink.elem_count_override = static_cast<uint64_t>(total_elems);
+                sink.seq_out             = d_seq_out.p;
+                CHECK_CUDA(cudaEventRecord(ev_fork, s_main));
+                CHECK_CUDA(cudaStreamWaitEvent(s_mhc, ev_fork, 0));
+                launch_mhc_shard_tx(
+                    4, 0, d_h4.p, wl, d_split.p, d_grp_ctr.p, m, kHiddenSize,
+                    ring.d_ctrl[0].p, ring.d_ds[0].p, ring.d_ws[0].p, byte_off,
+                    56u + static_cast<uint32_t>(sh::kShardCtas), static_cast<uint64_t>(total_elems), 0u,
+                    d_seq_out.p, s_mhc);
+                CHECK_CUDA(cudaEventRecord(ev_tx, s_mhc));
+                CHECK_CUDA(ds41::decode_fused::launch_fused_qkv_shard_mxfp8_p12(
+                    d_act_fp8.p, d_act_sc.p, d_wqa.p, d_sqa.p, d_wkv.p, d_skv.p,
+                    d_qkv_dummy.p, m, qr_local, kv_local, kHiddenSize, 0, 0,
+                    s_main, -1, sink));
+                CHECK_CUDA(cudaStreamWaitEvent(s_main, ev_tx, 0));
+                fake_rdma_deliver_and_credit_kernel<<<1, 32, 0, s_main>>>(
+                    ring.d_ctrl[0].p, ring.d_ds[0].p, d_seq_out.p, nullptr, 0u, 0u);
+            };
+            cudaGraph_t g_m{};
+            CHECK_CUDA(cudaStreamBeginCapture(s_main, cudaStreamCaptureModeThreadLocal));
+            run_sharded_tx_r0();
+            CHECK_CUDA(cudaStreamEndCapture(s_main, &g_m));
+            cudaGraphExec_t exec_m{};
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+            CHECK_CUDA(cudaGraphInstantiate(&exec_m, g_m, static_cast<unsigned long long>(cudaGraphInstantiateFlagUseNodePriority)));
+#else
+            CHECK_CUDA(cudaGraphInstantiate(&exec_m, g_m, nullptr, nullptr, 0));
+#endif
+            CHECK_CUDA(cudaGraphDestroy(g_m));
+            for (int rep = 0; rep < 4; ++rep) {
+                const uint64_t rep_seq = ring.init_seq + static_cast<uint64_t>(rep) + 1ull;
+                const uint32_t rep_sidx = ds41::comm::ring_slot_index(rep_seq, ring.init_seq);
+                CHECK_CUDA(cudaMemset(ring.tx_ptr[0][rep_sidx], 0, xfer_bytes));
+                CHECK_CUDA(cudaGraphLaunch(exec_m, s_main));
+                CHECK_CUDA(cudaStreamSynchronize(s_main));
+                uint64_t got_seq = 0ull;
+                CHECK_CUDA(cudaMemcpy(&got_seq, d_seq_out.p, sizeof(got_seq), cudaMemcpyDeviceToHost));
+                if (got_seq != rep_seq) {
+                    std::fprintf(stderr, "FAIL gate2d graph replay M=%d rep=%d seq=%llu!=%llu\n",
+                                 m, rep, (unsigned long long)got_seq, (unsigned long long)rep_seq);
+                    std::exit(1);
+                }
+                std::vector<uint8_t> h_tx_got(xfer_bytes);
+                CHECK_CUDA(cudaMemcpy(h_tx_got.data(), ring.tx_ptr[0][rep_sidx], xfer_bytes, cudaMemcpyDeviceToHost));
+                if (std::memcmp(h_tx_ref.data(), h_tx_got.data(), xfer_bytes) != 0) {
+                    std::fprintf(stderr, "FAIL gate2d graph replay M=%d rep=%d TX mismatch\n", m, rep);
+                    std::exit(1);
+                }
+                ds41::wormhole::WormholeSharedWaveSync h_ws{};
+                CHECK_CUDA(cudaMemcpy(&h_ws, ring.d_ws[0].p, sizeof(h_ws), cudaMemcpyDeviceToHost));
+                if (h_ws.qkv_direct_mr_cta_done != 0u) {
+                    std::fprintf(stderr, "FAIL gate2d graph replay M=%d rep=%d wave_sync leaked %u\n",
+                                 m, rep, h_ws.qkv_direct_mr_cta_done);
+                    std::exit(1);
+                }
+                verify_ctr_zero(d_grp_ctr.p, sh::kGroupCtrs, "gate2d_graph_grp_ctr");
+            }
+            CHECK_CUDA(cudaGraphExecDestroy(exec_m));
+        }
+    }
+    std::printf("PASS Gate 2d: default TP4 M=9,12,16 sharded 86-CTA wave sync (up to 18,944 B/rank) + 1-CTA RX Sinkhorn + 4x graph replay + M=17 policy fallback, 0 bit diffs\n");
 
     CHECK_CUDA(cudaEventDestroy(ev_fork));
     CHECK_CUDA(cudaEventDestroy(ev_tx));

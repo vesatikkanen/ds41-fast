@@ -125,24 +125,32 @@ void test_3_ced_w2_p24b_policy_and_bounds() {
     CHECK_TRUE(parse_p24b_flag(nullptr, true), "DS41_CED_W2_P24B default must be ON");
     CHECK_TRUE(!parse_p24b_flag("0", true), "DS41_CED_W2_P24B=0 must disable P24B W2");
 
-    // Full 20-layer CED triangle L20..L39 (M = 2414 -> 1)
+    // Full 20-layer CED triangle L20..L39 (M = 2414 -> 1).
+    // With kP24bDefaultMaxM = 1344, L20..L28 (M=2414..1398) use faster P24A M128,
+    // L29..L34 (M=1271..636) use P24B Direct-MR W2, and L35..L39 (M<=509) stay on p13c.
     for (int L = 20; L < 40; ++L) {
         const int M = (L == 39) ? 1 : (128 + 127 * (38 - L));
         const bool ok = should_use_ced_w2_direct_mr_p24b(M, ds41::kHiddenSize, ds41::kMoeInterPerRank, 1024, 16384);
-        const bool expected = (L <= 34); // L20..L34 (M=2414..636) ON (0-ULP exact vs p16b/p18b); L35..L39 (M<=509) stay on p13c!
-        CHECK_TRUE(ok == expected, "CED L20..L34 must enable P24B Direct-MR W2, L35..L39 must stay on p13c");
+        const bool expected = (L >= 29 && L <= 34);
+        CHECK_TRUE(ok == expected, "CED L29..L34 must enable P24B Direct-MR W2; L20..L28 use P24A, L35..L39 stay on p13c");
+        // Explicit max_m=2560 override restores L20..L34 coverage.
+        const bool ok_2560 = should_use_ced_w2_direct_mr_p24b(
+            M, ds41::kHiddenSize, ds41::kMoeInterPerRank, 1024, 16384, true, kLegacyMinM, 2560);
+        CHECK_TRUE(ok_2560 == (L <= 34), "Explicit max_m=2560 override must cover L20..L34");
     }
 
     // Negative controls
-    CHECK_TRUE(!should_use_ced_w2_direct_mr_p24b(2414, 5120, 576, 1024, 16384, /*enabled=*/false),
+    CHECK_TRUE(!should_use_ced_w2_direct_mr_p24b(1271, 5120, 576, 1024, 16384, /*enabled=*/false),
                "Kill switch must disable P24B W2");
+    CHECK_TRUE(!should_use_ced_w2_direct_mr_p24b(1345, 5120, 576, 1024, 16384),
+               "M > kP24bDefaultMaxM (1344) must stay on P24A");
     CHECK_TRUE(!should_use_ced_w2_direct_mr_p24b(4096, 5120, 576, 1024, 16384),
                "M > 2560 must stay on p16b<128>");
     CHECK_TRUE(!should_use_ced_w2_direct_mr_p24b(1024, 5120, 512, 1024, 16384),
                "Non-576 I_rank must reject");
     CHECK_TRUE(!should_use_ced_w2_direct_mr_p24b(1024, 5120, 576, 1280, 16384),
                "band_cols > 1024 must reject (ticket/acc_band cap)");
-    CHECK_TRUE(!should_use_ced_w2_direct_mr_p24b(2414, 5120, 576, 1024, 2048),
+    CHECK_TRUE(!should_use_ced_w2_direct_mr_p24b(1271, 5120, 576, 1024, 1024),
                "M > max_m_cap must reject");
     std::printf("[PASS] test_3_ced_w2_p24b_policy_and_bounds\n");
 }

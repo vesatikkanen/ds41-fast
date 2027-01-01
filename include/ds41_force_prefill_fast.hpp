@@ -30,6 +30,7 @@
 // so startup_mask() is folded into the startup agreement. The row limit itself is agreed on too.
 // ============================================================================
 
+#include <cstdint>
 #include <cstdlib>
 
 namespace ds41::force_prefill_fast {
@@ -49,9 +50,51 @@ inline constexpr unsigned kDefaultMask = kExact | kExactParts;
 // more blocks, but its cost grows with every tile of 16 or 32 rows. 128 is an estimate from the
 // block counts, `make test-micro-ttft-fast-gpu` prints both times per row count.
 inline constexpr int kIndexerMaxRows = 128;
-// The mHC split scratch and the split-40 kernel hold 128 rows per launch.
+// DS41_PREFILL_MHC_ROWS can extend bit 8. The split scratch still holds one window.
 inline constexpr int kMhcMaxRows = 128;
+inline constexpr int kMhcLimit = 500;
 inline constexpr int kSp256MinRows = 256;
+
+inline constexpr int mhc_rows(const char* v) noexcept {
+    if (!v || *v == '0') return 0;
+    int rows = 0;
+    for (; *v; ++v) {
+        if (*v < '0' || *v > '9') return 0;
+        rows = rows * 10 + (*v - '0');
+        if (rows > kMhcLimit) return 0;
+    }
+    return rows > kMhcMaxRows ? rows : 0;
+}
+
+inline int mhc_rows_from_env() noexcept { return mhc_rows(std::getenv("DS41_PREFILL_MHC_ROWS")); }
+
+// Each CQSP layer uses only bits 0..2 (0, 1, 2 or 4). Keep the startup packet the same size.
+inline void put_mhc_rows(uint8_t* plan, int rows) noexcept {
+    plan[0] |= (rows & 31) << 3;
+    plan[1] |= (rows >> 5) << 3;
+}
+
+template <class Plan>
+inline int agree_mhc_rows(Plan* peers, int ranks) noexcept {
+    int rows = 0;
+    for (int r = 0; r < ranks; ++r) {
+        auto& plan = peers[r];
+        const int vote = (plan[0] >> 3) | ((plan[1] >> 3) << 5);
+        plan[0] &= 7;
+        plan[1] &= 7;
+        if (r == 0) rows = vote;
+        else if (vote != rows) rows = 0;
+    }
+    return rows;
+}
+
+template <class F>
+inline void for_each_mhc_window(int rows, F&& f) {
+    for (int first = 0; first < rows; first += kMhcMaxRows) {
+        const int left = rows - first;
+        f(first, left < kMhcMaxRows ? left : kMhcMaxRows);
+    }
+}
 
 // Unset or empty: the default. Plain decimal, no sign, space or leading zero: that mask, and bit 1
 // turns on bits 2, 4 and 8. Anything else is 0, and init prints a warning.
@@ -103,8 +146,9 @@ inline constexpr bool moe_on(unsigned m, bool forced, bool sp_active) noexcept {
 }
 // Rows trimmed by the CED trapezoid (rows_q < rows) keep the fused kernel: its projection covers
 // all rows and the Sinkhorn step only the kept ones.
-inline constexpr bool mhc_on(unsigned m, bool forced, bool sp_active, int rows, int rows_q) noexcept {
-    return (m & kMhc) != 0u && forced && !sp_active && rows >= 1 && rows <= kMhcMaxRows && rows_q == rows;
+inline constexpr bool mhc_on(unsigned m, bool forced, bool sp_active, int rows, int rows_q, int limit = 0) noexcept {
+    return (m & kMhc) != 0u && forced && !sp_active && rows >= 1 && rows_q == rows &&
+           (rows <= kMhcMaxRows || rows <= limit);
 }
 
 } // namespace ds41::force_prefill_fast

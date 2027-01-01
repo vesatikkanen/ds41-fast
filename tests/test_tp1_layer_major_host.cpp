@@ -17,6 +17,8 @@
 // ============================================================================
 
 #define DS41_TP4_RUNTIME_HOST_TP2_ONLY 1
+#include "ds41_kept_end.hpp"
+#include "ds41_l20_ckpt.hpp"
 #include "ds41_tp1_layer_major.hpp"
 #include "ds41_tp2_prefill_wave_lm.cuh"
 #include "ds41_mhc_behind_ar.hpp"
@@ -206,7 +208,7 @@ struct LayerWeights {
     DenseTensorView hc_attn_fn{pack::DTYPE_F32}, attn_norm{pack::DTYPE_BF16}, hc_ffn_fn{pack::DTYPE_F32}, ffn_norm{pack::DTYPE_BF16};
     bool shared_replicated = true;
 };
-struct FaultSink { uint32_t current_fault_seq = 0; uint32_t slot_fault[kMaxSlots] = {}; };
+struct FaultSink { uint32_t current_fault_seq = 0; uint32_t slot_fault[kMaxActiveRequests] = {}; };
 
 // Kernels that 28c launches itself.
 inline uint32_t bits(__nv_bfloat16 v) { return v.bits; }
@@ -333,7 +335,8 @@ public:
     struct Tp1LmOps;
 
     // `link`: the other rank of two. The slots keep the size of one rank, only their number matters here.
-    explicit Ds41Tp4Runtime(int subs, int rank = 0, Link* link = nullptr) : link_(link), tp1_lm_subs_(subs) {
+    explicit Ds41Tp4Runtime(int subs, int rank = 0, Link* link = nullptr, int solo_subs = -1)
+        : link_(link), tp1_lm_subs_(subs), tp1_lm_solo_subs_(solo_subs >= 0 ? solo_subs : subs) {
         own_weights_.world = link ? 2 : 1;
         own_weights_.own   = rank;
         sp_world           = link != nullptr;
@@ -363,7 +366,7 @@ public:
     }
 
     std::array<uint32_t, kNumLayers> tp1_lm_lendable(int first_lender = ds41::tp1_lm::kLowestLender) const noexcept;
-    int  tp1_layer_major_subchunks(int chunk_rows) const;
+    int  tp1_layer_major_subchunks(int chunk_rows, int prompt_tokens = 0, bool solo = false) const;
     const char* tp1_lm_reject_reason(const int32_t*, const int32_t*, const tp1_lm::Group&, const ForwardOutput*, uint32_t) const;
     bool tp1_lm_keep_expert_input(const uint8_t*, const uint8_t*, int, bool, std::string*);
     bool tp1_lm_split() const noexcept { return weights_->world_size() > 1; }
@@ -591,7 +594,10 @@ public:
                 }
             }
         });
-        if (tp1_lm_frame_ != nullptr) return tp1_lm_keep_expert_input(act_fp8, act_scale, M, has_shared, err);
+        if (tp1_lm_frame_ != nullptr) {
+            l20_tap_window_sim(layer, h_slots[0], h_pos[0], M);
+            return tp1_lm_keep_expert_input(act_fp8, act_scale, M, has_shared, err);
+        }
 
         Tp2PrefillChunk c{};
         c.act_fp8 = d_act_fp8_; c.act_scale = d_act_scale_; c.shared = has_shared ? d_shared_out_ : nullptr; c.out = d_moe_out_; c.M = M;
@@ -648,7 +654,9 @@ public:
         prestream_valid = false;
         return true;
     }
-    int tp2_sweep_max_rows() const noexcept { return std::max(2, tp1_lm_subs_) * cfg_.max_batch_tokens; }
+    int tp2_sweep_max_rows() const noexcept {
+        return lm::sweep_max_rows(tp1_lm_cap_subs(), 0, cfg_.max_batch_tokens, false);
+    }
 
     // The rules of the real sweep: checks, residency, wave plan, a CSR per chunk and wave, sums in place.
     bool run_tp2_prefill_wave_sweep(int layer, int prestream_layer_next, bool bulk, Tp2PrefillChunk* chunks, int n,
@@ -748,6 +756,17 @@ public:
         CHECK(prestream_valid == reaches_tail && (!prestream_valid || prestream_layer == kNumEncoderLayers));
         prestream_valid = false;
         const int cut = int(prompt_total_len) - ced_exact_win_tail_for_layer(kNumEncoderLayers);
+        if (l20_cap_ != nullptr) {
+            if (l20_cap_->piece) l20_cap_->frontier = true;
+            if (l20_cap_->kept != 0u) {
+                for (int l = kNumEncoderLayers; l < kNumLayers; ++l) {
+                    const int first = std::max(p[0], int(prompt_total_len) - ds41::kept_end::layer_rows(l));
+                    const int m_l = int(prompt_total_len) - first;
+                    if (m_l > 0) l20_tap_window_sim(l, s[0], first, m_l);
+                }
+            }
+            l20_publish_capture_sim();
+        }
         auto digest = std::make_shared<uint32_t>(0u);
         enqueue(stream_, [=] {
             const int lo = link_ ? sp_first(M) : 0;
@@ -801,11 +820,70 @@ public:
     std::vector<LayerWeights> layers_;
     Weights  own_weights_{layers_};
     Weights* weights_ = &own_weights_;
+    struct L20Capture {
+        std::shared_ptr<ds41::l20_ckpt::Piece> piece;
+        int      slot = -1;
+        uint64_t epoch = 0u;
+        uint64_t kept = 0u;
+        std::array<uint32_t, ds41::l20_ckpt::kMaxBoundaries> layers{};
+        bool     frontier = false;
+        bool     copy_failed = false;
+    };
+    ds41::l20_ckpt::Store l20_store_;
+    ds41::kept_end::Store kept_end_;
+    L20Capture*           l20_cap_ = nullptr;
+    int                   l20_published_count_ = 0;
+    int                   env_batch_invariant_exact() const noexcept { return 1; }
+    void l20_begin_capture(L20Capture& cap, int slot, const ds41::l20_ckpt::ChunkShape& shape, uint32_t prompt_total_len) {
+        cap = L20Capture{};
+        cap.piece = l20_store_.begin(slot, shape, static_cast<int32_t>(prompt_total_len), 0,
+                                     [this](int32_t s) { return kv_pool_.slot_reset_epoch(s); });
+        if (!cap.piece) return;
+        cap.slot = slot;
+        cap.epoch = kv_pool_.slot_reset_epoch(slot);
+        l20_cap_ = &cap;
+    }
+    void kept_begin(L20Capture& cap, int slot, const ds41::l20_ckpt::ChunkShape& shape, uint32_t prompt_total_len) {
+        cap.kept = 0u;
+        if (!kept_end_.ready() || static_cast<uint32_t>(shape.end()) != prompt_total_len) return;
+        const auto strip = ds41::kept_end::strip_of(
+            shape, static_cast<int32_t>(prompt_total_len), weights_->world_size(), kept_end_.depth(), 0);
+        cap.kept = kept_end_.begin(strip, slot, kv_pool_.slot_reset_epoch(slot));
+        if (cap.kept != 0u) l20_cap_ = &cap;
+    }
+    void l20_tap_window_sim(int layer, int slot, int first, int m) {
+        L20Capture* const cap = l20_cap_;
+        if (cap != nullptr && cap->kept != 0u) {
+            (void)kept_end_.tap(cap->kept, layer, slot, first, m, nullptr);
+        }
+        if (cap == nullptr || !cap->piece || layer >= kNumEncoderLayers || m < kSwaWindow || slot != cap->slot) return;
+        const auto& p = *cap->piece;
+        for (size_t i = 0; i < p.boundaries.size(); ++i) {
+            const int row = p.boundaries[i] - kSwaWindow - first;
+            if (row < 0 || row + kSwaWindow > m) continue;
+            cap->layers[i] |= 1u << layer;
+        }
+    }
+    void l20_publish_capture_sim() {
+        L20Capture* const cap = l20_cap_;
+        if (cap != nullptr && cap->kept != 0u) kept_end_.end(cap->kept);
+        if (cap == nullptr || !cap->piece) return;
+        constexpr uint32_t kAllLayers = (1u << kNumEncoderLayers) - 1u;
+        bool complete = cap->frontier && !cap->copy_failed;
+        for (size_t i = 0; i < cap->piece->boundaries.size(); ++i) complete = complete && cap->layers[i] == kAllLayers;
+        if (complete) {
+            l20_store_.publish(cap->slot, cap->epoch, std::move(cap->piece));
+            ++l20_published_count_;
+        }
+        cap->piece.reset();
+    }
+
     struct {
-        bool fork = false; int armed = 0; int resets = 0;
+        bool fork = false; int armed = 0; int resets = 0; uint64_t epoch = 1u;
         bool has_active_fork() const { return fork; }
         int  resume_redirects_armed() const { return armed; }
-        bool reset_slot(int) { ++resets; return true; }
+        uint64_t slot_reset_epoch(int) const { return epoch; }
+        bool reset_slot(int) { ++resets; ++epoch; return true; }
     } kv_pool_;
     struct {
         std::function<void(const int32_t*, int, bool)> stall_pass;
@@ -880,20 +958,35 @@ public:
     FaultSink       sink_;
     FaultSink*      h_fault_sink_ = &sink_;
     uint32_t        fault_seq_ = 0;
+    void record_host_slot_fault(int slot_id) noexcept {
+        if (h_fault_sink_ != nullptr && slot_id >= 0 && slot_id < kMaxActiveRequests) {
+            ++fault_seq_;
+            __atomic_store_n(h_fault_sink_->slot_fault + slot_id, fault_seq_, __ATOMIC_RELEASE);
+        }
+    }
     tp2::PrefillRoutingHistogram tp2_prefill_hist_{};
     tp2::Tp2ExpertCacheDir       tp2_cache_dir_{};
     tp2::Tp2PoolBacking          tp2_pool_backing_{};
     std::array<uint8_t*, kNumLayers> tp2_resident_cuda_ptrs_{};
     std::array<bool, kNumLayers>     tp2_resident_from_carveout_{};
+    std::array<bool, kNumLayers>     tp2_layer_perm_full_{};
     uint32_t          tp2_prefill_bank_slots_ = 24;
     const Tp1LmFrame* tp1_lm_frame_ = nullptr;
     int               tp1_lm_layer_ = 0;
     int               tp1_lm_subs_;
+    int               tp1_lm_solo_subs_;
+    int               tp1_lm_cap_subs() const noexcept {
+        return lm::SubchunkConfig{tp1_lm_subs_, tp1_lm_solo_subs_}.cap_subs();
+    }
     uint64_t          tp1_lm_fallbacks_ = 0;
+    bool              tp2_alone_ = false;
     bool                  tp2_join_on_ = true; // DS41_PREFILL_JOIN_CHUNKS
     int                   tp2_copy_slots_ = 0; // DS41_PREFILL_COPY_COLD
     std::vector<uint8_t*> tp2_copy_refs_;
     int                   copy_writes = 0;
+    bool                  pre_think_ckpt_enabled_ = false; // DS41_PRE_THINK_CKPT
+    static inline int     pre_think_rows = 0;
+    void arm_pre_think_capture(const int32_t*, const int32_t*, const int32_t*, int M, uint32_t, const ForwardOutput*) { pre_think_rows += M; }
 
 private:
     std::vector<std::pair<void*, size_t>> buffers_;
@@ -926,6 +1019,7 @@ public:
     int32_t *d_num_active_ = buf<int32_t>(1), *d_expert_rows_ = buf<int32_t>(kTopK), *d_tok_to_pairs_ = buf<int32_t>(kTopK);
     int32_t *d_pair_slot_ = buf<int32_t>(kTopK);
     float *d_router_rw_ = buf<float>(kTopK), *d_pair_rw_ = buf<float>(kTopK);
+    struct { void bump_epoch() noexcept {} } cqsp64_inv_rope_cache_{};
 
 private:
     size_t cap(int l) const { return tp2_cache_dir_.layer(uint32_t(l)).base_cap() + lends(l); }
@@ -1356,6 +1450,7 @@ struct Result {
     std::vector<uint32_t>  sampled;
     std::array<int, ds41::kNumLayers> sweeps{}, cold_reads{};
     uint64_t fallbacks = 0;
+    bool     alone = false;
     int      loans = 0, wasted = 0, one_passes = 0, directs = 0, copy_writes = 0;
 };
 
@@ -1440,6 +1535,7 @@ Result run(int from, int total, int subs, const std::function<void(Runtime&)>& c
     r.sweeps    = rt.sweeps;
     r.cold_reads = rt.cold_reads;
     r.fallbacks = rt.tp1_lm_fallbacks_;
+    r.alone     = rt.tp2_alone_;
     r.loans     = rt.tp2_proxy_.loans;
     r.wasted    = rt.wasted_prestreams;
     r.copy_writes = rt.copy_writes;
@@ -1549,11 +1645,18 @@ void test_two_ranks_agree() {
     for (const auto& [name, change] : cases) {
         for (int who = 0; who < 2; ++who) {
             if (who == 0 && std::string(name) == "switch") continue; // then nobody asks
-            const Result r = run2(0, total, 4, [&, &fn = change](Runtime& rt, int rank) { if (rank == who) fn(rt); });
+            const Result r = run2(0, total, 4, [&, &fn = change](Runtime& rt, int rank) {
+                rt.tp2_alone_ = rank == 0; // the command of a group does not tell the other rank
+                if (rank == who) fn(rt);
+            });
+            CHECK(!r.alone);
             if (r.fallbacks != 1u || r.loans != 0) std::fprintf(stderr, "case %s\n", name);
             CHECK(r.fallbacks == 1u && r.loans == 0 && r.kv == off.kv && r.sampled == off.sampled);
         }
     }
+    CHECK(run2(0, total, 4, [](Runtime& rt, int) { rt.tp2_alone_ = true; }).alone); // no fallback, nothing to change
+    const Result one = run(0, total, 4, [](Runtime& rt) { rt.tp2_alone_ = true; rt.glp_layer = 12; });
+    CHECK(one.fallbacks == 1u && one.alone); // one rank has nobody to tell
     // Each rank with its own half of the shared expert.
     const auto halves = [](Runtime& rt, int) { for (auto& w : rt.layers_) w.shared_replicated = false; };
     const Result a = run2(0, total, 0, halves), b = run2(0, total, 4, halves);
@@ -1607,6 +1710,8 @@ void test_two_tails() {
 void test_fallbacks() {
     const int total = 4 * kChunk;
     const Result off = run(0, total, 0);
+    const Result armed = run(0, total, 4, [](Runtime& r) { r.pre_think_ckpt_enabled_ = true; });
+    CHECK(armed.fallbacks == 0u && armed.kv == off.kv && Runtime::pre_think_rows == total); // once for the whole group
     static const int      profile = 0;
     static const uint32_t cuts    = 0;
     const std::pair<const char*, std::function<void(Runtime&)>> cases[] = {
@@ -1634,6 +1739,7 @@ void test_fallbacks() {
     // No layer can lend: the engine never forms a group.
     for (const auto& change : std::vector<std::function<void(Runtime&)>>{
              [](Runtime& r) { r.tp2_resident_from_carveout_.fill(true); },
+             [](Runtime& r) { r.tp2_layer_perm_full_.fill(true); },
              [](Runtime& r) { r.tp2_pool_backing_.mode = PoolBackingMode::DirectHostNumaVmm; },
              [](Runtime& r) { r.nvme_offload_active_ = false; }}) {
         const Result r = run(0, total, 4, change);
@@ -1680,6 +1786,245 @@ void test_failures() {
     CHECK(rt.forwards == 0 && rt.main_.work.empty() && rt.quiesced == 0);
 }
 
+void test_l20_and_kept_end_capture() {
+    // Verify multi-chunk TP1 layer-major prefill (4 x 16,384 = 64K) captures BOTH
+    // L20_CKPT geometric boundaries and 40-layer kept_end tail strip, and drops both on fault.
+    const lm::Group g{4, kChunk, kChunk};
+    const int M = g.rows();
+    std::vector<int32_t> slots(size_t(M), 0), pos(static_cast<size_t>(M));
+    std::iota(pos.begin(), pos.end(), 0);
+    ForwardOutput out{};
+    out.lm_head_last_row_only = true;
+    {
+        Runtime rt(4);
+        rt.l20_store_.init(4, 256ull << 20, ds41::l20_ckpt::kDefaultStep, /*world=*/1);
+        rt.kept_end_.init(nullptr, ds41::kept_end::kTp1DefaultDepth, ds41::kept_end::kTp1DefaultStrips, /*rank=*/0);
+        std::string err;
+        CHECK(rt.forward_tokens_tp1_layer_major(slots.data(), pos.data(), pos.data(), g, nullptr, &out, &err, uint32_t(M)));
+        CHECK(rt.l20_cap_ == nullptr);
+        CHECK(rt.l20_published_count_ >= 1);
+        const auto meta = rt.l20_store_.meta(0, rt.kv_pool_.slot_reset_epoch(0));
+        CHECK(meta.size() == 6u);
+        CHECK(rt.kept_end_.waits(0, rt.kv_pool_.slot_reset_epoch(0), M));
+        CHECK(rt.kept_end_.keep(0, rt.kv_pool_.slot_reset_epoch(0), M));
+        const auto* strip = rt.kept_end_.kept(0, rt.kv_pool_.slot_reset_epoch(0), M);
+        CHECK(strip != nullptr && strip->rows() == ds41::kept_end::kTp1DefaultDepth && strip->serves(M - 700));
+    }
+    {
+        // Injected failure mid-pass drops pending L20/kept_end captures cleanly and restores l20_cap_.
+        Runtime rt(4);
+        rt.fail_at_layer = 10;
+        rt.l20_store_.init(4, 256ull << 20, ds41::l20_ckpt::kDefaultStep, /*world=*/1);
+        rt.kept_end_.init(nullptr, ds41::kept_end::kTp1DefaultDepth, ds41::kept_end::kTp1DefaultStrips, /*rank=*/0);
+        std::string err;
+        CHECK(!rt.forward_tokens_tp1_layer_major(slots.data(), pos.data(), pos.data(), g, nullptr, &out, &err, uint32_t(M)));
+        CHECK(rt.l20_cap_ == nullptr);
+        CHECK(rt.l20_store_.meta(0, rt.kv_pool_.slot_reset_epoch(0)).empty());
+        CHECK(!rt.kept_end_.waits(0, rt.kv_pool_.slot_reset_epoch(0), M));
+    }
+}
+
+void test_solo_long_subchunk_unlock() {
+    // 1. Env & config parsing: unset/empty on W=1 gives base=4, solo=8; malformed or explicit values stay capped; W>1 untouched.
+    {
+        const lm::SubchunkConfig def1 = lm::subchunk_config(1, nullptr, nullptr);
+        CHECK(def1.base_subs == 4 && def1.solo_max_subs == 8 && def1.cap_subs() == 8);
+        const lm::SubchunkConfig empty1 = lm::subchunk_config(1, "1", "");
+        CHECK(empty1.base_subs == 4 && empty1.solo_max_subs == 8 && empty1.cap_subs() == 8);
+        for (const char* bad : {"bad", "4x", "4 "}) {
+            const lm::SubchunkConfig inv1 = lm::subchunk_config(1, "1", bad);
+            CHECK(inv1.base_subs == 4 && inv1.solo_max_subs == 4 && inv1.cap_subs() == 4);
+            CHECK(lm::effective_max_subchunks(inv1, 131072, true) == 4);
+        }
+        const lm::SubchunkConfig off1 = lm::subchunk_config(1, "0", nullptr);
+        CHECK(off1.base_subs == 0 && off1.solo_max_subs == 0 && off1.cap_subs() == 0);
+        for (const auto& [val, want] : {std::pair{"2", 2}, {"3", 3}, {"4", 4}, {"6", 6}, {"8", 8}, {"1", 2}, {"99", 8}}) {
+            const lm::SubchunkConfig exp1 = lm::subchunk_config(1, "1", val);
+            CHECK(exp1.base_subs == want && exp1.solo_max_subs == want && exp1.cap_subs() == want);
+            CHECK(lm::effective_max_subchunks(exp1, 131072, true) == want);
+            CHECK(lm::effective_max_subchunks(exp1, 131072, false) == want);
+        }
+        // W > 1: never auto-expands even when TP2 layer-major is explicitly enabled.
+        const lm::SubchunkConfig def2 = lm::subchunk_config(2, nullptr, nullptr);
+        CHECK(def2.base_subs == 0 && def2.solo_max_subs == 0 && def2.cap_subs() == 0);
+        const lm::SubchunkConfig on2 = lm::subchunk_config(2, "1", nullptr);
+        CHECK(on2.base_subs == 4 && on2.solo_max_subs == 4 && on2.cap_subs() == 4);
+        CHECK(lm::effective_max_subchunks(on2, 131072, true) == 4);
+        for (int w : {3, 4}) {
+            const lm::SubchunkConfig other = lm::subchunk_config(w, "1", nullptr);
+            CHECK(other.base_subs == 0 && other.solo_max_subs == 0 && other.cap_subs() == 0);
+            CHECK(lm::effective_max_subchunks(other, 131072, true) == 0);
+        }
+        // Solo predicate & sweep_max_rows shared helper checks.
+        CHECK(lm::is_solo_prefill(0, 1u, false));
+        CHECK(!lm::is_solo_prefill(1, 1u, false)); // decoding peer
+        CHECK(!lm::is_solo_prefill(0, 2u, false)); // queued prefill peer
+        CHECK(!lm::is_solo_prefill(0, 1u, true));  // other live req (e.g. DS41_DECODE_SHARE=0 or waiting)
+        CHECK(!lm::is_solo_prefill(0, 0u, false));
+        CHECK(lm::sweep_max_rows(8, 4, 16384, true) == 8 * 16384 + lm::kDecoderTailRows);
+        CHECK(lm::sweep_max_rows(4, 4, 16384, false) == 4 * 16384);
+        CHECK(lm::sweep_max_rows(0, 0, 16384, false) == 2 * 16384);
+
+        unsetenv("DS41_TP1_LAYER_MAJOR");
+        unsetenv("DS41_TP1_LAYER_MAJOR_MAX_SUBCHUNKS");
+        const lm::SubchunkConfig env_def = lm::subchunk_config_from_env(1);
+        CHECK(env_def.base_subs == 4 && env_def.solo_max_subs == 8 && env_def.cap_subs() == 8);
+        setenv("DS41_TP1_LAYER_MAJOR_MAX_SUBCHUNKS", "4", 1);
+        const lm::SubchunkConfig env_cap4 = lm::subchunk_config_from_env(1);
+        CHECK(env_cap4.base_subs == 4 && env_cap4.solo_max_subs == 4);
+        CHECK(lm::effective_max_subchunks(env_cap4, 131072, true) == 4);
+        setenv("DS41_TP1_LAYER_MAJOR_MAX_SUBCHUNKS", "6", 1);
+        const lm::SubchunkConfig env_cap6 = lm::subchunk_config_from_env(1);
+        CHECK(env_cap6.base_subs == 6 && env_cap6.solo_max_subs == 6);
+        unsetenv("DS41_TP1_LAYER_MAJOR_MAX_SUBCHUNKS");
+    }
+
+    // 2. Subchunk sizing across 16K..155K + short-tail combinations: <73K and non-solo stay <=4; solo >=73K unlocks 8.
+    {
+        const lm::SubchunkConfig def1 = lm::subchunk_config(1, nullptr, nullptr);
+        constexpr int k16k = 16384;
+        // Below 73K threshold: effective max stays 4 even when solo.
+        for (const int prompt_len : {16384, 32768, 65536, lm::kSoloLongMinTokens - 1}) {
+            CHECK(lm::effective_max_subchunks(def1, prompt_len, true) == 4);
+            CHECK(lm::effective_max_subchunks(def1, prompt_len, false) == 4);
+        }
+        // At/above 73K: solo unlocks 8; non-solo stays 4.
+        struct PromptCase { int tokens; int solo_chunks; int shared_chunks; };
+        const PromptCase prompts[] = {
+            {16384,  0, 0}, // single chunk
+            {32768,  2, 2}, // 2 chunks (both <= 4)
+            {65536,  4, 4}, // 4 chunks (both <= 4)
+            {73000,  5, 3}, // 73K: 1 sweep (5) vs 2 sweeps (3+2)
+            {74752,  5, 3}, // 73*1024: 1 sweep (5) vs 2 sweeps (3+2)
+            {98304,  6, 3}, // 96K: 1 sweep (6) vs 2 sweeps (3+3)
+            {114688, 7, 4}, // 112K: 1 sweep (7) vs 2 sweeps (4+3)
+            {131072, 8, 4}, // 128K: 1 sweep (8) vs 2 sweeps (4+4)
+        };
+        for (const auto& tc : prompts) {
+            const int eff_solo   = lm::effective_max_subchunks(def1, tc.tokens, true);
+            const int eff_shared = lm::effective_max_subchunks(def1, tc.tokens, false);
+            CHECK(eff_solo == (tc.tokens >= lm::kSoloLongMinTokens ? 8 : 4));
+            CHECK(eff_shared == 4);
+            const lm::Group g_solo   = lm::plan_group(tc.tokens, k16k, eff_solo, true);
+            const lm::Group g_shared = lm::plan_group(tc.tokens, k16k, eff_shared, true);
+            CHECK(g_solo.count == tc.solo_chunks && g_shared.count == tc.shared_chunks);
+            if (tc.tokens >= lm::kSoloLongMinTokens) {
+                CHECK(g_solo.rows() == tc.tokens); // entire 73K..128K prompt covered in 1 encoder sweep
+            }
+        }
+        // Mid-prompt consistency on 150K..155K solo prompts: gating on prompt_tokens keeps 2 sweeps (5 + 5), not 3 (5 + 3 + 2).
+        for (const int total : {150000, 152000, 154900}) {
+            int rem = total, sweeps = 0;
+            while (rem > 0) {
+                const int eff = lm::effective_max_subchunks(def1, total, true);
+                const lm::Group g = lm::plan_group(rem, k16k, eff, true);
+                rem -= g.count > 0 ? g.rows() : std::min(rem, k16k);
+                ++sweeps;
+            }
+            CHECK(sweeps == 2);
+        }
+        // Solo >= 73K combined with a short tail (5..8 full chunks + 2..kDecoderTailRows): 1 encoder sweep + 1 two_tails pass.
+        for (const int full : {5, 6, 7, 8}) {
+            for (const int rest : {2, 1000, lm::kDecoderTailRows}) {
+                const int total = full * k16k + rest;
+                const int eff = lm::effective_max_subchunks(def1, total, true);
+                CHECK(eff == 8);
+                const lm::Group g1 = lm::plan_group(total, k16k, eff, true);
+                CHECK(!g1.two_tails() && g1.count >= 2 && g1.count <= 8);
+                const int rem2 = total - g1.rows();
+                const lm::Group g2 = lm::plan_group(rem2, k16k, eff, true);
+                CHECK(g2.two_tails() && g2.rows() == rem2 && g2.count <= lm::kTailChunks + 1);
+            }
+        }
+    }
+
+    // 3. Exact 8x16K compact-slot budget (<= 780 lendable slots in L28..L39) + tight-slot & COPY_COLD headroom fallback.
+    {
+        constexpr uint64_t kCompactSlot = 18100224ULL; // 17.262 MiB TP1 compact lossless slot
+        constexpr uint32_t kCopyHeadroom = lm::kCopySlots; // 16 copy slots
+        std::array<uint32_t, ds41::kNumLayers> typical_tp1{};
+        for (int l = lm::kLowestLender; l < ds41::kNumLayers; ++l) typical_tp1[size_t(l)] = 65u; // 12 * 65 = 780 slots
+        const lm::Loan l8 = lm::plan_largest_loan_with_headroom(8, 4, 16384, kCompactSlot, typical_tp1, 1, false, kCopyHeadroom);
+        CHECK(l8.frames == 8);
+        CHECK(l8.total_slots() <= 470u); // ~463-468 slots with bin-packing alignment; well under 780
+        lm::Loan l8_with_copy = l8;
+        CHECK(lm::add_whole_slots(l8_with_copy, kCopyHeadroom, typical_tp1) == kCopyHeadroom);
+        CHECK(l8_with_copy.total_slots() + 250u <= 780u); // ample spare headroom in L28..L39
+
+        // Tight slots: vary how many layers in L28..L39 can lend (e.g. carveout / pinned layers)
+        // and verify monotonic graceful fallback 8 -> 7 -> 6 -> 5 -> 4 -> 3 -> 2 -> 0 with copy-slot headroom.
+        int prev_frames = 8;
+        bool saw_mid = false, saw_le4 = false;
+        for (int active_layers : {12, 8, 7, 6, 5, 4, 3, 2, 1, 0}) {
+            std::array<uint32_t, ds41::kNumLayers> n{};
+            for (int l = ds41::kNumLayers - active_layers; l < ds41::kNumLayers; ++l) n[size_t(l)] = 65u;
+            const lm::Loan got = lm::plan_largest_loan_with_headroom(8, 4, 16384, kCompactSlot, n, 1, false, kCopyHeadroom);
+            CHECK(got.frames <= prev_frames);
+            if (got.frames > 4) {
+                lm::Loan chk = got;
+                CHECK(lm::add_whole_slots(chk, kCopyHeadroom, n) == kCopyHeadroom);
+                if (got.frames < 8) saw_mid = true;
+            } else if (got.frames >= 2) {
+                saw_le4 = true;
+            }
+            prev_frames = got.frames;
+        }
+        CHECK(saw_mid && saw_le4 && prev_frames == 0);
+        // Also verify single-layer contiguity limit: 37 compact slots (638.7 MiB) < 640 MiB kH4b -> 0 frames.
+        std::array<uint32_t, ds41::kNumLayers> too_narrow{};
+        for (int l = lm::kLowestLender; l < ds41::kNumLayers; ++l) too_narrow[size_t(l)] = 37u;
+        CHECK(lm::plan_largest_loan_with_headroom(8, 4, 16384, kCompactSlot, too_narrow, 1, false, kCopyHeadroom).frames == 0);
+
+        // Exact COPY_COLD starvation guard: build a lendable map where 8 frames barely fit (0 spare slots)
+        // so auto-unlock (base=4, max=8) falls back to <=7 to keep all 16 copy slots, while explicit (base=8, max=8)
+        // still honors the user's explicit 8-frame override.
+        const lm::Loan exact8 = lm::plan_loan(8, 16384, kCompactSlot, typical_tp1, 1, false);
+        CHECK(exact8.frames == 8);
+        const auto exact_map = exact8.slots; // 0 spare slots beyond the 8 frames
+        const lm::Loan auto_guard = lm::plan_largest_loan_with_headroom(8, 4, 16384, kCompactSlot, exact_map, 1, false, kCopyHeadroom);
+        CHECK(auto_guard.frames < 8 && auto_guard.frames >= 4);
+        const lm::Loan explicit8 = lm::plan_largest_loan_with_headroom(8, 8, 16384, kCompactSlot, exact_map, 1, false, kCopyHeadroom);
+        CHECK(explicit8.frames == 8);
+    }
+
+    // 4. Runtime integration: default W=1 runtime (base=4, solo=8) unlocks 8 subchunks for solo >=73K,
+    //    stays at 4 for <73K or non-solo, falls back cleanly on tight slots, and produces 0-ULP bit-exact output
+    //    in 1 encoder sweep over 8 chunks.
+    {
+        Runtime rt(4, 0, nullptr, 8);
+        rt.tp2_copy_slots_ = lm::kCopySlots;
+        CHECK(rt.tp1_layer_major_subchunks(kChunk, 65536, true) == 4);
+        CHECK(rt.tp1_layer_major_subchunks(kChunk, 131072, false) == 4);
+        CHECK(rt.tp1_layer_major_subchunks(kChunk, 131072, true) == 8);
+        CHECK(rt.tp1_layer_major_subchunks(kChunk) == 4); // default-arg call stays at base_subs
+
+        // Runtime with W=2 never unlocks above 4 even with solo=true and 131072 tokens.
+        Link link;
+        Runtime rt2(4, 0, &link, 4);
+        CHECK(rt2.tp1_layer_major_subchunks(kChunk, 131072, true) == 4);
+
+        // Bit-exact 8-chunk solo sweep through real 28c_tp1_layer_major.cuh (tp1_lm_subs_=4, tp1_lm_solo_subs_=8).
+        const int total = 8 * kChunk;
+        const Result off = run(0, total, 0);
+        const lm::Group g8 = lm::plan_group(total, kChunk, rt.tp1_layer_major_subchunks(kChunk, 131072, true));
+        CHECK(g8.count == 8 && g8.rows() == total);
+        std::vector<int32_t> slots(static_cast<size_t>(total), kPromptSlot),
+            tokens(static_cast<size_t>(total)), pos(static_cast<size_t>(total));
+        for (int m = 0; m < total; ++m) {
+            pos[size_t(m)]    = m;
+            tokens[size_t(m)] = token_at(m);
+        }
+        ForwardOutput out{};
+        out.lm_head_last_row_only = true;
+        std::string err;
+        CHECK(rt.forward_tokens_tp1_layer_major(slots.data(), tokens.data(), pos.data(), g8, nullptr, &out, &err, uint32_t(total)));
+        CHECK(cudaStreamSynchronize(rt.stream_) == cudaSuccess);
+        CHECK(rt.kv == off.kv && out.sampled == off.sampled);
+        CHECK(rt.tp2_proxy_.loans == 1 && rt.tp1_lm_fallbacks_ == 0u);
+        for (int l = 0; l < lm::kEncoderLayers; ++l) CHECK(rt.sweeps[size_t(l)] == 1);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1695,6 +2040,8 @@ int main() {
     test_two_tails();
     test_fallbacks();
     test_failures();
+    test_l20_and_kept_end_capture();
+    test_solo_long_subchunk_unlock();
     std::printf("test_tp1_layer_major_host: %d checks passed\n", g_checks);
     return 0;
 }

@@ -13,6 +13,9 @@
 //   6. Prints hashes. Built with -DQUARANTINE_BASELINE against the tree without the change, they
 //      must match.
 //   The same for the routers that compute their scores: certified INT8, RIDES, fused GEMV, p17e.
+//   7. A receive buffer that a failed ring never filled: the unpack kernel and the packed CSR kernels of a long prompt
+//      agree, for two and for four buffers (paired 32K). Every row has six different experts, refused rows have weight 0,
+//      healthy rows keep their bits. A refused row raises the ring's fault word, healthy rows and an older fault leave it.
 // `bench` and `bench-gemv` only measure the changed kernels; compare with the baseline build.
 // `gemv` runs only the routers that compute their scores.
 #include "../src/ds41_tp4_runtime.cu"
@@ -283,6 +286,101 @@ void test_router(bool bench) {
     std::printf("clean router hash %016llx\nrouter fault checks passed: %d\n", static_cast<unsigned long long>(hash), checks);
 }
 
+#ifndef QUARANTINE_BASELINE
+void test_ring_rows() {
+    constexpr int M = kRMax, kRow = prefill_p21b::kMoeAgRowBytes, kIds = prefill_p21b::kMoeAgEidsOffset, kRw = prefill_p21b::kMoeAgRwOffset;
+    const int32_t bad[][6] = {{3, 17, 90, 201, 300, 384}, {3, 17, 90, 90, 300, 383}, {0, 0, 0, 0, 0, 0}, {-1, 17, 90, 201, 300, 383},
+                              {17, 3, 90, 201, 300, 383}, {0x3f800000, 0x3f800000, 0x40000000, 0x3f000000, 0x3e800000, 0x3f800000}};
+    Csr c;
+    Guarded<int32_t> blk_b{size_t(kP16aCsrBlocks) * E}, blk_c{blk_b.n}, blk_d{blk_b.n}, mid{E + 1}, mid2{E + 1}, mid3{E + 1};
+    uint32_t* const word = pin<uint32_t>(1);
+    CU(cudaMemcpyToSymbol(router_guard::g_ring_fault, &word, sizeof(word)));
+    // Waits for the kernels since the last call. They ran on an empty word, or on the ring's own fault.
+    const auto check_word = [&](bool refused, uint32_t older = 0u) {
+        CU(cudaDeviceSynchronize());
+        const uint32_t v = __atomic_load_n(word, __ATOMIC_ACQUIRE);
+        REQUIRE(v == (older != 0u ? older : refused ? router_guard::kBadRowFault : 0u));
+        *word = 0u;
+    };
+    Guarded<uint8_t> fp8{size_t(M) * 5120}, sc{size_t(M) * 160};
+    for (const int step : {0, 1, 3, 7}) { // every `step`-th row is bad, 0 = none, 1 = all
+        std::vector<uint8_t> ag(size_t(M) * kRow, 0x11);
+        std::vector<int32_t> want(size_t(M) * 6);
+        std::vector<float> want_w(size_t(M) * 6);
+        for (int m = 0; m < M; ++m) for (int s = 0; s < 6; ++s) {
+            const bool is_bad = step != 0 && m % step == 0;
+            const int32_t e = is_bad ? bad[(m / step) % 6][s] : (m * 5) % 60 + s * 64;
+            const float w = 0.1f * float(s + 1);
+            std::memcpy(&ag[size_t(m) * kRow + kIds + s * 4], &e, 4);
+            std::memcpy(&ag[size_t(m) * kRow + kRw + s * 4], &w, 4);
+            want[size_t(m) * 6 + s] = is_bad ? router_guard::ring_row_stand_in(m, s) : e;
+            want_w[size_t(m) * 6 + s] = is_bad ? 0.0f : w;
+        }
+        c.reset(); blk_b.reset(); blk_c.reset(); blk_d.reset(); mid.reset(); mid2.reset(); mid3.reset(); fp8.reset(); sc.reset();
+        put(c.packed.p, ag);
+        rt_sp_unpack_moe_ag_kernel<<<96, 256>>>(c.packed.p, fp8.p, sc.p, c.ids.p, c.w.p, M, M, -1, kRow / 16);
+        check_word(step != 0);
+        // Two buffers of 64 rows, so that a refused row of the second one gets the experts it has in the unpacked list.
+        const uint8_t* const ag_b = c.packed.p + size_t(64) * kRow;
+        rt_moe_pack_csr_hist_ab_packed_kernel<<<kP16aCsrBlocks, 256>>>(c.packed.p, 64 * 6, ag_b, (M - 64) * 6, kRow, kIds, c.blk.p, blk_b.p);
+        check_word(step != 0);
+        rt_moe_pack_csr_scan_ab_kernel<<<1, E>>>(c.blk.p, blk_b.p, c.act.p, c.offs.p, mid.p, c.n_act.p, 0, 0, nullptr, nullptr, nullptr);
+        *word = 3u; // the ring failed first
+        rt_moe_pack_csr_scatter_ab_packed_kernel<<<kP16aCsrBlocks, 256>>>(
+            c.packed.p, 64 * 6, ag_b, (M - 64) * 6, 64, kRow, kIds, kRw, c.blk.p, blk_b.p, c.rows.p, c.rw.p, c.t2p.p, c.slot.p);
+        check_word(step != 0, 3u);
+        const auto o = verify_csr(c, M, 6, E, true); // the lists against what the unpack kernel wrote
+        blk_b.check(); mid.check(); fp8.check(); sc.check();
+        REQUIRE(o.ids == want && std::memcmp(o.w.data(), want_w.data(), want_w.size() * 4) == 0);
+
+        // Four buffers of different sizes, as in the paired 32K pass. A refused row counts from the start of its buffer.
+        const int at[5] = {0, 20, 64, 100, M};
+        const auto part = [&](int i) { return c.packed.p + size_t(at[i]) * kRow; };
+        const auto pairs = [&](int i) { return (at[i + 1] - at[i]) * 6; };
+        auto want4 = want;
+        for (int i = 0; i < 4; ++i) for (int m = at[i]; m < at[i + 1]; ++m) for (int s = 0; s < 6; ++s)
+            if (step != 0 && m % step == 0) want4[size_t(m) * 6 + s] = router_guard::ring_row_stand_in(m - at[i], s);
+        c.reset(); blk_b.reset(); mid.reset();
+        put(c.packed.p, ag); put(c.ids.p, want4); put(c.w.p, want_w);
+        rt_moe_pack_csr_hist_ab4_packed_kernel<<<kP16aCsrBlocks, 256>>>(
+            part(0), pairs(0), part(1), pairs(1), part(2), pairs(2), part(3), pairs(3), kRow, kIds, c.blk.p, blk_b.p, blk_c.p, blk_d.p);
+        check_word(step != 0);
+        rt_moe_pack_csr_scan_ab4_kernel<<<1, E>>>(c.blk.p, blk_b.p, blk_c.p, blk_d.p, c.act.p, c.offs.p, mid.p, mid2.p, mid3.p, c.n_act.p);
+        rt_moe_pack_csr_scatter_ab4_packed_kernel<<<kP16aCsrBlocks, 256>>>(
+            part(0), pairs(0), at[0], part(1), pairs(1), at[1], part(2), pairs(2), at[2], part(3), pairs(3), at[3],
+            kRow, kIds, kRw, c.blk.p, blk_b.p, blk_c.p, blk_d.p, c.rows.p, c.rw.p, c.slot.p);
+        check_word(step != 0);
+        {
+            const auto rows = get(c.rows.p, size_t(M) * 6); const auto slot = get(c.slot.p, size_t(M) * 6);
+            std::vector<int32_t> t2p(size_t(M) * 6, -1); // these kernels do not write it
+            for (int d = 0; d < M * 6; ++d) {
+                REQUIRE(rows[d] >= 0 && rows[d] < M && slot[d] < 6);
+                t2p[size_t(rows[d]) * 6 + slot[d]] = d;
+            }
+            put(c.t2p.p, t2p);
+        }
+        verify_csr(c, M, 6, E, true);
+        blk_b.check(); blk_c.check(); blk_d.check(); mid.check(); mid2.check(); mid3.check();
+
+        // A decode pass of three nodes, where rank 2 sends the experts: the same check inside the CSR kernel.
+        for (const int rows : {1, 5, 32}) {
+            std::vector<int32_t> raw(size_t(rows) * 6);
+            for (int m = 0; m < rows; ++m) std::memcpy(&raw[size_t(m) * 6], &ag[size_t(m) * kRow + kIds], 24);
+            c.reset();
+            put(c.ids.p, raw); put(c.w.p, std::vector<float>(size_t(rows) * 6, 0.5f));
+            rt_moe_pack_csr_kernel<<<1, 384>>>(c.ids.p, c.w.p, rows, c.act.p, c.offs.p, c.rows.p, c.rw.p, c.t2p.p, c.slot.p,
+                                               c.n_act.p, 0, nullptr, nullptr, nullptr, c.ctr, nullptr, true);
+            check_word(step != 0); // row 0 is one of the bad ones
+            put(c.ids.p, std::vector<int32_t>(want.begin(), want.begin() + rows * 6)); // what the lists must hold
+            verify_csr(c, rows, 6, E, true);
+        }
+    }
+    const uint32_t* none = nullptr;
+    CU(cudaMemcpyToSymbol(router_guard::g_ring_fault, &none, sizeof(none)));
+    std::printf("rows of a buffer that the ring never filled: passed\n");
+}
+#endif
+
 // Routers that compute the scores themselves: production decode uses the certified INT8 router,
 // the others are its fallbacks. Faults enter through the hidden state or the gate bias.
 struct GemvRouter { const char* name; std::vector<int> rows; std::function<void(Csr&, int)> run; };
@@ -427,8 +525,8 @@ int run(bool bench) {
 #ifdef QUARANTINE_BASELINE
     rt_rmsnorm_bf16_inplace_kernel<<<L, 256>>>(d_lat, d_nw, pack::DTYPE_BF16, L, D, kRmsNormEps);
 #else
-    uint32_t* word = pin<uint32_t>(kMaxSlots);
-    std::memset(word, 0, kMaxSlots * 4);
+    uint32_t* word = pin<uint32_t>(kMaxActiveRequests);
+    std::memset(word, 0, kMaxActiveRequests * 4);
     rt_rmsnorm_bf16_inplace_kernel<<<L, 256>>>(d_lat, d_nw, pack::DTYPE_BF16, L, D, kRmsNormEps, word, nullptr, 5);
 #endif
     const auto lat_clean = get(d_lat, lat.size());
@@ -466,6 +564,7 @@ int run(bool bench) {
     test_router(false);
     test_gemv_routers(false);
 #ifndef QUARANTINE_BASELINE
+    test_ring_rows();
     auto* d_loc = dev<DistributedArgmaxCandidate>(64);
     const float nan = std::numeric_limits<float>::quiet_NaN(), inf = std::numeric_limits<float>::infinity();
     uint32_t* row_fault = pin<uint32_t>(64);
@@ -548,11 +647,11 @@ int run(bool bench) {
     for (const float v : {nan, inf, -inf}) for (const int r : {0, 300, L - 1}) for (int mapped = 0; mapped < 2; ++mapped) {
         auto bad = lat; bad[size_t(r) * D + 17] = __float2bfloat16(v);
         put(d_lat, bad);
-        std::memset(word, 0, kMaxSlots * 4);
+        std::memset(word, 0, kMaxActiveRequests * 4);
         rt_rmsnorm_bf16_inplace_kernel<<<L, 256>>>(d_lat, d_nw, pack::DTYPE_BF16, L, D, kRmsNormEps,
                                                    word, mapped ? d_map : nullptr, 5);
         const auto out = get(d_lat, bad.size());
-        for (int s = 0; s < kMaxSlots; ++s) REQUIRE(word[s] == (s == (mapped ? map[r] : 5) ? 1u : 0u));
+        for (int s = 0; s < kMaxActiveRequests; ++s) REQUIRE(word[s] == (s == (mapped ? map[r] : 5) ? 1u : 0u));
         for (int m = 0; m < L; ++m) if (m != r) REQUIRE(std::memcmp(&out[size_t(m) * D], &lat_clean[size_t(m) * D], D * 2) == 0);
         ++checks;
     }
@@ -569,13 +668,71 @@ int run(bool bench) {
         if (real >= 0) bad[size_t(real) * D + 17] = __float2bfloat16(nan);
         const bool want = real >= 0 && (pos[real] & 1) != 0;
         put(d_lat, bad); put(d_pos, pos);
-        std::memset(word, 0, kMaxSlots * 4);
+        std::memset(word, 0, kMaxActiveRequests * 4);
         rt_rmsnorm_bf16_inplace_kernel<<<L, 256>>>(d_lat, d_nw, pack::DTYPE_BF16, L, D, kRmsNormEps,
                                                    word, mapped ? d_map : nullptr, 5, d_pos);
         const auto out = get(d_lat, bad.size());
-        for (int s = 0; s < kMaxSlots; ++s) REQUIRE(word[s] == (want && s == (mapped ? map[real] : 5) ? 1u : 0u));
+        for (int s = 0; s < kMaxActiveRequests; ++s) REQUIRE(word[s] == (want && s == (mapped ? map[real] : 5) ? 1u : 0u));
         for (int m = 0; m < L; ++m)
             if ((pos[m] & 1) && m != real) REQUIRE(std::memcmp(&out[size_t(m) * D], &lat_clean[size_t(m) * D], D * 2) == 0);
+        ++checks;
+    }
+    // Extended 128-slot fault sink: verify slots {0, 63, 64, 127} isolation with zero low-6-bit aliasing
+    // across rt_rmsnorm_bf16_inplace_kernel<kMaxSlots>, rt_csa2_check_even_carry_kernel<kMaxSlots>, and
+    // rt_lm_head_pack_arg_cands_kernel<false, kMaxSlots>.
+    {
+        auto* ext = pin<router_guard::FaultSinkExt>(1);
+        std::memset(static_cast<void*>(ext), 0, sizeof(*ext));
+        for (int s = 0; s < kMaxSlots; ++s) ext->slot_fault_pos[s] = UINT32_MAX;
+        constexpr int kExtRows = 4;
+        const std::vector<int32_t> ext_slots = {0, 63, 64, 127};
+        const std::vector<int32_t> ext_pos   = {10, 12, 14, 16};
+        auto* d_ext_slots = dev<int32_t>(kExtRows);
+        auto* d_ext_pos   = dev<int32_t>(kExtRows);
+        put(d_ext_slots, ext_slots);
+        put(d_ext_pos, ext_pos);
+
+        // 1) Norm fault on slot 64 (same low 6 bits as slot 0) and slot 127 (same low 6 bits as slot 63).
+        for (const int bad_row : {2, 3}) {
+            std::memset(static_cast<void*>(ext), 0, sizeof(*ext));
+            for (int s = 0; s < kMaxSlots; ++s) ext->slot_fault_pos[s] = UINT32_MAX;
+            std::vector<__nv_bfloat16> ext_lat(lat.begin(), lat.begin() + size_t(kExtRows) * D);
+            ext_lat[size_t(bad_row) * D + 11] = __float2bfloat16(nan);
+            put(d_lat, ext_lat);
+            rt_rmsnorm_bf16_inplace_kernel<kMaxSlots><<<kExtRows, 256>>>(
+                d_lat, d_nw, pack::DTYPE_BF16, kExtRows, D, kRmsNormEps,
+                ext->slot_fault, d_ext_slots, -1, nullptr, 7u, ext->slot_fault_pos, d_ext_pos);
+            CU(cudaDeviceSynchronize());
+            for (int s = 0; s < kMaxSlots; ++s) {
+                REQUIRE(ext->slot_fault[s] == (s == ext_slots[bad_row] ? 7u : 0u));
+                REQUIRE(ext->slot_fault_pos[s] == (s == ext_slots[bad_row] ? uint32_t(ext_pos[bad_row]) : UINT32_MAX));
+            }
+            // Pack candidates: only the faulted high slot gets fault_score(); low alias (0 or 63) stays clean!
+            h.bf16(kExtRows);
+            rt_lm_head_pack_arg_cands_kernel<false, kMaxSlots><<<1, 32>>>(
+                h.score, h.id, d_loc, kExtRows, nullptr, 0u,
+                ext->slot_fault, ext->slot_fault_pos, ext->slot_cleared, d_ext_slots, d_ext_pos);
+            const auto packed = get(d_loc, kExtRows);
+            for (int r = 0; r < kExtRows; ++r) {
+                REQUIRE(numeric_guard::score_faulted(packed[r].score) == (r == bad_row));
+            }
+            ++checks;
+        }
+        // 2) Even-carry check on slot 127 at even position 16.
+        std::memset(static_cast<void*>(ext), 0, sizeof(*ext));
+        for (int s = 0; s < kMaxSlots; ++s) ext->slot_fault_pos[s] = UINT32_MAX;
+        std::vector<float> ckv(size_t(kExtRows) * D, 1.0f);
+        ckv[size_t(3) * D + 5] = nan;
+        auto* d_ckv = dev<float>(ckv.size());
+        put(d_ckv, ckv);
+        rt_csa2_check_even_carry_kernel<kMaxSlots><<<kExtRows, 256>>>(
+            d_ckv, nullptr, d_ext_slots, d_ext_pos, kExtRows, 0,
+            ext->slot_fault, ext->slot_fault_pos, nullptr, 9u);
+        CU(cudaDeviceSynchronize());
+        for (int s = 0; s < kMaxSlots; ++s) {
+            REQUIRE(ext->slot_fault[s] == (s == 127 ? 9u : 0u));
+            REQUIRE(ext->slot_fault_pos[s] == (s == 127 ? 16u : UINT32_MAX));
+        }
         ++checks;
     }
     std::printf("quarantine checks passed: %d\n", checks);

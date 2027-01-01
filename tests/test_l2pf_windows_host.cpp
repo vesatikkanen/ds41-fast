@@ -259,16 +259,16 @@ void test_gap() {
 void test_w1_tail() {
     for (int M = -1; M <= 64; ++M) {
         CHECK(!w1_tail_on(false, kAll, M));
-        CHECK(w1_tail_on(true, kAll, M) == (M >= 4 && M <= 8));
+        CHECK(w1_tail_on(true, kAll, M) == (M >= 4 && M <= 16));
         CHECK(!w1_tail_on(true, kAll & ~kAgWqb, M));  // without W2 the wq_b head stays in this window
         CHECK(!w1_tail_on(true, kAll & ~kW1Qkv, M));
-        // DS41_L2PF_W1_TAIL_MIN_M moves the lower end only.
-        for (int min_m = 1; min_m <= 8; ++min_m) CHECK(w1_tail_on(true, kAll, M, min_m) == (M >= min_m && M <= 8));
+        // DS41_L2PF_W1_TAIL_MIN_M moves the lower end only (M=4..16 default, min_m=1..8).
+        for (int min_m = 1; min_m <= kW1TailMinMMax; ++min_m) CHECK(w1_tail_on(true, kAll, M, min_m) == (M >= min_m && M <= 16));
     }
-    for (const char* v : {(const char*)nullptr, "", "0", "9", "02", "2 ", " 2", "-1", "x", "10"}) {
+    for (const char* v : {(const char*)nullptr, "", "0", "9", ":", "@", "02", "2 ", " 2", "-1", "x", "10"}) {
         CHECK(parse_w1_tail_min_m(v) == 4 && w1_tail_min_m_recognised(v) == (v == nullptr || v[0] == '\0'));
     }
-    for (int m = 1; m <= 8; ++m) {
+    for (int m = 1; m <= kW1TailMinMMax; ++m) {
         const char v[2] = {char('0' + m), '\0'};
         CHECK(parse_w1_tail_min_m(v) == m && w1_tail_min_m_recognised(v));
     }
@@ -336,8 +336,10 @@ void test_wqb_full() {
         CHECK(wqb_full_on(true, 3, M) == (M >= 9 && M <= 42));
         CHECK(!wqb_full_on(false, 3, M));
         for (int world : {1, 2, 4}) CHECK(!wqb_full_on(true, world, M) && !wqb_full(world, M));
-        // Never in the rows of the older wq_b tail, so the two cannot both apply.
-        CHECK(!(wqb_full_on(true, 3, M) && w1_tail_on(true, kAll, M, 1)));
+        // Above 16 rows w1_tail is off; at 9..16 rows on three ranks wqb_full runs first in 26_moe.cuh
+        // (layers 0..38) while w1_tail still provides the last-layer LM head hint.
+        if (M > kW1TailMaxM) CHECK(!(wqb_full_on(true, 3, M) && w1_tail_on(true, kAll, M, 1)));
+        CHECK(!(w1_qkv_on(kAll, M) && w1_post_on(kAll, M))); // W1 QKV (1..16) and W1 Post (17..32) never overlap
     }
     CHECK(wqb_full_enabled() == ds41::parse_bool_with_default(std::getenv("DS41_TP3_WQB_FULL_L2PF"), true));
 

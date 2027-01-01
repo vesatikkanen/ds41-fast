@@ -164,7 +164,7 @@ void test_fused_shared_guard() {
         "run_shared=false rejects");
     EXPECT_TRUE(!can_use_w2_p24a_fused_shared(
         true, true, true, false, false, 0, 7040, 5120, 576, 5120, 576, a16, s2, a16, s2),
-        "sh_inline=false (hoisted A) rejects");
+        "sh_inline=false rejects");
     EXPECT_TRUE(!can_use_w2_p24a_fused_shared(
         true, true, true, true, true, 0, 7040, 5120, 576, 5120, 576, a16, s2, a16, s2),
         "has_ext_shared_out=true rejects");

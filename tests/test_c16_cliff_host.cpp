@@ -31,7 +31,9 @@
 #include "ds41_decode_graph.hpp"
 #include "ds41_decode_moe_lpt.cuh"
 #include "ds41_pdl_fused_epilogue.cuh"
+#include "ds41_profiled_budget.hpp"
 #include "ds41_spec.hpp"
+#include "ds41_tp_policy.hpp"
 #include "ds41_z2b_runtime_bridge.cuh"
 
 #include <cmath>
@@ -340,6 +342,34 @@ void test_c1_step_model_recalibration() {
     std::printf("[PASS] test_c1_step_model_recalibration (T(M)=19.5+2.6*M, M5=32.5ms, M6=35.1ms, env overrides OK)\n");
 }
 
+// ----------------------------------------------------------------------------
+// 5. GO #1 C=16 Intermediate Buckets & 48->49 / 64->65 / 96->97 Cliff Parity
+// ----------------------------------------------------------------------------
+void test_go1_c16_intermediate_buckets_and_cliff_parity() {
+    namespace pb = ds41::profiled_budget;
+    namespace rt = ds41::runtime;
+
+    static_assert(pb::kC16IntermediateBuckets.size() == rt::kC16IntermediateDecodeBuckets.size(),
+                  "profiled_budget and DecodeGraph C=16 intermediate bucket tables must match");
+    for (size_t i = 0; i < pb::kC16IntermediateBuckets.size(); ++i) {
+        REQUIRE(pb::kC16IntermediateBuckets[i] == rt::kC16IntermediateDecodeBuckets[i]);
+        REQUIRE(rt::is_c16_intermediate_decode_bucket(pb::kC16IntermediateBuckets[i]));
+        REQUIRE(!rt::is_canonical_decode_bucket(pb::kC16IntermediateBuckets[i]));
+    }
+    REQUIRE(ds41::tp::tp_feature_policy(4).c16_intermediate_buckets);
+    REQUIRE(!ds41::tp::tp_feature_policy(3).c16_intermediate_buckets);
+    REQUIRE(!ds41::tp::tp_feature_policy(2).c16_intermediate_buckets);
+    REQUIRE(!ds41::tp::tp_feature_policy(1).c16_intermediate_buckets);
+
+    const pb::CostTable cost{};
+    REQUIRE(cost.c16_forward_ms(48) == 99.9f);
+    REQUIRE(cost.c16_forward_ms(64) == 119.6f);
+    REQUIRE(cost.c16_forward_ms(49) - cost.c16_forward_ms(48) > 2.0f);
+    REQUIRE(cost.c16_forward_ms(65) - cost.c16_forward_ms(64) > 2.5f);
+    REQUIRE(cost.c16_forward_ms(97) - cost.c16_forward_ms(96) > 1.7f);
+    std::printf("[PASS] test_go1_c16_intermediate_buckets_and_cliff_parity (8 buckets, TP4-only, cliffs 49/65/97)\n");
+}
+
 } // namespace
 
 int main() {
@@ -347,6 +377,7 @@ int main() {
     test_high_bw_decode_kernel_gates();
     test_p17i_c16_bucket_audit();
     test_c1_step_model_recalibration();
+    test_go1_c16_intermediate_buckets_and_cliff_parity();
     std::printf("\nALL PASS 20C HOST TESTS PASSED!\n");
     return 0;
 }

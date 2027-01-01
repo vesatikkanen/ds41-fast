@@ -11,6 +11,7 @@
 #include "ds41_config.h"
 #include "ds41_ctrl_fastpath.hpp"
 #include "ds41_dspark_svd_head.cuh"
+#include "ds41_dspark_tile.hpp"
 #include "ds41_predraft_compact.hpp"
 #include "ds41_spec.hpp"
 
@@ -906,8 +907,56 @@ static void test_lead_cutoff_has_one_parser() {
     std::printf("[PASS] test_lead_cutoff_has_one_parser\n");
 }
 
+static void test_physical_blk2_and_tile_cap() {
+    using namespace ds41::predraft_p27d;
+    using namespace ds41::dspark_tile;
+
+    // Startup agreement fold: off is invariant, on is distinct.
+    assert(fold_dspark_body_blk2_agreement(0x123456789abcdef0ULL, false) == 0x123456789abcdef0ULL);
+    assert(fold_dspark_body_blk2_agreement(0x123456789abcdef0ULL, true) != 0x123456789abcdef0ULL);
+
+    // Physical block-2 override applies only when !use_causal_refiner && override == 2 && 1 <= K <= 2.
+    for (int B : {1, 8, 16, 32, 64}) {
+        assert(resolve_dspark_body_blk(B, 1, false, 3, 2048, false, 2) == 2);
+        assert(resolve_dspark_body_blk(B, 2, false, 3, 2048, false, 2) == 2);
+        // Causal refiner always keeps blk=5.
+        assert(resolve_dspark_body_blk(B, 2, true, 3, 2048, false, 2) == 5);
+        // K >= 3 ignores override==2 and falls back to normal resolution.
+        assert(resolve_dspark_body_blk(B, 3, false, 3, 2048, false, 2) ==
+               resolve_dspark_body_blk(B, 3, false, 3, 2048, false, 0));
+    }
+    // Respects max_batch_tokens when B * 2 > max_batch_tokens.
+    assert(resolve_dspark_body_blk(64, 1, false, 3, 96, false, 2) == 1);
+
+    // Fast-body tile cap keeps every tile <= 192 body rows across b in {2, 3, 5, 7, 8}.
+    assert(fast_body_tile_cap(2) == 64);
+    assert(fast_body_tile_cap(3) == 64);
+    assert(fast_body_tile_cap(5) == 32);
+    assert(fast_body_tile_cap(7) == 24);
+    assert(fast_body_tile_cap(8) == 24);
+
+    for (int B : {1, 16, 17, 24, 25, 32, 33, 64, 65, 96, 128}) {
+        for (int K : {1, 2, 3, 5, 7}) {
+            for (int ov : {0, 2}) {
+                if (ov == 2 && K > 2) continue;
+                const int cap = resolve_dispatch_tile_cap(B, K, false, 3, 2048, false, false, ov);
+                const auto tp = plan_tiles(B, K, cap);
+                assert(tp.valid());
+                for (int t = 0; t < tp.num_tiles; ++t) {
+                    const int tn = tp.tiles[static_cast<size_t>(t)].count;
+                    const int sblk = resolve_c16_short_blk(tn, 3, false);
+                    const int blk = resolve_dspark_body_blk(tn, K, false, sblk, 2048, false, ov);
+                    assert(tn * blk <= 192);
+                }
+            }
+        }
+    }
+    std::printf("[PASS] test_physical_blk2_and_tile_cap (every tile <= 192 body rows)\n");
+}
+
 int main() {
     test_lead_cutoff_has_one_parser();
+    test_physical_blk2_and_tile_cap();
     test_level1_predraft_compaction();
     test_level3_c16_short_blk_and_binv();
     test_blk_by_chats();

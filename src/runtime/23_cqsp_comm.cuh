@@ -295,6 +295,10 @@ DecodeGraphCacheStats Ds41Tp4Runtime::decode_graph_stats() const noexcept {
     return decode_graphs_.stats();
 }
 
+bool Ds41Tp4Runtime::decode_graph_strict_buckets() const noexcept {
+    return decode_graphs_.strict_buckets();
+}
+
 bool Ds41Tp4Runtime::run_allreduce_f32(
     float* d_buf, size_t num_elems, std::string* err_out, bool bf16_ag_exact, comm::RingArSite site
 ) {

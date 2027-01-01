@@ -18,6 +18,7 @@
 #include "ds41_sampler.hpp"
 #include "ds41_sync_opt.hpp"
 #include "ds41_tp_layout.hpp"
+#include "token_list_model.hpp"
 
 #include <algorithm>
 #include <array>
@@ -197,12 +198,21 @@ public:
 
     bool masked_draws_ready() const { return true; }
     bool row_logits_ready() const { return logits_ready; }
+    bool reduce_lm_head_argmax(DistributedArgmaxCandidate* cands, int M, uint32_t seq) {
+        return comm_.allreduce_argmax && comm_.allreduce_argmax(cands, M, seq);
+    }
     bool quarantined = false;
     bool teardown_quarantined() const { return quarantined; }
     void mark_teardown_quarantined() { quarantined = true; }
     int bad_row = -1, bad_pos = -1;
     bool slot_state_faulted_at(int slot, int pos) const { return slot == 1 && bad_pos >= 0 && pos >= bad_pos; }
     bool last_row_faulted(int row) const { return row >= 0 && row == bad_row; }
+    std::vector<ds41::token_list::List> lists; // [row][rank], what the last pass left (DS41_FILTER_PASS_LIST)
+    ds41::token_list::View token_lists(int batch_row) const {
+        const size_t world = static_cast<size_t>(weights_->world_size());
+        if (batch_row < 0 || static_cast<size_t>(batch_row) * world >= lists.size()) return {};
+        return {lists.data() + static_cast<size_t>(batch_row) * world, 1, static_cast<int>(world)};
+    }
     int  freeze_tc_decode_gemv() const { return 0; }
     bool initialized_ = true, logits_ready = true;
     struct { int max_slots = 64; } cfg_;
@@ -230,6 +240,7 @@ public:
     std::unique_ptr<MaskedDrawDevice> device = std::make_unique<MaskedDrawDevice>();
     std::unique_ptr<MaskedDrawHost> host = std::make_unique<MaskedDrawHost>();
     const uint16_t *d_batch_last_hidden_ = nullptr, *d_slot_last_hidden_ = nullptr;
+    struct { bool hidden_valid(int, int) const noexcept { return true; } } batch_row_validity_{};
     MaskedDrawDevice* d_masked_ = device.get();
     MaskedDrawHost* h_masked_ = host.get();
     float *d_masked_logits_ = nullptr, *h_row_logits_ = nullptr;
@@ -285,7 +296,8 @@ struct ds41_engine_t {
         double redraw_ms = 0.0;
         std::vector<ds41::grammar::MaskedRow> test_rows;
         std::vector<const TokenSampleOutput*> test_want;
-        uint64_t test_equal = 0u, test_apart = 0u;
+        uint64_t test_lists = 0u, test_pass[std::size(ds41::grammar::kRedrawTestFilters)]{};
+        uint64_t test_equal = 0u, test_apart = 0u, test_filtered = 0u, test_short[std::size(ds41::grammar::kRedrawTestFilters)]{};
     } decode_scratch;
     explicit ds41_engine_t(Ds41Tp4Runtime& r) : tp4_runtime(r) {}
 };
@@ -457,7 +469,7 @@ void test_redraw_witness() {
 
 void test_steps(int rounds) {
     std::mt19937_64 rng(20261226u);
-    long tokens = 0, faults = 0, plain_steps = 0, filtered_rows = 0, changed = 0, first_tokens = 0, went_on = 0, failed_steps = 0, ring_faults = 0, apart_rows = 0, draw_faults = 0;
+    long tokens = 0, faults = 0, plain_steps = 0, filtered_rows = 0, changed = 0, first_tokens = 0, went_on = 0, failed_steps = 0, ring_faults = 0, apart_rows = 0, draw_faults = 0, short_rows = 0, pass_rows = 0, test_lists = 0, begin_later = 0;
     Counts seen;
     int worker_faults = 0;
     for (int round = 0; round < rounds; ++round) {
@@ -478,6 +490,8 @@ void test_steps(int rounds) {
         }
         ds41_engine_t engine(*ranks[0]);
         engine.redraw_test = rng() % 12u == 0u;
+        engine.decode_scratch.filter_redraw.short_list = round % 2 != 0; // DS41_FILTER_SHORTLIST
+        const bool pass_lists = round % 4 >= 2;                          // DS41_FILTER_PASS_LIST
         if (rng() % 40u == 0u) engine.cluster.fail_in = static_cast<int>(rng() % 3u);
         int  ring_in = rng() % 20u == 0u ? static_cast<int>(rng() % 3u) : -1; // the exchange that one rank does not finish
         const int ring_rank = static_cast<int>(rng() % static_cast<unsigned>(world));
@@ -552,6 +566,14 @@ void test_steps(int rounds) {
                 ds41::SampleParams{r.params.seed, r.params.temperature, 1.0f, 0}, nullptr, ds41::grammar::vocab_words(kVocabSize), world);
             hidden.push_back(h);
             sampled.push_back({d.token_id, d.score});
+            if (!pass_lists) return;
+            const ds41::TokenRace race{r.params.seed, seq.size() - 1u, 1.0 / static_cast<double>(r.params.temperature)};
+            for (int k = 0; k < world; ++k) {
+                const auto cut = small_range(k, world);
+                ranks[0]->lists.push_back(r.params.temperature > 0.0f ? token_list_model::make(
+                    l.data(), static_cast<int>(cut.first), static_cast<int>(cut.first + cut.size()), race, {d.token_id, d.score, false}, 0.01) : ds41::token_list::List{});
+            }
+            if (rng() % 3u == 0u) ranks[0]->lists.back().ok = 0; // such rows go the full way between others that do not
         };
         for (size_t i = 0; i < lanes.size(); ++i) {
             auto& lane = lanes[i];
@@ -579,6 +601,11 @@ void test_steps(int rounds) {
                 lane.reference = std::make_unique<Grammar>(g);
                 const ds41_grammar_hooks_t hooks{new Grammar(g), &Grammar::build, &Grammar::advance, &Grammar::destroy};
                 REQUIRE(r.grammar.install(&hooks));
+            } else if (!plain && rng() % 3u == 0u) { // hooks that begin later: a filter alone must not ask them for masks
+                const ds41_grammar_hooks_t hooks{nullptr, [](void*, const int32_t*, size_t, uint32_t, uint32_t*, uint8_t*) -> int32_t { REQUIRE(false); return -1; },
+                                                 [](void*, const int32_t*, size_t) -> int32_t { return 0; }, nullptr};
+                REQUIRE(r.grammar.install(&hooks, static_cast<uint32_t>(r.generated) + 1u));
+                ++begin_later;
             }
             // Drafts: mostly what comes out in the end, sometimes what the pass draws, sometimes anything.
             const int k = first ? 0 : static_cast<int>(rng() % 7u);
@@ -664,11 +691,18 @@ void test_steps(int rounds) {
         }
         REQUIRE(!engine.cluster.cmd.open);
         if (!engine.redraw_test) REQUIRE(g_count.command_rows - at.command_rows == engine.decode_scratch.redrawn);
+        const int settled = engine.decode_scratch.filter_redraw.settled;
+        REQUIRE(settled <= engine.decode_scratch.redrawn && (settled == 0 || round % 2 != 0));
+        short_rows += settled;
+        const int from_pass = engine.decode_scratch.filter_redraw.from_pass;
+        REQUIRE(from_pass == 0 || (pass_lists && !first));
+        pass_rows  += from_pass;
+        test_lists += static_cast<long>(engine.decode_scratch.test_lists);
         for (auto& lane : lanes) {
             auto& r = engine.reqs.at(lane.id);
             const Expected want = one_at_a_time(r, lane.reference.get(), lane.seq, text, lane.drafts);
             std::vector<int32_t> got;
-            const bool filtered = r.filter.on(), inc_check = r.grammar.active();
+            const bool filtered = r.filter.on(), inc_check = r.grammar.checks(r.generated);
             // As in the step: with a schema a row is looked at when its token goes out, else all of them come first, and with a
             // fault none goes out.
             for (size_t j = 0; !inc_check && !r.faulted(); ++j) {
@@ -703,11 +737,12 @@ void test_steps(int rounds) {
     }
     seen = g_count;
     std::printf("[PASS] %d steps: %ld tokens as one at a time, %ld from filtered requests (%ld of them changed), %ld drafts right only by the check, %ld first tokens, %ld faults, "
-                "%ld lost commands, %ld ring faults, %ld faults of the redraw alone\n", rounds, tokens, filtered_rows, changed, went_on, first_tokens, faults, failed_steps, ring_faults, draw_faults);
+                "%ld lost commands, %ld ring faults, %ld faults of the redraw alone, %ld rows settled by the short list, %ld by the lists of the pass, %ld lists tested\n", rounds, tokens, filtered_rows, changed, went_on, first_tokens, faults,
+                failed_steps, ring_faults, draw_faults, short_rows, pass_rows, test_lists);
     std::printf("[PASS] %ld steps without a filter or schema: 0 commands, 0 launches, 0 copies, 0 bytes sent (all other steps, payloads of the model without headers: %ld commands with %ld rows, "
                 "%ld launches, %ld copies, %ld bytes)\n", plain_steps, seen.commands, seen.command_rows, seen.launches, seen.copies, seen.wire_bytes);
     REQUIRE(worker_faults > 0);
-    REQUIRE(seen.most_rows == ds41::grammar::kMaxMaskedRows && plain_steps > rounds / 10 && changed > rounds / 10 && went_on > 50 && faults > 50 && failed_steps > 5 && ring_faults > 5 && apart_rows > 50 && draw_faults > 20);
+    REQUIRE(seen.most_rows == ds41::grammar::kMaxMaskedRows && plain_steps > rounds / 10 && changed > rounds / 10 && went_on > 50 && faults > 50 && failed_steps > 5 && ring_faults > 5 && apart_rows > 50 && draw_faults > 20 && short_rows > rounds / 4 && pass_rows > rounds / 4 && test_lists > rounds / 40 && begin_later > rounds / 2);
 }
 
 // Where the ranks meet. An exchange takes place only if all of them come with the same kind and number.

@@ -568,12 +568,12 @@ static void test_feature_policy() {
     CHECK(three.sharded_qkv && three.sharded_engram && three.sharded_main_proj && three.sharded_indexer && three.sharded_mhc);
     CHECK(three.lpt_moe && three.dspark_fast_moe && three.lmhead_g16 && three.sampled_tree && three.rdma_ctrl);
     // What has code for four ranks only. Switching one of these on needs that code first.
-    CHECK(!three.wormhole && !three.c1_t1 && !three.shortlist_1ag && !three.compact_engram && !three.cyclic4_tail);
+    CHECK(!three.wormhole && !three.c1_t1 && !three.compact_engram && !three.cyclic4_tail);
     CHECK(!three.even_sp_a2a && !three.prefill_indexer && !three.cqsp64_gather && !three.joint_w2);
-    CHECK(!three.vision_tp && !three.gumbel_1ag);
+    CHECK(!three.vision_tp);
     CHECK(three.l20_ckpt); // opt-in on both: its shards and gathers follow tp::sp_rows
     CHECK(three.vision_roce_bcast); // opt-in on four, on with three: DS41_TP3_VISION_ROCE, one hop to both workers
-    CHECK(off3 == 11);
+    CHECK(off3 == 9);
 
     // Width rules follow the loaded pack, not only the world size.
     CHECK(tp::tp_feature_policy({4, 512}).lpt_moe && !tp::tp_feature_policy({4, 512}).w1w3_pipe);
@@ -597,7 +597,7 @@ static void test_feature_policy() {
     {
         const P two = tp::tp_feature_policy(2);
         CHECK(two.sp_prefill && two.gpu_ring && two.direct_mr && two.gpu_merge && two.sharded_reads() && !two.vision_tp);
-        CHECK(two.even_sp_a2a && two.c1_t1 && two.gumbel_1ag && two.vision_roce_bcast && !two.cqsp64_gather && !two.wormhole);
+        CHECK(two.even_sp_a2a && two.c1_t1 && two.vision_roce_bcast && !two.cqsp64_gather && !two.wormhole);
         CHECK(two.split_prefill == prefill_moe::has_tile_kernels(1152) &&
               two.w1w3_pipe == prefill_moe::has_tile_kernels(1152) &&
               two.lpt_moe == moe_w2::lpt_width(1152) &&

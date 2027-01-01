@@ -87,11 +87,12 @@ void test_tail() {
     }
 }
 
-void test_proxy(unsigned world, StripePolicy policy, bool pipeline, bool fail) {
+void test_proxy(unsigned world, StripePolicy policy, bool pipeline, bool fail, bool rotate = false) {
     constexpr uint32_t slots = 4;
-    const uint64_t bytes = (18u << 20) / world;
+    const uint64_t bytes = rotate ? compact_slot_layout(2304).stride_bytes : (18u << 20) / world;
     Tp2ExpertCacheConfig c{};
     c.world_size = world;
+    c.writable_slots = rotate ? 1u : 0u;
     c.expert_slot_bytes = bytes;
     c.avg_cap = 8;
     c.nonuniform_caps = false;
@@ -99,7 +100,7 @@ void test_proxy(unsigned world, StripePolicy policy, bool pipeline, bool fail) {
     c.explicit_pin = 0;
     Tp2ExpertCacheDir dir;
     CHECK(dir.init(c));
-    Tp2HostNumaSlab staging, resident, pad, ahead;
+    Tp2HostNumaSlab staging, resident, pad, ahead, homes;
     CHECK(staging.alloc(slots * bytes, true) && resident.alloc(c.avg_cap * bytes, true));
     CHECK(pad.alloc(kPageBytes, true) && ahead.alloc(bytes, true));
     NvmeArbiter arb;
@@ -114,8 +115,13 @@ void test_proxy(unsigned world, StripePolicy policy, bool pipeline, bool fail) {
         if (fail) throw std::bad_alloc();
         return true;
     });
-    CHECK(engine.init(config, std::move(backend), {{staging.data(), staging.alloc_bytes()},
-          {pad.data(), pad.alloc_bytes()}, {ahead.data(), ahead.alloc_bytes()}}, 1, pad.data(), -1, -1, &arb));
+    std::vector<RegisteredBufDesc> buffers = {{staging.data(), staging.alloc_bytes()},
+          {pad.data(), pad.alloc_bytes()}, {ahead.data(), ahead.alloc_bytes()}};
+    if (rotate) {
+        CHECK(homes.alloc(kNumLayers * bytes, false));
+        buffers.push_back({homes.data(), homes.alloc_bytes()});
+    }
+    CHECK(engine.init(config, std::move(backend), buffers, 1, pad.data(), -1, -1, &arb));
     Tp2DoorbellAbi door{};
     door.reset();
     auto table = std::make_unique<Tp2SplitSlotTable>();
@@ -124,7 +130,7 @@ void test_proxy(unsigned world, StripePolicy policy, bool pipeline, bool fail) {
     b.mode = PoolBackingMode::HybridCudaMallocHostNuma;
     b.slot_bytes = bytes;
     b.file_data_offset = kPageBytes;
-    b.resident_layer_bases[0] = resident.bytes_ptr();
+    b.resident_layer_bases.fill(resident.bytes_ptr()); // reads only on layer 0
     b.demand_staging_base = staging.bytes_ptr();
     b.demand_staging_slots = slots;
     b.demand_staging_buf_idx = 0;
@@ -132,6 +138,15 @@ void test_proxy(unsigned world, StripePolicy policy, bool pipeline, bool fail) {
     b.probation_buf_idx = 2;
     b.probation_slots = 1;
     b.resident_is_device_mem = false;
+    DriveCells cells;
+    if (rotate) {
+        std::vector<DriveCell> memory;
+        append_cells(memory, homes.bytes_ptr(), kNumLayers, bytes, 3, 0);
+        append_cells(memory, staging.bytes_ptr(), slots, bytes, 0, 0);
+        append_cells(memory, ahead.bytes_ptr(), 1, bytes, 2, 0);
+        CHECK(cells.init(1, slots, 1, std::move(memory)));
+        b.cells = &cells;
+    }
     Tp2NvmeProxyConfig cfg{};
     cfg.pin_cpu = -1;
     cfg.enable_role_major_pipeline = pipeline;
@@ -150,6 +165,7 @@ void test_proxy(unsigned world, StripePolicy policy, bool pipeline, bool fail) {
         CHECK(door.load_w13_done_seq_acquire() == n && door.load_done_seq_acquire() == n);
         if (!ok) break;
     }
+    if (rotate && !fail) CHECK(proxy.residents_in_place() && cells.version() > 0);
     watching = false;
     proxy.stop();
     CHECK(submitted);
@@ -171,5 +187,7 @@ int main() {
         test_proxy(w, StripePolicy::LargeRole, false, false);
         test_proxy(w, StripePolicy::LargeRole, true, true);
     }
-    std::puts("Drive memory: 4000 split tails, 10 proxy cases, no new on demand. PASS");
+    test_proxy(1, StripePolicy::LargeRole, true, false, true);
+    test_proxy(1, StripePolicy::LargeRole, true, true, true);
+    std::puts("Drive memory: 4000 split tails, 12 proxy cases including rotation, no new on demand. PASS");
 }

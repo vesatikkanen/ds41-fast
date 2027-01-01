@@ -687,7 +687,7 @@ static void test_expb_preflight_and_engine_wiring() {
             CHECK(rel != std::string::npos && at - rel < 200u);
             ++closes;
         }
-        CHECK(closes == (src == &s10 ? 1u : 2u));
+        CHECK(closes == (src == &s10 ? 1u : 3u));
     }
     CHECK(s14.find("tp2_residency_digest_u64()") != std::string::npos);
     CHECK(s14.find("apply_tp2_residency_startup_agreement") != std::string::npos);

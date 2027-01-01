@@ -52,6 +52,50 @@ static void policy() {
     }
 }
 
+static void mhc_windows() {
+    using namespace force_prefill_fast;
+    unsetenv("DS41_PREFILL_MHC_ROWS");
+    CHECK(mhc_rows_from_env() == 0);
+    for (const char* s : {"", "0450", "-1", "+450", "450 ", " 450", "450a", "4294967746"})
+        CHECK(mhc_rows(s) == 0);
+    for (int cap = 0; cap <= 700; ++cap) {
+        setenv("DS41_PREFILL_MHC_ROWS", std::to_string(cap).c_str(), 1);
+        const int limit = mhc_rows_from_env();
+        const int want = cap >= 129 && cap <= 500 ? cap : 128;
+        CHECK(limit == (want == 128 ? 0 : want));
+        for (int m = 1; m <= 700; ++m) {
+            CHECK(mhc_on(15, true, false, m, m, limit) == (m <= want));
+            CHECK(!mhc_on(6, true, false, m, m, limit));
+            CHECK(!mhc_on(15, false, false, m, m, limit));
+            CHECK(!mhc_on(15, true, true, m, m, limit));
+            CHECK(!mhc_on(15, true, false, m, m - 1, limit));
+        }
+        int next = 0;
+        for_each_mhc_window(cap, [&](int first, int n) {
+            CHECK(first == next && n == std::min(128, cap - first));
+            next += n;
+        });
+        CHECK(next == cap);
+    }
+    unsetenv("DS41_PREFILL_MHC_ROWS");
+
+    // Plant a different limit on each rank in turn. Preserve the layer plan, including a real mismatch.
+    using Plan = std::array<uint8_t, 3>;
+    for (int ranks = 1; ranks <= 4; ++ranks) {
+        for (int bad = -1; bad < ranks; ++bad) {
+            for (int other : {0, 194, 449, 451, 500}) {
+                Plan peers[4]{}, expected[4]{};
+                for (int r = 0; r < ranks; ++r) {
+                    expected[r] = peers[r] = Plan{uint8_t(1 << (r % 3)), uint8_t(r == bad ? 4 : 0), 31};
+                    put_mhc_rows(peers[r].data(), r == bad ? other : 450);
+                }
+                CHECK(agree_mhc_rows(peers, ranks) == (bad < 0 ? 450 : ranks == 1 ? other : 0));
+                for (int r = 0; r < ranks; ++r) CHECK(peers[r] == expected[r]);
+            }
+        }
+    }
+}
+
 // DS41_SP_MIN_M and the flag together, for both settings of BINV. Three ranks differ in one point: with the flag
 // unset or empty they have bit 16. A flag that is set, the rollback values 15 and 0 too, gives them the numbers of four.
 static void sp_threshold() {
@@ -167,6 +211,7 @@ static void runtime_order() {
 
 int main() {
     policy();
+    mhc_windows();
     sp_threshold();
     tiles();
     certificates();

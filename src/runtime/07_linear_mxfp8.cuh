@@ -1150,8 +1150,12 @@ cudaError_t launch_linear_fp8_prequant(
         ? g_tl_binv_exact_override : env_batch_invariant_exact();
     const bool eff_tc_gemv = g_tl_linear_cfg_override_active
         ? g_tl_lin_tc_decode_gemv_override : env_tc_decode_gemv();
+    const bool binv_cublaslt_ok = (eff_binv == 0 || (eff_binv == 1 && M > 1024));
+    // Native ascending-K mma.m16n8k32 kernels (`64x128_k128`, `dense_fp32_tma`) match `mma_tiled`
+    // at 0-ULP for all M >= 129 (including SP-local M_sp <= 1024 at 2K, 4K, 8K Mode-1 half-B,
+    // and L20..L39 CED tails). Only cuBLASLt stays gated on `binv_cublaslt_ok` (`M > 1024`,
+    // which also covers 8K Mode-1 asymmetric half-A at M_sp = 1,408).
     const bool aligned_k128_opt = aligned_mma && (M >= 129) && env_prefill_opt_enabled() &&
-                                  (eff_binv == 0 || (eff_binv == 1 && M > 1024)) &&
                                   ((K & 63) == 0) && ((w_col_off & 63) == 0) &&
                                   ((w.cols & 63) == 0) && ((a_row_stride & 63) == 0) &&
                                   ((a_group_off & 63) == 0) &&
@@ -1166,8 +1170,9 @@ cudaError_t launch_linear_fp8_prequant(
             c_fp8_out, c_sc_out, false);
         return cudaPeekAtLastError();
     }
+    const int tc_max_m = force_prefill_kernels ? 96 : 128;
     if (aligned_mma && c_fp8_out != nullptr && c_sc_out != nullptr && out_bf16) {
-        if (!force_prefill_kernels && M >= 1 && M <= 128 && eff_tc_gemv) {
+        if (M >= 1 && M <= tc_max_m && eff_tc_gemv) {
             if (M <= 16) {
                 dim3 grid((N + 31) / 32, 1, groups);
                 rt_linear_mxfp8_tc_decode_kernel<true, 1, 4, 8, 1, true><<<grid, 128, 0, stream>>>(
@@ -1225,7 +1230,7 @@ cudaError_t launch_linear_fp8_prequant(
         return cudaPeekAtLastError();
     }
     if (aligned_mma) {
-        if (!force_prefill_kernels && M >= 1 && M <= 128 && eff_tc_gemv) {
+        if (M >= 1 && M <= tc_max_m && eff_tc_gemv) {
             // Pass 7A-v4: Single-Buffered Native dev_ld_u4_pol (261 GB/s on GB10!) 256B-Burst Blackwell MXFP8 Decode MMA!
             if (M <= 16) {
                 if (N <= 1536) {
@@ -1373,7 +1378,7 @@ cudaError_t launch_linear_fp8_prequant(
                     M, N, K, w_row_off, w_col_off, w.cols,
                     a_row_stride, a_group_off, c_row_stride, c_group_off, w_group_row_stride);
             }
-        } else if (!force_prefill_kernels && M <= 16) {
+        } else if (M <= 16) {
             if (N <= 1536) {
                 dim3 grid((N + 31) / 32, (M + 15) / 16, groups);
                 if (out_bf16) {
@@ -1401,7 +1406,7 @@ cudaError_t launch_linear_fp8_prequant(
                         a_row_stride, a_group_off, c_row_stride, c_group_off, w_group_row_stride);
                 }
             }
-        } else if (!force_prefill_kernels && M <= 128 && (((N + 63) / 64) * ((M + 63) / 64) * groups < 36)) {
+        } else if (M <= tc_max_m && (((N + 63) / 64) * ((M + 63) / 64) * groups < 36)) {
             // Keep all 48 GB10 SMs saturated on small-N projections (wkv=512, shared=576, wq_a=1280) at M=17..128!
             dim3 grid((N + 31) / 32, (M + 15) / 16, groups);
             if (out_bf16) {
@@ -1420,7 +1425,7 @@ cudaError_t launch_linear_fp8_prequant(
                 env_prefill_superbatch() && groups == 1 && w_col_off == 0 &&
                 a_row_stride == K && c_row_stride == N && w.cols == K && !w.cut_cols && !c_evict_last &&
                 ((N & 15) == 0) && ((K & 31) == 0) && ((w_row_off & 31) == 0) &&
-                (eff_binv == 0 || (eff_binv == 1 && M > 1024))) {
+                binv_cublaslt_ok) {
                 bool fatal = false;
                 cudaError_t fatal_err = cudaSuccess;
                 const bool ok = ds41::prefill_sb::launch_prefill_rowsplit_mxfp8(
@@ -1445,7 +1450,7 @@ cudaError_t launch_linear_fp8_prequant(
             } else if (!env_prefill_superbatch() && prefill_cublaslt_allowed() &&
                        aligned_k128_opt && out_bf16 && groups == 1 && w_col_off == 0 &&
                        a_row_stride == K && c_row_stride == N && w.cols == K && !w.cut_cols && !c_evict_last &&
-                       (eff_binv == 0 || (eff_binv == 1 && M > 1024))) {
+                       binv_cublaslt_ok) {
                 bool fatal = false;
                 cudaError_t fatal_err = cudaSuccess;
                 const bool ok = ds41_prefill_try_cublaslt_mxfp8(

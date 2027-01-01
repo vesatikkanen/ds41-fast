@@ -416,8 +416,8 @@ void test_3_memory_budget_and_policy() {
         CHECK_TRUE(sp16.valid && sp16.a_tokens == 8192 && sp16.b_tokens == 8192 && sp16.tile128_ok,
                    "M=16384 must split into 8192 A + 8192 B with full 128-row alignment");
 
-        // Arbitrary-M (M % 4 in {1, 2, 3}) split validity, Auto Mode 0 (<=8K) / Mode 1 (>8K) & stride conservation!
-        const int32_t unaligned_ms[] = {3584, 4097, 4098, 4099, 4161, 8171, 8193, 16007, 16258};
+        // Arbitrary-M (M % 4 in {1, 2, 3}) split validity, Auto Mode 0 (<7K) / Mode 1 (7K..8703) / Mode 4 (>=8704) & stride conservation!
+        const int32_t unaligned_ms[] = {3584, 4097, 4098, 4099, 4161, 8171, 8193, 8203, 8215, 8703, 8704, 16007, 16258};
         for (int32_t um : unaligned_ms) {
             const auto spu = compute_microbatch_split(um, true, kMinPingPongChunkTokens);
             CHECK_TRUE(spu.valid, "Arbitrary M >= 3584 with M % 4 in {0,1,2,3} must be valid for Ping-Pong");
@@ -433,11 +433,56 @@ void test_3_memory_budget_and_policy() {
             const auto su = select_pingpong_mode(cu);
             const PingPongMode exp_auto = (um < kAutoPingPongMinTokens)
                 ? PingPongMode::kSingleBatch
-                : (um >= kHybrid16kMinTokens
+                : (um >= kTp4SingleChunkHybrid16kMinTokens
                        ? PingPongMode::kHybrid16kW1W3
                        : PingPongMode::kAttnPingPongUnifiedMoe);
             CHECK_TRUE(su.selected_mode == exp_auto,
-                       "Auto policy: Mode 0 for M<3584, Mode 1 for 3584..8192, Mode 4 Hybrid for M>=8193");
+                       "Auto policy (W=4 single-chunk): Mode 0 for M<7168, Mode 1 for 7168..8703, Mode 4 Hybrid for M>=8704");
+        }
+
+        // TP4 single-chunk 8K crossover lift preserves:
+        //   (1) paired_32k_chunk=true admission from M >= 8193 (24.5K..32K+ pairs unchanged),
+        //   (2) W=3 admission from M >= 8193 (unchanged),
+        //   (3) explicit DS41_PREFILL_HYBRID_16K_MIN_M overrides (even when set to 8193).
+        for (int32_t m_8k : {8193, 8203, 8215, 8703}) {
+            PingPongConfig c_single;
+            c_single.total_tokens = m_8k;
+            c_single.world_size = 4;
+            c_single.worst_rank_free_mib = 16384;
+            CHECK_TRUE(select_pingpong_mode(c_single).selected_mode == PingPongMode::kAttnPingPongUnifiedMoe,
+                       "Single-chunk W=4 auto at 8193..8703 stays Mode 1");
+            CHECK_TRUE(!can_select_hybrid_16k(c_single, m_8k),
+                       "Single-chunk W=4 can_select_hybrid_16k respects 8704 crossover");
+
+            PingPongConfig c_p32k = c_single;
+            c_p32k.paired_32k_chunk = true;
+            CHECK_TRUE(select_pingpong_mode(c_p32k).selected_mode == PingPongMode::kHybrid16kW1W3,
+                       "Paired-32K W=4 auto at 8193..8703 stays Mode 4");
+            CHECK_TRUE(can_select_hybrid_16k(c_p32k, m_8k),
+                       "Paired-32K W=4 can_select_hybrid_16k stays eligible from 8193");
+
+            PingPongConfig c_w3 = c_single;
+            c_w3.world_size = 3;
+            CHECK_TRUE(select_pingpong_mode(c_w3).selected_mode == PingPongMode::kHybrid16kW1W3,
+                       "W=3 auto at 8193..8703 stays Mode 4");
+
+            setenv("DS41_PREFILL_HYBRID_16K_MIN_M", "8193", 1);
+            PingPongConfig c_env = PingPongConfig::from_env();
+            unsetenv("DS41_PREFILL_HYBRID_16K_MIN_M");
+            c_env.total_tokens = m_8k;
+            c_env.world_size = 4;
+            c_env.worst_rank_free_mib = 16384;
+            CHECK_TRUE(c_env.hybrid_16k_min_explicit &&
+                       select_pingpong_mode(c_env).selected_mode == PingPongMode::kHybrid16kW1W3,
+                       "Explicit DS41_PREFILL_HYBRID_16K_MIN_M=8193 restores Mode 4 on W=4");
+        }
+        {
+            PingPongConfig c_hi;
+            c_hi.total_tokens = 8704;
+            c_hi.world_size = 4;
+            c_hi.worst_rank_free_mib = 16384;
+            CHECK_TRUE(select_pingpong_mode(c_hi).selected_mode == PingPongMode::kHybrid16kW1W3,
+                       "Single-chunk W=4 auto at M=8704 enters Mode 4");
         }
 
         // Cluster-wide min(MemAvailable) agreement prevents skewed-rank mode divergence!
@@ -568,6 +613,71 @@ void test_4_calibrated_gb10_timeline_sim() {
     std::printf("\n  PASS: Calibrated GB10 timeline simulator verified against live task-5875 (917.8 ms)\n");
 }
 
+// ============================================================================
+// Test 5: TP4 Mode 1 Asymmetric Split Invariants (8K WAIT_moe_ag_B Hiding)
+// ============================================================================
+void test_5_mode1_asymmetric_split() {
+    std::printf("\n[Test 5] TP4 Mode 1 Asymmetric Microbatch Split Invariants\n");
+
+    // 1. Exact 8K & longctx 8K points
+    {
+        const auto s8192 = compute_mode1_asymmetric_split(8192, true);
+        CHECK_TRUE(s8192.valid && s8192.a_tokens == 5632 && s8192.b_tokens == 2560 &&
+                   s8192.tile128_ok && s8192.even_aligned && s8192.sp4_aligned,
+                   "M=8192 Mode 1 must split 5632 A (11x128/rank) + 2560 B (5x128/rank)");
+        const auto s8208 = compute_mode1_asymmetric_split(8208, true);
+        CHECK_TRUE(s8208.valid && s8208.a_tokens == 5632 && s8208.b_tokens == 2576 &&
+                   s8208.even_aligned && s8208.sp4_aligned,
+                   "M=8208 Mode 1 must split 5632 A + 2576 B");
+        const auto s7168 = compute_mode1_asymmetric_split(7168, true);
+        CHECK_TRUE(s7168.valid && s7168.a_tokens == 4608 && s7168.b_tokens == 2560 &&
+                   s7168.tile128_ok,
+                   "M=7168 Mode 1 must split 4608 A + 2560 B (respecting Mb >= 2560)");
+    }
+
+    // 2. Sweep across M=7168..8704 including odd & non-mod-4 residues
+    for (int32_t M : {7168, 7169, 7500, 8000, 8191, 8192, 8193, 8202, 8206, 8207, 8208, 8209, 8213, 8703, 8704}) {
+        const auto s = compute_mode1_asymmetric_split(M, true);
+        CHECK_TRUE(s.valid && s.a_tokens + s.b_tokens == M, "Mode 1 asym split must sum to M");
+        CHECK_TRUE((s.a_tokens % kMode1AsymTileAlign) == 0, "Ma must align to 512 (128 rows/rank)");
+        CHECK_TRUE(s.b_tokens >= kMode1AsymMinB, "Mb must stay >= 2560 so B attn hides A moe_ag");
+        const int32_t ma_sp = s.a_tokens / 4;
+        const int32_t mb_sp = (s.b_tokens + 3) / 4;
+        CHECK_TRUE((ma_sp & 1) == 0, "Ma_sp must be even for 2:1 comp_kv");
+        if ((M % 8) == 0) CHECK_TRUE((mb_sp & 1) == 0, "Mb_sp must be even when M % 8 == 0");
+        CHECK_TRUE(2 * ma_sp <= s.a_tokens && 2 * mb_sp <= s.b_tokens, "skip_h4b disjoint quarter invariant");
+        CHECK_TRUE(3 * mb_sp <= s.b_tokens, "odd-M padding must reside strictly in rank 3");
+        CHECK_TRUE(static_cast<size_t>(ma_sp) * static_cast<size_t>(kSpMoeAgRowBytes) <= kSlotBytesPerRound,
+                   "A moe_ag quarter must fit 12 MiB single RDMA round");
+    }
+
+    // 3. Below 7168, non-SP, W!=4, or h16_asym_split=false stay symmetric
+    {
+        const auto s4k = compute_mode1_asymmetric_split(4096, true);
+        CHECK_TRUE(s4k.valid && s4k.a_tokens == 2048 && s4k.b_tokens == 2048, "M=4096 stays symmetric");
+        const auto s_w3 = compute_mode1_asymmetric_split(8192, true, kMinPingPongChunkTokens, kSlotBytesPerRound, 3);
+        const auto sym_w3 = compute_microbatch_split(8192, true, kMinPingPongChunkTokens, 3);
+        CHECK_TRUE(s_w3.a_tokens == sym_w3.a_tokens && s_w3.b_tokens == sym_w3.b_tokens, "W=3 stays symmetric");
+        const auto s_w2 = compute_mode1_asymmetric_split(8192, true, kMinPingPongChunkTokens, kSlotBytesPerRound, 2);
+        const auto sym_w2 = compute_microbatch_split(8192, true, kMinPingPongChunkTokens, 2);
+        CHECK_TRUE(s_w2.a_tokens == sym_w2.a_tokens && s_w2.b_tokens == sym_w2.b_tokens, "W=2 stays symmetric");
+        PingPongConfig cfg;
+        cfg.total_tokens = 8208;
+        cfg.worst_rank_free_mib = 32768;
+        cfg.h16_asym_split = true;
+        const auto sel_on = select_pingpong_mode(cfg);
+        CHECK_TRUE(sel_on.selected_mode == PingPongMode::kAttnPingPongUnifiedMoe &&
+                   sel_on.split.a_tokens == 5632 && sel_on.split.b_tokens == 2576,
+                   "Auto select_pingpong_mode @ 8208 selects asymmetric Mode 1 5632+2576");
+        cfg.h16_asym_split = false;
+        const auto sel_off = select_pingpong_mode(cfg);
+        CHECK_TRUE(sel_off.selected_mode == PingPongMode::kAttnPingPongUnifiedMoe &&
+                   sel_off.split.a_tokens == 4096 && sel_off.split.b_tokens == 4112,
+                   "h16_asym_split=false restores symmetric Mode 1 4096+4112");
+    }
+    std::printf("  PASS: Mode 1 asymmetric split invariants verified across M=7168..8704, odd tails, and W=2/3/4\n");
+}
+
 } // namespace
 
 int main() {
@@ -576,6 +686,7 @@ int main() {
     test_2_zero_ulp_exact_parity();
     test_3_memory_budget_and_policy();
     test_4_calibrated_gb10_timeline_sim();
+    test_5_mode1_asymmetric_split();
     std::printf("\nALL PASS 15H PREFILL PING-PONG HOST TESTS PASSED (0 ULP, 0 HAZARDS, 4-RANK LOCKSTEP)!\n");
     return 0;
 }

@@ -1637,6 +1637,7 @@ __global__ __launch_bounds__(256, 1) void rt_tma_256t_wob_128x128_k128_s2_regckp
     }
 }
 
+DS41_MMA_THROUGHPUT
 __global__ __launch_bounds__(256, 1) void rt_tma_256t_shared_w1w3_128x128_k128_s2_kernel(
     const __grid_constant__ CUtensorMap tmapA,
     const __grid_constant__ CUtensorMap tmapW1,

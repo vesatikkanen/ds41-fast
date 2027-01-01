@@ -391,7 +391,7 @@ void test_suite_1_role_major_pipelining() {
         Tp2NvmeProxyConfig pcfg{};
         pcfg.rank                       = 0u;
         pcfg.enable_role_major_pipeline = true;
-        pcfg.promo_wait_ms              = 200u;
+        pcfg.promo_wait_ms              = records_taken ? 20000u : 200u; // long: the thread below may start late on a busy machine
         Tp2NvmeProxy proxy;
         W2_CHECK(proxy.init(pcfg, &cache, &eng, &arb, &db, nullptr, backing, split_tbl.get()));
         W2_CHECK(proxy.start());

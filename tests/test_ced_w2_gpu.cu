@@ -98,13 +98,9 @@ template<bool Discard>
 void check(const Weights& w, int m, int rank, bool skew, int width, const std::vector<float>& solo) {
     auto h = build_routing(m, skew, 42);
     const int active = compact(h);
-    DevRouting single, pair, persistent;
-    retile(single, h, ced::task_rows(m, false, false));
-    retile(pair, h, ced::task_rows(m, true, false));
-    retile(persistent, h, ced::task_rows(m, true, true));
-    int tasks = 0;
-    CHECK_CUDA(cudaMemcpy(&tasks, persistent.d_nt, sizeof(tasks), cudaMemcpyDeviceToHost));
-    CHECK_TRUE(tasks == active && active > 0, "one persistent task per active expert and N panel");
+    DevRouting single, pair;
+    retile(single, h, ced::task_rows(false));
+    retile(pair, h, ced::task_rows(true));
     const int trim = 4112 - m, rows = (m + 3) / 4;
     const size_t q = size_t(rows) * width;
     Buf<uint8_t> x(m * kTopK * kI), xs(x.n / 32), sx(m * kI), ss(sx.n / 32);
@@ -118,7 +114,7 @@ void check(const Weights& w, int m, int rank, bool skew, int width, const std::v
     Buf<comm::GpuRingDevState> ring(1);
     comm::GpuRingDevState state{};
     tickets.fill();
-    float base_ms = 0, fused_ms = 0, persist_ms = 0, combined_ms = 0;
+    float base_ms = 0, fused_ms = 0;
     for (int c0 = 0; c0 < kH; c0 += width) {
         const int band = c0 / width;
         auto& slot = state.direct_tx_slot[band % comm::kGpuDirectRingSlots];
@@ -135,9 +131,9 @@ void check(const Weights& w, int m, int rank, bool skew, int width, const std::v
         tickets.compare(std::vector<uint32_t>(tickets.n, 1), "prefix publication");
         tickets.fill();
 
-        auto bench = [&](auto fused, auto paired, bool persist) {
+        auto bench = [&](auto fused, auto paired) {
             constexpr bool F = decltype(fused)::value, P = decltype(paired)::value;
-            const auto& d = persist ? persistent : P ? pair : single;
+            const auto& d = P ? pair : single;
             local.fill(); wire.fill(); acc.fill(0xff);
             const float ms = time_ms([&] {
                 ctr.fill();
@@ -146,12 +142,12 @@ void check(const Weights& w, int m, int rank, bool skew, int width, const std::v
                     <<<band ? 138 : 144, 128>>>(x.p, xs.p, d.d_rows, d.d_slot, d.d_offs, d.d_act,
                         d.d_tei, d.d_tmo, d.d_nt, w.routed.ptrs.p, w.scales.p, w.tables.p,
                         nullptr, acc.p, tickets.p, local.p, ctr.p, kH, c0, width, true,
-                        ring.p, band, rows, trim, persist, sh);
+                        ring.p, band, rows, trim, sh);
             });
             tickets.compare(std::vector<uint32_t>(tickets.n), "routed ticket reset");
             return ms;
         };
-        base_ms += bench(std::false_type{}, std::true_type{}, false);
+        base_ms += bench(std::false_type{}, std::true_type{});
         const auto loc = local.get(), tx = wire.get();
         for (int t = 0; t < (tail ? m : 1); ++t) {
             const int peer = (rank ^ ((trim + t) & 3)) - 1;
@@ -161,16 +157,14 @@ void check(const Weights& w, int m, int rank, bool skew, int width, const std::v
                                  "P13C vs P24B L35/L36");
             if (!t) CHECK_TRUE(!std::memcmp(dst, solo.data() + c0, width * sizeof(float)), "M=1 vs batch");
         }
-        auto compare = [&](auto fused, auto paired, bool persist) {
-            const float ms = bench(fused, paired, persist);
+        auto compare = [&](auto fused, auto paired) {
+            const float ms = bench(fused, paired);
             local.compare(loc, "local FP32 and padding");
             wire.compare(tx, "three peer FP32 payloads and padding");
             return ms;
         };
-        fused_ms += compare(std::true_type{}, std::true_type{}, false);
-        persist_ms += compare(std::false_type{}, std::true_type{}, true);
-        combined_ms += compare(std::true_type{}, std::true_type{}, true);
-        if (tail) compare(std::true_type{}, std::false_type{}, false);
+        fused_ms += compare(std::true_type{}, std::true_type{});
+        if (tail) compare(std::true_type{}, std::false_type{});
         if (m == 382 && band == 1) {
             // A prior RX can fail after a valid TX reservation. The producer
             // still writes the reserved buffer, but it must never be published.
@@ -192,7 +186,7 @@ void check(const Weights& w, int m, int rank, bool skew, int width, const std::v
                     CHECK_CUDA(cudaEventRecord(done, rx));
                     CHECK_CUDA(cudaStreamWaitEvent(nullptr, done, 0));
                 }
-                compare(std::true_type{}, std::true_type{}, false);
+                compare(std::true_type{}, std::true_type{});
                 comm::ds41_ring_signal_ready_kernel<<<1, 1>>>(ctrl.p,
                     comm::GpuDirectRingOp::PREFILL_RS_F32_TO_BF16, q, sizeof(float), 0, ring.p, band);
                 CHECK_CUDA(cudaGetLastError());
@@ -208,17 +202,15 @@ void check(const Weights& w, int m, int rank, bool skew, int width, const std::v
             CHECK_CUDA(cudaStreamDestroy(rx));
             slot.ok = 0;
             ring.put(&state);
-            bench(std::true_type{}, std::true_type{}, false);
+            bench(std::true_type{}, std::true_type{});
             wire.compare(std::vector<float>(wire.n), "invalid reservation");
         }
     }
     std::printf("M=%d rank=%d skew=%d discard=%d width=%d 0 ULP, ms/5120 cols "
-                "separate+pair %.3f fused %.3f persistent %.3f both %.3f speedup %.3fx\n",
-                m, rank, int(skew), int(Discard), width, base_ms, fused_ms, persist_ms,
-                combined_ms, base_ms / combined_ms);
+                "separate+pair %.3f fused %.3f speedup %.3fx\n",
+                m, rank, int(skew), int(Discard), width, base_ms, fused_ms, base_ms / fused_ms);
     single.destroy();
     pair.destroy();
-    persistent.destroy();
 }
 } // namespace
 

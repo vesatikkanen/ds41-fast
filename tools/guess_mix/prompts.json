@@ -1,0 +1,14 @@
+[
+  {"prompt": "Invent a scene about a worn telescope at the community observatory. Build it up in about 450 words, in natural paragraphs.", "temperature": 0, "seed": 100, "max_tokens": 120, "rows": 163},
+  {"prompt": "Recall learning a second alphabet in a letter to a distant cousin. Keep a direct, unhurried voice.", "temperature": 0, "seed": 100, "max_tokens": 120, "rows": 153},
+  {"prompt": "Write a dialogue in a science club where a newcomer asks how a five-sided flower can grow from a round seed. Let them work it out together.", "temperature": 0, "seed": 100, "max_tokens": 120, "rows": 147},
+  {"prompt": "Invent a scene about a missing tile from the town mosaic. Build it up in about 450 words, in natural paragraphs.", "temperature": 0, "seed": 100, "max_tokens": 120, "rows": 155},
+  {"prompt": "Recall trying the wrong tram by accident in a letter to a distant cousin. Keep a direct, unhurried voice.", "temperature": 0, "seed": 100, "max_tokens": 120, "rows": 166},
+  {"prompt": "Write a dialogue in a science club where a newcomer asks why snow sometimes falls in large flakes. Let them work it out together.", "temperature": 0, "seed": 100, "max_tokens": 120, "rows": 153},
+  {"prompt": "Explain how a five-sided flower can grow from a round seed to the readers of a nature and culture magazine. Write three substantial paragraphs.", "temperature": 1, "seed": 100, "max_tokens": 120, "rows": 167},
+  {"prompt": "Try a first-person mystery involving a worn telescope at the community observatory. Tell it in the past tense.", "temperature": 1, "seed": 101, "max_tokens": 120, "rows": 170},
+  {"prompt": "Discuss the pleasures and drawbacks of learning a second alphabet for a Sunday paper, around 450 words.", "temperature": 1, "seed": 102, "max_tokens": 120, "rows": 164},
+  {"prompt": "Explain why snow sometimes falls in large flakes to the readers of a nature and culture magazine. Write three substantial paragraphs.", "temperature": 1, "seed": 103, "max_tokens": 120, "rows": 171},
+  {"prompt": "Try a first-person mystery involving a missing tile from the town mosaic. Tell it in the past tense.", "temperature": 1, "seed": 104, "max_tokens": 120, "rows": 173},
+  {"prompt": "Discuss the pleasures and drawbacks of trying the wrong tram by accident for a Sunday paper, around 450 words.", "temperature": 1, "seed": 105, "max_tokens": 120, "rows": 165}
+]

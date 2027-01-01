@@ -571,9 +571,10 @@ struct Stats {
     uint64_t cached_pages       = 0ULL;
     uint64_t used_disk_bytes    = 0ULL;
     uint64_t max_disk_bytes     = 0ULL;
-    uint64_t io_errors          = 0ULL;
-    uint64_t o_direct_fallbacks = 0ULL;
-    bool     o_direct_enabled   = false;
+    uint64_t io_errors                = 0ULL;
+    uint64_t o_direct_fallbacks       = 0ULL;
+    uint64_t buffered_write_evictions = 0ULL;
+    bool     o_direct_enabled         = false;
 
     double read_mb_per_s() const noexcept {
         if (read_elapsed_ns == 0ULL || disk_bytes_read == 0ULL) return 0.0;
@@ -859,6 +860,43 @@ inline bool fsync_fd(int fd) noexcept {
         return false;
     }
     return true;
+}
+
+// On Linux buffered (non-O_DIRECT) fallback writes, flush dirty pages before
+// POSIX_FADV_DONTNEED: calling DONTNEED alone on dirty pages is a silent no-op
+// in Linux mm/fadvise.c and leaks page cache. Best-effort; never fails a write.
+inline bool evict_buffered_write_range(int fd,
+                                       uint64_t offset,
+                                       size_t len,
+                                       bool already_synced = false) noexcept {
+#ifdef __linux__
+    if (fd < 0 || len == 0u) return false;
+    const off_t off = static_cast<off_t>(offset);
+    const off_t n   = static_cast<off_t>(len);
+#if defined(SYNC_FILE_RANGE_WAIT_BEFORE) && defined(SYNC_FILE_RANGE_WRITE) && defined(SYNC_FILE_RANGE_WAIT_AFTER)
+    if (!already_synced) {
+        (void)::sync_file_range(
+            fd, off, n,
+            SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER);
+    }
+#else
+    (void)already_synced;
+#endif
+#ifdef POSIX_FADV_DONTNEED
+    (void)::posix_fadvise(fd, off, n, POSIX_FADV_DONTNEED);
+    return true;
+#else
+    (void)off;
+    (void)n;
+    return false;
+#endif
+#else
+    (void)fd;
+    (void)offset;
+    (void)len;
+    (void)already_synced;
+    return false;
+#endif
 }
 
 inline void fsync_dir_best_effort(const std::string& dir_path) noexcept {
@@ -2013,6 +2051,11 @@ private:
         bool synced = true;
         if (wrote && cfg_.fsync_on_write) {
             synced = detail::fsync_fd(fd);
+        }
+        if (wrote && synced && !used_odir) {
+            if (detail::evict_buffered_write_range(fd, 0ULL, len, cfg_.fsync_on_write)) {
+                ++stats_.buffered_write_evictions;
+            }
         }
         const int close_rc = ::close(fd);
         if (!wrote || !synced || close_rc != 0) {

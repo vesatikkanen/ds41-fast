@@ -1005,8 +1005,8 @@ inline bool nvme_kv_maybe_restore_locked(ds41_engine_t* engine, const int32_t* p
     const auto* pool = &engine->tp4_runtime.kv_pool();
     ds41::KvAdmissionBudget b;
     reserve_active_kv_budget_locked(engine, pool, b);
-    b.reserve(pool, -1, req_prompt, req_max_tok);
-    b.reserve(pool, -1, static_cast<uint64_t>(r.m.len), 0);
+    b.reserve(pool, -1, req_prompt, req_max_tok, /*track_slot_progress=*/false);
+    b.reserve(pool, -1, static_cast<uint64_t>(r.m.len), 0, /*track_slot_progress=*/false);
     if (b.tokens > kv_pool_tokens) return true;
     // Unified logical + VMM + free-slot loop: every slot-pressure eviction ALSO re-verifies
     // b.fits() and VMM mapped capacity so evicting a shared donor can never violate the budget!
@@ -1020,7 +1020,7 @@ inline bool nvme_kv_maybe_restore_locked(ds41_engine_t* engine, const int32_t* p
         if (engine->kv_vmm_enabled) {
             bool vmm_fatal = false;
             if (!ensure_kv_vmm_pages_lockstep_locked(
-                    engine, b.pages, ds41::kv_vmm::kForkReservePages, mem_slot, /*allow_evict=*/false, &vmm_fatal)) {
+                    engine, b.vmm_pages, ds41::kv_vmm::kForkReservePages, mem_slot, /*allow_evict=*/false, &vmm_fatal)) {
                 if (vmm_fatal) return false;
                 const int32_t victim = engine->parked_mgr.select_lru_evict_slot(mem_slot);
                 if (victim < 0) return true; // skip NVMe restore cleanly above floor

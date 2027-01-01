@@ -194,6 +194,39 @@ void check_forks(bool mla, bool idx) {
     }
 }
 
+// The pool runs out of pages at every point of a fork. The rollback gives back the pages of the fork, each once, and never
+// one of the source.
+void check_fork_without_pages() {
+    int cut = 0;
+    for (int len : {63, 128, 513, 4096 * 5 + 17}) {
+        for (int ratio : ds41::kKvCompressRatios) {
+            std::vector<int32_t> source;
+            for (int page = 0; page < kv_pages_for_entries(len / ratio); ++page) source.push_back(100 + page);
+            const auto before = source;
+            const auto plan = kv_fork_pages(len, len + 200, ratio, static_cast<int>(source.size()));
+            const int own = plan.needed - plan.shared;
+            for (int left = 0; left <= own; ++left) {
+                std::vector<int32_t> fork{7, 8}, pool, freed;
+                for (int page = 0; page < left; ++page) pool.push_back(9000 + page);
+                const auto all = pool;
+                int shared = 0; // as in a new fork entry
+                const bool ok = kv_build_fork_table(fork, source, plan, shared, [&]() -> int32_t {
+                    if (pool.empty()) return -1;
+                    const int32_t page = pool.back();
+                    pool.pop_back();
+                    return page;
+                });
+                assert(ok == (left == own) && shared == plan.shared);
+                assert(static_cast<int>(fork.size()) == plan.shared + left && pool.empty());
+                cut += !ok && plan.shared > 0;
+                kv_release_fork_table(fork, shared, [&](int32_t page) { freed.push_back(page); });
+                assert(fork.empty() && freed == all && source == before);
+            }
+        }
+    }
+    assert(cut > 0); // the case that matters: shared pages were in the table when the pool ran out
+}
+
 void check_write_form() {
     auto same = [](KvWriteForm f, bool eight, bool keep, bool rescale) {
         return f.eight_rows == eight && f.keep_neg_zero == keep && f.rescale_index == rescale;
@@ -250,6 +283,7 @@ int main() {
     check_layout();
     check_mla();
     check_index();
+    check_fork_without_pages();
     check_write_form();
     check_scale_spread();
     for (bool mla : {false, true})
